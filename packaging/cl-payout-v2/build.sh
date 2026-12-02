@@ -1,7 +1,8 @@
 #!/bin/bash
 # 复现 cl-payout-v2 当前发布包。校验清单为 MANIFEST.expected.sha256（当前包）。
 # 冻结包 88cdc832 的原清单已移为历史文件 MANIFEST.frozen-88cdc832.sha256，不参与校验。
-# 编译器：packaging/cl-payout-v2/tsconfig.json（仅 reporter 闭合的 6 个文件），typescript 5.8.3。
+# 编译器：packaging/cl-payout-v2/tsconfig.json（Claim reporter 闭包），typescript 5.8.3。
+# production source is copied into OUT and the test harness is stripped there before compilation.
 # 依赖：NM 须为干净依赖树，至少含 typescript@5.8.3、ethers@6.16.0、colors@1.4.0、@types/node（及 ethers 传递依赖）。
 # 用法：OUT=<仓库外输出目录> NM=<干净依赖树 node_modules> [VERIFY_NWS=1] bash packaging/cl-payout-v2/build.sh
 set -euo pipefail
@@ -24,10 +25,33 @@ for p in ethers colors; do
   r=$(cd "$ROOT" && node -p "require.resolve('$p')" 2>/dev/null || echo none)
   case "$r" in "$NM"/*) ;; *) echo "FATAL: $p does not resolve inside NM (got: $r)"; exit 4 ;; esac
 done
-rm -rf "$OUT/build" "$OUT/cl-payout-v2"; mkdir -p "$OUT"
-node "$NM/typescript/bin/tsc" -p "$HERE/tsconfig.json" --outDir "$OUT/build"
+rm -rf "$OUT/build" "$OUT/cl-payout-v2" "$OUT/production-src" "$OUT/tsconfig.production.json"; mkdir -p "$OUT" "$OUT/production-src"
+cp -R "$ROOT/src/." "$OUT/production-src/"
+ln -s "$NM" "$OUT/production-src/node_modules"
+node "$HERE/strip-test-harness.cjs" "$OUT/production-src/endpoint/validatorClRewardPayoutReporter.ts" "$NM/typescript"
+node - "$HERE/tsconfig.json" "$OUT/tsconfig.production.json" "$OUT/production-src" <<'NODE'
+const fs = require('node:fs')
+const path = require('node:path')
+const [inputPath, outputPath, sourceRoot] = process.argv.slice(2)
+const config = JSON.parse(fs.readFileSync(inputPath, 'utf8'))
+config.compilerOptions.rootDir = sourceRoot
+config.files = config.files.map((file) => path.join(sourceRoot, file.replace(/^\.\.\/\.\.\/src\//, '')))
+fs.writeFileSync(outputPath, `${JSON.stringify(config, null, 2)}\n`)
+NODE
+node "$NM/typescript/bin/tsc" -p "$OUT/tsconfig.production.json" --outDir "$OUT/build"
+REPORTER_BUILD="$OUT/build/endpoint/validatorClRewardPayoutReporter.js"
+grep -Fq "const CLAIM_REAL_SIGNER_TRANSPORT_ENABLED = false;" "$REPORTER_BUILD" || { echo "FATAL: Claim real signer transport must remain disabled"; exit 5; }
+grep -Fq "throw new Error('SIGNER_TRANSPORT_DISABLED_IN_THIS_CANDIDATE');" "$REPORTER_BUILD" || { echo "FATAL: Claim disabled signer dispatch guard missing"; exit 5; }
+SIGNER_BUILD="$OUT/build/endpoint/vdrPayoutSigner.js"
+grep -Fq "SIGNER_TRANSACTION_METHOD = 'signer_sendTransaction';" "$SIGNER_BUILD" || { echo "FATAL: Claim must use the verified generic signer_sendTransaction route"; exit 5; }
+if grep -Eq "signer_sendClPayout|labMiningPoolPayoutSigner|validatorLabMiningPoolClPayoutReporter|withSettleWallet|new ethers\.Wallet" "$REPORTER_BUILD" "$SIGNER_BUILD"; then
+  echo "FATAL: Claim production closure contains the retired Lab/local-wallet signer path"; exit 5
+fi
+if grep -Eq "__engHarness|__setFlushTestHooks|peekValidatorClRewardPayoutState|flushTestHooks|signerSend|test stand-in|CLAIM_TEST_ENTRY_REFUSED_IN_RESIDENT|ENG_ABORT_AFTER_SUCCESSFUL_SETTLES" "$REPORTER_BUILD"; then
+  echo "FATAL: Claim production reporter retains a test-only export or stand-in"; exit 5
+fi
 PKG="$OUT/cl-payout-v2"; mkdir -p "$PKG/dist/endpoint" "$PKG/signer/dist/src"
-for f in endpoint/validatorClRewardPayoutReporter.js endpoint/vdrDualCursor.js endpoint/vdrPayoutSigner.js chainAddresses.js logger.js onchainTxSerialQueue.js; do cp "$OUT/build/$f" "$PKG/dist/$f"; done
+for f in endpoint/validatorClRewardPayoutReporter.js endpoint/clAttribution.js endpoint/p4ReviewDisposition.js endpoint/vdrDualCursor.js endpoint/vdrPayoutSigner.js endpoint/claimStopControl.js chainAddresses.js logger.js onchainTxSerialQueue.js; do cp "$OUT/build/$f" "$PKG/dist/$f"; done
 cp "$HERE/resident-entry.mjs" "$HERE/STARTUP.txt" "$HERE/package.json" "$PKG/"
 if [ "${VERIFY_NWS:-0}" = "1" ]; then
   rm -rf "$OUT/nws-verify"
@@ -37,5 +61,6 @@ if [ "${VERIFY_NWS:-0}" = "1" ]; then
 fi
 cp "$HERE/vendor/noWebSocket.js" "$PKG/signer/dist/src/noWebSocket.js"
 (cd "$PKG" && $SHA -c "$HERE/MANIFEST.expected.sha256")
+NODE_PATH="$NM" node "$HERE/verify-production-closure.cjs" "$PKG" "$HERE/MANIFEST.expected.sha256"
 if [ "$CREATED_LINK" = "1" ]; then rm -f "$ROOT/node_modules"; fi
 echo "REPRODUCED: $PKG (typescript 5.8.3, manifest matches MANIFEST.expected.sha256)"

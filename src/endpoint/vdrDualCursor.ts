@@ -8,7 +8,6 @@
  * history still advances every flush tick.
  */
 
-import fs from 'node:fs'
 import path from 'node:path'
 import { ethers } from 'ethers'
 import { buildVdrSignerTx, type VdrSignerTx } from './vdrPayoutSigner'
@@ -39,7 +38,17 @@ export type SettleIntentStatus =
 	| 'broadcast' // signer accepted / hash known (or ACK lost but fingerprint retained)
 	| 'confirmed' // receipt status=1
 	| 'uncertain' // receipt unknown — do not blind resend
+	| 'review_hold' // single-row P-4 review hold; open, reserved, and never sent by generic recovery
+	| 'reconciled' // terminal P-4 batch close with structured per-row disposition proof
 	| 'failed'
+
+export type P4ClosureRecord = {
+	version: 1
+	requestFingerprint: string
+	eventKeys: string[]
+	outcomes: Array<{ eventKey: string; disposition: 'normal' | 'not_present' | 'consumed' | 'unknown'; reason: string }>
+	closedAt: string
+}
 
 export type SettleIntent = {
 	intentId: string
@@ -61,6 +70,7 @@ export type SettleIntent = {
 	txHash?: string
 	receiptStatus?: number
 	note?: string
+	p4Closure?: P4ClosureRecord
 }
 
 export type SignerPermitState = {
@@ -109,6 +119,128 @@ export type DualCursorMetrics = {
 	realtimeSpans?: RealtimeSpan[]
 	/** Boundaries replaced by a later start, in order (old H, its hash, and both cursors at replacement). */
 	retiredBoundaries?: RetiredBoundary[]
+	/** Reward event keys that are never selected for payment again by this daemon. See applyStartupHolds. */
+	explicitHolds?: ExplicitHolds
+}
+
+/**
+ * Durable payment holds, independent of intent status and of any signer-side state. Inside metrics so that older
+ * loaders (which accept unknown metrics fields) can still read the ledger. Nothing removes an entry.
+ *  - frozen: payments whose outcome was left unknown before this code took over the ledger (every open intent at
+ *    the first start, and every failed intent noted `signer_failed:` at any start). Recovery does not touch them:
+ *    no resend, no rebuild, no credit, no status change.
+ *  - held: any other key kept out of selection (failed or reverted intents, outcomes that became unknown later,
+ *    open intents found at later starts). Recovery may still credit them from finalized chain proof.
+ */
+export type ExplicitHolds = { version: 1; frozen: string[]; held: string[] }
+
+const LEGACY_UNKNOWN_NOTE_PREFIX = 'signer_failed:'
+/** An intent the signer refused before any signature, for a passing reason: same ticket and content may be offered again. */
+export const NOT_SIGNED_RETRY_NOTE_PREFIX = 'signer_refused_not_signed:'
+/** A new final refusal without ticket-scoped evidence stays whole-batch open and never becomes a permanent hold. */
+export const UNVERIFIED_FINAL_REFUSAL_NOTE_PREFIX = 'signer_refused_unverified:'
+export const TRANSIENT_NOT_SIGNED_CODES: ReadonlySet<number> = new Set([-32001, -32004, -32005, -32006, -32010, -32011])
+
+export function isUnverifiedFinalRefusalNote(note: string): boolean {
+	const match = /^signer_refused_unverified:(0|-?[1-9][0-9]*)$/.exec(note)
+	if (!match) return false
+	const code = Number(match[1])
+	return Number.isSafeInteger(code) && !TRANSIENT_NOT_SIGNED_CODES.has(code)
+}
+
+export function isP4ReconciledIntent(intent: SettleIntent): boolean {
+	const closure = intent.p4Closure
+	if (intent.status !== 'reconciled' || !closure || closure.version !== 1 || closure.requestFingerprint !== intent.requestFingerprint ||
+		!/^0x[0-9a-f]{64}$/.test(closure.requestFingerprint) || intent.txHash !== undefined || intent.receiptStatus !== undefined ||
+		typeof closure.closedAt !== 'string' || !Number.isFinite(Date.parse(closure.closedAt)) || !Array.isArray(closure.eventKeys) ||
+		!Array.isArray(closure.outcomes) || closure.eventKeys.length !== intent.eventKeys.length || closure.outcomes.length !== intent.eventKeys.length) return false
+	for (let index = 0; index < intent.eventKeys.length; index++) {
+		const key = intent.eventKeys[index]!.toLowerCase()
+		const outcome = closure.outcomes[index]
+		if (typeof closure.eventKeys[index] !== 'string' || closure.eventKeys[index]!.toLowerCase() !== key || !outcome ||
+			typeof outcome.eventKey !== 'string' || outcome.eventKey.toLowerCase() !== key ||
+			!['normal', 'not_present', 'consumed', 'unknown'].includes(outcome.disposition) || typeof outcome.reason !== 'string' || !outcome.reason.trim()) return false
+	}
+	return true
+}
+
+export function isRetryableRefusal(intent: Pick<SettleIntent, 'status' | 'note'>): boolean {
+	return intent.status === 'prepared' && (intent.note ?? '').startsWith(NOT_SIGNED_RETRY_NOTE_PREFIX)
+}
+
+/** Set the note of an open intent and keep it `prepared`. */
+export function noteOpenIntent(state: DualCursorState, idempotencyKey: string, note: string): DualCursorState {
+	const now = new Date().toISOString()
+	const settleIntents = state.settleIntents.map((i) =>
+		i.idempotencyKey === idempotencyKey && i.status === 'prepared' ? { ...i, note, updatedAt: now } : i)
+	return { ...state, settleIntents, updatedAt: now }
+}
+
+/** The hold lists only grow: no key may leave them and no frozen key may become merely held. */
+export function assertHoldsNotShrunk(previous: Pick<DualCursorState, 'metrics'>, next: Pick<DualCursorState, 'metrics'>): void {
+	if (!previous.metrics?.explicitHolds) return
+	const before = explicitHoldSets(previous)
+	const after = explicitHoldSets(next)
+	if (!next.metrics?.explicitHolds || [...before.frozen].some((k) => !after.frozen.has(k)) || [...before.all].some((k) => !after.all.has(k))) {
+		throw new Error('CLAIM_HOLDS_CANNOT_SHRINK')
+	}
+}
+
+export function explicitHoldSets(state: Pick<DualCursorState, 'metrics'>): { frozen: Set<string>; held: Set<string>; all: Set<string> } {
+	const holds = state.metrics?.explicitHolds
+	const frozen = new Set((holds?.frozen ?? []).map(normalizeEventKey))
+	const held = new Set((holds?.held ?? []).map(normalizeEventKey))
+	return { frozen, held, all: new Set([...frozen, ...held]) }
+}
+
+function withHolds(state: DualCursorState, frozen: Set<string>, held: Set<string>): DualCursorState {
+	for (const k of frozen) held.delete(k)
+	const next: ExplicitHolds = { version: 1, frozen: [...frozen].sort(), held: [...held].sort() }
+	const prior = state.metrics.explicitHolds
+	if (prior && prior.frozen.join() === next.frozen.join() && prior.held.join() === next.held.join()) return state
+	return { ...state, metrics: { ...state.metrics, explicitHolds: next } }
+}
+
+/** Add keys to the held list. Returns the same object when nothing changes. */
+export function holdEventKeys(state: DualCursorState, eventKeys: readonly string[]): DualCursorState {
+	const sets = explicitHoldSets(state)
+	for (const k of eventKeys) sets.held.add(normalizeEventKey(k))
+	return withHolds(state, sets.frozen, sets.held)
+}
+
+/**
+ * Run by the resident before any worker. The first start of this code (no explicitHolds yet) freezes every legacy
+ * open intent. P-4 review_hold remains open/reserved without entering permanent holds. Every start freezes failed
+ * intents noted as signer failures (written only by older code, which recorded unknown outcomes that way) and holds
+ * every other failed or open legacy intent.
+ */
+export function applyStartupHolds(state: DualCursorState, openStatuses: ReadonlySet<string>): DualCursorState {
+	const first = state.metrics.explicitHolds === undefined
+	const sets = explicitHoldSets(state)
+	for (const intent of state.settleIntents) {
+		// P-4 batch reconciliation is a durable terminal record. Its per-row ownership
+		// has already been atomically transferred to pending, explicit holds, or review_hold.
+		if (isP4ReconciledIntent(intent)) continue
+		// P-4 review holds remain open owners and reserve their amount. Do not turn this
+		// reversible per-row state into the legacy permanent startup hold.
+		if (intent.status === 'review_hold') continue
+		// A new final refusal with no ticket-scoped proof stays as the same open batch;
+		// startup must not turn that unresolved batch into an irreversible key hold.
+		if (intent.status === 'uncertain' && isUnverifiedFinalRefusalNote(intent.note ?? '')) continue
+		const keys = intent.eventKeys.map(normalizeEventKey)
+		const legacyUnknown = intent.status === 'failed' && (intent.note ?? '').startsWith(LEGACY_UNKNOWN_NOTE_PREFIX)
+		const open = openStatuses.has(intent.status)
+		if (legacyUnknown || (first && open)) for (const k of keys) sets.frozen.add(k)
+		// A signer refusal that signed nothing is a known outcome; it stays open for its retry and is not held.
+		else if (!first && isRetryableRefusal(intent)) continue
+		else if (open || intent.status === 'failed') for (const k of keys) sets.held.add(k)
+	}
+	return withHolds(state, sets.frozen, sets.held)
+}
+
+export function explicitHoldsDigest(state: Pick<DualCursorState, 'metrics'>): string {
+	const sets = explicitHoldSets(state)
+	return ethers.keccak256(ethers.toUtf8Bytes(JSON.stringify([[...sets.frozen].sort(), [...sets.held].sort()])))
 }
 
 export type DualCursorState = {
@@ -841,11 +973,11 @@ export function firstBatchSettledWeiOf(state: DualCursorState): bigint {
 	}
 }
 
-/** Open settle intents reserve budget until confirmed/failed (survives restart). */
+/** Open settle intents, including per-row review holds, reserve budget until closed. */
 export function inFlightFirstBatchReserveWei(state: DualCursorState): bigint {
 	let sum = 0n
 	for (const i of state.settleIntents) {
-		if (i.status !== 'prepared' && i.status !== 'broadcast' && i.status !== 'uncertain') continue
+		if (i.status !== 'prepared' && i.status !== 'broadcast' && i.status !== 'uncertain' && i.status !== 'review_hold') continue
 		for (const a of i.amounts) {
 			try {
 				sum += BigInt(a)
@@ -955,56 +1087,6 @@ export class StateWriteUncertainError extends Error {
 		super(message, options)
 		this.name = 'StateWriteUncertainError'
 		this.renamed = renamed
-	}
-}
-
-/** Persist intent/state bytes, refusing to report success if file or directory durability is unknown. */
-export function atomicWriteState(filePath: string, state: DualCursorState): void {
-	const dir = path.dirname(filePath)
-	fs.mkdirSync(dir, { recursive: true })
-	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
-	const body = Buffer.from(JSON.stringify(state, null, 2) + '\n', 'utf8')
-	let fd: number | undefined
-	let tempCreated = false
-	let renamed = false
-	try {
-		fd = fs.openSync(tmp, 'wx')
-		tempCreated = true
-		const written = fs.writeSync(fd, body, 0, body.length, null)
-		if (written !== body.length) throw new Error(`short state write: ${written}/${body.length}`)
-		fs.fsyncSync(fd)
-		fs.closeSync(fd)
-		fd = undefined
-		fs.renameSync(tmp, filePath)
-		renamed = true
-		const dirFd = fs.openSync(dir, 'r')
-		try {
-			fs.fsyncSync(dirFd)
-		} finally {
-			fs.closeSync(dirFd)
-		}
-	} catch (error) {
-		if (fd !== undefined) {
-			try { fs.closeSync(fd) } catch { /* preserve the original write error */ }
-		}
-		if (tempCreated && !renamed) {
-			try { fs.unlinkSync(tmp) } catch { /* best-effort cleanup of this call's exclusive temp */ }
-		}
-		throw new StateWriteUncertainError(
-			`state write durability uncertain (renamed=${renamed})`,
-			renamed,
-			{ cause: error }
-		)
-	}
-}
-
-export function readDualCursorStateFile(filePath: string, deployFloor: number): DualCursorState {
-	try {
-		if (!fs.existsSync(filePath)) return createInitialDualCursorState(deployFloor)
-		const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as LegacyClPayoutState
-		return migrateLegacyToDualCursor(raw, deployFloor)
-	} catch {
-		return createInitialDualCursorState(deployFloor)
 	}
 }
 

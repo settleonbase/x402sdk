@@ -16,8 +16,10 @@
   },
   "files": [
     "../../src/endpoint/validatorClRewardPayoutReporter.ts",
+    "../../src/endpoint/p4ReviewDisposition.ts",
     "../../src/endpoint/vdrDualCursor.ts",
     "../../src/endpoint/vdrPayoutSigner.ts",
+    "../../src/endpoint/claimStopControl.ts",
     "../../src/chainAddresses.ts",
     "../../src/logger.ts",
     "../../src/onchainTxSerialQueue.ts"

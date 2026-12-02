@@ -1,0 +1,5 @@
+missing socket or keyArray fails closed and does not call withSettleWallet
+Claim uses the standard transaction route and wire schema on its configured socket for mixed beneficiary rows
+stopped ledger: nothing is signed and nothing is written by the payment lane
+the signer client keeps refusals UNKNOWN without its explicit mark and readiness fails closed on status errors
+without the test stand-in no transport exists outside a released resident: a real signer socket gets nothing

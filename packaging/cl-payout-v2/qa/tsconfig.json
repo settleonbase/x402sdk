@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "./src",
+    "outDir": "./tests",
+    "strict": true,
+    "strictPropertyInitialization": false,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node"],
+    "lib": ["ES2022"],
+    "rewriteRelativeImportExtensions": true
+  },
+  "files": [
+    "src/endpoint/vdrPayoutSigner.test.mts",
+    "src/endpoint/claimHoldsAndControl.test.ts"
+  ]
+}
