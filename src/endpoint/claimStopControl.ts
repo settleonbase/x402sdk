@@ -13,7 +13,7 @@ const MAX_REQUEST_BYTES = 2048
 const IDLE_MS = 5_000
 
 export type StopControlCommand =
-	| { cmd: 'status' }
+	| { cmd: 'status'; paymentKey?: string }
 	| { cmd: 'release' | 'stop'; operator: string; reason: string }
 
 function uid(): number {
@@ -43,6 +43,10 @@ export function parseStopControlRequest(raw: string): StopControlCommand {
 	if (!body || typeof body !== 'object' || Array.isArray(body) || body.v !== 1) throw new Error('CLAIM_OPS_REQUEST_INVALID')
 	const keys = Object.keys(body).sort().join()
 	if (body.cmd === 'status' && keys === 'cmd,v') return { cmd: 'status' }
+	if (body.cmd === 'status' && keys === 'cmd,paymentKey,v' &&
+		typeof body.paymentKey === 'string' && /^vdr-settle:0x[0-9a-f]{64}$/.test(body.paymentKey)) {
+		return { cmd: 'status', paymentKey: body.paymentKey }
+	}
 	if ((body.cmd === 'release' || body.cmd === 'stop') && keys === 'cmd,operator,reason,v' && printable(body.operator, 128) && printable(body.reason, 300)) {
 		return { cmd: body.cmd, operator: body.operator.trim(), reason: body.reason.trim() }
 	}
@@ -77,7 +81,7 @@ export function appendStopAudit(file: string, record: Record<string, unknown>): 
 	try { fs.fsyncSync(dir) } finally { fs.closeSync(dir) }
 }
 
-export type StopControlServer = { close(): Promise<void> }
+export type StopControlServer = { isReady(): boolean; close(): Promise<void> }
 
 /**
  * One request line per connection, one reply line. Commands run one at a time. The caller must already hold the
@@ -96,6 +100,7 @@ export function startStopControlServer(
 		if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
 	}
 	let chain: Promise<unknown> = Promise.resolve()
+	let ready = false
 	const server = net.createServer((socket) => {
 		socket.setEncoding('utf8')
 		socket.on('error', () => undefined)
@@ -123,19 +128,22 @@ export function startStopControlServer(
 			})
 		})
 	})
-	server.on('error', onFailure)
+	server.on('error', (error) => { ready = false; onFailure(error) })
 	server.listen(socketPath, () => {
 		try {
 			fs.chmodSync(socketPath, 0o600)
 			const st = fs.lstatSync(socketPath)
 			if (!st.isSocket() || st.uid !== uid() || (st.mode & 0o777) !== 0o600) throw new Error('CLAIM_OPS_SOCKET_UNTRUSTED')
+			ready = true
 		} catch (e) {
 			server.close()
 			onFailure(e)
 		}
 	})
 	return {
+		isReady: () => ready && server.listening,
 		close: async () => {
+			ready = false
 			await new Promise<void>((resolve) => (server.listening ? server.close(() => resolve()) : resolve()))
 			await chain
 			try { fs.unlinkSync(socketPath) } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e }

@@ -20,6 +20,10 @@
   - 每次启动、解除、停付写一行到 <账本>.stop-audit.jsonl（fsync）；写不进审计就不能解除。解除不跨重启。
   - 启动命令不得带任何额外的 -r/--require/--import 预加载（仅 noWebSocket 守卫），也不得设 NODE_OPTIONS。
   - 单元带 ProcSubset=pid 时须加 Environment=CONET_CLAIM_BOOT_ID=%b（/proc/sys 不可见时的本次开机标识；能读到内核文件而两者不一致则拒启）。写者锁由本进程 /proc/self/fdinfo 证明。加固项不需要放松。
-  - 本地 Claim 支持包的发送协议使用现役 `signer_sendTransaction`，仅经 `CONET_VALIDATOR_CL_REWARD_PAYOUT_SIGNER_SOCKET` 和配置的 Claim `keyArray`；wire 字段严格为 `keyArray/chainId/to/data/value/gasLimit/idempotencyKey`。`ticketRef` 与逐金额 `sourceBlocks` 仅作 Claim 本地持久身份、分行预算与检查输入，不伪称 579 signer 已消费或验证这些字段。逐行 beneficiary、逐块/批额度、签前身份、幂等、STOP 与失败待查仍由 Claim 原门负责；普通无应答仍为 UNKNOWN、不自动重发。本构建保持 Claim 真实 signer transport 编译禁用。
-  - 旧账本在途占额：node legacy-shares.mjs --ledger <账本副本> --out <文件>，再在签字机上
-    wsctl cl legacy-import <文件> --reason <事由>。退出码 3 表示有补不出的条数，须单列处理，不得当 0。
+  - 本地统一 CL 经专用 Unix socket 提交 cl-job-v1 业务意图。核实同一代理地址的现行实现支持 settleNodeRewardsGuarded(uint256[],uint256[],bytes32[],address[])（0xe806e977）；专用 signer policy 的 VDR 付款条目只允许该选择器，维持正数 maxGas，并核对四列 ABI 数组。
+  - signer_getClPayment 在专用策略准许时返回 settlementSelector=0xe806e977；新业务只能凭此能力确认落账并提交一次。clSourceRows 与 calldata 绑定来源块、withdrawal index、event key 及 daemon 已验受益人；Gas 由签字机按专线策略计算，旧客户端 gasLimit 字段对该协议不生效。
+  - 受理回执只证明父意图、事件和额度已持久化。签字机随本机服务自动选钱包、估算、必要时内部分片及广播，用真实终局回执与逐笔受益人、金额相符的付款事件核销。服务重启仍查原父子任务和已持久原交易。
+  - signer_getClPayment 可在锁定时查精确原键。PENDING 和 UNKNOWN 保留原归属；仅 PAID 配合对应终局付款事件才计入 reporter 已付。SKIPPED 表示原交易中代理发出精确匹配的受益人不符事件，原事件和额度继续占用。
+  - 旧选择器已经持久签名的交易仅查原哈希，禁止首播、重播或重签；未签的旧子任务只有可校验原完整意图和历史状态时，才能转成受保护的子 calldata。
+  - signer 的 claimStopObservation 须指向该 writer 的投影、锁与挑战 socket。范围连同 client、array、224422、writer UID/GID 固定；缺失时 CL 拒办。已授权恢复后由 signer 自行处理已受理任务。
+  - Claim/Lab 跨钱包共用每源块 4 CNET 持久额度。wsctl --config <隔离配置> cl-init 仅供确认无旧付款或在途的新账本；firstSourceBlock 以下保持 UNKNOWN。生产边界须有权威存量证据，不可空建或重制旧账本。

@@ -40,9 +40,10 @@ fs.writeFileSync(outputPath, `${JSON.stringify(config, null, 2)}\n`)
 NODE
 node "$NM/typescript/bin/tsc" -p "$OUT/tsconfig.production.json" --outDir "$OUT/build"
 REPORTER_BUILD="$OUT/build/endpoint/validatorClRewardPayoutReporter.js"
-grep -Fq "const CLAIM_REAL_SIGNER_TRANSPORT_ENABLED = false;" "$REPORTER_BUILD" || { echo "FATAL: Claim real signer transport must remain disabled"; exit 5; }
-grep -Fq "throw new Error('SIGNER_TRANSPORT_DISABLED_IN_THIS_CANDIDATE');" "$REPORTER_BUILD" || { echo "FATAL: Claim disabled signer dispatch guard missing"; exit 5; }
+grep -Fq "CLAIM_DISPATCH_ONLY_FROM_RELEASED_RESIDENT" "$REPORTER_BUILD" || { echo "FATAL: Claim release guard missing"; exit 5; }
+grep -Fq "scheduleRetainedP4Observation(state);" "$REPORTER_BUILD" || { echo "FATAL: Claim retained-intent observation call missing"; exit 5; }
 SIGNER_BUILD="$OUT/build/endpoint/vdrPayoutSigner.js"
+grep -Fq "clSourceRows: tx.clSourceRows" "$SIGNER_BUILD" || { echo "FATAL: Claim source row binding missing"; exit 5; }
 grep -Fq "SIGNER_TRANSACTION_METHOD = 'signer_sendTransaction';" "$SIGNER_BUILD" || { echo "FATAL: Claim must use the verified generic signer_sendTransaction route"; exit 5; }
 if grep -Eq "signer_sendClPayout|labMiningPoolPayoutSigner|validatorLabMiningPoolClPayoutReporter|withSettleWallet|new ethers\.Wallet" "$REPORTER_BUILD" "$SIGNER_BUILD"; then
   echo "FATAL: Claim production closure contains the retired Lab/local-wallet signer path"; exit 5

@@ -77,6 +77,7 @@ export type P4BatchDecision =
 	| { ready: true; rows: Array<{ eventKey: string; disposition: P4RowEvidence['disposition']; reason: string }> }
 
 const HEX32 = /^0x[0-9a-f]{64}$/
+const IN_PLACE_REVIEW_NOTE = 'review_hold:original_refusal:'
 
 export type P4CommitSnapshot = {
 	intent: SettleIntent
@@ -89,6 +90,29 @@ export type P4CommitSnapshot = {
 
 function isP4OpenOwner(status: SettleIntent['status']): boolean {
 	return status === 'prepared' || status === 'broadcast' || status === 'uncertain' || status === 'review_hold'
+}
+
+function hasExistingFirstSubmitKey(state: DualCursorState, data: string): boolean {
+	const key = expectedIdempotencyKey({ intentId: '' }, data)
+	return state.settleIntents.some((item) => item.idempotencyKey === key)
+}
+
+/** Keep a correlated, already-received signer ACK on the original intent without creating a second owner. */
+export function retainP4OriginalSignerAck(state: DualCursorState, expected: SettleIntent, txHash: string): DualCursorState {
+	if (!HEX32.test(txHash.toLowerCase()) || txHash.toLowerCase() === `0x${'0'.repeat(64)}`) return state
+	const live = state.settleIntents.find((item) => item.idempotencyKey === expected.idempotencyKey)
+	if (!live?.note || live.txHash !== undefined || live.receiptStatus !== undefined || live.intentId !== expected.intentId ||
+		live.requestFingerprint !== expected.requestFingerprint || live.data !== expected.data ||
+		live.to !== expected.to || live.gasLimit !== expected.gasLimit || live.eventKeys.length !== 1 ||
+		expected.eventKeys.length !== 1 || live.eventKeys[0] !== expected.eventKeys[0] ||
+		live.amounts[0] !== expected.amounts[0] || live.guardianIds[0] !== expected.guardianIds[0] || live.scanLines[0] !== expected.scanLines[0]) return state
+	const originalRefusal = live.status === 'uncertain' && isUnverifiedFinalRefusalNote(live.note)
+	const inPlaceReview = live.status === 'review_hold' && live.note.startsWith(IN_PLACE_REVIEW_NOTE)
+	if (!originalRefusal && !inPlaceReview) return state
+	const now = new Date().toISOString()
+	const broadcast: SettleIntent = { ...live, txHash, status: 'broadcast', updatedAt: now,
+		note: originalRefusal ? `signer_ack:original_refusal:${live.note}` : live.note }
+	return { ...state, settleIntents: state.settleIntents.map((item) => item === live ? broadcast : item), updatedAt: now }
 }
 
 /** Capture the exact ledger ownership/reserve inputs before asynchronous evidence reads. */
@@ -145,6 +169,9 @@ export function applyP4DispositionAtomically(
 	})
 	if (ordered.some((item) => !item)) return reject('target_row_order_changed')
 	const orderedPresent = ordered as Array<{ row: PendingEntryJson; classification: Extract<P4BatchDecision, { ready: true }>['rows'][number] }>
+	if (orderedPresent.every(({ classification }) => classification.disposition === 'normal') && hasExistingFirstSubmitKey(state, current.data)) {
+		return reject('p4_same_batch_first_submit_key_retained')
+	}
 	const unknownIntents: Array<{ row: PendingEntryJson; intent: SettleIntent }> = []
 	let next = state
 	const consumedKeys: string[] = []
@@ -162,6 +189,22 @@ export function applyP4DispositionAtomically(
 		intent.idempotencyKey !== expectedIdempotencyKey(intent, intent.data) || !/^intent:[0-9a-f]{16}$/.test(intent.intentId) ||
 		!/^0x[0-9a-f]{64}$/.test(intent.requestFingerprint) || intent.intentId !== `intent:${intent.requestFingerprint.slice(2, 18)}` ||
 		!intent.note?.startsWith('review_hold:') || intent.note.length <= 'review_hold:'.length || intent.txHash !== undefined || intent.receiptStatus !== undefined)) return reject('generated_review_hold_mismatch')
+	if (orderedPresent.length === 1 && unknownIntents.length === 1) {
+		const { row, intent: candidate } = unknownIntents[0]!
+		if (state.settleIntents.filter((item) => item.idempotencyKey === current.idempotencyKey).length !== 1 ||
+			current.idempotencyKey !== expectedIdempotencyKey(current, candidate.data) ||
+			current.intentId.replace(/\.r\d+$/, '') !== candidate.intentId || current.requestFingerprint !== candidate.requestFingerprint ||
+			current.data.toLowerCase() !== candidate.data.toLowerCase() ||
+			current.guardianIds.length !== 1 || current.guardianIds[0] !== row.guardianId ||
+			current.amounts.length !== 1 || current.amounts[0] !== row.amount ||
+			current.scanLines.length !== 1 || current.scanLines[0] !== (row.scanLine ?? 'historical')) return reject('original_review_hold_request_mismatch')
+		const now = new Date().toISOString()
+		const held: SettleIntent = {
+			...current, status: 'review_hold', updatedAt: now,
+			note: `${IN_PLACE_REVIEW_NOTE}${current.note}; ${candidate.note!.slice('review_hold:'.length)}`,
+		}
+		return { ...state, settleIntents: state.settleIntents.map((item) => item === current ? held : item), updatedAt: now }
+	}
 	if (new Set(unknownIntents.map(({ intent }) => intent.idempotencyKey)).size !== unknownIntents.length ||
 		unknownIntents.some(({ intent }) => state.settleIntents.some((existing) => existing.idempotencyKey === intent.idempotencyKey))) return reject('generated_review_hold_key_conflict')
 	if (consumedKeys.length) {
@@ -208,6 +251,7 @@ export function applyP4ReviewHoldResolution(
 		proof.chainId !== 224422 || proof.contract.toLowerCase() !== live.to.toLowerCase() || !HEX32.test(proof.blockHashBefore) ||
 		proof.blockHashBefore !== proof.blockHashAfter || proof.canonicalHash !== proof.blockHashBefore || !proof.reason.trim()) return state
 	if (proof.disposition === 'normal' && (proof.source !== 'finalized_match' || proof.beneficiary !== 'current_match' || proof.judgement !== 'payable' || proof.consumed !== 'open_stable')) return state
+	if (proof.disposition === 'normal' && (live.note?.startsWith(IN_PLACE_REVIEW_NOTE) || hasExistingFirstSubmitKey(state, live.data))) return state
 	if (proof.disposition === 'consumed' && (proof.source !== 'finalized_match' || proof.beneficiary !== 'current_match' || proof.judgement !== 'payable' || proof.consumed !== 'consumed_stable')) return state
 	if (proof.disposition === 'not_present' && (proof.source !== 'terminal_absent' || proof.consumed !== 'open_stable')) return state
 	if (proof.disposition !== 'normal' && proof.disposition !== 'consumed' && proof.disposition !== 'not_present') return state
@@ -220,7 +264,8 @@ export function applyP4ReviewHoldResolution(
 		next = { ...next, pending: next.pending.filter((item) => item.eventKey.toLowerCase() !== eventKey) }
 	}
 	const closure = { version: 1 as const, requestFingerprint: live.requestFingerprint, eventKeys: [...live.eventKeys], outcomes: [{ eventKey: row.eventKey, disposition: proof.disposition, reason: proof.reason }], closedAt: new Date().toISOString() }
-	const closed = { ...live, status: 'reconciled' as const, receiptStatus: undefined, txHash: undefined, note: undefined, p4Closure: closure, updatedAt: new Date().toISOString() }
+	const closed = { ...live, status: 'reconciled' as const, receiptStatus: undefined, txHash: undefined,
+		note: live.note?.startsWith(IN_PLACE_REVIEW_NOTE) ? live.note : undefined, p4Closure: closure, updatedAt: new Date().toISOString() }
 	return { ...next, settleIntents: next.settleIntents.map((item) => item.idempotencyKey === live.idempotencyKey ? closed : item), updatedAt: new Date().toISOString() }
 }
 
@@ -233,15 +278,20 @@ export function classifyP4Rows(
 	expectedLedgerId: string
 ): P4BatchDecision {
 	if (!evidence) return { ready: false, reason: 'batch_unsigned_evidence_missing' }
+	if (!evidence.request || !evidence.signer?.request || !evidence.reporter?.request || !evidence.chain?.request ||
+		!Array.isArray(evidence.attempts) || !Array.isArray(rowEvidence) ||
+		!Array.isArray(evidence.reporter.request.eventKeys) || !Array.isArray(evidence.chain.request.eventKeys)) {
+		return { ready: false, reason: 'batch_unsigned_evidence_incomplete' }
+	}
 	const ticketRef = claimTicketRef(intent.intentId)
 	const matchesRequest = (request: { intentId: string; idempotencyKey: string; requestFingerprint: string }) =>
 		request.intentId === intent.intentId && request.idempotencyKey === intent.idempotencyKey && request.requestFingerprint === intent.requestFingerprint
 	if (!matchesRequest(evidence.request) || evidence.request.ticketRef !== ticketRef ||
 		!matchesRequest(evidence.signer.request) || evidence.signer.request.ticketRef !== ticketRef ||
 		!expectedLedgerId || evidence.reporter.request.ledgerId !== expectedLedgerId || !matchesRequest(evidence.reporter.request) || evidence.reporter.request.eventKeys.length !== intent.eventKeys.length ||
-		!evidence.reporter.request.eventKeys.every((key, index) => key.toLowerCase() === intent.eventKeys[index]?.toLowerCase()) ||
+		!evidence.reporter.request.eventKeys.every((key, index) => typeof key === 'string' && key.toLowerCase() === intent.eventKeys[index]?.toLowerCase()) ||
 		!matchesRequest(evidence.chain.request) || evidence.chain.request.eventKeys.length !== intent.eventKeys.length ||
-		!evidence.chain.request.eventKeys.every((key, index) => key.toLowerCase() === intent.eventKeys[index]?.toLowerCase())) {
+		!evidence.chain.request.eventKeys.every((key, index) => typeof key === 'string' && key.toLowerCase() === intent.eventKeys[index]?.toLowerCase())) {
 		return { ready: false, reason: 'evidence_request_binding_mismatch' }
 	}
 	if (evidence.attemptsComplete !== true || evidence.attempts.length === 0 || !evidence.currentAttemptId) {
@@ -249,7 +299,7 @@ export function classifyP4Rows(
 	}
 	const attemptIds = new Set<string>()
 	for (const attempt of evidence.attempts) {
-		if (!attempt.attemptId || attemptIds.has(attempt.attemptId) ||
+		if (!attempt?.attemptId || attemptIds.has(attempt.attemptId) ||
 			attempt.intentId !== intent.intentId || attempt.ticketRef !== ticketRef ||
 			attempt.idempotencyKey !== intent.idempotencyKey || attempt.requestFingerprint !== intent.requestFingerprint ||
 			attempt.rpcId !== 1 || attempt.clNotSigned !== true || attempt.resultPresent !== false || attempt.txHashPresent !== false) {
@@ -272,7 +322,7 @@ export function classifyP4Rows(
 		return { ready: false, reason: 'reporter_ledger_or_writer_not_proven' }
 	}
 	const chain = evidence.chain
-	if (chain.chainId !== 224422 || chain.contract.toLowerCase() !== intent.to.toLowerCase() ||
+	if (chain.chainId !== 224422 || typeof chain.contract !== 'string' || chain.contract.toLowerCase() !== intent.to.toLowerCase() ||
 		!Number.isSafeInteger(chain.blockNumber) || chain.blockNumber < 0 ||
 		!HEX32.test(chain.finalizedHashBefore) || chain.finalizedHashBefore !== chain.finalizedHashAfter ||
 		chain.canonicalHashBefore !== chain.finalizedHashBefore || chain.canonicalHashAfter !== chain.finalizedHashBefore) {
@@ -291,6 +341,8 @@ export function classifyP4Rows(
 	const evidenceKeys = new Set<string>()
 	const decisions: Array<{ eventKey: string; disposition: P4RowEvidence['disposition']; reason: string }> = []
 	for (const proof of rowEvidence) {
+		if (typeof proof?.eventKey !== 'string' || typeof proof.contract !== 'string' || typeof proof.reason !== 'string' ||
+			!['normal', 'not_present', 'consumed', 'unknown'].includes(proof.disposition)) return { ready: false, reason: 'row_evidence_incomplete' }
 		const key = proof.eventKey.toLowerCase()
 		const index = intentIndex.get(key)
 		const row = rowsByKey.get(key)
