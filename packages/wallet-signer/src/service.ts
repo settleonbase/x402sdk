@@ -1,8 +1,9 @@
 import { CL_SCOPE, ClScopeStop, type ScopeLease, type ScopeWork } from './clScopeStop'
 import {
 	getProtectedRewardLibApproval, newRewardLibInstance, PM_REWARD_LIB_FROM, PM_REWARD_LIB_OPERATION,
-	PM_VDR_IMPLEMENTATION_OPERATION, type FixedCreateOperation,
+	PM_VDR_IMPLEMENTATION_OPERATION, type FixedPmOperation,
 } from './pmRewardLibCreate'
+import { PM_VDR_UPGRADE_OPERATION } from './pmVdrUpgrade'
 import { runPmGrantAdmin, reconcilePmGrant, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, type PmGrantDeps } from './pmGrantAdmin'
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -90,6 +91,7 @@ export class SignerService {
 		this.txm = new TxManager(config.chains, this.keyring, this.audit, this.alerter, this.p.journal, config.keyWaitMs, this.clStop, {
 			archive: join(config.dataDir, 'vdr-rewardlib-create.signed'),
 			implementationArchive: join(config.dataDir, 'vdr-implementation-create.signed'),
+			upgradeArchive: join(config.dataDir, 'vdr-proxy-upgrade.signed'),
 		})
 		this.typedDataReplay = new TypedDataReplayLog(this.p.typedDataReplay)
 		const refusedOwners = config.gasKeeper.refusedOwners.map((a) => a.toLowerCase())
@@ -273,7 +275,11 @@ export class SignerService {
 		return this.fixedCreateStatus(PM_VDR_IMPLEMENTATION_OPERATION, this.config.pmVdrImplementationCreate === true)
 	}
 
-	private fixedCreateStatus(operation: FixedCreateOperation, configured: boolean): Record<string, unknown> {
+	pmVdrUpgradeStatus(): Record<string, unknown> {
+		return this.fixedCreateStatus(PM_VDR_UPGRADE_OPERATION, this.config.pmVdrProxyUpgrade === true)
+	}
+
+	private fixedCreateStatus(operation: FixedPmOperation, configured: boolean): Record<string, unknown> {
 		const authorityAvailable = this.config.clScopeStop === true
 		const blockedReason = !configured ? 'disabled' : !authorityAvailable ? 'continuous_cl_quiescence_unavailable' : undefined
 		return { ...this.txm.rewardLibStatus(operation), enabled: configured && authorityAvailable, instance: this.rewardLibInstance,
@@ -283,7 +289,8 @@ export class SignerService {
 	/** The durable CL stop controller consults this while still holding its exclusive lease. */
 	pmRewardLibStopReleaseBlocked(): boolean {
 		return this.txm.rewardLibBlocksClStopRelease() ||
-			this.txm.rewardLibBlocksClStopRelease(PM_VDR_IMPLEMENTATION_OPERATION)
+			this.txm.rewardLibBlocksClStopRelease(PM_VDR_IMPLEMENTATION_OPERATION) ||
+			this.txm.rewardLibBlocksClStopRelease(PM_VDR_UPGRADE_OPERATION)
 	}
 
 	async pmRewardLibSign(): Promise<Record<string, unknown>> {
@@ -294,8 +301,16 @@ export class SignerService {
 		return this.signFixedCreate(PM_VDR_IMPLEMENTATION_OPERATION, this.config.pmVdrImplementationCreate === true)
 	}
 
-	private async signFixedCreate(operation: FixedCreateOperation, enabled: boolean): Promise<Record<string, unknown>> {
-		if (!enabled) throw denied(operation === PM_REWARD_LIB_OPERATION ? 'RewardLib creation is disabled' : 'VDR implementation creation is disabled')
+	async pmVdrUpgradeSign(): Promise<Record<string, unknown>> {
+		return this.signFixedCreate(PM_VDR_UPGRADE_OPERATION, this.config.pmVdrProxyUpgrade === true)
+	}
+
+	private async signFixedCreate(operation: FixedPmOperation, enabled: boolean): Promise<Record<string, unknown>> {
+		if (!enabled) {
+			if (operation === PM_REWARD_LIB_OPERATION) throw denied('RewardLib creation is disabled')
+			if (operation === PM_VDR_UPGRADE_OPERATION) throw denied('VDR proxy upgrade is disabled')
+			throw denied('VDR implementation creation is disabled')
+		}
 		if (this.config.clScopeStop !== true) throw denied('continuous CL quiescence is unavailable for RewardLib signing')
 		const status = this.txm.rewardLibStatus(operation)
 		if (status.stage !== 'unattempted' && !this.txm.rewardLibMayRecoverReceipt(operation)) return status

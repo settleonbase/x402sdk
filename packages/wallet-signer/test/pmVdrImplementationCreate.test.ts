@@ -11,7 +11,7 @@ import type { Keyring } from '../src/keyring'
 import { SignerService } from '../src/service'
 import {
 	makeRewardLibTransaction, parseRewardLibApproval, PM_REWARD_LIB_CHAIN, PM_REWARD_LIB_FROM, PM_REWARD_LIB_OPERATION,
-	PM_VDR_IMPLEMENTATION_INITCODE_SHA256, PM_VDR_IMPLEMENTATION_OPERATION, type FixedCreateOperation, type RewardLibApproval,
+	PM_VDR_IMPLEMENTATION_INITCODE_SHA256, PM_VDR_IMPLEMENTATION_OPERATION, type FixedPmOperation, type RewardLibApproval,
 } from '../src/pmRewardLibCreate'
 import { REWARD_LIB_INITCODE } from '../src/rewardLibInitcode'
 import { TxManager, type TxRecord } from '../src/txManager'
@@ -93,7 +93,7 @@ function fixture(t: test.TestContext) {
 		const originalStatus = manager.rewardLibStatus.bind(manager)
 		// The production old signature remains in its protected archive. Supply
 		// its independently verified stage/hash at the archive seam for this test.
-		t.mock.method(manager, 'rewardLibStatus', (operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION) => operation === PM_REWARD_LIB_OPERATION
+		t.mock.method(manager, 'rewardLibStatus', (operation: FixedPmOperation = PM_REWARD_LIB_OPERATION) => operation === PM_REWARD_LIB_OPERATION
 			? { operation, stage: 'signed', nonce: 10, expectedCreate: LIB_ADDRESS, hash: LIB_HASH }
 			: originalStatus(operation))
 		Object.assign(manager.provider(PM_REWARD_LIB_CHAIN), {

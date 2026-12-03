@@ -5,6 +5,10 @@ import { getAddress, getCreateAddress, Transaction } from 'ethers'
 import { denied } from './errors'
 import { REWARD_LIB_INITCODE } from './rewardLibInitcode'
 import { VDR_IMPLEMENTATION_INITCODE } from './vdrImplementationInitcode'
+import {
+	PM_VDR_UPGRADE_OPERATION, VDR_NEXT_IMPLEMENTATION, VDR_PREVIOUS_IMPLEMENTATION, VDR_PROXY,
+	VDR_UPGRADE_CALLDATA, VDR_UPGRADE_CALLDATA_SHA256,
+} from './pmVdrUpgrade'
 
 export const PM_REWARD_LIB_OPERATION = 'vdr-rewardlib-create-d3323654'
 export const PM_REWARD_LIB_FROM = '0xc3d6d244c2833817210F6894C987fB129e731391'
@@ -12,15 +16,19 @@ export const PM_REWARD_LIB_CHAIN = 224422
 export const PM_REWARD_LIB_INITCODE_SHA256 = '16c57a7792c13d82e9a943d4c19e2a505e07179a145abe9be87fe8c12fd56634'
 export const PM_VDR_IMPLEMENTATION_OPERATION = 'vdr-implementation-create-d3323654'
 export const PM_VDR_IMPLEMENTATION_INITCODE_SHA256 = 'a5c0df1b2ab9cc23ab7250751fc4eecd8b1d88d6a2bc7aa9e2804de1924fba41'
-export type FixedCreateOperation = typeof PM_REWARD_LIB_OPERATION | typeof PM_VDR_IMPLEMENTATION_OPERATION
-const FIXED_CREATE = {
+export type FixedPmOperation = typeof PM_REWARD_LIB_OPERATION | typeof PM_VDR_IMPLEMENTATION_OPERATION | typeof PM_VDR_UPGRADE_OPERATION
+const FIXED_PM = {
 	[PM_REWARD_LIB_OPERATION]: {
 		label: 'RewardLib', approvalPath: '/etc/wallet-signer/vdr-rewardlib-create/sign.json',
-		initcode: REWARD_LIB_INITCODE, length: 3191, sha256: PM_REWARD_LIB_INITCODE_SHA256,
+		to: null, data: REWARD_LIB_INITCODE, length: 3191, sha256: PM_REWARD_LIB_INITCODE_SHA256,
 	},
 	[PM_VDR_IMPLEMENTATION_OPERATION]: {
 		label: 'VDR implementation', approvalPath: '/etc/wallet-signer/vdr-implementation-create/sign.json',
-		initcode: VDR_IMPLEMENTATION_INITCODE, length: 24804, sha256: PM_VDR_IMPLEMENTATION_INITCODE_SHA256,
+		to: null, data: VDR_IMPLEMENTATION_INITCODE, length: 24804, sha256: PM_VDR_IMPLEMENTATION_INITCODE_SHA256,
+	},
+	[PM_VDR_UPGRADE_OPERATION]: {
+		label: 'VDR proxy upgrade', approvalPath: '/etc/wallet-signer/vdr-proxy-upgrade/sign.json',
+		to: VDR_PROXY, data: VDR_UPGRADE_CALLDATA, length: 100, sha256: VDR_UPGRADE_CALLDATA_SHA256,
 	},
 } as const
 const APPROVAL_LIMIT = 8192
@@ -82,18 +90,25 @@ function uint(value: unknown, field: string): bigint {
 }
 
 export function parseRewardLibApproval(bytes: Buffer, instance: string, now = Date.now(),
-	operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): RewardLibApproval {
-	const fixed = FIXED_CREATE[operation]
+	operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): RewardLibApproval {
+	const fixed = FIXED_PM[operation]
 	let parsed: unknown
 	try { parsed = JSON.parse(bytes.toString('utf8')) } catch { throw denied('invalid RewardLib approval JSON') }
 	const row = shape(parsed, [
 		'operation', 'action', 'ticketId', 'stopGeneration', 'operator', 'instance', 'expiresAt', 'scope', 'from', 'chainId',
-		'type', 'to', 'valueWei', 'initcodeSha256', 'unsignedHash', 'expectedCreate', 'nonce', 'gasLimit',
+		'type', 'to', 'valueWei', 'unsignedHash', 'nonce', 'gasLimit',
+		...(operation === PM_VDR_UPGRADE_OPERATION
+			? ['calldataSha256', 'expectedPreviousImplementation', 'expectedImplementation']
+			: ['initcodeSha256', 'expectedCreate']),
 		'maxFeePerGas', 'maxPriorityFeePerGas', 'maxTotalFee',
 	])
 	if (row.operation !== operation || row.action !== 'sign' || row.instance !== instance ||
 		row.from !== PM_REWARD_LIB_FROM || row.chainId !== PM_REWARD_LIB_CHAIN || row.type !== 2 ||
-		row.to !== null || row.valueWei !== '0' || row.initcodeSha256 !== fixed.sha256) {
+		row.to !== fixed.to || row.valueWei !== '0' ||
+		(operation === PM_VDR_UPGRADE_OPERATION
+			? row.calldataSha256 !== fixed.sha256 || row.expectedPreviousImplementation !== VDR_PREVIOUS_IMPLEMENTATION ||
+				row.expectedImplementation !== VDR_NEXT_IMPLEMENTATION
+			: row.initcodeSha256 !== fixed.sha256)) {
 		throw denied('RewardLib approval is outside the fixed transaction scope')
 	}
 	const scope = shape(row.scope, ['client', 'array', 'chainId', 'stop', 'quiescent', 'evidenceSha256', 'observedAt'])
@@ -108,15 +123,17 @@ export function parseRewardLibApproval(bytes: Buffer, instance: string, now = Da
 		throw denied('RewardLib CL stop approval has expired or is not current')
 	}
 	if (typeof row.nonce !== 'number' || !Number.isSafeInteger(row.nonce) || row.nonce < 0 || row.nonce >= Number.MAX_SAFE_INTEGER ||
-		typeof row.unsignedHash !== 'string' || !HASH.test(row.unsignedHash) || typeof row.expectedCreate !== 'string' ||
-		getCreateAddress({ from: PM_REWARD_LIB_FROM, nonce: row.nonce }) !== row.expectedCreate) {
+		typeof row.unsignedHash !== 'string' || !HASH.test(row.unsignedHash) ||
+		(operation !== PM_VDR_UPGRADE_OPERATION && getCreateAddress({ from: PM_REWARD_LIB_FROM, nonce: row.nonce }) !== row.expectedCreate)) {
 		throw denied('RewardLib approval nonce, unsigned hash or CREATE address does not match')
 	}
 	return {
 		ticketId: label(row.ticketId), stopGeneration: label(row.stopGeneration), operator: label(row.operator), instance, expiresAt: row.expiresAt,
 		scope: { client: 'vdr-payout', array: 'beamio_vdr_payout', chainId: PM_REWARD_LIB_CHAIN, stop: true,
 			quiescent: true, evidenceSha256: scope.evidenceSha256, observedAt: scope.observedAt },
-		unsignedHash: row.unsignedHash.toLowerCase(), expectedCreate: row.expectedCreate, nonce: row.nonce,
+		unsignedHash: row.unsignedHash.toLowerCase(),
+		// The historical journal uses this field for the resulting address.
+		expectedCreate: operation === PM_VDR_UPGRADE_OPERATION ? VDR_NEXT_IMPLEMENTATION : row.expectedCreate as string, nonce: row.nonce,
 		gasLimit: uint(row.gasLimit, 'gasLimit'), maxFeePerGas: uint(row.maxFeePerGas, 'maxFeePerGas'),
 		maxPriorityFeePerGas: uint(row.maxPriorityFeePerGas, 'maxPriorityFeePerGas'), maxTotalFee: uint(row.maxTotalFee, 'maxTotalFee'),
 		fileSha256: createHash('sha256').update(bytes).digest('hex'),
@@ -124,8 +141,8 @@ export function parseRewardLibApproval(bytes: Buffer, instance: string, now = Da
 }
 
 export function getProtectedRewardLibApproval(instance: string,
-	operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): RewardLibApproval {
-	const approvalPath = FIXED_CREATE[operation].approvalPath
+	operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): RewardLibApproval {
+	const approvalPath = FIXED_PM[operation].approvalPath
 	// Only the host operator can publish this ticket. The admin RPC never accepts it
 	// or its quiescence evidence in request arguments.
 	try {
@@ -172,9 +189,9 @@ export function rewardLibStorageMayContain(path: string): boolean {
 
 export function makeRewardLibTransaction(approval: Pick<RewardLibApproval,
 	'nonce' | 'unsignedHash' | 'gasLimit' | 'maxFeePerGas' | 'maxPriorityFeePerGas' | 'maxTotalFee'>,
-	operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): Transaction {
-	const fixed = FIXED_CREATE[operation]
-	const bytes = Buffer.from(fixed.initcode.slice(2), 'hex')
+	operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): Transaction {
+	const fixed = FIXED_PM[operation]
+	const bytes = Buffer.from(fixed.data.slice(2), 'hex')
 	if (bytes.length !== fixed.length || createHash('sha256').update(bytes).digest('hex') !== fixed.sha256) {
 		throw denied('frozen RewardLib initcode does not match')
 	}
@@ -182,8 +199,8 @@ export function makeRewardLibTransaction(approval: Pick<RewardLibApproval,
 		approval.maxPriorityFeePerGas < 0n || approval.maxPriorityFeePerGas > approval.maxFeePerGas ||
 		approval.gasLimit * approval.maxFeePerGas > approval.maxTotalFee) throw denied('RewardLib fees exceed the approval')
 	const tx = Transaction.from({
-		type: 2, chainId: PM_REWARD_LIB_CHAIN, to: null, value: 0n, nonce: approval.nonce,
-		data: fixed.initcode, accessList: [], gasLimit: approval.gasLimit,
+		type: 2, chainId: PM_REWARD_LIB_CHAIN, to: fixed.to, value: 0n, nonce: approval.nonce,
+		data: fixed.data, accessList: [], gasLimit: approval.gasLimit,
 		maxFeePerGas: approval.maxFeePerGas, maxPriorityFeePerGas: approval.maxPriorityFeePerGas,
 	})
 	if (tx.unsignedHash.toLowerCase() !== approval.unsignedHash) throw denied('RewardLib unsigned transaction digest mismatch')
@@ -192,11 +209,11 @@ export function makeRewardLibTransaction(approval: Pick<RewardLibApproval,
 
 /** Internal only: archive the transaction after recovering its exact production signer. */
 export function verifiedRewardLibRaw(raw: string, expectedSigner: string, unsignedHash: string,
-	operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): Transaction {
+	operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): Transaction {
 	try {
 		const tx = Transaction.from(raw)
 		if (tx.isSigned() && tx.from === getAddress(expectedSigner) && tx.type === 2 && tx.chainId === BigInt(PM_REWARD_LIB_CHAIN) &&
-			tx.to === null && tx.value === 0n && tx.data === FIXED_CREATE[operation].initcode && tx.accessList?.length === 0 &&
+			tx.to === FIXED_PM[operation].to && tx.value === 0n && tx.data === FIXED_PM[operation].data && tx.accessList?.length === 0 &&
 			tx.unsignedHash.toLowerCase() === unsignedHash) return tx
 	} catch { /* Never copy a parser's input-dependent diagnostics into an admin reply. */ }
 	throw denied('signed RewardLib transaction failed local verification')
@@ -234,10 +251,10 @@ export function persistRewardLibRaw(path: string, raw: string): void {
 }
 
 export function sameRewardLibArchive(path: string, from: string, unsignedHash: string, hash?: string, durable = false,
-	operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): string {
+	operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): string {
 	// The implementation is much larger than the RewardLib. Keep the old archive
 	// limit and use a narrowly bounded size for this second fixed transaction.
-	const archiveLimit = operation === PM_REWARD_LIB_OPERATION ? APPROVAL_LIMIT : 2 * FIXED_CREATE[operation].length + 1024
+	const archiveLimit = operation === PM_VDR_IMPLEMENTATION_OPERATION ? 2 * FIXED_PM[operation].length + 1024 : APPROVAL_LIMIT
 	try {
 		const fd = openSync(path, (durable ? constants.O_RDWR : constants.O_RDONLY) | constants.O_NOFOLLOW | constants.O_NONBLOCK)
 		try {
