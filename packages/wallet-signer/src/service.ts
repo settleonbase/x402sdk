@@ -1,5 +1,8 @@
 import { CL_SCOPE, ClScopeStop, type ScopeLease, type ScopeWork } from './clScopeStop'
-import { getProtectedRewardLibApproval, newRewardLibInstance, PM_REWARD_LIB_FROM } from './pmRewardLibCreate'
+import {
+	getProtectedRewardLibApproval, newRewardLibInstance, PM_REWARD_LIB_FROM, PM_REWARD_LIB_OPERATION,
+	PM_VDR_IMPLEMENTATION_OPERATION, type FixedCreateOperation,
+} from './pmRewardLibCreate'
 import { runPmGrantAdmin, reconcilePmGrant, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, type PmGrantDeps } from './pmGrantAdmin'
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -86,6 +89,7 @@ export class SignerService {
 		this.clStop = new ClScopeStop(config.dataDir, config.clScopeStop === true)
 		this.txm = new TxManager(config.chains, this.keyring, this.audit, this.alerter, this.p.journal, config.keyWaitMs, this.clStop, {
 			archive: join(config.dataDir, 'vdr-rewardlib-create.signed'),
+			implementationArchive: join(config.dataDir, 'vdr-implementation-create.signed'),
 		})
 		this.typedDataReplay = new TypedDataReplayLog(this.p.typedDataReplay)
 		const refusedOwners = config.gasKeeper.refusedOwners.map((a) => a.toLowerCase())
@@ -262,24 +266,40 @@ export class SignerService {
 	}
 
 	pmRewardLibStatus(): Record<string, unknown> {
-		const configured = this.config.pmRewardLibCreate === true
+		return this.fixedCreateStatus(PM_REWARD_LIB_OPERATION, this.config.pmRewardLibCreate === true)
+	}
+
+	pmVdrImplementationStatus(): Record<string, unknown> {
+		return this.fixedCreateStatus(PM_VDR_IMPLEMENTATION_OPERATION, this.config.pmVdrImplementationCreate === true)
+	}
+
+	private fixedCreateStatus(operation: FixedCreateOperation, configured: boolean): Record<string, unknown> {
 		const authorityAvailable = this.config.clScopeStop === true
 		const blockedReason = !configured ? 'disabled' : !authorityAvailable ? 'continuous_cl_quiescence_unavailable' : undefined
-		return { ...this.txm.rewardLibStatus(), enabled: configured && authorityAvailable, instance: this.rewardLibInstance,
+		return { ...this.txm.rewardLibStatus(operation), enabled: configured && authorityAvailable, instance: this.rewardLibInstance,
 			...(blockedReason ? { blockedReason } : {}) }
 	}
 
 	/** The durable CL stop controller consults this while still holding its exclusive lease. */
 	pmRewardLibStopReleaseBlocked(): boolean {
-		return this.txm.rewardLibBlocksClStopRelease()
+		return this.txm.rewardLibBlocksClStopRelease() ||
+			this.txm.rewardLibBlocksClStopRelease(PM_VDR_IMPLEMENTATION_OPERATION)
 	}
 
 	async pmRewardLibSign(): Promise<Record<string, unknown>> {
-		if (this.config.pmRewardLibCreate !== true) throw denied('RewardLib creation is disabled')
+		return this.signFixedCreate(PM_REWARD_LIB_OPERATION, this.config.pmRewardLibCreate === true)
+	}
+
+	async pmVdrImplementationSign(): Promise<Record<string, unknown>> {
+		return this.signFixedCreate(PM_VDR_IMPLEMENTATION_OPERATION, this.config.pmVdrImplementationCreate === true)
+	}
+
+	private async signFixedCreate(operation: FixedCreateOperation, enabled: boolean): Promise<Record<string, unknown>> {
+		if (!enabled) throw denied(operation === PM_REWARD_LIB_OPERATION ? 'RewardLib creation is disabled' : 'VDR implementation creation is disabled')
 		if (this.config.clScopeStop !== true) throw denied('continuous CL quiescence is unavailable for RewardLib signing')
-		const status = this.txm.rewardLibStatus()
-		if (status.stage !== 'unattempted' && !this.txm.rewardLibMayRecoverReceipt()) return status
-		const approval = getProtectedRewardLibApproval(this.rewardLibInstance)
+		const status = this.txm.rewardLibStatus(operation)
+		if (status.stage !== 'unattempted' && !this.txm.rewardLibMayRecoverReceipt(operation)) return status
+		const approval = getProtectedRewardLibApproval(this.rewardLibInstance, operation)
 		const consumed = await this.withAcquiredClStop(approval.stopGeneration, async (lease) => {
 			const recheck = () => {
 				lease.assertCurrent()
@@ -287,14 +307,14 @@ export class SignerService {
 				if (getAddress(reg.pm) !== PM_REWARD_LIB_FROM || this.keyring.info(PM_REWARD_LIB_FROM)?.role !== 'pm') {
 					throw denied('fixed RewardLib PM account is unavailable')
 				}
-				if (getProtectedRewardLibApproval(this.rewardLibInstance).fileSha256 !== approval.fileSha256) {
+				if (getProtectedRewardLibApproval(this.rewardLibInstance, operation).fileSha256 !== approval.fileSha256) {
 					throw denied('trusted RewardLib approval changed during preflight')
 				}
 			}
 			try {
 				recheck()
-				const result = await this.txm.signRewardLib(approval, recheck)
-				if (result.stage === 'unknown' && !this.txm.rewardLibHasDurableIntent()) {
+				const result = await this.txm.signRewardLib(approval, recheck, operation)
+				if (result.stage === 'unknown' && !this.txm.rewardLibHasDurableIntent(operation)) {
 					throw denied('RewardLib outcome has no confirmed durable signing intent')
 				}
 				return { result }
@@ -302,7 +322,7 @@ export class SignerService {
 				// A proved pre-key refusal can finish this consumer intent. A durable
 				// specialist intent carries its own release block and exact-raw recovery.
 				// With neither proof, leave the general scope consumer intent unfinished.
-				if (this.txm.rewardLibStatus().stage === 'unattempted' || this.txm.rewardLibHasDurableIntent()) return { failure }
+				if (this.txm.rewardLibStatus(operation).stage === 'unattempted' || this.txm.rewardLibHasDurableIntent(operation)) return { failure }
 				throw failure
 			}
 		})

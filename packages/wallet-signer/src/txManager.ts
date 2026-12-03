@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, type TransactionRequest } from 'ethers'
 import { canonicalHash } from './canonical'
@@ -13,7 +14,8 @@ import { appendDurableJournalLine, parseJournal } from './txJournal'
 
 import {
 	claimRewardLibOperation, makeRewardLibTransaction, persistRewardLibRaw, PM_REWARD_LIB_CHAIN, PM_REWARD_LIB_FROM,
-	PM_REWARD_LIB_OPERATION, rewardLibStorageMayContain, sameRewardLibArchive, verifiedRewardLibRaw, type RewardLibApproval,
+	PM_REWARD_LIB_OPERATION, PM_VDR_IMPLEMENTATION_OPERATION, rewardLibStorageMayContain, sameRewardLibArchive,
+	verifiedRewardLibRaw, type FixedCreateOperation, type RewardLibApproval,
 } from './pmRewardLibCreate'
 
 type RewardLibJournalState = {
@@ -27,6 +29,13 @@ type RewardLibJournalState = {
 	evidenceSha256: string
 	approvedAt: number
 	expiresAt: number
+}
+
+type FixedCreateStorage = {
+	archive: string
+	claim: string
+	reservationUncertain: boolean
+	archiveUncertain: boolean
 }
 
 type RewardLibResult = {
@@ -95,7 +104,10 @@ export type TxRecord = {
 	requestHash?: string
 	/** Latest signed tx (public data) so it can be rebroadcast after a restart. */
 	raw: string
-	/** Dedicated RewardLib reservation, excluded from normal wallet operations. */
+	/**
+	 * Dedicated fixed PM CREATE reservation. Keep the historical marker on both
+	 * operations so returning to 6266 still excludes these records from TxManager sends.
+	 */
 	rewardLib?: RewardLibJournalState
 	status: TxStatus
 	resends: number
@@ -140,10 +152,7 @@ export class TxManager {
 	private unpriced = new Set<string>()
 	private timer?: ReturnType<typeof setInterval>
 	private ticking = false
-	private rewardLibReservationUncertain = false
-	private rewardLibArchiveUncertain = false
-	private readonly rewardLibArchive: string
-	private readonly rewardLibClaim: string
+	private readonly fixedCreateStorage: Record<FixedCreateOperation, FixedCreateStorage>
 	private readonly rewardLibFrom: string
 	private postSignHook?: (client: string, address: string, internal: boolean) => Promise<void>
 
@@ -155,10 +164,15 @@ export class TxManager {
 		private readonly journalPath: string,
 		private readonly keyWaitMs: number,
 		private readonly clStop?: ClScopeStop,
-		rewardLib?: { archive: string; testOnlyFrom?: string },
+		rewardLib?: { archive: string; implementationArchive?: string; testOnlyFrom?: string },
 	) {
-		this.rewardLibArchive = rewardLib?.archive ?? this.journalPath + '.rewardlib-create.signed'
-		this.rewardLibClaim = this.rewardLibArchive + '.claim'
+		const storage = (archive: string): FixedCreateStorage => ({
+			archive, claim: archive + '.claim', reservationUncertain: false, archiveUncertain: false,
+		})
+		this.fixedCreateStorage = {
+			[PM_REWARD_LIB_OPERATION]: storage(rewardLib?.archive ?? this.journalPath + '.rewardlib-create.signed'),
+			[PM_VDR_IMPLEMENTATION_OPERATION]: storage(rewardLib?.implementationArchive ?? this.journalPath + '.vdr-implementation-create.signed'),
+		}
 		this.rewardLibFrom = rewardLib?.testOnlyFrom ?? PM_REWARD_LIB_FROM
 		for (const [idStr, cfg] of Object.entries(chainCfg)) {
 			const chainId = Number(idStr)
@@ -242,81 +256,92 @@ export class TxManager {
 		return [...this.records.values()].filter((r) => r.status === 'sent' && now - r.lastSentAt > 120_000)
 	}
 
-	private pendingRewardLib(): TxRecord | undefined {
-		for (const record of this.records.values()) if (record.rewardLib) return record
+	private pendingRewardLib(operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): TxRecord | undefined {
+		for (const record of this.records.values()) if (record.rewardLib && record.client === operation) return record
 	}
 
-	private rewardLibMayHaveStarted(): boolean {
-		return this.rewardLibReservationUncertain || rewardLibStorageMayContain(this.rewardLibClaim) || rewardLibStorageMayContain(this.rewardLibArchive)
+	private rewardLibMayHaveStarted(operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): boolean {
+		const storage = this.fixedCreateStorage[operation]
+		return storage.reservationUncertain || rewardLibStorageMayContain(storage.claim) || rewardLibStorageMayContain(storage.archive)
 	}
 
-	rewardLibStatus(): RewardLibResult {
-		const record = this.pendingRewardLib()
-		if (!record?.rewardLib) return { operation: PM_REWARD_LIB_OPERATION, stage: this.rewardLibMayHaveStarted() ? 'unknown' : 'unattempted' }
-		const status = { operation: PM_REWARD_LIB_OPERATION, nonce: record.nonce, expectedCreate: record.rewardLib.expectedCreate }
-		if (this.rewardLibArchiveUncertain || record.from !== this.rewardLibFrom || record.chainId !== PM_REWARD_LIB_CHAIN) {
+	rewardLibStatus(operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): RewardLibResult {
+		const storage = this.fixedCreateStorage[operation]
+		const record = this.pendingRewardLib(operation)
+		if (!record?.rewardLib) return { operation, stage: this.rewardLibMayHaveStarted(operation) ? 'unknown' : 'unattempted' }
+		const status = { operation, nonce: record.nonce, expectedCreate: record.rewardLib.expectedCreate }
+		if (storage.archiveUncertain || record.from !== this.rewardLibFrom || record.chainId !== PM_REWARD_LIB_CHAIN) {
 			return { ...status, stage: 'unknown' }
 		}
 		try {
-			const hash = sameRewardLibArchive(this.rewardLibArchive, record.from, record.rewardLib.unsignedHash, record.hash || undefined)
+			const hash = sameRewardLibArchive(storage.archive, record.from, record.rewardLib.unsignedHash, record.hash || undefined, false, operation)
 			return { ...status, stage: 'signed', hash }
 		} catch {
 			return { ...status, stage: 'unknown' }
 		}
 	}
 
-	rewardLibBlocksClStopRelease(): boolean {
-		const status = this.rewardLibStatus()
+	rewardLibBlocksClStopRelease(operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): boolean {
+		const status = this.rewardLibStatus(operation)
 		return status.stage === 'unknown' ||
-			(status.stage === 'signed' && this.pendingRewardLib()?.rewardLib?.phase !== 'signed')
+			(status.stage === 'signed' && this.pendingRewardLib(operation)?.rewardLib?.phase !== 'signed')
 	}
 
-	rewardLibHasDurableIntent(): boolean {
-		const record = this.pendingRewardLib()
-		return record?.client === PM_REWARD_LIB_OPERATION && record.from === this.rewardLibFrom &&
+	rewardLibHasDurableIntent(operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): boolean {
+		const record = this.pendingRewardLib(operation)
+		return record?.client === operation && record.from === this.rewardLibFrom &&
 			record.chainId === PM_REWARD_LIB_CHAIN && (record.rewardLib?.phase === 'signing' || record.rewardLib?.phase === 'signed')
 	}
 
-	rewardLibMayRecoverReceipt(): boolean {
-		return this.pendingRewardLib()?.rewardLib?.phase === 'signing' && rewardLibStorageMayContain(this.rewardLibArchive)
+	rewardLibMayRecoverReceipt(operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): boolean {
+		const storage = this.fixedCreateStorage[operation]
+		return this.pendingRewardLib(operation)?.rewardLib?.phase === 'signing' && rewardLibStorageMayContain(storage.archive)
 	}
 
 	private finishRewardLibReceipt(record: TxRecord, hash: string): void {
 		this.save({ ...record, hash, hashes: [hash], rewardLib: { ...record.rewardLib!, phase: 'signed' } })
 	}
 
-	private recoverRewardLibReceipt(record: TxRecord, approval: RewardLibApproval, recheck: () => void): RewardLibResult {
+	private recoverRewardLibReceipt(operation: FixedCreateOperation, record: TxRecord, approval: RewardLibApproval,
+		recheck: () => void): RewardLibResult {
+		const storage = this.fixedCreateStorage[operation]
 		const evidence = record.rewardLib!
-		makeRewardLibTransaction(approval)
+		makeRewardLibTransaction(approval, operation)
 		if (record.from !== this.rewardLibFrom || record.chainId !== PM_REWARD_LIB_CHAIN || evidence.stopGeneration !== approval.stopGeneration || evidence.expectedCreate !== approval.expectedCreate ||
 			evidence.unsignedHash !== approval.unsignedHash || record.nonce !== approval.nonce) {
 			throw new SignerError(ErrorCode.POLICY_DENIED, 'existing RewardLib signing intent does not match this approval')
 		}
 		recheck()
-		this.rewardLibArchiveUncertain = true
+		storage.archiveUncertain = true
 		try {
-			const hash = sameRewardLibArchive(this.rewardLibArchive, record.from, evidence.unsignedHash, record.hash || undefined, true)
+			const hash = sameRewardLibArchive(storage.archive, record.from, evidence.unsignedHash, record.hash || undefined, true, operation)
 			this.finishRewardLibReceipt(record, hash)
-			this.rewardLibArchiveUncertain = false
+			storage.archiveUncertain = false
 		} catch { /* A missing or unverifiable archived transaction remains UNKNOWN. */ }
-		return this.rewardLibStatus()
+		return this.rewardLibStatus(operation)
 	}
 
-	async signRewardLib(approval: RewardLibApproval, recheck: () => void): Promise<RewardLibResult> {
+	async signRewardLib(approval: RewardLibApproval, recheck: () => void,
+		operation: FixedCreateOperation = PM_REWARD_LIB_OPERATION): Promise<RewardLibResult> {
+		const storage = this.fixedCreateStorage[operation]
 		const from = this.rewardLibFrom
 		const st = this.state(PM_REWARD_LIB_CHAIN, from)
 		return this.withLock(st, async () => {
-			const prior = this.pendingRewardLib()
-			if (prior && this.rewardLibMayRecoverReceipt()) return this.recoverRewardLibReceipt(prior, approval, recheck)
-			if (prior || this.rewardLibMayHaveStarted()) return this.rewardLibStatus()
+			const prior = this.pendingRewardLib(operation)
+			if (prior && this.rewardLibMayRecoverReceipt(operation)) return this.recoverRewardLibReceipt(operation, prior, approval, recheck)
+			if (prior || this.rewardLibMayHaveStarted(operation)) return this.rewardLibStatus(operation)
 			if (!this.keyring.unlocked || this.keyring.info(from)?.role !== 'pm') {
 				throw new SignerError(ErrorCode.POLICY_DENIED, 'registered PM signer is unavailable')
 			}
 			if (getCreateAddress({ from, nonce: approval.nonce }) !== approval.expectedCreate) {
 				throw new SignerError(ErrorCode.POLICY_DENIED, 'RewardLib CREATE address does not match')
 			}
-			const tx = makeRewardLibTransaction(approval)
+			const tx = makeRewardLibTransaction(approval, operation)
 			const provider = this.chain(PM_REWARD_LIB_CHAIN).provider
+			let terminalRewardLibId: string | undefined
+			if (operation === PM_VDR_IMPLEMENTATION_OPERATION) {
+				terminalRewardLibId = await this.requireFinalizedRewardLib(provider, from)
+			}
 			let live: { chain: unknown; latest: number; pending: number; code: string; estimate: bigint; balance: bigint; baseFee: bigint | null }
 			try {
 				const [chain, latest, pending, code, estimate, balance, block] = await Promise.all([
@@ -332,7 +357,7 @@ export class TxManager {
 			}
 			// Selecting a candidate is a soft lease before the nonce lock. Once
 			// an ordinary request assigns its nonce, that request must finish first.
-			const hasAssignedNonce = [...st.inflight].some((id) => !id.startsWith('reserve:'))
+			const hasAssignedNonce = [...st.inflight].some((id) => !id.startsWith('reserve:') && id !== terminalRewardLibId)
 			if (live.chain !== '0x36ca6' || live.latest !== approval.nonce || live.pending !== approval.nonce ||
 				(st.next !== null && st.next !== approval.nonce) || st.floor > approval.nonce || hasAssignedNonce ||
 				live.code !== '0x' || live.estimate <= 0n || live.estimate > approval.gasLimit ||
@@ -344,7 +369,7 @@ export class TxManager {
 			const now = new Date().toISOString()
 			const record: TxRecord = {
 				id: PM_REWARD_LIB_CHAIN + ':' + from.toLowerCase() + ':' + approval.nonce,
-				client: PM_REWARD_LIB_OPERATION, array: 'PM', chainId: PM_REWARD_LIB_CHAIN, from, to: '', data: '',
+				client: operation, array: 'PM', chainId: PM_REWARD_LIB_CHAIN, from, to: '', data: '',
 				value: '0', nonce: approval.nonce, gasLimit: approval.gasLimit.toString(), type: 2,
 				maxFeePerGas: approval.maxFeePerGas.toString(), maxPriorityFeePerGas: approval.maxPriorityFeePerGas.toString(),
 				hash: '', hashes: [], raw: '', status: 'stuck', resends: 0, createdAt: now, updatedAt: now, lastSentAt: 0,
@@ -356,31 +381,65 @@ export class TxManager {
 			}
 			// The old journal status preserves the nonce floor during rollback and is not ticked.
 			// If fsync fails its outcome is ambiguous: block this PM nonce in process even before restart.
-			this.rewardLibReservationUncertain = true
+			storage.reservationUncertain = true
 			try {
-				claimRewardLibOperation(this.rewardLibClaim)
+				claimRewardLibOperation(storage.claim)
 				this.save(record)
 			} catch {
-				return this.rewardLibStatus()
+				return this.rewardLibStatus(operation)
 			}
-			this.rewardLibReservationUncertain = false
+			storage.reservationUncertain = false
 			st.inflight.add(record.id)
 			st.floor = approval.nonce + 1
 			st.next = st.floor
 			try {
 				recheck()
 				const raw = this.keyring.signTransaction(from, tx)
-				const hash = verifiedRewardLibRaw(raw, from, approval.unsignedHash).hash!
-				persistRewardLibRaw(this.rewardLibArchive, raw)
+				const hash = verifiedRewardLibRaw(raw, from, approval.unsignedHash, operation).hash!
+				persistRewardLibRaw(storage.archive, raw)
 				this.finishRewardLibReceipt(record, hash)
 			} catch {
-				this.rewardLibArchiveUncertain = true
+				storage.archiveUncertain = true
 				// The durable signing row is never removed or retried. A complete archived
 				// signature can be recovered by hash; a missing one remains unknown.
-				return this.rewardLibStatus()
+				return this.rewardLibStatus(operation)
 			}
-			return this.rewardLibStatus()
+			return this.rewardLibStatus(operation)
 		})
+	}
+
+	/** The only prior reservation the implementation CREATE can disregard. */
+	private async requireFinalizedRewardLib(provider: JsonRpcProvider, from: string): Promise<string> {
+		const hash = '0x391d3592aa36221349010913d8281fda6487d27c76a3a0e39d3f703fe8b92fb7'
+		const expectedAddress = '0x618Bc02d5232e85fAfce64596d414Ccf3CB39f62'
+		const blockNumber = 2422442
+		const blockHash = '0x83248d7287ddb8954f5dd6e8c9d6af1f60136ab5d4dca0b08e92a643a26813aa'
+		const record = this.pendingRewardLib()
+		const old = this.rewardLibStatus()
+		const id = PM_REWARD_LIB_CHAIN + ':' + from.toLowerCase() + ':10'
+		if (!record || record.id !== id || record.from !== from || record.chainId !== PM_REWARD_LIB_CHAIN || record.nonce !== 10 ||
+			record.rewardLib?.phase !== 'signed' || record.hash !== hash || old.stage !== 'signed' ||
+			old.hash !== hash || old.expectedCreate !== expectedAddress) {
+			throw new SignerError(ErrorCode.POLICY_DENIED, 'original RewardLib signed record could not be bound')
+		}
+		let terminal = false
+		try {
+			const [receipt, block, finalized, code] = await Promise.all([
+				provider.getTransactionReceipt(hash), provider.getBlock(blockNumber), provider.getBlock('finalized'),
+				provider.getCode(expectedAddress, blockNumber),
+			])
+			terminal = receipt?.hash === hash && receipt.from === from && receipt.to === null && receipt.status === 1 &&
+				receipt.contractAddress === expectedAddress && receipt.blockNumber === blockNumber &&
+				receipt.blockHash === blockHash && block?.hash === blockHash && block.number === blockNumber &&
+				finalized?.hash != null && finalized.number >= blockNumber &&
+				/^0x[0-9a-fA-F]{6316}$/.test(code) &&
+				createHash('sha256').update(Buffer.from(code.slice(2), 'hex')).digest('hex') ===
+					'f4699c1ce109b3f08235d59c7b3d540ed7202ab3ef863f7d308459369208ff63'
+		} catch {
+			throw new SignerError(ErrorCode.UPSTREAM, 'original RewardLib canonical receipt or runtime is unavailable')
+		}
+		if (!terminal) throw new SignerError(ErrorCode.POLICY_DENIED, 'original RewardLib finality could not be verified')
+		return record.id
 	}
 
 	async send(req: SendRequest): Promise<SendResult> {
@@ -489,7 +548,8 @@ export class TxManager {
 			try {
 				const rec = await this.withLock(st, async () => {
 					if (req.chainId === PM_REWARD_LIB_CHAIN && from === this.rewardLibFrom &&
-						(this.pendingRewardLib() || this.rewardLibMayHaveStarted())) {
+						(this.pendingRewardLib() || this.rewardLibMayHaveStarted() ||
+							this.pendingRewardLib(PM_VDR_IMPLEMENTATION_OPERATION) || this.rewardLibMayHaveStarted(PM_VDR_IMPLEMENTATION_OPERATION))) {
 						throw new SignerError(ErrorCode.POLICY_DENIED, 'PM nonce is held by the dedicated RewardLib operation')
 					}
 					if (req.expectedNonce !== undefined) {

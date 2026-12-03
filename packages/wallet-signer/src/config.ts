@@ -100,6 +100,8 @@ export type Config = {
 	pmOneShot?: PmOneShotConfig
 	/** Enables only the locally approved fixed RewardLib operation under an acquired CL stop. */
 	pmRewardLibCreate?: boolean
+	/** Enables only the fixed, locally approved linked VDR implementation CREATE. */
+	pmVdrImplementationCreate?: boolean
 	/** Enables the fixed, persistent CL stop control. New control stores start stopped. */
 	clScopeStop?: boolean
 	alerts: { webhookUrl?: string; host?: string }
@@ -114,7 +116,7 @@ export type Config = {
 /** Top-level keys this loader consumes. Any other key is refused at load time. */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
-	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'clScopeStop', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
+	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'clScopeStop', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
 ])
 
 export function loadConfig(path: string): Config {
@@ -123,6 +125,7 @@ export function loadConfig(path: string): Config {
 	for (const key of Object.keys(raw)) {
 		if (!KNOWN_CONFIG_KEYS.has(key)) throw new Error(`config: unknown top-level key "${key}"; refusing to start (fail closed)`)
 	}
+	if (raw.pmVdrImplementationCreate !== undefined && typeof raw.pmVdrImplementationCreate !== 'boolean') throw new Error('config: pmVdrImplementationCreate must be boolean')
 	if (raw.pmRewardLibCreate !== undefined && typeof raw.pmRewardLibCreate !== 'boolean') throw new Error('config: pmRewardLibCreate must be boolean')
 	if (raw.clScopeStop !== undefined && typeof raw.clScopeStop !== 'boolean') throw new Error('config: clScopeStop must be boolean')
 	if (!raw.dataDir) throw new Error('config: dataDir required')
@@ -155,6 +158,7 @@ export function loadConfig(path: string): Config {
 		clScopeStop: raw.clScopeStop === true,
 		pmOneShot: normalizePmOneShot((raw as { pmOneShot?: unknown }).pmOneShot),
 		pmRewardLibCreate: raw.pmRewardLibCreate === true,
+		pmVdrImplementationCreate: raw.pmVdrImplementationCreate === true,
 		alerts: raw.alerts ?? {},
 		scryptN: raw.scryptN ?? 2 ** 18,
 		keyWaitMs: raw.keyWaitMs ?? 30_000,

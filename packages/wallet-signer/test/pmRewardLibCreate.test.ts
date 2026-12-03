@@ -220,10 +220,10 @@ test('the production admin path fails closed when the real CL stop authority is 
 	const fixture = setup(t)
 	const txm = fixture.start()
 	const service = { config: { pmRewardLibCreate: true }, txm } as SignerService
-	const status = SignerService.prototype.pmRewardLibStatus.call(service)
+	const status = Object.setPrototypeOf(service, SignerService.prototype).pmRewardLibStatus()
 	assert.equal(status.enabled, false)
 	assert.equal(status.blockedReason, 'continuous_cl_quiescence_unavailable')
-	await assert.rejects(SignerService.prototype.pmRewardLibSign.call(service), /continuous CL quiescence is unavailable/)
+	await assert.rejects(Object.setPrototypeOf(service, SignerService.prototype).pmRewardLibSign(), /continuous CL quiescence is unavailable/)
 	assert.equal(txm.rewardLibStatus().stage, 'unattempted')
 	assert.equal(fixture.context.signed, 0)
 	assert.equal(fixture.context.broadcasts, 0)
@@ -263,7 +263,7 @@ test('the admin consumer passes the protected generation and persists a signatur
 			} finally { held = false }
 		},
 	} as unknown as SignerService
-	const result = await SignerService.prototype.pmRewardLibSign.call(service)
+	const result = await Object.setPrototypeOf(service, SignerService.prototype).pmRewardLibSign()
 	assert.equal(result.stage, 'signed')
 	assert.equal(finalized, true)
 	assert.equal(leaseChecks, 5)
@@ -338,7 +338,7 @@ test('the CL consumer completes a proved pre-key refusal and retains specialized
 	} as unknown as SignerService
 
 	fixture.context.chain = '0x1'
-	await assert.rejects(SignerService.prototype.pmRewardLibSign.call(service), /live RewardLib/)
+	await assert.rejects(Object.setPrototypeOf(service, SignerService.prototype).pmRewardLibSign(), /live RewardLib/)
 	assert.equal(completions.length, 1)
 	assert.equal(txm.rewardLibHasDurableIntent(), false)
 	assert.equal(txm.rewardLibBlocksClStopRelease(), false)
@@ -346,7 +346,7 @@ test('the CL consumer completes a proved pre-key refusal and retains specialized
 
 	fixture.context.chain = '0x36ca6'
 	fixture.context.fault = true
-	assert.equal((await SignerService.prototype.pmRewardLibSign.call(service)).stage, 'unknown')
+	assert.equal((await Object.setPrototypeOf(service, SignerService.prototype).pmRewardLibSign()).stage, 'unknown')
 	assert.equal(completions.length, 2)
 	assert.equal(txm.rewardLibHasDurableIntent(), true)
 	assert.equal(txm.rewardLibBlocksClStopRelease(), true)
@@ -370,7 +370,7 @@ test('an unproven specialized write leaves the enclosing consumer intent unfinis
 		},
 	} as unknown as SignerService
 	fixture.context.beforeRpc = () => symlinkSync(fixture.archive + '.missing', fixture.archive + '.claim')
-	await assert.rejects(SignerService.prototype.pmRewardLibSign.call(service), /no confirmed durable signing intent/)
+	await assert.rejects(Object.setPrototypeOf(service, SignerService.prototype).pmRewardLibSign(), /no confirmed durable signing intent/)
 	assert.equal(completed, false)
 	assert.equal(txm.rewardLibBlocksClStopRelease(), true)
 	assert.equal(fixture.context.signed, 0)

@@ -51,9 +51,10 @@ async function run(svc: SignerService, line: string): Promise<unknown> {
 	}
 	const a = req.args ?? {}
 	try {
-		if ((req.cmd === 'pm.rewardLib.status' || req.cmd === 'pm.rewardLib.sign') && req.args !== undefined &&
+		if ((req.cmd === 'pm.rewardLib.status' || req.cmd === 'pm.rewardLib.sign' ||
+			req.cmd === 'pm.vdrImplementation.status' || req.cmd === 'pm.vdrImplementation.sign') && req.args !== undefined &&
 			(req.args === null || typeof req.args !== 'object' || Array.isArray(req.args) || Object.keys(req.args).length !== 0)) {
-			throw new SignerError(ErrorCode.INVALID_PARAMS, 'RewardLib commands take no arguments')
+			throw new SignerError(ErrorCode.INVALID_PARAMS, 'Fixed PM CREATE commands take no arguments')
 		}
 		if (req.cmd?.startsWith('cl.stop.') && req.args !== undefined &&
 			(!req.args || typeof req.args !== 'object' || Array.isArray(req.args))) {
@@ -74,6 +75,10 @@ async function exec(svc: SignerService, cmd: string, a: Record<string, unknown>)
 			return svc.pmRewardLibStatus()
 		case 'pm.rewardLib.sign':
 			return svc.pmRewardLibSign()
+		case 'pm.vdrImplementation.status':
+			return svc.pmVdrImplementationStatus()
+		case 'pm.vdrImplementation.sign':
+			return svc.pmVdrImplementationSign()
 		case 'pm.grantAdmin':
 			return svc.pmGrantAdmin(a.target)
 		case 'pm.labInitialGas':
