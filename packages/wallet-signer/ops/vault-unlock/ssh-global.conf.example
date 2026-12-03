@@ -1,0 +1,2 @@
+# Global sshd configuration. Install the Match block in a separate final include.
+Subsystem wallet-signer-vault-unlock-v1 /usr/bin/false conet-vault-unlock-v1

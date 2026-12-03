@@ -113,3 +113,19 @@ test('a substituted lock inode cannot open the scope, even for a freshly started
 	assert.equal((await restarting.request(coverage)).phase, 'unknown')
 	assert(readFileSync(join(dir, 'cl-scope-stop', 'lockset.json'), 'utf8').includes('activity.lock'))
 })
+
+test('operator unlock holds the live generation without making a CREATE consumption intent', { skip: process.platform !== 'linux', timeout: 9000 }, async (t) => {
+	const { fence } = await prepare(t)
+	const stopped = await fence.request(coverage)
+	assert.equal(stopped.phase, 'acquired')
+	assert.ok(stopped.generation)
+	const generation = stopped.generation
+	await fence.withHeldForOperatorUnlock(generation, coverage, async (lease) => {
+		lease.assertCurrent()
+		await assert.rejects(fence.release(generation, coverage))
+		lease.assertCurrent()
+	})
+	assert.equal((await fence.status(coverage)).generation, generation)
+	assert.equal((await fence.status(coverage)).phase, 'acquired')
+	assert.equal((await fence.release(generation, coverage)).phase, 'open')
+})

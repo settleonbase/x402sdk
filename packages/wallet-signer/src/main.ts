@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import './noWebSocket'
 import { mkdirSync } from 'node:fs'
+import type { Server } from 'node:net'
 import { startAdminFromConfig } from './adminServer'
+import { startOperatorUnlockFromUnit } from './operatorUnlock'
 import { assertDataMount, loadConfig, type Config } from './config'
 import { makeListenerSink, startRpcServers } from './rpcServer'
 import { SignerService } from './service'
@@ -25,6 +27,12 @@ function main(): void {
 	mkdirSync(config.logDir, { recursive: true, mode: 0o700 })
 	const svc = new SignerService(config)
 	const admin = startAdminFromConfig(svc, config)
+	let operatorUnlock: Server | undefined
+	const operatorUnavailable = () => process.stderr.write('[wallet-signer] optional operator unlock listener unavailable\n')
+	try {
+		operatorUnlock = startOperatorUnlockFromUnit(svc)
+		operatorUnlock?.on('error', operatorUnavailable)
+	} catch { operatorUnavailable() }
 	const rpc = startRpcServers(svc, config.rpc, makeListenerSink(svc))
 	svc.start()
 	process.stdout.write(`[wallet-signer] started LOCKED; admin=${config.adminSocket} tls=${config.rpc.tls ? `${config.rpc.tls.host}:${config.rpc.tls.port}` : 'off'} proxied=${describeProxied(config.rpc.proxied)}\n`)
@@ -32,6 +40,7 @@ function main(): void {
 		process.stdout.write(`[wallet-signer] ${sig}: locking and exiting\n`)
 		svc.stop()
 		admin.close()
+		operatorUnlock?.close()
 		for (const s of rpc) s.close()
 		setTimeout(() => process.exit(0), 200).unref()
 	}

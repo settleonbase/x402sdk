@@ -136,7 +136,7 @@ export class SignerService {
 		}
 	}
 
-	async unlock(password: string): Promise<Record<string, unknown>> {
+	async unlock(password: string, assertBeforeLoad?: () => void): Promise<Record<string, unknown>> {
 		if (this.state === 'unlocked') return { ...this.fingerprint(), already: true }
 		const now = Date.now()
 		if (now < this.nextUnlockAt) throw new SignerError(ErrorCode.RATE_LIMITED, `retry after ${Math.ceil((this.nextUnlockAt - now) / 1000)}s`)
@@ -151,8 +151,11 @@ export class SignerService {
 			if (this.failedUnlocks >= 3) this.alerter.send('critical', 'unlock-fail', `${this.failedUnlocks} failed unlock attempts`)
 			throw new SignerError(ErrorCode.UNAUTHORIZED, 'wrong password')
 		}
-		const hd = HdRoot.fromEntropy(opened.entropy)
-		opened.entropy.fill(0)
+		let hd: HdRoot
+		try {
+			assertBeforeLoad?.()
+			hd = HdRoot.fromEntropy(opened.entropy)
+		} finally { opened.entropy.fill(0) }
 		let reg = this.registry
 		if (reg) {
 			const problems = verifyRegistry(reg, hd)
@@ -181,6 +184,7 @@ export class SignerService {
 	}
 
 	lock(reason = 'admin'): void {
+		this.operatorUnlockRevision++
 		this.gasKeeper.stop()
 		this.keyring.wipe()
 		this.hd?.wipe()
@@ -667,6 +671,45 @@ export class SignerService {
 
 	withAcquiredClStop<T>(generation: string, run: (lease: ScopeLease) => Promise<T>): Promise<T> {
 		return this.requireClScopeStop().withAcquired(generation, () => this.txm.clScopeCoverage(), run)
+	}
+
+	private operatorUnlockRevision = 0
+
+	async operatorUnlockGeneration(): Promise<string | null> {
+		if (!this.registry || this.state !== 'locked') return null
+		const status = await this.clScopeStopStatus()
+		return status.phase === 'acquired' && status.coverage?.unknown === 0 ? status.generation : null
+	}
+
+	async unlockForOperator(password: string, generation: string, operation: string): Promise<'UNLOCKED' | 'DENIED' | 'UNAVAILABLE' | 'UNKNOWN' | 'ALREADY'> {
+		let entered = false
+		let outcome: 'UNLOCKED' | 'DENIED' | 'UNAVAILABLE' | 'UNKNOWN' | 'ALREADY' = 'UNAVAILABLE'
+		try {
+			outcome = await this.requireClScopeStop().withHeldForOperatorUnlock(generation, () => this.txm.clScopeCoverage(), async ({ assertCurrent }) => {
+				const revision = this.operatorUnlockRevision
+				if (!this.registry) return 'UNAVAILABLE'
+				if (this.state === 'unlocked') return 'ALREADY'
+				if (this.state !== 'locked') return 'UNAVAILABLE'
+				assertCurrent()
+				entered = true
+				try {
+					const result = await this.unlock(password, () => {
+						assertCurrent()
+						if (this.operatorUnlockRevision !== revision || this.state !== 'locked') {
+							throw new SignerError(ErrorCode.POLICY_DENIED, 'vault state changed')
+						}
+					})
+					assertCurrent()
+					return result.already === true ? 'ALREADY' : 'UNLOCKED'
+				} catch (error) {
+					if (error instanceof SignerError && (error.code === ErrorCode.UNAUTHORIZED || error.code === ErrorCode.RATE_LIMITED)) return 'DENIED'
+					return 'UNKNOWN'
+				}
+			})
+		} catch { outcome = entered ? 'UNKNOWN' : 'UNAVAILABLE' }
+		try { this.audit.write({ event: 'unlock.operator.result', operation, generation, outcome }) }
+		catch { return entered ? 'UNKNOWN' : 'UNAVAILABLE' }
+		return outcome
 	}
 
 	/** Hold signature delivery to the requesting socket in the same admission generation. */

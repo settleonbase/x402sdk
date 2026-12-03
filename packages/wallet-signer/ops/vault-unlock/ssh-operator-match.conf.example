@@ -1,0 +1,13 @@
+Match User wsunlock
+    AuthenticationMethods publickey
+    PubkeyAuthentication yes
+    PubkeyAcceptedAlgorithms ssh-ed25519,sk-ssh-ed25519@openssh.com
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AuthorizedKeysFile /etc/ssh/conet-vault-unlock/authorized_keys
+    AuthorizedKeysCommand none
+    ForceCommand /usr/bin/python3 -I -B /usr/libexec/conet-wallet-unlock-relay.py
+    DisableForwarding yes
+    PermitTTY no
+    PermitUserRC no
+    MaxSessions 1

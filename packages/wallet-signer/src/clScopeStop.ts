@@ -313,7 +313,7 @@ export class ClScopeStop {
 		}
 	}
 
-	async withAcquired<T>(generation: string, coverage: CheckCoverage, run: (lease: ScopeLease) => Promise<T>): Promise<T> {
+	private async withHeld<T>(generation: string, coverage: CheckCoverage, run: (lease: ScopeLease) => Promise<T>): Promise<T> {
 		const held = await this.withLock('activity.lock', true, async (assertLock) => {
 			let active = true
 			const assertCurrent = () => {
@@ -322,19 +322,29 @@ export class ClScopeStop {
 				const state = this.read()
 				if (state.phase !== 'acquired' || state.generation !== generation) throw denied()
 			}
-			const path = this.intent('consume:' + generation)
 			try {
 				assertCurrent()
 				if ((await coverage()).unknown !== 0 || this.unfinished() !== 0) throw denied()
 				assertCurrent()
-				this.begin(path, generation)
-				const result = await run({ assertCurrent })
-				this.completed(path)
-				return result
+				return await run({ assertCurrent })
 			} finally { active = false }
 		})
 		if (!held) throw denied()
 		return held.value
+	}
+
+	async withAcquired<T>(generation: string, coverage: CheckCoverage, run: (lease: ScopeLease) => Promise<T>): Promise<T> {
+		return this.withHeld(generation, coverage, async (lease) => {
+			const path = this.intent('consume:' + generation)
+			this.begin(path, generation)
+			const result = await run(lease)
+			this.completed(path)
+			return result
+		})
+	}
+
+	withHeldForOperatorUnlock<T>(generation: string, coverage: CheckCoverage, run: (lease: ScopeLease) => Promise<T>): Promise<T> {
+		return this.withHeld(generation, coverage, run)
 	}
 
 	async release(generation: string, coverage: CheckCoverage): Promise<ScopeStatus> {
