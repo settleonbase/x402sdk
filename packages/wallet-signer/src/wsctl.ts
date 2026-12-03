@@ -195,13 +195,15 @@ async function main(): Promise<void> {
 			if (sub === 'list' || !sub) return call('array.list')
 			const name = rest[0]
 			if (!name) throw new Error('array name required')
+			const requestId = opt('--request-id')
+			if (!requestId) throw new Error('array mutations require a stable --request-id')
 			if (sub === 'add') {
 				const count = Number(opt('--count') ?? 1)
 				const chains = (opt('--chains') ?? '224422').split(',').map(Number)
-				return call('array.add', { name, count, chains })
+				return call('array.add', { name,count,chains,requestId })
 			}
-			if (sub === 'grow') return call('array.grow', { name, count: Number(opt('--count')) })
-			if (sub === 'rotate') return call('array.rotate', { name })
+			if (sub === 'grow') return call('array.grow', { name,count:Number(opt('--count')),requestId })
+			if (sub === 'rotate') return call('array.rotate',{name,requestId})
 			throw new Error(`unknown array command ${sub}`)
 		}
 		case 'policy':

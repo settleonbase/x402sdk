@@ -76,6 +76,8 @@ export type ProxiedListen = {
 	secretSha256?: string
 }
 
+import type { AllocationConfig } from './walletAllocation'
+
 export type Config = {
 	/** vault.json, registry.json, gas keeper and client state. Put it on the encrypted volume. */
 	dataDir: string
@@ -102,6 +104,8 @@ export type Config = {
 	pmGrantAdmin?: { enabled: boolean; targets: string[]; denyAddresses?: string[]; maxGasPriceWei?: string }
 	/** Optional dedicated signer pool. Only this route can automatically enrol payment wallets. */
 	clSignerPool?: ClSignerPoolConfig
+	/** Separately protected rollback anchor for the only shared wallet allocation writer. */
+	registryAllocation?: AllocationConfig
 	clAdmission?: ClAdmissionConfig
 	claimStopObservation?: ClaimStopObservation
 	pmLabInitialGas: PmLabInitialGasConfig
@@ -127,7 +131,7 @@ export type Config = {
 /** Top-level keys this loader consumes. Any other key is refused at load time. */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
-	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
+	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
 ])
 
 export function loadConfig(path: string): Config {
@@ -181,6 +185,7 @@ export function loadConfig(path: string): Config {
 		gasKeeper: normalizeGasKeeper(raw.gasKeeper),
 		pmGrantAdmin: normalizePmGrant(raw.pmGrantAdmin),
 		clSignerPool,
+		registryAllocation: normalizeRegistryAllocation(raw.registryAllocation),
 		clAdmission,
 		claimStopObservation,
 		pmLabInitialGas: normalizePmLabInitialGas(raw.pmLabInitialGas),
@@ -194,6 +199,16 @@ export function loadConfig(path: string): Config {
 		keyWaitMs: raw.keyWaitMs ?? 30_000,
 		allowUnsafeTestInit: raw.allowUnsafeTestInit === true,
 	}
+}
+
+function normalizeRegistryAllocation(raw: unknown): AllocationConfig | undefined {
+	if (raw === undefined) return undefined
+	const value = raw as Partial<AllocationConfig> | null
+	if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).join() !== 'anchorFile' ||
+		typeof value.anchorFile !== 'string' || !isAbsolute(value.anchorFile) || resolve(value.anchorFile) !== value.anchorFile) {
+		throw new Error('config: registryAllocation requires an exact absolute anchorFile')
+	}
+	return Object.freeze({ anchorFile:value.anchorFile })
 }
 
 function normalizeClaimStopObservation(raw: unknown, chains: Config['chains']): ClaimStopObservation | undefined {

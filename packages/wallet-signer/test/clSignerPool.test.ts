@@ -40,7 +40,9 @@ function fixture(t: TestContext) {
 	const deps: ClSignerPoolDeps = {
 		registry: () => ({ account: 10, addresses: [...active] }),
 		derive: (_account, index) => addresses[index]!,
-		activate: (wallet) => {
+		reserve: async (account,index) => ({ child:index,address:addresses[index]!,requestId:'cl:'+account+':'+index }),
+		confirm: (wallet) => { assert.equal(wallet.address,addresses[wallet.child ?? wallet.index]) },
+		activate: async (wallet) => {
 			assert.equal(wallet.index, active.length)
 			assert.equal(wallet.address, addresses[wallet.index])
 			active.push(wallet.address)

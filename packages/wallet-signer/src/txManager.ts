@@ -218,6 +218,8 @@ export class TxManager {
 	private readonly fixedCreateStorage: Record<FixedPmOperation, FixedCreateStorage>
 	private readonly rewardLibFrom: string
 	private readonly poolTerminals: PoolTerminals
+	private ownsWallet?: (array:string,address:string,recovery:boolean) => boolean
+	private walletSigning?: <T>(array:string,address:string,sign:()=>T) => T
 	private postSignHook?: (client: string, address: string, internal: boolean) => Promise<void>
 
 	constructor(
@@ -254,6 +256,28 @@ export class TxManager {
 			})
 		}
 		this.loadJournal()
+	}
+
+	setWalletOwnership(check: (array:string,address:string,recovery:boolean) => boolean, sign: NonNullable<TxManager['walletSigning']>): void {
+		this.ownsWallet = check
+		this.walletSigning = sign
+	}
+
+	private requireWalletOwner(array: string, from: string, recovery: boolean): void {
+		if (this.ownsWallet && !this.ownsWallet(array,from,recovery)) {
+			throw new SignerError(ErrorCode.POLICY_DENIED,'wallet is not authorized for this signing line')
+		}
+	}
+
+	private verifyPreviousTransaction(record: TxRecord): void {
+		if (!this.ownsWallet) return
+		this.requireWalletOwner(record.array,record.from,true)
+		const signed = Transaction.from(record.raw)
+		if (signed.hash !== record.hash || signed.from !== getAddress(record.from) ||
+			signed.chainId !== BigInt(record.chainId) || signed.nonce !== record.nonce ||
+			signed.to !== getAddress(record.to) || signed.data !== record.data.toLowerCase() || signed.value !== BigInt(record.value)) {
+			throw new SignerError(ErrorCode.POLICY_DENIED,'journal transaction does not match its signed wallet and line')
+		}
 	}
 
 	setClAdmission(ledger: ClAdmission | undefined, openClStop: NonNullable<TxManager['openClStop']>, checkClBeneficiaries?: (request: SendRequest) => Promise<void>, protectedClSettlements = false): void {
@@ -778,7 +802,10 @@ export class TxManager {
 			this.clTickets.set(clTicketId(req.client, req.ticketRef), observed)
 			ticket = observed
 		}
-		if (existingCanReply) return { ...summary(existing), duplicate: true }
+		if (existingCanReply) {
+			this.verifyPreviousTransaction(existing)
+			return { ...summary(existing), duplicate: true }
+		}
 		if (ticket && req.clReservation && !existing && this.clJournalTrusted && !ticket.legacyHistory &&
 			this.clAdmission?.isQueued(req.clReservation) && !this.pending.has(scope) &&
 			[...ticket.attempts.values()].every((state) => state === 'open' || state === 'no_signature')) {
@@ -999,7 +1026,8 @@ export class TxManager {
 						if (req.clReservation) this.clAdmission!.recordSigned(req.clReservation, from, nonce, hash)
 						return signed
 					}
-					const signed = work ? await work.effect(`tx:${req.chainId}:${from.toLowerCase()}:${nonce}`, persistSigned) : persistSigned()
+					const seal = () => this.walletSigning ? this.walletSigning(req.array,from,persistSigned) : persistSigned()
+					const signed = work ? await work.effect(`tx:${req.chainId}:${from.toLowerCase()}:${nonce}`,seal) : seal()
 					await this.notifyPostSign(req.client, from, signed.skipPostSignCheck === true)
 					await this.broadcastOrRecover(ctx, st, signed, work)
 					return signed
@@ -1060,6 +1088,7 @@ export class TxManager {
 
 	private async broadcastOnce(ctx: ChainCtx, rec: TxRecord): Promise<'accepted' | 'absent-reject' | 'keep'> {
 		await this.checkClStop(rec)
+		this.verifyPreviousTransaction(rec)
 		try {
 			await ctx.provider.broadcastTransaction(rec.raw)
 			return 'accepted'
@@ -1133,6 +1162,7 @@ export class TxManager {
 
 	private async reserveKey(req: SendRequest, reservation: string): Promise<string> {
 		const candidates = req.candidates.map((a) => getAddress(a))
+		for (const candidate of candidates) this.requireWalletOwner(req.array,candidate,false)
 		if (candidates.length === 0) throw new SignerError(ErrorCode.POLICY_DENIED, 'no keys in array')
 		let pool = candidates
 		if (req.from) {
@@ -1288,6 +1318,10 @@ export class TxManager {
 		}
 		const age = Date.now() - rec.lastSentAt
 		if (age < ctx.cfg.resendAfterMs) return
+		if (this.ownsWallet) {
+			if (!this.keyring.unlocked) return
+			this.verifyPreviousTransaction(rec)
+		}
 		if (this.protectedClSettlements && isUnifiedClTarget(rec.chainId, rec.to, rec.data)) {
 			if (!isGuardedClSettlement(rec.data) || !rec.clReservation || !this.clAdmission || !this.clJournalTrusted || !this.keyring.unlocked || !work) return
 			// Only rebroadcast the durable original. A retry never signs a new nonce or reprices this payment.
@@ -1369,6 +1403,7 @@ export class TxManager {
 				signed = await work.effect('tx:' + rec.id, () => {
 					const attempt = ticket ? this.openClAttempt(ticket) : undefined
 					attempt?.beginSigning()
+					this.requireWalletOwner(rec.array,rec.from,true)
 					const raw = this.keyring.signTransaction(rec.from, tx)
 					const hash = Transaction.from(raw).hash!
 					const updated = this.replacementRecord(rec, tx, raw, hash, deltaHeld)
@@ -1387,6 +1422,7 @@ export class TxManager {
 		}
 		const attempt = ticket ? this.openClAttempt(ticket) : undefined
 		attempt?.beginSigning()
+		this.requireWalletOwner(rec.array,rec.from,true)
 		const raw = this.keyring.signTransaction(rec.from, tx)
 		attempt?.finish('signed')
 		const hash = Transaction.from(raw).hash!

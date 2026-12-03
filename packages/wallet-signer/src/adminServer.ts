@@ -71,6 +71,13 @@ async function run(svc: SignerService, line: string): Promise<unknown> {
 	}
 }
 
+function arrayRequestId(value: unknown): string {
+	if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{8,96}$/.test(value)) {
+		throw new SignerError(ErrorCode.INVALID_PARAMS,'wallet allocation needs a stable string requestId')
+	}
+	return value
+}
+
 async function exec(svc: SignerService, cmd: string, a: Record<string, unknown>): Promise<unknown> {
 	switch (cmd) {
 		case 'pm.rewardLib.status':
@@ -106,11 +113,11 @@ async function exec(svc: SignerService, cmd: string, a: Record<string, unknown>)
 		case 'array.list':
 			return svc.listArrays()
 		case 'array.add':
-			return svc.arrayAdd(String(a.name), Number(a.count), (a.chains as number[]).map(Number))
+			return svc.arrayAdd(String(a.name), Number(a.count), (a.chains as number[]).map(Number),arrayRequestId(a.requestId))
 		case 'array.grow':
-			return svc.arrayGrow(String(a.name), Number(a.count))
+			return svc.arrayGrow(String(a.name),Number(a.count),arrayRequestId(a.requestId))
 		case 'array.rotate':
-			return svc.arrayRotate(String(a.name))
+			return svc.arrayRotate(String(a.name),arrayRequestId(a.requestId))
 		case 'policy.reload':
 			return svc.reloadPolicy()
 		case 'cl.stop.status':

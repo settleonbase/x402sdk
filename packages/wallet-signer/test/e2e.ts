@@ -7,10 +7,11 @@
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Interface, JsonRpcProvider, Wallet, formatEther, parseEther, toBeHex } from 'ethers'
 import { verifyAuditFile } from '../src/audit'
+import { canonicalHash } from '../src/canonical'
 import { CONTRACTS, ROLE_HOLDERS, PRIVATE_MASTER, buildSteps, forkRun } from '../p0/p0Plan'
 // The client is the x402sdk copy (compiled into X402_BUILD), exactly what the daemons use.
 type Client = { call<T = unknown>(m: string, p: unknown): Promise<T>; close(): void }
@@ -239,14 +240,31 @@ async function main(): Promise<void> {
 	const un = wsctl(config, ['unlock', '--password-stdin'], `${PASSWORD}\n`)
 	record('wsctl unlock (password over admin socket from stdin/tty)', un.code === 0 && !!un.json?.pm, { fingerprint: un.json, ms: Date.now() - t })
 
-	// --- key arrays named after master.json fields
-	const a1 = wsctl(config, ['array', 'add', 'settle_contractAdmin', '--count', '4', '--chains', '224422'])
-	const a2 = wsctl(config, ['array', 'add', 'epochManagre', '--count', '1', '--chains', '224422'])
-	const a3 = wsctl(config, ['array', 'add', 'gbDepinAirdropAdmin', '--count', '1', '--chains', '224422'])
-	const settle = a1.json?.[0]?.addresses as string[]
-	const epochNew = a2.json?.[0]?.addresses?.[0] as string
-	const airdropNew = a3.json?.[0]?.addresses?.[0] as string
-	record('arrays created on accounts 10/11/12', a1.json?.[0]?.account === 10 && a2.json?.[0]?.account === 11 && a3.json?.[0]?.account === 12, { settle, epochNew, airdropNew })
+	// Start the allocation writer against the isolated, signed V1 just created.
+	await stopService()
+	const data = realpathSync(join(DIR,'data'))
+	chmodSync(data,0o700)
+	const anchorDirectory = join(realpathSync(DIR),'wallet-authority')
+	mkdirSync(anchorDirectory,{mode:0o700})
+	const anchorFile = join(anchorDirectory,'head.json')
+	const firstRegistry = JSON.parse(readFileSync(join(data,'registry.json'),'utf8'))
+	writeFileSync(anchorFile,JSON.stringify({v:1,legacyHighWater:0,head:{generation:0,digest:canonicalHash(firstRegistry)}}),{mode:0o600})
+	const fixtureConfig = JSON.parse(readFileSync(config,'utf8'))
+	writeFileSync(config,JSON.stringify({ ...fixtureConfig,dataDir:data,registryAllocation:{anchorFile} }))
+	await startService(config)
+	const resumed = wsctl(config,['unlock','--password-stdin'],PASSWORD+'\n')
+	record('allocation setup preserves the original PM',resumed.code === 0 && resumed.json?.pm === un.json?.pm)
+
+	const a1 = wsctl(config,['array','add','settle_contractAdmin','--count','4','--chains','224422','--request-id','enroll-settle-001'])
+	const a2 = wsctl(config,['array','add','epochManagre','--count','1','--chains','224422','--request-id','enroll-epoch-001'])
+	const a3 = wsctl(config,['array','add','gbDepinAirdropAdmin','--count','1','--chains','224422','--request-id','enroll-airdrop-001'])
+	const members = (entry: typeof a1) => entry.json.members as { address:string; child:number }[]
+	const settle = members(a1).map((row) => row.address)
+	const epochNew = members(a2)[0]!.address
+	const airdropNew = members(a3)[0]!.address
+	record('arrays use accounts 10/11/12 and shared child indices 1–6',
+		a1.json?.account === 10 && a2.json?.account === 11 && a3.json?.account === 12 &&
+		[...members(a1),...members(a2),...members(a3)].map((row) => row.child).join() === '1,2,3,4,5,6')
 	const registryBefore = wsctl(config, ['status']).json?.registryHash
 
 	// Local fork balances only. The gas keeper stays disabled and does not sweep every array.

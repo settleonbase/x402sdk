@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
+import { validChild } from './registry'
 import { getAddress, Interface, isAddress, type JsonRpcProvider } from 'ethers'
 import { ErrorCode, SignerError, denied } from './errors'
 import { ARRAY_NAME_RE } from './registry'
@@ -89,15 +90,18 @@ type Anchor = { number: string; hash: string }
 type GrantProof = { block: Anchor; transactionHash: string }
 type Stage = 'planned' | 'armed' | 'authorized' | 'active'
 
-export type ClPoolWallet = { account: number; index: number; address: string }
+// index is the position within this pool, not the HD child index.
+export type ClPoolWallet = { account: number; index: number; address: string; child?: number; requestId?: string }
 type Enrollment = ClPoolWallet & { pm: string; stage: Stage; proof?: GrantProof; activatedAt?: number }
 type GrantRecord = Pick<TxRecord, 'hash' | 'from' | 'to' | 'data' | 'value' | 'chainId' | 'array' | 'method'>
 type PoolProvider = Pick<JsonRpcProvider, 'send' | 'estimateGas' | 'getTransactionReceipt'>
 
 export type ClSignerPoolDeps = {
 	registry(): { account: number; addresses: string[] }
-	derive(account: number, index: number): string
-	activate(wallet: ClPoolWallet): void
+	derive(account: number, child: number): string
+	reserve(account: number, position: number, legacyAddress?: string): Promise<{ child:number; address:string; requestId:string }>
+	confirm(wallet: ClPoolWallet): void
+	activate(wallet: ClPoolWallet): Promise<void>
 	provider(): PoolProvider
 	pm(): string
 	/** Undefined means the trusted TxManager journal has no transaction for this key. A journal failure throws. */
@@ -125,6 +129,8 @@ function assertUsableEnrollment(row: Enrollment): void {
 	const proof = row.proof
 	if (!Number.isSafeInteger(row.account) || row.account < 0 ||
 		!Number.isSafeInteger(row.index) || row.index < 0 || row.index >= 64 ||
+		((row.child === undefined) !== (row.requestId === undefined)) ||
+		(row.child !== undefined && (!validChild(row.child) || row.requestId !== 'cl:'+row.account+':'+row.index)) ||
 		!isAddress(row.address) || !isAddress(row.pm) || !STAGES.includes(row.stage) ||
 		((row.stage === 'active' || row.stage === 'authorized') &&
 			(!proof || !isAnchor(proof.block) || !HASH.test(proof.transactionHash))) ||
@@ -255,12 +261,13 @@ export class ClSignerPool {
 			if (!sustained && registry.addresses.length >= this.config.minWallets) return
 			const index = registry.addresses.length
 			const pm = getAddress(this.deps.pm())
-			const address = getAddress(this.deps.derive(registry.account, index))
+			await this.deps.checkEnrollment?.()
+			const allocation = await this.deps.reserve(registry.account,index)
+			const address = getAddress(allocation.address)
 			if ([pm, this.config.contract, ...registry.addresses].includes(address) || BigInt(address) === 0n) {
 				throw denied('invalid derived CL signing wallet')
 			}
-			await this.deps.checkEnrollment?.()
-			const row: Enrollment = { account: registry.account, index, address, pm, stage: 'planned' }
+			const row: Enrollment = { account:registry.account,index,...allocation,address,pm,stage:'planned' }
 			this.store(row)
 			this.lastAttemptAt = now
 			this.pressureAt = undefined
@@ -276,9 +283,19 @@ export class ClSignerPool {
 		const registry = this.registry()
 		if (registry.account !== row.account || registry.addresses.length < row.index ||
 			(registry.addresses.length > row.index && registry.addresses[row.index] !== row.address) ||
-			getAddress(this.deps.derive(row.account, row.index)) !== row.address || getAddress(this.deps.pm()) !== row.pm) {
+			getAddress(this.deps.derive(row.account,row.child ?? row.index)) !== row.address || getAddress(this.deps.pm()) !== row.pm) {
 			throw denied('CL pool staged wallet no longer matches the signer registry')
 		}
+		if (row.requestId === undefined) {
+			await this.deps.checkEnrollment?.()
+			const allocation = await this.deps.reserve(row.account,row.index,row.address)
+			if (allocation.child !== row.index || allocation.address !== row.address) {
+				throw denied('legacy CL wallet occupation disagrees with its original coordinate')
+			}
+			row = { ...row,...allocation }
+			this.store(row)
+		}
+		this.deps.confirm(row)
 		await this.checkChain()
 		const anchor = await this.finalized()
 		const key = this.grantKey(row.address)
@@ -302,7 +319,7 @@ export class ClSignerPool {
 			const [latestRole, latestPmRole] = await Promise.all([this.role(row.address, 'latest'), this.role(row.pm, 'latest')])
 			if (!latestRole || !latestPmRole || !this.deps.canManage()) return
 			await this.deps.checkEnrollment?.()
-			if (registry.addresses.length === row.index) this.deps.activate(row)
+			if (registry.addresses.length === row.index) await this.deps.activate(row)
 			this.store({ ...row, stage: 'active', proof, activatedAt: row.activatedAt ?? this.now() })
 			return
 		}
@@ -314,6 +331,7 @@ export class ClSignerPool {
 		if (gasLimit <= 0n || gasLimit > GRANT_GAS_CAP) throw denied('CL pool grant gas estimate outside allowed range')
 		if (!this.deps.canManage() || this.requests.size === 0) return
 		await this.deps.checkEnrollment?.()
+		this.deps.confirm(row)
 		if (row.stage !== 'armed') this.store({ ...row, stage: 'armed' })
 		// TxManager persists signed bytes before broadcast and owns the PM nonce. On restart
 		// a trusted journal shows whether the grant was written, regardless of its lost ACK.
@@ -410,7 +428,8 @@ export class ClSignerPool {
 			assertUsableEnrollment(row)
 			const prior = this.enrollments.get(row.index)
 			if ((!prior && row.stage !== 'planned') || (prior && (row.address !== prior.address || row.pm !== prior.pm ||
-				row.account !== prior.account || STAGES.indexOf(row.stage) < STAGES.indexOf(prior.stage)))) {
+				row.account !== prior.account || (prior.requestId !== undefined &&
+					(row.requestId !== prior.requestId || row.child !== prior.child)) || STAGES.indexOf(row.stage) < STAGES.indexOf(prior.stage)))) {
 				throw new Error('CL wallet-pool journal enrollment mismatch')
 			}
 			this.enrollments.set(row.index, row)

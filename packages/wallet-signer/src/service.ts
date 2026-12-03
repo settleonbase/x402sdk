@@ -30,17 +30,15 @@ import {
 } from './pmOneShotTopup'
 import { RateLimiter } from './rateLimit'
 import {
-	addArray,
 	bodyOf,
 	emptyRegistry,
-	growArray,
 	loadRegistry,
-	rotateArray,
 	saveRegistry,
 	signRegistry,
 	verifyRegistry,
 	type RegistryFile,
 } from './registry'
+import { WalletAllocator } from './walletAllocation'
 import { TxManager, type SendRequest, type SendResult, type TxRecord } from './txManager'
 import { TypedDataReplayLog, resolveTypedDataNonce } from './typedDataReplay'
 import { openVault, readVaultFile } from './vault'
@@ -93,9 +91,11 @@ export class SignerService {
 	private readonly clActiveChildren = new Set<string>()
 	private readonly p: ReturnType<typeof paths>
 	private readonly clStop: ClScopeStop
+	private readonly walletAllocator: WalletAllocator
 
 	constructor(readonly config: Config, alerter?: Alerter, readonly guardedClIngress?: GuardedClIngress) {
 		this.p = paths(config)
+		this.walletAllocator = new WalletAllocator(this.p.registry,config.registryAllocation)
 		this.alerter = alerter ?? new DefaultAlerter(config.alerts)
 		this.audit = new AuditLog(this.p.audit)
 		this.policy = Policy.load(config.policyFile)
@@ -110,6 +110,10 @@ export class SignerService {
 			implementationArchive: join(config.dataDir, 'vdr-implementation-create.signed'),
 			upgradeArchive: join(config.dataDir, 'vdr-proxy-upgrade.signed'),
 		})
+		this.txm.setWalletOwnership(
+			(array,address,recovery) => this.walletBelongsToLine(array,address,recovery),
+			(array,address,sign) => this.withActiveArrayWallet(array,address,sign),
+		)
 		if (config.clAdmission) {
 			try { this.clAdmission = new ClAdmission(config.dataDir, config.clAdmission) }
 			catch (error) { this.audit.write({ event: 'cl.admission.unavailable', reason: (error as Error).message }) }
@@ -126,17 +130,38 @@ export class SignerService {
 				if (!arr || !arr.chains.includes(CL_CHAIN_ID)) throw denied('CL signing wallet array is not available')
 				return arr
 			}
+			const checkEnrollment = async () => {
+				const stop = this.openClStop({ client:pool.client,array:pool.keyArray,chainId:CL_CHAIN_ID,to:pool.contract,
+					idempotencyKey:'vdr-settle:cl-pool-stop-check' })
+				try { await stop.recheck() }
+				finally { stop.close() }
+			}
+
 			this.clPool = new ClSignerPool(pool, join(config.dataDir, 'cl-wallet-pool.jsonl'), {
 				registry: activeArray,
-				derive: (account, index) => this.mutable().hd.address(account, index),
-				activate: ({ account, index, address }) => {
-					const { hd, reg } = this.mutable()
-					const arr = activeArray()
-					if (arr.account !== account || arr.addresses.length !== index || hd.address(account, index) !== address) {
-						throw denied('CL signing wallet derivation does not match the next registry slot')
-					}
-					this.commitRegistry(growArray(bodyOf(reg), hd, pool.keyArray, index + 1), 'cl.pool.activate', pool.keyArray)
+				derive: (account, child) => this.mutable().hd.address(account,child),
+				reserve: (account,position,legacyAddress) => this.clStop.withWork(CL_SCOPE, async (work) => {
+					if (!work) throw denied('CL wallet occupation requires the live stop scope')
+					await checkEnrollment()
+					const { hd } = this.mutable()
+					const requestId = 'cl:'+account+':'+position
+					const issued = this.walletAllocator.reserve(requestId,{operation:'cl',name:pool.keyArray,account,position,...(legacyAddress === undefined ? {} : { legacyAddress })},hd,this.keyring)
+					this.applyRegistry(issued.file,'cl.pool.reserve',pool.keyArray)
+					return { requestId,...issued.result.members[0]! }
+				}),
+				confirm: ({ account,index,child,address,requestId }) => {
+					const { hd } = this.mutable()
+					if (requestId === undefined || child === undefined) throw denied('CL grant lacks a signed wallet occupation')
+					this.walletAllocator.confirm(requestId,{name:pool.keyArray,account,position:index,child,address},hd,this.keyring)
 				},
+				activate: ({ account,index,child,address,requestId }) => this.clStop.withWork(CL_SCOPE, async (work) => {
+					if (!work) throw denied('CL wallet activation requires the live stop scope')
+					await checkEnrollment()
+					const { hd } = this.mutable()
+					if (requestId === undefined || child === undefined) throw denied('legacy CL wallet occupation must be corroborated before activation')
+					const activated = this.walletAllocator.activate(requestId,{name:pool.keyArray,account,position:index,child,address},hd,this.keyring)
+					this.applyRegistry(activated.file,'cl.pool.activate',pool.keyArray)
+				}),
 				provider: () => this.txm.provider(CL_CHAIN_ID),
 				pm: () => {
 					const pm = getAddress(this.requireUnlocked().pm)
@@ -147,12 +172,7 @@ export class SignerService {
 				sendGrant: (request) => this.txm.send(request),
 				inflight: (address) => this.txm.inflightCount(CL_CHAIN_ID, address),
 				queuedJobs: () => this.clAdmission?.queuedChildCount() ?? 0,
-				checkEnrollment: async () => {
-					const stop = this.openClStop({ client: pool.client, array: pool.keyArray, chainId: CL_CHAIN_ID, to: pool.contract,
-						idempotencyKey: 'vdr-settle:cl-pool-stop-check' })
-					try { await stop.recheck() }
-					finally { stop.close() }
-				},
+				checkEnrollment,
 				canManage: () => {
 					if (!this.guardedClIngress?.isListening() || !this.clAdmission || this.state !== 'unlocked' || this.config.claimStopObservation?.client !== pool.client ||
 						this.config.claimStopObservation.array !== pool.keyArray || this.config.claimStopObservation.chainId !== CL_CHAIN_ID) return false
@@ -251,6 +271,10 @@ export class SignerService {
 				throw new SignerError(ErrorCode.REGISTRY_MISMATCH, 'registry does not match the vault', problems)
 			}
 		}
+		if (!reg && this.config.registryAllocation) {
+			hd.wipe()
+			throw denied('wallet allocation requires the original signed registry')
+		}
 		this.keyring.load(hd, reg)
 		if (!reg) {
 			reg = signRegistry(this.keyring, emptyRegistry(this.keyring.pmAddress, this.keyring.attestorAddress))
@@ -286,22 +310,28 @@ export class SignerService {
 		return (this.registry?.arrays ?? []).map((a) => ({ ...a }))
 	}
 
-	arrayAdd(name: string, count: number, chains: number[]): unknown {
-		const { hd, reg } = this.mutable()
-		const body = addArray(bodyOf(reg), hd, name, count, chains)
-		return this.commitRegistry(body, 'array.add', name)
+	arrayAdd(name: string, count: number, chains: number[], requestId: string): unknown {
+		if (this.clPool?.managesArray(name)) throw denied('CL wallet pool must originate from its authorized registered array')
+		const { hd } = this.mutable()
+		const issued = this.walletAllocator.reserve(requestId,{operation:'add',name,count,chains},hd,this.keyring)
+		this.applyRegistry(issued.file,'array.add',name)
+		return issued.result
 	}
 
-	arrayGrow(name: string, count: number): unknown {
+	arrayGrow(name: string, count: number, requestId: string): unknown {
 		if (this.clPool?.managesArray(name)) throw denied('CL wallet pool grows only after confirmed redeemAdmin authorization')
-		const { hd, reg } = this.mutable()
-		return this.commitRegistry(growArray(bodyOf(reg), hd, name, count), 'array.grow', name)
+		const { hd } = this.mutable()
+		const issued = this.walletAllocator.reserve(requestId,{operation:'grow',name,count},hd,this.keyring)
+		this.applyRegistry(issued.file,'array.grow',name)
+		return issued.result
 	}
 
-	arrayRotate(name: string): unknown {
+	arrayRotate(name: string, requestId: string): unknown {
 		if (this.clPool?.managesArray(name)) throw denied('CL wallet pool wallets cannot be rotated without a verified replacement')
-		const { hd, reg } = this.mutable()
-		return this.commitRegistry(rotateArray(bodyOf(reg), hd, name), 'array.rotate', name)
+		const { hd } = this.mutable()
+		const issued = this.walletAllocator.reserve(requestId,{operation:'rotate',name},hd,this.keyring)
+		this.applyRegistry(issued.file,'array.rotate',name)
+		return issued.result
 	}
 
 	reloadPolicy(): unknown {
@@ -326,13 +356,11 @@ export class SignerService {
 		return { hd: this.hd, reg: this.registry }
 	}
 
-	private commitRegistry(body: ReturnType<typeof bodyOf>, event: string, name: string): unknown {
-		const file = signRegistry(this.keyring, body)
-		saveRegistry(this.p.registry, file)
+	private applyRegistry(file: RegistryFile, event: string, name: string): void {
+		if (this.registry?.attestation === file.attestation) return
+		this.keyring.load(this.hd!,file)
 		this.registry = file
-		this.keyring.load(this.hd!, file)
-		this.audit.write({ event, name, registryHash: canonicalHash(file) })
-		return file.arrays.filter((a) => a.name === name)
+		this.audit.write({ event,name,registryHash:canonicalHash(file) })
 	}
 
 	private loadDenied(): void {
@@ -508,6 +536,32 @@ export class SignerService {
 
 	private registrySet(): Set<string> {
 		return new Set((this.registry?.arrays ?? []).filter((a) => a.status === 'active').flatMap((a) => a.addresses.map((x) => x.toLowerCase())))
+	}
+
+	private walletBelongsToLine(array: string, address: string, recovery: boolean): boolean {
+		const owner = this.keyring.info(address)
+		if (!owner || this.state === 'locked' || this.state === 'registry_mismatch') return false
+		if (array === 'PM') return owner.role === 'pm'
+		if (owner.role !== 'array' || owner.array !== array) return false
+		if (recovery) return true
+		try { return this.activeAddresses(array).includes(getAddress(address)) }
+		catch { return false }
+	}
+
+	private withActiveArrayWallet<T>(array: string, address: string, sign: () => T): T {
+		if (!this.walletBelongsToLine(array,address,false)) throw denied('address is not an active wallet of this signing line')
+		if (array === 'PM') return sign()
+		if (!this.config?.registryAllocation) {
+			if (this.registry?.version === 2 || (this.p?.registry && loadRegistry(this.p.registry)?.version === 2)) {
+				throw denied('active V2 wallet registry requires its allocation authority')
+			}
+			return sign()
+		}
+		return this.walletAllocator.withCurrentRegistry((file) => {
+			const actual = file.arrays.find((entry) => entry.name === array && entry.status === 'active')
+			if (!actual?.addresses.includes(getAddress(address))) throw denied('address is no longer active in the current signing line')
+			return sign()
+		})
 	}
 
 	private takeRate(client: string, array: string, rate?: { perMinute?: number; perDay?: number }): void {
@@ -890,7 +944,7 @@ export class SignerService {
 		)
 		return this.withClSign(client, info.array, chainId, async (work) => {
 			this.takeRate(client, info.array!, g.rate)
-			const sign = () => this.keyring.signTransaction(from, tx)
+			const sign = () => this.withActiveArrayWallet(info.array!,from,() => this.keyring.signTransaction(from,tx))
 			const raw = work ? await work.effect('sign-only:' + tx.unsignedHash + ':' + from, sign) : sign()
 			this.audit.write({ event: 'sign.tx', client, array: info.array, chainId, from, to: tx.to, nonce: tx.nonce, hash: Transaction.from(raw).hash })
 			await this.postSignBalanceCheck(from)
@@ -942,11 +996,11 @@ export class SignerService {
 			}
 			try {
 				this.takeRate(client, info.array!, g.rate)
-				const sign = () => {
-					const result = this.keyring.signTypedData(address, typed.domain, types, typed.message)
-					this.typedDataReplay.commit(binding, reserved.token, result)
+				const sign = () => this.withActiveArrayWallet(info.array!,address,() => {
+					const result = this.keyring.signTypedData(address,typed.domain,types,typed.message)
+					this.typedDataReplay.commit(binding,reserved.token,result)
 					return result
-				}
+				})
 				const sig = work ? await work.effect('typed:' + binding.id, sign) : sign()
 				reserved.resolve(sig)
 				this.audit.write({ event: 'sign.typed', client, array: info.array, address, primaryType: derived, verifyingContract: typed.domain.verifyingContract, chainId: typed.domain.chainId })
@@ -969,7 +1023,8 @@ export class SignerService {
 		if (!g.allowPersonalSign) throw denied('personal_sign is not enabled for this array')
 		return this.withClSign(client, info.array, undefined, async (work) => {
 			this.takeRate(client, info.array!, g.rate)
-			const sign = () => this.keyring.signMessage(address, message.startsWith('0x') ? Buffer.from(message.slice(2), 'hex') : message)
+			const sign = () => this.withActiveArrayWallet(info.array!,address,() =>
+				this.keyring.signMessage(address,message.startsWith('0x') ? Buffer.from(message.slice(2),'hex') : message))
 			const sig = work ? await work.effect('personal:' + canonicalHash({ address, message }), sign) : sign()
 			this.audit.write({ event: 'sign.message', client, array: info.array, address })
 			await this.postSignBalanceCheck(address)
