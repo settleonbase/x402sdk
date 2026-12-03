@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, keccak256, toUtf8Bytes, type TransactionRequest } from 'ethers'
+import { Interface, JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, keccak256, toUtf8Bytes, type TransactionRequest } from 'ethers'
 import { randomBytes } from 'node:crypto'
 import { canonicalHash } from './canonical'
 import { CL_SCOPE, scopeOf, type ClScopeStop, type ScopeCoverage, type ScopeWork } from './clScopeStop'
@@ -13,14 +13,16 @@ import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
 import type { ClaimStopObservationLease } from './claimStopObservation'
 import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation } from './clAdmission'
+import { isFixedClPoolGrant } from './clSignerPool'
 
 import {
 	claimRewardLibOperation, makeRewardLibTransaction, persistRewardLibRaw, PM_REWARD_LIB_CHAIN, PM_REWARD_LIB_FROM,
-	PM_REWARD_LIB_OPERATION, PM_VDR_IMPLEMENTATION_OPERATION, rewardLibStorageMayContain, sameRewardLibArchive,
+	PM_REWARD_LIB_OPERATION, PM_VDR_IMPLEMENTATION_OPERATION, requireRewardLibClaim, rewardLibStorageMayContain, sameRewardLibArchive,
 	verifiedRewardLibRaw, type FixedPmOperation, type RewardLibApproval,
 } from './pmRewardLibCreate'
 import {
-	FINALIZED_VDR_IMPLEMENTATION, PM_VDR_UPGRADE_OPERATION, requireLiveVdrUpgrade, VDR_NEXT_IMPLEMENTATION,
+	FINALIZED_VDR_IMPLEMENTATION, FINALIZED_VDR_UPGRADE, PM_VDR_UPGRADE_OPERATION, requireLiveVdrUpgrade, VDR_NEXT_IMPLEMENTATION,
+	VDR_PROXY, VDR_UPGRADE_CALLDATA,
 } from './pmVdrUpgrade'
 import { matchesRuntime } from './runtimeCode'
 
@@ -44,6 +46,20 @@ type FixedCreateStorage = {
 	archiveUncertain: boolean
 }
 
+type PmTerminal = { nonce: number; hash: string; address: string; blockNumber: number; blockHash: string }
+type PmCreationTerminal = PmTerminal & { codeBytes: number; codeSha256: string }
+type PoolTerminals = { rewardLib: PmCreationTerminal; implementation: PmCreationTerminal; upgrade: PmTerminal }
+const FINALIZED_REWARD_LIB: PmCreationTerminal = {
+	nonce: 10,
+	hash: '0x391d3592aa36221349010913d8281fda6487d27c76a3a0e39d3f703fe8b92fb7',
+	address: '0x618Bc02d5232e85fAfce64596d414Ccf3CB39f62',
+	blockNumber: 2422442,
+	blockHash: '0x83248d7287ddb8954f5dd6e8c9d6af1f60136ab5d4dca0b08e92a643a26813aa',
+	codeBytes: 3158,
+	codeSha256: 'f4699c1ce109b3f08235d59c7b3d540ed7202ab3ef863f7d308459369208ff63',
+}
+const upgradedEvent = new Interface(['event Upgraded(address indexed implementation)'])
+
 type RewardLibResult = {
 	operation: string
 	stage: 'unattempted' | 'unknown' | 'signed'
@@ -55,6 +71,8 @@ type RewardLibResult = {
 
 export type SendRequest = {
 	client: string
+	/** Internal-only: the next derived wallet validated by ClSignerPool. */
+	clPoolGrantCandidate?: string
 	clReservation?: ClReservation
 	clGasLimits?: ReadonlyMap<string, bigint>
 	/** Optional reporter ticket correlation; observation never grants signing permission. */
@@ -199,6 +217,7 @@ export class TxManager {
 	private ticking = false
 	private readonly fixedCreateStorage: Record<FixedPmOperation, FixedCreateStorage>
 	private readonly rewardLibFrom: string
+	private readonly poolTerminals: PoolTerminals
 	private postSignHook?: (client: string, address: string, internal: boolean) => Promise<void>
 
 	constructor(
@@ -209,7 +228,7 @@ export class TxManager {
 		private readonly journalPath: string,
 		private readonly keyWaitMs: number,
 		private readonly clStop?: ClScopeStop,
-		rewardLib?: { archive: string; implementationArchive?: string; upgradeArchive?: string; testOnlyFrom?: string },
+		rewardLib?: { archive: string; implementationArchive?: string; upgradeArchive?: string; testOnlyFrom?: string; testOnlyPoolTerminals?: PoolTerminals },
 	) {
 		const storage = (archive: string): FixedCreateStorage => ({
 			archive, claim: archive + '.claim', reservationUncertain: false, archiveUncertain: false,
@@ -220,6 +239,9 @@ export class TxManager {
 			[PM_VDR_UPGRADE_OPERATION]: storage(rewardLib?.upgradeArchive ?? this.journalPath + '.vdr-proxy-upgrade.signed'),
 		}
 		this.rewardLibFrom = rewardLib?.testOnlyFrom ?? PM_REWARD_LIB_FROM
+		this.poolTerminals = (rewardLib?.testOnlyFrom && rewardLib.testOnlyPoolTerminals) || {
+			rewardLib: FINALIZED_REWARD_LIB, implementation: FINALIZED_VDR_IMPLEMENTATION, upgrade: FINALIZED_VDR_UPGRADE,
+		}
 		for (const [idStr, cfg] of Object.entries(chainCfg)) {
 			const chainId = Number(idStr)
 			const url = cfg.rpcUrls[0]
@@ -510,22 +532,14 @@ export class TxManager {
 
 	/** Confirm the only old RewardLib reservation that a successor may disregard. */
 	private requireFinalizedRewardLib(provider: JsonRpcProvider, from: string): Promise<string> {
-		return this.requireFinalizedCreation(provider, from, PM_REWARD_LIB_OPERATION, {
-			nonce: 10,
-			hash: '0x391d3592aa36221349010913d8281fda6487d27c76a3a0e39d3f703fe8b92fb7',
-			address: '0x618Bc02d5232e85fAfce64596d414Ccf3CB39f62',
-			blockNumber: 2422442,
-			blockHash: '0x83248d7287ddb8954f5dd6e8c9d6af1f60136ab5d4dca0b08e92a643a26813aa',
-			codeBytes: 3158,
-			codeSha256: 'f4699c1ce109b3f08235d59c7b3d540ed7202ab3ef863f7d308459369208ff63',
-		})
+		return this.requireFinalizedCreation(provider, from, PM_REWARD_LIB_OPERATION, FINALIZED_REWARD_LIB)
 	}
 
 	private async requireFinalizedCreation(provider: JsonRpcProvider, from: string,
 		operation: typeof PM_REWARD_LIB_OPERATION | typeof PM_VDR_IMPLEMENTATION_OPERATION,
-		expected: { nonce: number; hash: string; address: string; blockNumber: number; blockHash: string; codeBytes: number; codeSha256: string },
+		expected: PmCreationTerminal,
 	): Promise<string> {
-		const { nonce, hash, address, blockNumber, blockHash, codeBytes, codeSha256 } = expected
+		const { nonce, hash, address } = expected
 		const label = operation === PM_REWARD_LIB_OPERATION ? 'RewardLib' : 'VDR implementation'
 		const record = this.pendingRewardLib(operation)
 		const status = this.rewardLibStatus(operation)
@@ -535,7 +549,13 @@ export class TxManager {
 			status.hash !== hash || status.expectedCreate !== address) {
 			throw new SignerError(ErrorCode.POLICY_DENIED, 'original ' + label + ' signed record could not be bound')
 		}
-		let terminal = false
+		await this.requireCreationReceipt(provider, from, label, expected)
+		return record.id
+	}
+
+	private async requireCreationReceipt(provider: JsonRpcProvider, from: string, label: string, expected: PmCreationTerminal): Promise<void> {
+		const { hash, address, blockNumber, blockHash, codeBytes, codeSha256 } = expected
+		let terminal: boolean
 		try {
 			const [receipt, block, finalized, code] = await Promise.all([
 				provider.getTransactionReceipt(hash), provider.getBlock(blockNumber), provider.getBlock('finalized'),
@@ -544,12 +564,133 @@ export class TxManager {
 			terminal = receipt?.hash === hash && receipt.from === from && receipt.to === null && receipt.status === 1 &&
 				receipt.contractAddress === address && receipt.blockNumber === blockNumber &&
 				receipt.blockHash === blockHash && block?.hash === blockHash && block.number === blockNumber &&
-				finalized?.hash != null && finalized.number >= blockNumber && matchesRuntime(code, codeBytes, codeSha256)
+				typeof finalized?.hash === 'string' && /^0x[0-9a-f]{64}$/.test(finalized.hash) &&
+				Number.isSafeInteger(finalized.number) && finalized.number >= blockNumber && matchesRuntime(code, codeBytes, codeSha256)
 		} catch {
 			throw new SignerError(ErrorCode.UPSTREAM, 'original ' + label + ' canonical receipt or runtime is unavailable')
 		}
 		if (!terminal) throw new SignerError(ErrorCode.POLICY_DENIED, 'original ' + label + ' finality could not be verified')
+	}
+
+	private verifyPoolGrantArchive(operation: FixedPmOperation, from: string, expected: PmTerminal): string {
+		const { nonce, hash, address } = expected
+		const record = this.pendingRewardLib(operation)
+		const storage = this.fixedCreateStorage[operation]
+		const id = `${PM_REWARD_LIB_CHAIN}:${from.toLowerCase()}:${nonce}`
+		const to = operation === PM_VDR_UPGRADE_OPERATION ? VDR_PROXY : ''
+		if (!record || record.id !== id || record.from !== from || record.chainId !== PM_REWARD_LIB_CHAIN ||
+			record.nonce !== nonce || record.array !== 'PM' || record.status !== 'stuck' || record.to !== to ||
+			record.type !== 2 || record.value !== '0' || record.data !== '' || record.raw !== '' ||
+			record.hash !== hash || record.hashes?.length !== 1 || record.hashes[0] !== hash ||
+			record.rewardLib?.phase !== 'signed' || record.rewardLib.expectedCreate !== address ||
+			storage.reservationUncertain || storage.archiveUncertain) {
+			throw new SignerError(ErrorCode.POLICY_DENIED, 'fixed PM archive cannot be bound to its journal')
+		}
+		requireRewardLibClaim(storage.claim)
+		sameRewardLibArchive(storage.archive, from, record.rewardLib.unsignedHash, hash, false, operation, nonce)
 		return record.id
+	}
+
+	private async requireFinalizedPoolUpgrade(provider: JsonRpcProvider, from: string, upgrade: PmTerminal): Promise<void> {
+		const { hash, nonce, address, blockNumber, blockHash } = upgrade
+		const expectedLog = upgradedEvent.encodeEventLog(upgradedEvent.getEvent('Upgraded')!, [address])
+		let terminal: boolean
+		try {
+			const [tx, receipt, block, finalized] = await Promise.all([
+				provider.getTransaction(hash), provider.getTransactionReceipt(hash),
+				provider.getBlock(blockNumber), provider.getBlock('finalized'),
+			])
+			const log = receipt?.logs[0]
+			terminal = tx?.hash === hash && tx.from === from && tx.to === VDR_PROXY && tx.nonce === nonce &&
+				tx.type === 2 && tx.chainId === BigInt(PM_REWARD_LIB_CHAIN) && tx.value === 0n && tx.data === VDR_UPGRADE_CALLDATA &&
+				tx.blockNumber === blockNumber && tx.blockHash === blockHash && receipt?.hash === hash &&
+				receipt.from === from && receipt.to === VDR_PROXY && receipt.contractAddress === null && receipt.status === 1 &&
+				receipt.blockNumber === blockNumber && receipt.blockHash === blockHash &&
+				block?.number === blockNumber && block.hash === blockHash && typeof finalized?.hash === 'string' &&
+				/^0x[0-9a-f]{64}$/.test(finalized.hash) && Number.isSafeInteger(finalized.number) && finalized.number >= blockNumber &&
+				receipt.logs.length === 1 && log?.address === VDR_PROXY && log.data === expectedLog.data &&
+				log.transactionHash === hash && log.blockHash === blockHash && log.blockNumber === blockNumber && !log.removed &&
+				log.topics.length === expectedLog.topics.length && log.topics.every((topic, i) => topic === expectedLog.topics[i])
+		} catch {
+			throw new SignerError(ErrorCode.UPSTREAM, 'fixed VDR upgrade finality or event is unavailable')
+		}
+		if (!terminal) throw new SignerError(ErrorCode.POLICY_DENIED, 'fixed VDR upgrade finality or event did not match')
+	}
+
+	private async requirePoolGrantNonce(ctx: ChainCtx, req: SendRequest, from: string, st: AddrState, work?: ScopeWork): Promise<number> {
+		if (!work || !this.clJournalTrusted || !this.keyring.unlocked || this.keyring.info(from)?.role !== 'pm' ||
+			!isFixedClPoolGrant(req, from, VDR_PROXY)) {
+			throw new SignerError(ErrorCode.POLICY_DENIED, 'PM nonce is held by the dedicated RewardLib operation')
+		}
+		const { rewardLib, implementation, upgrade } = this.poolTerminals
+		const settled = new Set([
+			this.verifyPoolGrantArchive(PM_REWARD_LIB_OPERATION, from, rewardLib),
+			this.verifyPoolGrantArchive(PM_VDR_IMPLEMENTATION_OPERATION, from, implementation),
+			this.verifyPoolGrantArchive(PM_VDR_UPGRADE_OPERATION, from, upgrade),
+		])
+		const { provider } = ctx
+		await Promise.all([
+			this.requireCreationReceipt(provider, from, 'RewardLib', rewardLib),
+			this.requireCreationReceipt(provider, from, 'VDR implementation', implementation),
+			this.requireFinalizedPoolUpgrade(provider, from, upgrade),
+		])
+		let chain: unknown, latest: number, pending: number
+		try {
+			[chain, latest, pending] = await Promise.all([
+				provider.send('eth_chainId', []), this.readPoolNonce(provider, from, 'latest'), this.readPoolNonce(provider, from, 'pending'),
+			])
+		} catch {
+			throw new SignerError(ErrorCode.UPSTREAM, 'CL pool grant PM nonce is unavailable')
+		}
+		const pmRows = [...this.records.values()].filter((row) => row.chainId === req.chainId && row.from === from)
+		const later = pmRows.filter((row) => row.nonce > upgrade.nonce && row.nonce < latest && (row.status === 'mined' || row.status === 'reverted'))
+			.sort((a, b) => a.nonce - b.nonce)
+		const first = upgrade.nonce + 1
+		if (chain !== '0x36ca6' || !Number.isSafeInteger(latest) || latest >= Number.MAX_SAFE_INTEGER || latest < first || latest !== pending ||
+			st.floor > latest || (st.next !== null && st.next > latest) ||
+			pmRows.some((row) => (row.status === 'sent' || row.status === 'stuck') && !settled.has(row.id)) ||
+			later.length !== latest - first || later.some((row, i) => row.nonce !== first + i) ||
+			[...st.inflight].some((id) => !id.startsWith('reserve:') && !settled.has(id))) {
+			throw new SignerError(ErrorCode.UPSTREAM, 'CL pool grant has unexplained PM nonce occupancy')
+		}
+		// A later canonical nonce is usable only when the intervening durable attempts
+		// are the transactions actually recorded by the chain. Never skip an unknown.
+		try {
+			for (const row of later) {
+				const [tx, receipt] = await Promise.all([provider.getTransaction(row.hash), provider.getTransactionReceipt(row.hash)])
+				if (!receipt || tx?.from !== from || tx.chainId !== BigInt(req.chainId) || tx.nonce !== row.nonce ||
+					tx.hash !== row.hash || receipt.hash !== row.hash || receipt.from !== from ||
+					receipt.status !== (row.status === 'mined' ? 1 : 0) || tx.blockHash !== receipt.blockHash ||
+					tx.blockNumber !== receipt.blockNumber || !Number.isSafeInteger(receipt.blockNumber) ||
+					receipt.blockNumber < 1 || typeof receipt.blockHash !== 'string' || !/^0x[0-9a-f]{64}$/.test(receipt.blockHash)) {
+					throw new Error('intervening PM attempt could not be bound')
+				}
+				const canonical = await provider.getBlock(receipt.blockNumber)
+				if (canonical?.number !== receipt.blockNumber || canonical.hash !== receipt.blockHash) {
+					throw new Error('intervening PM block is not canonical')
+				}
+			}
+		} catch {
+			throw new SignerError(ErrorCode.UPSTREAM, 'CL pool grant intervening PM attempts are not canonical')
+		}
+		return latest
+	}
+
+	private async readPoolNonce(provider: JsonRpcProvider, from: string, tag: 'latest' | 'pending'): Promise<number> {
+		// An uncached read is required just before key use.
+		const value: unknown = await provider.send('eth_getTransactionCount', [from, tag])
+		if (typeof value !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(value)) throw new Error('invalid PM nonce')
+		const nonce = Number(BigInt(value))
+		if (!Number.isSafeInteger(nonce)) throw new Error('invalid PM nonce')
+		return nonce
+	}
+
+	private async confirmPoolNonce(provider: JsonRpcProvider, from: string, nonce: number): Promise<void> {
+		try {
+			const [latest, pending] = await Promise.all([this.readPoolNonce(provider, from, 'latest'), this.readPoolNonce(provider, from, 'pending')])
+			if (latest === nonce && pending === nonce) return
+		} catch { /* Refuse before key use even if the second read only failed to decode. */ }
+		throw new SignerError(ErrorCode.UPSTREAM, 'CL pool grant PM nonce changed or could not be reconfirmed')
 	}
 
 	async send(req: SendRequest): Promise<SendResult> {
@@ -612,6 +753,9 @@ export class TxManager {
 		if (ticket && ticket.requestFingerprint !== fingerprint) throw new SignerError(ErrorCode.POLICY_DENIED, 'ticket request fingerprint mismatch')
 		if (req.ticketRef !== undefined && !validClTicketPart(req.ticketRef)) throw new SignerError(ErrorCode.INVALID_PARAMS, 'invalid ticketRef')
 		const existing = this.get({ idempotencyKey: key, client: req.client })
+		if (existing && req.clPoolGrantCandidate && (existing.status === 'reverted' || existing.status === 'rejected')) {
+			throw new SignerError(ErrorCode.POLICY_DENIED, 'CL pool grant already reached a terminal signing attempt')
+		}
 		if (req.clReservation && existing && (existing.clReservation?.fingerprint !== req.clReservation.fingerprint ||
 			existing.status === 'reverted' || existing.status === 'rejected')) {
 			throw new SignerError(ErrorCode.UPSTREAM, 'CL request has unresolved or terminal previously signed history')
@@ -758,11 +902,12 @@ export class TxManager {
 			}
 			try {
 				const rec = await this.withLock(st, async () => {
+					const fixedPoolGrant = req.chainId === PM_REWARD_LIB_CHAIN && from === this.rewardLibFrom && req.method === 'clPool.addRedeemAdmin'
 					if (req.chainId === PM_REWARD_LIB_CHAIN && from === this.rewardLibFrom &&
-						(this.pendingRewardLib() || this.rewardLibMayHaveStarted() ||
+						(req.method === 'clPool.addRedeemAdmin' || this.pendingRewardLib() || this.rewardLibMayHaveStarted() ||
 							this.pendingRewardLib(PM_VDR_IMPLEMENTATION_OPERATION) || this.rewardLibMayHaveStarted(PM_VDR_IMPLEMENTATION_OPERATION) ||
 							this.pendingRewardLib(PM_VDR_UPGRADE_OPERATION) || this.rewardLibMayHaveStarted(PM_VDR_UPGRADE_OPERATION))) {
-						throw new SignerError(ErrorCode.POLICY_DENIED, 'PM nonce is held by the dedicated RewardLib operation')
+						st.next = await this.requirePoolGrantNonce(ctx, req, from, st, work)
 					}
 					if (req.expectedNonce !== undefined) {
 						if (!Number.isSafeInteger(req.expectedNonce) || req.expectedNonce < 0) throw new SignerError(ErrorCode.INVALID_PARAMS, 'expected nonce is invalid')
@@ -795,6 +940,7 @@ export class TxManager {
 						await this.checkClBeneficiaries(req)
 						await this.checkClStop(req)
 					}
+					if (fixedPoolGrant) await this.confirmPoolNonce(ctx.provider, from, nonce)
 					const persistSigned = (): TxRecord => {
 						if (req.clReservation) {
 							if (!work || !this.clAdmission || !this.clJournalTrusted) {
@@ -1001,7 +1147,11 @@ export class TxManager {
 			let bestN = Infinity
 			for (const a of pool) {
 				if (req.clReservation && this.clAdmission?.walletHasUncertainClaim(a)) continue
-				const n = this.state(req.chainId, a).inflight.size
+				const inflight = this.state(req.chainId, a).inflight
+				const n = a === this.rewardLibFrom && isFixedClPoolGrant(req, a, VDR_PROXY)
+					? [...inflight].filter((id) => ![this.poolTerminals.rewardLib, this.poolTerminals.implementation, this.poolTerminals.upgrade]
+						.some(({ nonce }) => id === `${req.chainId}:${a.toLowerCase()}:${nonce}`)).length
+					: inflight.size
 				if (n < max && n < bestN) {
 					best = a
 					bestN = n

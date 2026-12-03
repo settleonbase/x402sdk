@@ -16,6 +16,20 @@ const VDR = new Interface([
 	'event RedeemAdminAdded(address indexed account)',
 ])
 
+export function isFixedClPoolGrant(request: SendRequest, pm: string, contract: string): boolean {
+	const candidate = request.clPoolGrantCandidate
+	return candidate !== undefined && isAddress(candidate) && candidate !== pm &&
+		request.client === GRANT_CLIENT && request.method === GRANT_METHOD && request.array === 'PM' &&
+		request.chainId === CL_POOL_CHAIN_ID && request.to === contract && request.value === 0n &&
+		request.from === pm && request.candidates.length === 1 && request.candidates[0] === pm &&
+		request.data === VDR.encodeFunctionData('addRedeemAdmin', [candidate]) &&
+		request.idempotencyKey === `cl-redeem-admin:${CL_POOL_CHAIN_ID}:${contract.toLowerCase()}:${candidate.toLowerCase()}` &&
+		request.gasLimit !== undefined && request.gasLimit > 0n && request.gasLimit <= GRANT_GAS_CAP &&
+		request.maxGas === GRANT_GAS_CAP && request.maxInflightPerKey === 1 &&
+		request.maxGasPriceWei !== undefined && request.maxGasPriceWei > 0n && request.maxGasPriceWei < 2n ** 256n &&
+		!request.skipSimulation && request.fixedEip1559Fees === undefined && request.expectedNonce === undefined
+}
+
 export type ClSignerPoolConfig = {
 	client: string
 	keyArray: string
@@ -305,6 +319,7 @@ export class ClSignerPool {
 		// a trusted journal shows whether the grant was written, regardless of its lost ACK.
 		await this.deps.sendGrant({
 			client: GRANT_CLIENT, array: 'PM', chainId: CL_POOL_CHAIN_ID, to: this.config.contract,
+			clPoolGrantCandidate: row.address,
 			candidates: [row.pm], from: row.pm, data, value: 0n, gasLimit, maxGas: GRANT_GAS_CAP,
 			idempotencyKey: key, maxInflightPerKey: 1, method: GRANT_METHOD,
 			maxGasPriceWei: BigInt(this.config.maxGrantGasPriceWei), skipPostSignCheck: true,

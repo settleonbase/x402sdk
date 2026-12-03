@@ -231,6 +231,18 @@ export function claimRewardLibOperation(path: string): void {
 	fsyncParent(path)
 }
 
+export function requireRewardLibClaim(path: string): void {
+	try {
+		const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+		try {
+			const marker = fstatSync(fd)
+			if (marker.isFile() && marker.uid === process.getuid?.() && (marker.mode & 0o077) === 0 &&
+				marker.nlink === 1 && marker.size === 0) return
+		} finally { closeSync(fd) }
+	} catch { /* Paths and file diagnostics are private. */ }
+	throw denied('fixed PM claim marker is untrusted')
+}
+
 /** Separate from the shared transaction journal so legacy tooling cannot read signed bytes. */
 export function persistRewardLibRaw(path: string, raw: string): void {
 	const temporary = path + '.' + randomUUID()
@@ -251,7 +263,7 @@ export function persistRewardLibRaw(path: string, raw: string): void {
 }
 
 export function sameRewardLibArchive(path: string, from: string, unsignedHash: string, hash?: string, durable = false,
-	operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): string {
+	operation: FixedPmOperation = PM_REWARD_LIB_OPERATION, nonce?: number): string {
 	// The implementation is much larger than the RewardLib. Keep the old archive
 	// limit and use a narrowly bounded size for this second fixed transaction.
 	const archiveLimit = operation === PM_VDR_IMPLEMENTATION_OPERATION ? 2 * FIXED_PM[operation].length + 1024 : APPROVAL_LIMIT
@@ -274,7 +286,9 @@ export function sameRewardLibArchive(path: string, from: string, unsignedHash: s
 			}
 			const raw = bytes.subarray(0, offset).toString('utf8').trim()
 			const tx = verifiedRewardLibRaw(raw, from, unsignedHash, operation)
-			if (!tx.hash || (hash && tx.hash !== hash)) throw denied('signed archive hash does not match')
+			if (!tx.hash || (hash && tx.hash !== hash) || (nonce !== undefined && tx.nonce !== nonce)) {
+				throw denied('signed archive hash or nonce does not match')
+			}
 			if (durable) {
 				fsyncSync(fd)
 				fsyncParent(path)

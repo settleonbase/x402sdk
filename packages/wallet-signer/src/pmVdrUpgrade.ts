@@ -18,6 +18,14 @@ const VDR = new Interface([
 ])
 export const VDR_UPGRADE_CALLDATA = VDR.encodeFunctionData('upgradeToAndCall', [VDR_NEXT_IMPLEMENTATION, '0x'])
 
+export const FINALIZED_VDR_UPGRADE = {
+	nonce: 12,
+	hash: '0xd47c2e8db0d866d750a3e9b52ad5dd8c37403bfbc91e5e82770d18e79b9b0dda',
+	address: VDR_NEXT_IMPLEMENTATION,
+	blockNumber: 2423533,
+	blockHash: '0x62b8e3223ed2f93f1aef3deee1969bc7bb7e8f1676c7c473f6b20f3edfccede8',
+} as const
+
 export const FINALIZED_VDR_IMPLEMENTATION = {
 	nonce: 11,
 	hash: '0xa45c9226019010cf9e03af15e41951a500a3ca4818c18204776cf47bfd54882d',
