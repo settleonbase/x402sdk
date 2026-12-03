@@ -98,6 +98,10 @@ export type Config = {
 	pmLabInitialGas: PmLabInitialGasConfig
 	/** Legacy VDR 0.1 CNET one-shot. Omitted means disabled; its admin commands remain available. */
 	pmOneShot?: PmOneShotConfig
+	/** Enables only the locally approved fixed RewardLib operation under an acquired CL stop. */
+	pmRewardLibCreate?: boolean
+	/** Enables the fixed, persistent CL stop control. New control stores start stopped. */
+	clScopeStop?: boolean
 	alerts: { webhookUrl?: string; host?: string }
 	/** Fresh vaults use this scrypt N. 2^18 in production. */
 	scryptN: number
@@ -110,7 +114,7 @@ export type Config = {
 /** Top-level keys this loader consumes. Any other key is refused at load time. */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
-	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'pmLabInitialGas', 'pmOneShot', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
+	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'clScopeStop', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
 ])
 
 export function loadConfig(path: string): Config {
@@ -119,6 +123,8 @@ export function loadConfig(path: string): Config {
 	for (const key of Object.keys(raw)) {
 		if (!KNOWN_CONFIG_KEYS.has(key)) throw new Error(`config: unknown top-level key "${key}"; refusing to start (fail closed)`)
 	}
+	if (raw.pmRewardLibCreate !== undefined && typeof raw.pmRewardLibCreate !== 'boolean') throw new Error('config: pmRewardLibCreate must be boolean')
+	if (raw.clScopeStop !== undefined && typeof raw.clScopeStop !== 'boolean') throw new Error('config: clScopeStop must be boolean')
 	if (!raw.dataDir) throw new Error('config: dataDir required')
 	if (!raw.adminSocket) throw new Error('config: adminSocket required')
 	if (!raw.policyFile) throw new Error('config: policyFile required')
@@ -146,7 +152,9 @@ export function loadConfig(path: string): Config {
 		gasKeeper: normalizeGasKeeper(raw.gasKeeper),
 		pmGrantAdmin: normalizePmGrant(raw.pmGrantAdmin),
 		pmLabInitialGas: normalizePmLabInitialGas(raw.pmLabInitialGas),
+		clScopeStop: raw.clScopeStop === true,
 		pmOneShot: normalizePmOneShot((raw as { pmOneShot?: unknown }).pmOneShot),
+		pmRewardLibCreate: raw.pmRewardLibCreate === true,
 		alerts: raw.alerts ?? {},
 		scryptN: raw.scryptN ?? 2 ** 18,
 		keyWaitMs: raw.keyWaitMs ?? 30_000,

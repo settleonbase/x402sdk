@@ -1,3 +1,4 @@
+import type { ScopeWork } from './clScopeStop'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
@@ -195,6 +196,7 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 		}
 		if (req.method === 'GET' && req.url === '/healthz') return send(res, 200, { state: svc.state })
 		if (req.method !== 'POST') return send(res, 405, { error: 'POST only' })
+		const generation = svc.clRpcAdmissionGeneration()
 		const body = await readBody(req)
 		let parsed: RpcRequest
 		try {
@@ -203,9 +205,26 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 			return send(res, 200, rpcError(null, new SignerError(ErrorCode.PARSE_ERROR, 'parse error')))
 		}
 		try {
-			const result = await dispatch(svc, client, parsed)
-			return send(res, 200, { jsonrpc: '2.0', id: parsed.id ?? null, result })
+			const respond = async (work?: ScopeWork) => {
+				const result = await dispatch(svc, client, parsed)
+				const delivery = { jsonrpc: '2.0', id: parsed.id ?? null, result }
+				if (!work) return send(res, 200, delivery)
+				const digest = createHash('sha256').update(JSON.stringify(result)).digest('hex')
+				await work.effect('rpc-delivery:' + digest, () => new Promise<void>((resolve, reject) => {
+					const finish = () => { res.off('close', closed); resolve() }
+					const closed = () => { res.off('finish', finish); reject(new Error('CL response delivery interrupted')) }
+					res.once('finish', finish)
+					res.once('close', closed)
+					if (res.destroyed) { closed(); return }
+					send(res, 200, delivery)
+				}), () => parsed.method === 'signer_sendTransaction')
+			}
+			if (['signer_sendTransaction', 'eth_signTransaction', 'eth_signTypedData_v4', 'personal_sign'].includes(String(parsed.method))) {
+				return await svc.withClRpcDelivery(client, String(parsed.method), parsed.params, generation, respond)
+			}
+			return await respond()
 		} catch (e) {
+			if (res.headersSent || res.destroyed) return
 			return send(res, 200, rpcError(parsed.id ?? null, e))
 		}
 	} catch (e) {

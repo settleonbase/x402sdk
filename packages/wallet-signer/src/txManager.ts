@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { JsonRpcProvider, Network, Transaction, getAddress, type TransactionRequest } from 'ethers'
+import { JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, type TransactionRequest } from 'ethers'
 import { canonicalHash } from './canonical'
+import { scopeOf, type ClScopeStop, type ScopeCoverage, type ScopeWork } from './clScopeStop'
 import type { Alerter } from './alerts'
 import type { AuditLog } from './audit'
 import { bigintReplacer } from './audit'
@@ -9,6 +10,32 @@ import { ErrorCode, SignerError } from './errors'
 import type { Keyring } from './keyring'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine, parseJournal } from './txJournal'
+
+import {
+	claimRewardLibOperation, makeRewardLibTransaction, persistRewardLibRaw, PM_REWARD_LIB_CHAIN, PM_REWARD_LIB_FROM,
+	PM_REWARD_LIB_OPERATION, rewardLibStorageMayContain, sameRewardLibArchive, verifiedRewardLibRaw, type RewardLibApproval,
+} from './pmRewardLibCreate'
+
+type RewardLibJournalState = {
+	phase: 'signing' | 'signed'
+	unsignedHash: string
+	expectedCreate: string
+	ticketId: string
+	stopGeneration: string
+	operator: string
+	instance: string
+	evidenceSha256: string
+	approvedAt: number
+	expiresAt: number
+}
+
+type RewardLibResult = {
+	operation: string
+	stage: 'unattempted' | 'unknown' | 'signed'
+	nonce?: number
+	expectedCreate?: string
+	hash?: string
+}
 
 export type SendRequest = {
 	client: string
@@ -68,6 +95,8 @@ export type TxRecord = {
 	requestHash?: string
 	/** Latest signed tx (public data) so it can be rebroadcast after a restart. */
 	raw: string
+	/** Dedicated RewardLib reservation, excluded from normal wallet operations. */
+	rewardLib?: RewardLibJournalState
 	status: TxStatus
 	resends: number
 	createdAt: string
@@ -111,6 +140,11 @@ export class TxManager {
 	private unpriced = new Set<string>()
 	private timer?: ReturnType<typeof setInterval>
 	private ticking = false
+	private rewardLibReservationUncertain = false
+	private rewardLibArchiveUncertain = false
+	private readonly rewardLibArchive: string
+	private readonly rewardLibClaim: string
+	private readonly rewardLibFrom: string
 	private postSignHook?: (client: string, address: string, internal: boolean) => Promise<void>
 
 	constructor(
@@ -120,7 +154,12 @@ export class TxManager {
 		private readonly alerter: Alerter,
 		private readonly journalPath: string,
 		private readonly keyWaitMs: number,
+		private readonly clStop?: ClScopeStop,
+		rewardLib?: { archive: string; testOnlyFrom?: string },
 	) {
+		this.rewardLibArchive = rewardLib?.archive ?? this.journalPath + '.rewardlib-create.signed'
+		this.rewardLibClaim = this.rewardLibArchive + '.claim'
+		this.rewardLibFrom = rewardLib?.testOnlyFrom ?? PM_REWARD_LIB_FROM
 		for (const [idStr, cfg] of Object.entries(chainCfg)) {
 			const chainId = Number(idStr)
 			const url = cfg.rpcUrls[0]
@@ -179,22 +218,23 @@ export class TxManager {
 		if (query.idempotencyKey) {
 			if (query.client) {
 				const id = this.byKey.get(idempotencyScopeId(query.client, query.idempotencyKey))
-				return id ? this.records.get(id) : undefined
+				const record = id ? this.records.get(id) : undefined
+				return record?.rewardLib ? undefined : record
 			}
 			for (const rec of this.records.values()) {
-				if (rec.idempotencyKey === query.idempotencyKey) return rec
+				if (!rec.rewardLib && rec.idempotencyKey === query.idempotencyKey) return rec
 			}
 			return undefined
 		}
 		if (query.hash) {
 			const h = query.hash.toLowerCase()
-			for (const r of this.records.values()) if (r.hashes.some((x) => x.toLowerCase() === h)) return r
+			for (const r of this.records.values()) if (!r.rewardLib && r.hashes.some((x) => x.toLowerCase() === h)) return r
 		}
 		return undefined
 	}
 
 	recent(limit: number): TxRecord[] {
-		return [...this.records.values()].sort((a, b) => b.lastSentAt - a.lastSentAt).slice(0, limit)
+		return [...this.records.values()].filter((r) => !r.rewardLib).sort((a, b) => b.lastSentAt - a.lastSentAt).slice(0, limit)
 	}
 
 	stuck(): TxRecord[] {
@@ -202,7 +242,152 @@ export class TxManager {
 		return [...this.records.values()].filter((r) => r.status === 'sent' && now - r.lastSentAt > 120_000)
 	}
 
+	private pendingRewardLib(): TxRecord | undefined {
+		for (const record of this.records.values()) if (record.rewardLib) return record
+	}
+
+	private rewardLibMayHaveStarted(): boolean {
+		return this.rewardLibReservationUncertain || rewardLibStorageMayContain(this.rewardLibClaim) || rewardLibStorageMayContain(this.rewardLibArchive)
+	}
+
+	rewardLibStatus(): RewardLibResult {
+		const record = this.pendingRewardLib()
+		if (!record?.rewardLib) return { operation: PM_REWARD_LIB_OPERATION, stage: this.rewardLibMayHaveStarted() ? 'unknown' : 'unattempted' }
+		const status = { operation: PM_REWARD_LIB_OPERATION, nonce: record.nonce, expectedCreate: record.rewardLib.expectedCreate }
+		if (this.rewardLibArchiveUncertain || record.from !== this.rewardLibFrom || record.chainId !== PM_REWARD_LIB_CHAIN) {
+			return { ...status, stage: 'unknown' }
+		}
+		try {
+			const hash = sameRewardLibArchive(this.rewardLibArchive, record.from, record.rewardLib.unsignedHash, record.hash || undefined)
+			return { ...status, stage: 'signed', hash }
+		} catch {
+			return { ...status, stage: 'unknown' }
+		}
+	}
+
+	rewardLibBlocksClStopRelease(): boolean {
+		const status = this.rewardLibStatus()
+		return status.stage === 'unknown' ||
+			(status.stage === 'signed' && this.pendingRewardLib()?.rewardLib?.phase !== 'signed')
+	}
+
+	rewardLibHasDurableIntent(): boolean {
+		const record = this.pendingRewardLib()
+		return record?.client === PM_REWARD_LIB_OPERATION && record.from === this.rewardLibFrom &&
+			record.chainId === PM_REWARD_LIB_CHAIN && (record.rewardLib?.phase === 'signing' || record.rewardLib?.phase === 'signed')
+	}
+
+	rewardLibMayRecoverReceipt(): boolean {
+		return this.pendingRewardLib()?.rewardLib?.phase === 'signing' && rewardLibStorageMayContain(this.rewardLibArchive)
+	}
+
+	private finishRewardLibReceipt(record: TxRecord, hash: string): void {
+		this.save({ ...record, hash, hashes: [hash], rewardLib: { ...record.rewardLib!, phase: 'signed' } })
+	}
+
+	private recoverRewardLibReceipt(record: TxRecord, approval: RewardLibApproval, recheck: () => void): RewardLibResult {
+		const evidence = record.rewardLib!
+		makeRewardLibTransaction(approval)
+		if (record.from !== this.rewardLibFrom || record.chainId !== PM_REWARD_LIB_CHAIN || evidence.stopGeneration !== approval.stopGeneration || evidence.expectedCreate !== approval.expectedCreate ||
+			evidence.unsignedHash !== approval.unsignedHash || record.nonce !== approval.nonce) {
+			throw new SignerError(ErrorCode.POLICY_DENIED, 'existing RewardLib signing intent does not match this approval')
+		}
+		recheck()
+		this.rewardLibArchiveUncertain = true
+		try {
+			const hash = sameRewardLibArchive(this.rewardLibArchive, record.from, evidence.unsignedHash, record.hash || undefined, true)
+			this.finishRewardLibReceipt(record, hash)
+			this.rewardLibArchiveUncertain = false
+		} catch { /* A missing or unverifiable archived transaction remains UNKNOWN. */ }
+		return this.rewardLibStatus()
+	}
+
+	async signRewardLib(approval: RewardLibApproval, recheck: () => void): Promise<RewardLibResult> {
+		const from = this.rewardLibFrom
+		const st = this.state(PM_REWARD_LIB_CHAIN, from)
+		return this.withLock(st, async () => {
+			const prior = this.pendingRewardLib()
+			if (prior && this.rewardLibMayRecoverReceipt()) return this.recoverRewardLibReceipt(prior, approval, recheck)
+			if (prior || this.rewardLibMayHaveStarted()) return this.rewardLibStatus()
+			if (!this.keyring.unlocked || this.keyring.info(from)?.role !== 'pm') {
+				throw new SignerError(ErrorCode.POLICY_DENIED, 'registered PM signer is unavailable')
+			}
+			if (getCreateAddress({ from, nonce: approval.nonce }) !== approval.expectedCreate) {
+				throw new SignerError(ErrorCode.POLICY_DENIED, 'RewardLib CREATE address does not match')
+			}
+			const tx = makeRewardLibTransaction(approval)
+			const provider = this.chain(PM_REWARD_LIB_CHAIN).provider
+			let live: { chain: unknown; latest: number; pending: number; code: string; estimate: bigint; balance: bigint; baseFee: bigint | null }
+			try {
+				const [chain, latest, pending, code, estimate, balance, block] = await Promise.all([
+					provider.send('eth_chainId', []), provider.getTransactionCount(from, 'latest'),
+					provider.getTransactionCount(from, 'pending'), provider.getCode(approval.expectedCreate, 'latest'),
+					provider.estimateGas({ from, data: tx.data, value: 0n, type: 2, chainId: PM_REWARD_LIB_CHAIN,
+						maxFeePerGas: approval.maxFeePerGas, maxPriorityFeePerGas: approval.maxPriorityFeePerGas }),
+					provider.getBalance(from, 'pending'), provider.getBlock('latest'),
+				])
+				live = { chain, latest, pending, code, estimate, balance, baseFee: block?.baseFeePerGas ?? null }
+			} catch {
+				throw new SignerError(ErrorCode.UPSTREAM, 'RewardLib code, nonce, gas or balance could not be verified')
+			}
+			// Selecting a candidate is a soft lease before the nonce lock. Once
+			// an ordinary request assigns its nonce, that request must finish first.
+			const hasAssignedNonce = [...st.inflight].some((id) => !id.startsWith('reserve:'))
+			if (live.chain !== '0x36ca6' || live.latest !== approval.nonce || live.pending !== approval.nonce ||
+				(st.next !== null && st.next !== approval.nonce) || st.floor > approval.nonce || hasAssignedNonce ||
+				live.code !== '0x' || live.estimate <= 0n || live.estimate > approval.gasLimit ||
+				live.balance < approval.gasLimit * approval.maxFeePerGas || live.baseFee === null || live.baseFee < 0n ||
+				live.baseFee + approval.maxPriorityFeePerGas > approval.maxFeePerGas) {
+				throw new SignerError(ErrorCode.POLICY_DENIED, 'live RewardLib nonce, address or fee envelope differs from the approval')
+			}
+			recheck()
+			const now = new Date().toISOString()
+			const record: TxRecord = {
+				id: PM_REWARD_LIB_CHAIN + ':' + from.toLowerCase() + ':' + approval.nonce,
+				client: PM_REWARD_LIB_OPERATION, array: 'PM', chainId: PM_REWARD_LIB_CHAIN, from, to: '', data: '',
+				value: '0', nonce: approval.nonce, gasLimit: approval.gasLimit.toString(), type: 2,
+				maxFeePerGas: approval.maxFeePerGas.toString(), maxPriorityFeePerGas: approval.maxPriorityFeePerGas.toString(),
+				hash: '', hashes: [], raw: '', status: 'stuck', resends: 0, createdAt: now, updatedAt: now, lastSentAt: 0,
+				rewardLib: {
+					phase: 'signing', unsignedHash: approval.unsignedHash, expectedCreate: approval.expectedCreate,
+					ticketId: approval.ticketId, stopGeneration: approval.stopGeneration, operator: approval.operator, instance: approval.instance,
+					evidenceSha256: approval.scope.evidenceSha256, approvedAt: approval.scope.observedAt, expiresAt: approval.expiresAt,
+				},
+			}
+			// The old journal status preserves the nonce floor during rollback and is not ticked.
+			// If fsync fails its outcome is ambiguous: block this PM nonce in process even before restart.
+			this.rewardLibReservationUncertain = true
+			try {
+				claimRewardLibOperation(this.rewardLibClaim)
+				this.save(record)
+			} catch {
+				return this.rewardLibStatus()
+			}
+			this.rewardLibReservationUncertain = false
+			st.inflight.add(record.id)
+			st.floor = approval.nonce + 1
+			st.next = st.floor
+			try {
+				recheck()
+				const raw = this.keyring.signTransaction(from, tx)
+				const hash = verifiedRewardLibRaw(raw, from, approval.unsignedHash).hash!
+				persistRewardLibRaw(this.rewardLibArchive, raw)
+				this.finishRewardLibReceipt(record, hash)
+			} catch {
+				this.rewardLibArchiveUncertain = true
+				// The durable signing row is never removed or retried. A complete archived
+				// signature can be recovered by hash; a missing one remains unknown.
+				return this.rewardLibStatus()
+			}
+			return this.rewardLibStatus()
+		})
+	}
+
 	async send(req: SendRequest): Promise<SendResult> {
+		return this.clStop?.withWork(req, (work) => this.sendWithin(req, work)) ?? this.sendWithin(req)
+	}
+
+	private async sendWithin(req: SendRequest, work?: ScopeWork): Promise<SendResult> {
 		if (req.fixedEip1559Fees) {
 			const fee = req.fixedEip1559Fees
 			const fixedLabRoute = req.client === 'pm-lab-initial-gas' && req.method === 'pm.labInitialGas' && req.chainId === 224422 && req.array === 'PM' && req.to.toLowerCase() === '0xcfaf85e6c1765da01a4dc58c81b28cd572067135' && req.data === '0x'
@@ -211,7 +396,7 @@ export class TxManager {
 			}
 		}
 		const key = req.idempotencyKey
-		if (!key) return this.doSend(req)
+		if (!key) return this.doSend(req, work)
 		const scope = idempotencyScopeId(req.client, key)
 		const fingerprint = requestFingerprint(req)
 		const existing = this.get({ idempotencyKey: key, client: req.client })
@@ -234,7 +419,7 @@ export class TxManager {
 		})
 		void promise.catch(() => undefined)
 		this.pending.set(scope, { fingerprint, promise })
-		const run = this.doSend(req)
+		const run = this.doSend(req, work)
 		void run.then(resolveInflight, rejectInflight)
 		try {
 			return await run
@@ -243,7 +428,7 @@ export class TxManager {
 		}
 	}
 
-	private async doSend(req: SendRequest): Promise<SendResult> {
+	private async doSend(req: SendRequest, work?: ScopeWork): Promise<SendResult> {
 		const ctx = this.chain(req.chainId)
 		const reservation = `reserve:${Math.random().toString(36).slice(2)}`
 		const from = await this.reserveKey(req, reservation)
@@ -303,6 +488,10 @@ export class TxManager {
 			}
 			try {
 				const rec = await this.withLock(st, async () => {
+					if (req.chainId === PM_REWARD_LIB_CHAIN && from === this.rewardLibFrom &&
+						(this.pendingRewardLib() || this.rewardLibMayHaveStarted())) {
+						throw new SignerError(ErrorCode.POLICY_DENIED, 'PM nonce is held by the dedicated RewardLib operation')
+					}
 					if (req.expectedNonce !== undefined) {
 						if (!Number.isSafeInteger(req.expectedNonce) || req.expectedNonce < 0) throw new SignerError(ErrorCode.INVALID_PARAMS, 'expected nonce is invalid')
 						const pendingNonce = await ctx.provider.getTransactionCount(from, 'pending')
@@ -315,7 +504,7 @@ export class TxManager {
 						st.next = pendingNonce
 					} else if (st.next === null) st.next = await ctx.provider.getTransactionCount(from, 'pending')
 					if (st.next < st.floor) st.next = st.floor
-					const nonce = st.next++
+					const nonce = st.next
 					const tx = Transaction.from({
 						type: fees.type,
 						chainId: req.chainId,
@@ -328,53 +517,58 @@ export class TxManager {
 							? { maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas }
 							: { gasPrice: fees.gasPrice }),
 					})
-					const raw = this.keyring.signTransaction(from, tx)
-					const hash = Transaction.from(raw).hash!
-					const now = new Date().toISOString()
-					const signed: TxRecord = {
-						id: `${req.chainId}:${from.toLowerCase()}:${nonce}`,
-						idempotencyKey: req.idempotencyKey,
-						client: req.client,
-						array: req.array,
-						chainId: req.chainId,
-						from,
-						to: getAddress(req.to),
-						data: req.data,
-						value: req.value.toString(),
-						nonce,
-						gasLimit: gasLimit.toString(),
-						type: fees.type,
-						gasPrice: fees.gasPrice?.toString(),
-						maxFeePerGas: fees.maxFeePerGas?.toString(),
-						maxPriorityFeePerGas: fees.maxPriorityFeePerGas?.toString(),
-						hash,
-						hashes: [hash],
-						requestHash: requestFingerprint(req),
-						raw,
-						status: 'sent',
-						resends: 0,
-						createdAt: now,
-						updatedAt: now,
-						lastSentAt: Date.now(),
-						budgetWei: req.dailyBudgetWei !== undefined ? budgetCost.toString() : undefined,
-						feeCapWei: req.maxGasPriceWei?.toString(),
-						dailyBudgetWei: req.dailyBudgetWei?.toString(),
-						method: req.method,
-						skipPostSignCheck: req.skipPostSignCheck,
+					const persistSigned = (): TxRecord => {
+						st.next = nonce + 1
+						const raw = this.keyring.signTransaction(from, tx)
+						const hash = Transaction.from(raw).hash!
+						const now = new Date().toISOString()
+						const signed: TxRecord = {
+							id: `${req.chainId}:${from.toLowerCase()}:${nonce}`,
+							idempotencyKey: req.idempotencyKey,
+							client: req.client,
+							array: req.array,
+							chainId: req.chainId,
+							from,
+							to: getAddress(req.to),
+							data: req.data,
+							value: req.value.toString(),
+							nonce,
+							gasLimit: gasLimit.toString(),
+							type: fees.type,
+							gasPrice: fees.gasPrice?.toString(),
+							maxFeePerGas: fees.maxFeePerGas?.toString(),
+							maxPriorityFeePerGas: fees.maxPriorityFeePerGas?.toString(),
+							hash,
+							hashes: [hash],
+							requestHash: requestFingerprint(req),
+							raw,
+							status: 'sent',
+							resends: 0,
+							createdAt: now,
+							updatedAt: now,
+							lastSentAt: Date.now(),
+							budgetWei: req.dailyBudgetWei !== undefined ? budgetCost.toString() : undefined,
+							feeCapWei: req.maxGasPriceWei?.toString(),
+							dailyBudgetWei: req.dailyBudgetWei?.toString(),
+							method: req.method,
+							skipPostSignCheck: req.skipPostSignCheck,
+						}
+						st.inflight.delete(reservation)
+						reserved = false
+						st.inflight.add(signed.id)
+						try {
+							this.save(signed)
+						} catch (err) {
+							st.inflight.delete(signed.id)
+							st.next = nonce
+							throw err
+						}
+						budgetHeld = 0n
+						return signed
 					}
-					st.inflight.delete(reservation)
-					reserved = false
-					st.inflight.add(signed.id)
-					try {
-						this.save(signed)
-					} catch (err) {
-						st.inflight.delete(signed.id)
-						st.next = nonce
-						throw err
-					}
-					budgetHeld = 0n
+					const signed = work ? await work.effect(`tx:${req.chainId}:${from.toLowerCase()}:${nonce}`, persistSigned) : persistSigned()
 					await this.notifyPostSign(req.client, from, signed.skipPostSignCheck === true)
-					await this.broadcastOrRecover(ctx, st, signed)
+					await this.broadcastOrRecover(ctx, st, signed, work)
 					return signed
 				})
 				this.audit.write({
@@ -406,13 +600,15 @@ export class TxManager {
 	 * absent, the account nonce is still available, the error is a definite refusal, and no
 	 * later task holds a higher nonce.
 	 */
-	private async broadcastOrRecover(ctx: ChainCtx, st: AddrState, rec: TxRecord): Promise<void> {
-		const first = await this.broadcastOnce(ctx, rec)
+	private async broadcastOrRecover(ctx: ChainCtx, st: AddrState, rec: TxRecord, work?: ScopeWork): Promise<void> {
+		const first = work ? await work.effect('tx:' + rec.id, () => this.broadcastOnce(ctx, rec), (result) => result !== 'keep') :
+			await this.broadcastOnce(ctx, rec)
 		if (first === 'accepted') return
 		if (first === 'absent-reject') {
 			this.abandonRejected(st, rec)
 			throw new SignerError(ErrorCode.UPSTREAM, 'broadcast rejected')
 		}
+		if (work) throw new SignerError(ErrorCode.UPSTREAM, 'CL broadcast outcome is unknown')
 		const second = await this.broadcastOnce(ctx, rec)
 		if (second === 'accepted') return
 		// The first attempt was already uncertain. A later miss or insufficient funds
@@ -602,6 +798,19 @@ export class TxManager {
 			this.audit.write({ event: `tx.${updated.status}`, client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, hash: h, nonce: rec.nonce, gasUsed: updated.gasUsed, blockNumber: r.blockNumber })
 			return
 		}
+		if (this.clStop) await this.clStop.withWork(rec, (work) => this.trackAfterReceipt(ctx, rec, work))
+		else await this.trackAfterReceipt(ctx, rec)
+	}
+
+	private async trackAfterReceipt(ctx: ChainCtx, rec: TxRecord, work?: ScopeWork): Promise<void> {
+		if (work && this.records.get(rec.id) !== rec) return
+		const rebroadcast = async (raw: string) => {
+			if (work) await work.effect('tx:' + rec.id, async () => {
+				try { await ctx.provider.broadcastTransaction(raw) }
+				catch (error) { if (!rpcText(error).includes('already known')) throw error }
+			})
+			else await ctx.provider.broadcastTransaction(raw).catch(() => undefined)
+		}
 		const age = Date.now() - rec.lastSentAt
 		if (age < ctx.cfg.resendAfterMs) return
 		const latest = await ctx.provider.getTransactionCount(rec.from, 'latest')
@@ -625,7 +834,7 @@ export class TxManager {
 		}
 		if (rec.resends >= ctx.cfg.maxResends) {
 			// Keep the same signed tx. This is not a new task.
-			await ctx.provider.broadcastTransaction(rec.raw).catch(() => undefined)
+			await rebroadcast(rec.raw)
 			if (age > ctx.cfg.resendAfterMs * (ctx.cfg.maxResends + 2)) {
 				this.alerter.send('warn', `stuck:${rec.id}`, `${rec.array} tx nonce ${rec.nonce} pending for ${Math.round(age / 1000)}s`)
 			}
@@ -635,7 +844,7 @@ export class TxManager {
 		const oldPrice = rec.type === 2 ? BigInt(rec.maxFeePerGas ?? '0') : BigInt(rec.gasPrice ?? '0')
 		const nextPrice = cappedBump(oldPrice, cap)
 		if (nextPrice <= oldPrice) {
-			await ctx.provider.broadcastTransaction(rec.raw).catch(() => undefined)
+			await rebroadcast(rec.raw)
 			return
 		}
 		const gasLimit = BigInt(rec.gasLimit)
@@ -662,6 +871,25 @@ export class TxManager {
 				? { maxFeePerGas: nextPrice, maxPriorityFeePerGas: nextPriority }
 				: { gasPrice: nextPrice }),
 		})
+		if (work) {
+			let signed: TxRecord
+			try {
+				signed = await work.effect('tx:' + rec.id, () => {
+					const raw = this.keyring.signTransaction(rec.from, tx)
+					const hash = Transaction.from(raw).hash!
+					const updated = this.replacementRecord(rec, tx, raw, hash, deltaHeld)
+					this.save(updated)
+					return updated
+				})
+			} catch (error) {
+				if (deltaHeld !== 0n) this.releaseSpend(rec.chainId, rec.from, deltaHeld)
+				throw error
+			}
+			await this.notifyPostSign(rec.client, rec.from, rec.skipPostSignCheck === true)
+			await rebroadcast(signed.raw)
+			this.audit.write({ event: 'tx.resent', client: rec.client, array: rec.array, from: rec.from, nonce: rec.nonce, hash: signed.hash, resends: signed.resends })
+			return
+		}
 		const raw = this.keyring.signTransaction(rec.from, tx)
 		const hash = Transaction.from(raw).hash!
 		await this.notifyPostSign(rec.client, rec.from, rec.skipPostSignCheck === true)
@@ -672,7 +900,13 @@ export class TxManager {
 			process.stderr.write(`[tx] resend ${rec.id}: ${errorMessage(e)}\n`)
 			return
 		}
-		const updated: TxRecord = {
+		const updated = this.replacementRecord(rec, tx, raw, hash, deltaHeld)
+		this.save(updated)
+		this.audit.write({ event: 'tx.resent', client: rec.client, array: rec.array, from: rec.from, nonce: rec.nonce, hash, resends: updated.resends })
+	}
+
+	private replacementRecord(rec: TxRecord, tx: Transaction, raw: string, hash: string, deltaHeld: bigint): TxRecord {
+		return {
 			...rec,
 			hash,
 			hashes: [...rec.hashes, hash],
@@ -685,8 +919,6 @@ export class TxManager {
 			lastSentAt: Date.now(),
 			updatedAt: new Date().toISOString(),
 		}
-		this.save(updated)
-		this.audit.write({ event: 'tx.resent', client: rec.client, array: rec.array, from: rec.from, nonce: rec.nonce, hash, resends: updated.resends })
 	}
 
 	private chain(chainId: number): ChainCtx {
@@ -767,6 +999,58 @@ export class TxManager {
 		const k = spendKey(chainId, address)
 		const next = (this.spent.get(k) ?? 0n) - cost
 		this.spent.set(k, next > 0n ? next : 0n)
+	}
+
+	async clScopeCoverage(): Promise<ScopeCoverage> {
+		let text: string
+		try { text = readFileSync(this.journalPath, 'utf8') }
+		catch (error) {
+			const pendingHere = [...this.records.values()].some((record) =>
+				scopeOf(record) !== 'other' && (record.status === 'sent' || record.status === 'stuck'))
+			return { pending: 0, unknown: (error as NodeJS.ErrnoException).code === 'ENOENT' && !pendingHere ? 0 : 1 }
+		}
+		if (text && !text.endsWith('\n')) return { pending: 0, unknown: 1 }
+		const current = new Map<string, TxRecord>()
+		let unknown = 0
+		for (const line of text.split('\n')) {
+			if (!line.trim()) continue
+			try {
+				const row = JSON.parse(line) as TxRecord
+				if (typeof row.id !== 'string' || !['sent', 'stuck', 'mined', 'reverted', 'rejected'].includes(row.status)) {
+					unknown++
+					continue
+				}
+				current.set(row.id, row)
+			} catch { unknown++ }
+		}
+		let pending = 0
+		for (const record of current.values()) {
+			if (record.status !== 'sent' && record.status !== 'stuck') continue
+			const scope = scopeOf(record)
+			if (scope === 'other') continue
+			if (scope !== 'target' || !await this.hasOriginalChainEvidence(record)) unknown++
+			else pending++
+		}
+		return { pending, unknown }
+	}
+
+	private async hasOriginalChainEvidence(record: TxRecord): Promise<boolean> {
+		const ctx = this.chains.get(record.chainId)
+		if (!ctx || !Array.isArray(record.hashes) || !isBytesHash(record.hash) || !record.hashes.includes(record.hash)) return false
+		try {
+			const chain = await ctx.provider.send('eth_chainId', [])
+			if (typeof chain !== 'string' || !/^0x[0-9a-f]+$/i.test(chain) || BigInt(chain) !== BigInt(record.chainId)) return false
+			const transaction = await ctx.provider.getTransaction(record.hash)
+			if (transaction && transaction.hash === record.hash && transaction.chainId === BigInt(record.chainId) &&
+				transaction.from.toLowerCase() === record.from.toLowerCase() && transaction.to?.toLowerCase() === record.to.toLowerCase() &&
+				transaction.nonce === record.nonce && transaction.data.toLowerCase() === record.data.toLowerCase() &&
+				transaction.value === BigInt(record.value)) return true
+			const receipt = await ctx.provider.getTransactionReceipt(record.hash)
+			return Boolean(receipt && receipt.hash === record.hash && receipt.from.toLowerCase() === record.from.toLowerCase() &&
+				receipt.to?.toLowerCase() === record.to.toLowerCase() && (receipt.status === 0 || receipt.status === 1))
+		} catch {
+			return false
+		}
 	}
 
 	private loadJournal(): void {
@@ -926,4 +1210,8 @@ function summary(r: TxRecord): SendResult {
 
 function sleep(ms: number): Promise<void> {
 	return new Promise((r) => setTimeout(r, ms))
+}
+
+function isBytesHash(hash: unknown): hash is string {
+	return typeof hash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(hash)
 }

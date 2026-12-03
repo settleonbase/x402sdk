@@ -1,3 +1,5 @@
+import { CL_SCOPE, ClScopeStop, type ScopeLease, type ScopeWork } from './clScopeStop'
+import { getProtectedRewardLibApproval, newRewardLibInstance, PM_REWARD_LIB_FROM } from './pmRewardLibCreate'
 import { runPmGrantAdmin, reconcilePmGrant, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, type PmGrantDeps } from './pmGrantAdmin'
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -52,6 +54,7 @@ export type SendParams = {
 export const VERSION = '0.1.0'
 
 export class SignerService {
+	private readonly rewardLibInstance = newRewardLibInstance()
 	state: ServiceState = 'locked'
 	readonly keyring = new Keyring()
 	readonly audit: AuditLog
@@ -68,6 +71,7 @@ export class SignerService {
 	private failedUnlocks = 0
 	private nextUnlockAt = 0
 	private readonly p: ReturnType<typeof paths>
+	private readonly clStop: ClScopeStop
 
 	constructor(readonly config: Config, alerter?: Alerter) {
 		this.p = paths(config)
@@ -79,7 +83,10 @@ export class SignerService {
 			for (const c of JSON.parse(readFileSync(this.p.clientState, 'utf8')) as string[]) this.disabledClients.add(c)
 		}
 		this.registry = loadRegistry(this.p.registry)
-		this.txm = new TxManager(config.chains, this.keyring, this.audit, this.alerter, this.p.journal, config.keyWaitMs)
+		this.clStop = new ClScopeStop(config.dataDir, config.clScopeStop === true)
+		this.txm = new TxManager(config.chains, this.keyring, this.audit, this.alerter, this.p.journal, config.keyWaitMs, this.clStop, {
+			archive: join(config.dataDir, 'vdr-rewardlib-create.signed'),
+		})
 		this.typedDataReplay = new TypedDataReplayLog(this.p.typedDataReplay)
 		const refusedOwners = config.gasKeeper.refusedOwners.map((a) => a.toLowerCase())
 		this.gasKeeper = new GasKeeper(
@@ -252,6 +259,55 @@ export class SignerService {
 	/** Legacy name for the same deny list; this does not create a second state source. */
 	compromisedList(): string[] {
 		return this.deniedList()
+	}
+
+	pmRewardLibStatus(): Record<string, unknown> {
+		const configured = this.config.pmRewardLibCreate === true
+		const authorityAvailable = this.config.clScopeStop === true
+		const blockedReason = !configured ? 'disabled' : !authorityAvailable ? 'continuous_cl_quiescence_unavailable' : undefined
+		return { ...this.txm.rewardLibStatus(), enabled: configured && authorityAvailable, instance: this.rewardLibInstance,
+			...(blockedReason ? { blockedReason } : {}) }
+	}
+
+	/** The durable CL stop controller consults this while still holding its exclusive lease. */
+	pmRewardLibStopReleaseBlocked(): boolean {
+		return this.txm.rewardLibBlocksClStopRelease()
+	}
+
+	async pmRewardLibSign(): Promise<Record<string, unknown>> {
+		if (this.config.pmRewardLibCreate !== true) throw denied('RewardLib creation is disabled')
+		if (this.config.clScopeStop !== true) throw denied('continuous CL quiescence is unavailable for RewardLib signing')
+		const status = this.txm.rewardLibStatus()
+		if (status.stage !== 'unattempted' && !this.txm.rewardLibMayRecoverReceipt()) return status
+		const approval = getProtectedRewardLibApproval(this.rewardLibInstance)
+		const consumed = await this.withAcquiredClStop(approval.stopGeneration, async (lease) => {
+			const recheck = () => {
+				lease.assertCurrent()
+				const reg = this.requireUnlocked()
+				if (getAddress(reg.pm) !== PM_REWARD_LIB_FROM || this.keyring.info(PM_REWARD_LIB_FROM)?.role !== 'pm') {
+					throw denied('fixed RewardLib PM account is unavailable')
+				}
+				if (getProtectedRewardLibApproval(this.rewardLibInstance).fileSha256 !== approval.fileSha256) {
+					throw denied('trusted RewardLib approval changed during preflight')
+				}
+			}
+			try {
+				recheck()
+				const result = await this.txm.signRewardLib(approval, recheck)
+				if (result.stage === 'unknown' && !this.txm.rewardLibHasDurableIntent()) {
+					throw denied('RewardLib outcome has no confirmed durable signing intent')
+				}
+				return { result }
+			} catch (failure) {
+				// A proved pre-key refusal can finish this consumer intent. A durable
+				// specialist intent carries its own release block and exact-raw recovery.
+				// With neither proof, leave the general scope consumer intent unfinished.
+				if (this.txm.rewardLibStatus().stage === 'unattempted' || this.txm.rewardLibHasDurableIntent()) return { failure }
+				throw failure
+			}
+		})
+		if ('failure' in consumed) throw consumed.failure
+		return consumed.result
 	}
 
 	pmOneShotStatus(): Record<string, unknown> {
@@ -508,11 +564,14 @@ export class SignerService {
 			{ client, array: info.array, chainId, to: tx.to ?? '', data: tx.data, value: tx.value, gasLimit: tx.gasLimit },
 			{ denied: this.denied, registry: this.registrySet() },
 		)
-		this.takeRate(client, info.array, g.rate)
-		const raw = this.keyring.signTransaction(from, tx)
-		this.audit.write({ event: 'sign.tx', client, array: info.array, chainId, from, to: tx.to, nonce: tx.nonce, hash: Transaction.from(raw).hash })
-		await this.postSignBalanceCheck(from)
-		return raw
+		return this.withClSign(client, info.array, chainId, async (work) => {
+			this.takeRate(client, info.array!, g.rate)
+			const sign = () => this.keyring.signTransaction(from, tx)
+			const raw = work ? await work.effect('sign-only:' + tx.unsignedHash + ':' + from, sign) : sign()
+			this.audit.write({ event: 'sign.tx', client, array: info.array, chainId, from, to: tx.to, nonce: tx.nonce, hash: Transaction.from(raw).hash })
+			await this.postSignBalanceCheck(from)
+			return raw
+		})
 	}
 
 	async signTypedData(client: string, address: string, typed: { domain: Record<string, unknown>; types: Record<string, TypedDataField[]>; primaryType?: string; message: Record<string, unknown> }): Promise<string> {
@@ -545,29 +604,35 @@ export class SignerService {
 			this.audit.write({ event: 'deny', client, array: info.array, primaryType: derived, reason: 'typed data nonce namespace is not verified' })
 			throw denied('typed data nonce namespace is not verified for this schema')
 		}
-		const reserved = this.typedDataReplay.reserve(binding)
-		if (reserved.mode === 'replay') {
-			this.audit.write({ event: 'sign.typed.replay', client, array: info.array, address, primaryType: derived, verifyingContract: typed.domain.verifyingContract, chainId: typed.domain.chainId })
-			return reserved.signature
-		}
-		if (reserved.mode === 'wait') {
-			const sig = await reserved.promise
-			this.audit.write({ event: 'sign.typed.replay', client, array: info.array, address, primaryType: derived, verifyingContract: typed.domain.verifyingContract, chainId: typed.domain.chainId })
-			return sig
-		}
-		try {
-			this.takeRate(client, info.array, g.rate)
-			const sig = this.keyring.signTypedData(address, typed.domain, types, typed.message)
-			this.typedDataReplay.commit(binding, reserved.token, sig)
-			reserved.resolve(sig)
-			this.audit.write({ event: 'sign.typed', client, array: info.array, address, primaryType: derived, verifyingContract: typed.domain.verifyingContract, chainId: typed.domain.chainId })
-			await this.postSignBalanceCheck(address)
-			return sig
-		} catch (e) {
-			this.typedDataReplay.abort(binding.id, reserved.token)
-			reserved.reject(e)
-			throw e
-		}
+		return this.withClSign(client, info.array, Number(typed.domain.chainId), async (work) => {
+			const reserved = this.typedDataReplay.reserve(binding)
+			if (reserved.mode === 'replay') {
+				this.audit.write({ event: 'sign.typed.replay', client, array: info.array, address, primaryType: derived, verifyingContract: typed.domain.verifyingContract, chainId: typed.domain.chainId })
+				return reserved.signature
+			}
+			if (reserved.mode === 'wait') {
+				const sig = await reserved.promise
+				this.audit.write({ event: 'sign.typed.replay', client, array: info.array, address, primaryType: derived, verifyingContract: typed.domain.verifyingContract, chainId: typed.domain.chainId })
+				return sig
+			}
+			try {
+				this.takeRate(client, info.array!, g.rate)
+				const sign = () => {
+					const result = this.keyring.signTypedData(address, typed.domain, types, typed.message)
+					this.typedDataReplay.commit(binding, reserved.token, result)
+					return result
+				}
+				const sig = work ? await work.effect('typed:' + binding.id, sign) : sign()
+				reserved.resolve(sig)
+				this.audit.write({ event: 'sign.typed', client, array: info.array, address, primaryType: derived, verifyingContract: typed.domain.verifyingContract, chainId: typed.domain.chainId })
+				await this.postSignBalanceCheck(address)
+				return sig
+			} catch (e) {
+				this.typedDataReplay.abort(binding.id, reserved.token)
+				reserved.reject(e)
+				throw e
+			}
+		})
 	}
 
 	async personalSign(client: string, message: string, address: string): Promise<string> {
@@ -576,11 +641,52 @@ export class SignerService {
 		if (!info || info.role !== 'array' || !info.array) throw denied('address is not a key array address')
 		const g = this.policy.grant(client, info.array)
 		if (!g.allowPersonalSign) throw denied('personal_sign is not enabled for this array')
-		this.takeRate(client, info.array, g.rate)
-		const sig = this.keyring.signMessage(address, message.startsWith('0x') ? Buffer.from(message.slice(2), 'hex') : message)
-		this.audit.write({ event: 'sign.message', client, array: info.array, address })
-		await this.postSignBalanceCheck(address)
-		return sig
+		return this.withClSign(client, info.array, undefined, async (work) => {
+			this.takeRate(client, info.array!, g.rate)
+			const sign = () => this.keyring.signMessage(address, message.startsWith('0x') ? Buffer.from(message.slice(2), 'hex') : message)
+			const sig = work ? await work.effect('personal:' + canonicalHash({ address, message }), sign) : sign()
+			this.audit.write({ event: 'sign.message', client, array: info.array, address })
+			await this.postSignBalanceCheck(address)
+			return sig
+		})
+	}
+
+	private requireClScopeStop(): ClScopeStop {
+		if (!this.config.clScopeStop) throw denied('CL scope stop control is not enabled')
+		return this.clStop
+	}
+
+	clScopeStopStatus() { return this.requireClScopeStop().status(() => this.txm.clScopeCoverage()) }
+	requestClScopeStop() { return this.requireClScopeStop().request(() => this.txm.clScopeCoverage()) }
+	releaseClScopeStop(generation: string) {
+		return this.requireClScopeStop().release(generation, async () => {
+			const evidence = await this.txm.clScopeCoverage()
+			return { ...evidence, unknown: evidence.unknown + (this.pmRewardLibStopReleaseBlocked() ? 1 : 0) }
+		})
+	}
+
+	withAcquiredClStop<T>(generation: string, run: (lease: ScopeLease) => Promise<T>): Promise<T> {
+		return this.requireClScopeStop().withAcquired(generation, () => this.txm.clScopeCoverage(), run)
+	}
+
+	/** Hold signature delivery to the requesting socket in the same admission generation. */
+	clRpcAdmissionGeneration(): string | null {
+		return this.clStop.admissionGeneration()
+	}
+
+	withClRpcDelivery<T>(client: string, method: string, params: unknown, generation: string | null, run: (work?: ScopeWork) => Promise<T>): Promise<T> {
+		const first = Array.isArray(params) ? params[0] : params
+		const fields = first && typeof first === 'object' ? first as { from?: string; keyArray?: string; chainId?: unknown } : undefined
+		const address = method === 'personal_sign' && Array.isArray(params) ? params[1] : method === 'eth_signTypedData_v4' ? first : fields?.from
+		const array = method === 'signer_sendTransaction' ? fields?.keyArray :
+			typeof address === 'string' && isAddress(address) ? this.keyring.info(address)?.array : undefined
+		if (client !== CL_SCOPE.client && array !== CL_SCOPE.array) return run()
+		const chainId = method === 'signer_sendTransaction' || method === 'eth_signTransaction' ? Number(fields?.chainId) : undefined
+		return this.clStop.withWork({ client, array, chainId }, run, generation)
+	}
+
+	private withClSign<T>(client: string, array: string, chainId: number | undefined, run: (work?: ScopeWork) => Promise<T>): Promise<T> {
+		return this.clStop?.withWork({ client, array, chainId }, run) ?? run()
 	}
 
 	getTransaction(client: string, q: { idempotencyKey?: string; hash?: string }): Partial<TxRecord> | null {
