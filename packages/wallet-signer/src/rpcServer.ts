@@ -1,5 +1,6 @@
 import { CL_PAYMENT_PATH, type ClPaymentTls, type VerifiedClRequest } from './clPaymentIngress'
 import type { ScopeWork } from './clScopeStop'
+import { CL_JOB_VERSION } from './clAdmission'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
@@ -222,6 +223,21 @@ function proxiedIdentity(svc: SignerService, req: IncomingMessage, res: ServerRe
 	}
 }
 
+function sendCommittedAdmissionReceipt(res: ServerResponse, delivery: unknown): Promise<void> {
+	return new Promise<void>((resolve) => {
+		const terminal = () => {
+			res.off('finish', terminal)
+			res.off('close', terminal)
+			resolve()
+		}
+		res.once('finish', terminal)
+		res.once('close', terminal)
+		if (res.writableFinished || res.destroyed) { terminal(); return }
+		try { send(res, 200, delivery) }
+		catch { res.destroy() }
+	})
+}
+
 async function handle(svc: SignerService, id: Identity, req: IncomingMessage, res: ServerResponse): Promise<void> {
 	const client = id.client
 	try {
@@ -259,7 +275,25 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 				if (!authenticatedIngress || (generation !== null && authenticatedIngress.generation !== generation)) throw new SignerError(ErrorCode.UNAUTHORIZED, 'CL payment request signature, freshness or generation refused')
 			}
 			const respond = async (work?: ScopeWork) => {
-				const result = await dispatch(svc, client, parsed, id.via, req.url === '/rpc', work, authenticatedIngress)
+				let result: unknown
+				if (authenticatedIngress) {
+					const params = parsed.params as Record<string, unknown>
+					if (parsed.jsonrpc !== '2.0' || (typeof parsed.id !== 'string' && typeof parsed.id !== 'number') || Array.isArray(params)) {
+						throw new SignerError(ErrorCode.INVALID_PARAMS,'CL admission requires a correlated request object')
+					}
+					if (!work) throw new SignerError(ErrorCode.POLICY_DENIED, 'unified CL admission is unavailable')
+					const committed = await svc.acceptClPayment(client, params as never, authenticatedIngress, work)
+					// Admission committed and its durable effect completed. Keep the activity lock
+					// through delivery, without treating an undelivered queue-only ACK as a signature.
+					if (Object.keys(committed).sort().join() === 'admissionVersion,paymentKey,requestFingerprint,status' &&
+						committed.admissionVersion === CL_JOB_VERSION && committed.status === 'ACCEPTED' &&
+						committed.paymentKey === params.idempotencyKey && /^0x[0-9a-f]{64}$/.test(committed.requestFingerprint)) {
+						return sendCommittedAdmissionReceipt(res, { jsonrpc: '2.0', id: parsed.id, result: committed })
+					}
+					result = committed
+				} else {
+					result = await dispatch(svc, client, parsed, id.via, req.url === '/rpc')
+				}
 				const delivery = { jsonrpc: '2.0', id: parsed.id ?? null, result }
 				if (!work) return send(res, 200, delivery)
 				const digest = createHash('sha256').update(JSON.stringify(result)).digest('hex')
@@ -295,7 +329,7 @@ function checkToken(svc: SignerService, client: string, req: IncomingMessage): v
 	if (exp.length !== got.length || !timingSafeEqual(exp, got)) throw new SignerError(ErrorCode.UNAUTHORIZED, 'bad token')
 }
 
-async function dispatch(svc: SignerService, client: string, r: RpcRequest, via: Via, rpcPath: boolean, work: ScopeWork | undefined, authenticatedIngress: VerifiedClRequest | null): Promise<unknown> {
+async function dispatch(svc: SignerService, client: string, r: RpcRequest, via: Via, rpcPath: boolean): Promise<unknown> {
 	const refusal = gasTopupRpcRefusal(String(r.method ?? ''), client)
 	if (refusal === 'oracle-daemon') throw new SignerError(ErrorCode.UNAUTHORIZED, 'oracle-daemon cannot call the gas keeper')
 	if (refusal === 'client-rpc') throw new SignerError(ErrorCode.METHOD_NOT_FOUND, 'gas top-up is not a client RPC method')
@@ -319,10 +353,7 @@ async function dispatch(svc: SignerService, client: string, r: RpcRequest, via: 
 		case 'signer_sendTransaction':
 			if (!obj) throw new SignerError(ErrorCode.INVALID_PARAMS, 'params object required')
 			if (Object.hasOwn(obj, 'admissionVersion')) {
-				if (r.jsonrpc !== '2.0' || (typeof r.id !== 'string' && typeof r.id !== 'number') || Array.isArray(p)) {
-					throw new SignerError(ErrorCode.INVALID_PARAMS,'CL admission requires a correlated request object')
-				}
-				return svc.acceptClPayment(client,obj as never,authenticatedIngress,work)
+				throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL admission requires a correlated request object')
 			}
 			return svc.sendTransaction(client, obj as never)
 		case 'signer_getClPayment':
