@@ -1,0 +1,382 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { Interface, keccak256, AbiCoder } from 'ethers'
+import { ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, clSourceRows, initializeClAdmission } from '../src/clAdmission'
+
+const iface = new Interface([
+	'function settleNodeRewards(uint256[] guardianIds,uint256[] amounts,bytes32[] eventKeys)',
+	'function settleNodeRewardsGuarded(uint256[],uint256[],bytes32[],address[])',
+	'event NodeRewardBeneficiaryMismatch(uint256 indexed guardianId,bytes32 indexed eventKey,address expectedBeneficiary,address actualBeneficiary)',
+	'event NodeRewardSettled(uint256 indexed guardianId,address indexed beneficiary,uint256 amount,bytes32 indexed eventKey)',
+])
+const contract = '0x' + '12'.repeat(20)
+const wallet = '0x' + '13'.repeat(20)
+const cnet = 10n ** 18n
+const ledgerConfig = { ledgerId: 'a'.repeat(32), firstSourceBlock: 100 }
+
+function request(client: string, blockRows: readonly [number, number, bigint][]) {
+	const sources = blockRows.map(([blockNumber, withdrawalIndex]) => ({ blockNumber, withdrawalIndex }))
+	const events = sources.map(({ blockNumber, withdrawalIndex }) =>
+		keccak256(AbiCoder.defaultAbiCoder().encode(['uint256', 'uint256'], [blockNumber, withdrawalIndex])))
+	const amounts = blockRows.map((row) => row[2])
+	const data = iface.encodeFunctionData('settleNodeRewards', [sources.map(() => 5n), amounts, events])
+	const digest = keccak256(data)
+	return { data, sources, events, reservation: { client, paymentKey: `vdr-settle:${digest}`, fingerprint: digest } }
+}
+
+test('mixed-block admission is atomic and cross-client retries preserve the ledger after restart', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-admission-'))
+	try {
+		initializeClAdmission(dir, ledgerConfig)
+		assert.throws(() => initializeClAdmission(dir, ledgerConfig), /EEXIST/)
+		let ledger = new ClAdmission(dir, ledgerConfig)
+		const put = (r: ReturnType<typeof request>) => ledger.admit(r.reservation, clSourceRows(r.data, r.sources))
+		const first = request('claim', [[100, 1, 3n * cnet], [101, 2, 4n * cnet]])
+		assert.equal(put(first), 'queued')
+		assert.throws(() => put(request('lab', [[102, 3, cnet], [100, 4, cnet + 1n]])), /cap exceeded/)
+		assert.equal(put(request('lab', [[102, 3, cnet]])), 'queued')
+		assert.throws(() => put(request('lab', [[100, 1, cnet]])), /already reserved or paid/)
+		assert.throws(() => put(request('claim', [[99, 1, 1n]])), /baseline is unknown/)
+		ledger.beginSigning(first.reservation, wallet, 0)
+		ledger.close()
+		ledger = new ClAdmission(dir, ledgerConfig)
+		assert.equal(put(first), 'signing')
+		assert.equal(ledger.walletHasUncertainClaim(wallet), true)
+		assert.throws(() => ledger.beginSigning(first.reservation, wallet, 1), /already claimed/)
+		assert.equal(put(request('lab', [[100, 5, cnet]])), 'queued')
+		assert.throws(() => put(request('claim', [[100, 6, 1n]])), /cap exceeded/)
+		ledger.close()
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('source rows and settlement logs must match exact calldata, including every event', () => {
+	const r = request('claim', [[100, 1, 1n], [101, 2, 2n]])
+	assert.throws(() => clSourceRows(r.data, [...r.sources].reverse()), /does not bind/)
+	assert.throws(() => clSourceRows(r.data, [{ ...r.sources[0], reward: '400' }, r.sources[1]]), /invalid CL source row/)
+	const logs = r.events.map((event, i) => ({
+		address: contract,
+		...iface.encodeEventLog('NodeRewardSettled', [5n, wallet, BigInt(i + 1), event]),
+	}))
+	assert.equal(clReceiptMatches(contract, r.data, logs), true)
+	assert.equal(clReceiptMatches(contract, r.data, [logs[0]]), false)
+	assert.equal(clReceiptMatches(contract, r.data, [...logs, logs[0]]), false)
+	assert.equal(clReceiptMatches(wallet, r.data, logs), false)
+})
+
+test('estimation isolates one failed wallet and enforces the caller and policy ceilings', async () => {
+	const { TxManager } = await import('../src/txManager')
+	const { Keyring } = await import('../src/keyring')
+	const { AuditLog } = await import('../src/audit')
+	const dir = mkdtempSync(join(tmpdir(), 'cl-estimate-'))
+	try {
+		const txm = new TxManager({ 224422: { rpcUrls: ['http://127.0.0.1:1'] } }, new Keyring(), new AuditLog(join(dir, 'audit')), { send() {} }, join(dir, 'journal'), 1)
+		const healthy = '0x' + '14'.repeat(20)
+		const tooExpensive = '0x' + '15'.repeat(20)
+		const provider = txm.provider(224422)
+		const seen: string[] = []
+		provider.estimateGas = async ({ from }) => {
+			seen.push(String(from))
+			if (from === wallet) throw new Error('role changed while estimating')
+			return from === healthy ? 100_000n : 500_000n
+		}
+		const r = request('claim', [[100, 1, 1n]])
+		const wire = { client: 'claim', array: 'cl', chainId: 224422, candidates: [wallet, healthy, tooExpensive], to: contract,
+			data: r.data, value: 0n, gasLimit: 800_000n, maxGas: 600_000n, maxInflightPerKey: 1 }
+		const eligible = await txm.estimateClGas(wire, wire.candidates)
+		assert.deepEqual(seen, wire.candidates)
+		assert.deepEqual([...eligible.limits], [[healthy, 170_000n]])
+		assert.equal(eligible.allOverCap, false)
+		const mixed = await txm.estimateClGas({ ...wire, gasLimit: 169_999n }, wire.candidates)
+		assert.deepEqual([...mixed.limits], [])
+		assert.equal(mixed.allOverCap, false)
+		const over = await txm.estimateClGas({ ...wire, gasLimit: 169_999n }, [healthy, tooExpensive])
+		assert.deepEqual([...over.limits], [])
+		assert.equal(over.allOverCap, true)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('a failed or interrupted preflight survives restart without reserving any events or quota', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-preflight-'))
+	try {
+		initializeClAdmission(dir, ledgerConfig)
+		let ledger = new ClAdmission(dir, ledgerConfig)
+		const r = request('claim', [[100, 11, 4n * cnet]])
+		const next = request('lab', [[100, 12, 1n], [101, 13, cnet]])
+		const retry = request('claim', [[102, 14, 2n * cnet]])
+		const rows = (item: ReturnType<typeof request>) => clSourceRows(item.data, item.sources)
+		assert.equal(ledger.waiting(r.reservation), undefined)
+		ledger.startPreflight(r.reservation, rows(r))
+		ledger.startPreflight(retry.reservation, rows(retry))
+		assert.equal(ledger.state(r.reservation), undefined)
+		assert.throws(() => ledger.beginSigning(r.reservation, wallet, 0), /could be unknown|may be unknown/)
+		ledger.close()
+
+		ledger = new ClAdmission(dir, ledgerConfig)
+		assert.equal(ledger.waiting(r.reservation), 'PREFLIGHT_RETRY')
+		assert.throws(() => ledger.waiting({ ...r.reservation, fingerprint: next.reservation.fingerprint }), /different preflight/)
+		assert.equal(ledger.admit(next.reservation, rows(next)), 'queued', 'preflight does not consume another request’s remaining quota')
+		assert.throws(() => ledger.admit(r.reservation, rows(r)), /cap exceeded/)
+		ledger.discardPreflight(r.reservation)
+		assert.equal(ledger.waiting(r.reservation), undefined)
+		assert.equal(ledger.waiting(retry.reservation), 'PREFLIGHT_RETRY')
+		assert.equal(ledger.admit(retry.reservation, rows(retry)), 'queued')
+		assert.equal(ledger.waiting(retry.reservation), 'ADMITTED_WAITING')
+		ledger.beginSigning(retry.reservation, wallet, 0)
+		assert.equal(ledger.waiting(retry.reservation), undefined)
+		ledger.close()
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('a restarted waiting-wallet ticket resumes only with matching durable queued state', async () => {
+	const { TxManager, requestFingerprint } = await import('../src/txManager')
+	const { Keyring } = await import('../src/keyring')
+	const { AuditLog } = await import('../src/audit')
+	const dir = mkdtempSync(join(tmpdir(), 'cl-waiting-ticket-'))
+	try {
+		initializeClAdmission(dir, ledgerConfig)
+		const ledger = new ClAdmission(dir, ledgerConfig)
+		const r = request('claim', [[100, 15, 1n]])
+		const base = { client: r.reservation.client, array: 'cl', chainId: 224422, candidates: [], to: contract,
+			data: r.data, value: 0n, gasLimit: 800_000n, maxInflightPerKey: 1,
+			idempotencyKey: r.reservation.paymentKey, ticketRef: 'claim:intent:1234567890abcdef' }
+		const fingerprint = requestFingerprint(base)
+		const reservation = { ...r.reservation, fingerprint }
+		const journal = join(dir, 'journal')
+		const event = { client: base.client, trackingId: 'prior-observation', ticketRef: base.ticketRef, paymentKey: base.idempotencyKey, requestFingerprint: fingerprint }
+		writeFileSync(journal, [
+			JSON.stringify({ ...event, type: 'cl_ticket_observed', legacyHistory: false }),
+			JSON.stringify({ ...event, type: 'cl_ticket_attempt_begin', attempt: 1 }),
+		].join('\n') + '\n')
+		const txm = new TxManager({ 224422: { rpcUrls: ['http://127.0.0.1:1'] } }, new Keyring(), new AuditLog(join(dir, 'audit')), { send() {} }, journal, 1)
+		txm.setClAdmission(ledger, () => { throw new Error('wallet must not sign in this test') })
+		await assert.rejects(txm.send({ ...base, clReservation: reservation }), /prior CL attempt is signed or could have signed/)
+		assert.doesNotMatch(readFileSync(journal, 'utf8'), /cl_ticket_attempt_no_signature/)
+		ledger.admit(reservation, clSourceRows(r.data, r.sources))
+		await assert.rejects(txm.send({ ...base, clReservation: reservation }), /no keys in array/)
+		const events = readFileSync(journal, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line))
+		assert.ok(events.some((row) => row.type === 'cl_ticket_attempt_no_signature' && row.attempt === 1))
+		assert.ok(events.some((row) => row.type === 'cl_ticket_attempt_begin' && row.attempt === 2))
+		assert.equal(ledger.state(reservation), 'queued')
+		ledger.close()
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('gas cap closure fences only the same unsent key across restart and preserves quota for its children', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-gas-cap-'))
+	try {
+		initializeClAdmission(dir, ledgerConfig)
+		let ledger = new ClAdmission(dir, ledgerConfig)
+		const batch = request('claim', [[100, 20, 2n * cnet], [100, 21, 2n * cnet]])
+		const left = request('claim', [[100, 20, 2n * cnet]])
+		const right = request('claim', [[100, 21, 2n * cnet]])
+		const rows = (x: ReturnType<typeof request>) => clSourceRows(x.data, x.sources)
+		assert.equal(ledger.closeGasCap(batch.reservation), false)
+		ledger.startPreflight(batch.reservation, rows(batch))
+		assert.equal(ledger.closeGasCap(batch.reservation), true)
+		ledger.close()
+
+		ledger = new ClAdmission(dir, ledgerConfig)
+		assert.equal(ledger.waiting(batch.reservation), 'GAS_CAP_CLOSED')
+		ledger.discardPreflight(batch.reservation)
+		assert.throws(() => ledger.startPreflight(batch.reservation, rows(batch)), /permanently closed/)
+		assert.throws(() => ledger.admit(batch.reservation, rows(batch)), /permanently closed/)
+		assert.equal(ledger.admit(left.reservation, rows(left)), 'queued')
+		assert.equal(ledger.closeGasCap(left.reservation), false)
+		assert.equal(ledger.admit(right.reservation, rows(right)), 'queued')
+		assert.throws(() => {
+			const extra = request('claim', [[100, 22, 1n]])
+			ledger.admit(extra.reservation, rows(extra))
+		}, /cap exceeded/)
+		ledger.close()
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('one durable autonomous parent survives restart and owns every internal child without another admission', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-job-parent-'))
+	try {
+		initializeClAdmission(dir, ledgerConfig)
+		let ledger = new ClAdmission(dir,ledgerConfig)
+		const r = request('claim', [[100, 30, 2n * cnet], [100, 31, 2n * cnet]])
+		const call = { array: 'cl', to: contract, data: r.data, sources: r.sources.map((row) => ({ ...row, beneficiary: wallet })) }
+		const parent = { ...r.reservation, fingerprint: clJobFingerprint(call) }
+		const admittedRows = clJobSourceRows(call.data,call.sources).rows
+		let admissions = 0
+		ledger.acceptJob(parent,call,admittedRows,() => admissions++)
+		ledger.acceptJob(parent,call,admittedRows,() => admissions++)
+		assert.equal(admissions,1)
+		ledger.close()
+
+		ledger = new ClAdmission(dir,ledgerConfig)
+		assert.deepEqual(ledger.jobStatus(parent).rows.map(({ status }) => status), ['PENDING','PENDING'])
+		const original = ledger.nextJobs(2)[0]!.job
+		assert.deepEqual(original.indexes,[0,1])
+		assert.equal(ledger.queuedChildCount(),1)
+		assert.equal(ledger.splitOrHold(original),true)
+		assert.equal(ledger.splitOrHold(original),false)
+		assert.throws(() => ledger.beginSigning(original,wallet,0), /already claimed/)
+		const children = ledger.nextJobs(4).map(({ job }) => job)
+		assert.equal(ledger.queuedChildCount(),2)
+		assert.equal(children.length,2)
+		assert.deepEqual(children.map((child) => clSourceRows(clChildCalldata(child.call.data,child.indexes),
+			child.indexes.map((i) => ({ blockNumber: child.call.sources[i]!.blockNumber, withdrawalIndex: child.call.sources[i]!.withdrawalIndex })))[0]!.eventKey), r.events)
+
+		const first = children[0]!, second = children[1]!
+		ledger.beginSigning(first,wallet,0)
+		const hash = '0x' + 'aa'.repeat(32)
+		ledger.recordSigned(first,wallet,0,hash)
+		ledger.recordChildPayments(first,wallet,0,hash,[r.events[0]!])
+		assert.equal(ledger.splitOrHold(second),true)
+		assert.deepEqual(ledger.jobStatus(parent), { status: 'HELD', rows: [
+			{ eventKey: r.events[0], status: 'PAID', txHash: hash },
+			{ eventKey: r.events[1], status: 'HELD', txHash: undefined },
+		] })
+		assert.equal(ledger.nextJobs(5).length,0)
+		assert.throws(() => {
+			const extra = request('lab', [[100,32,1n]])
+			ledger.admit(extra.reservation,clSourceRows(extra.data,extra.sources))
+		}, /cap exceeded/)
+		ledger.close()
+	} finally {
+		rmSync(dir,{ recursive: true, force: true })
+	}
+})
+
+test('a finalized child credits its exact paid event, keeps a different or missing beneficiary row reserved, and never signs it again', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-partial-child-'))
+	try {
+		initializeClAdmission(dir,ledgerConfig)
+		let ledger = new ClAdmission(dir,ledgerConfig)
+		const r = request('claim',[[100,33,2n*cnet],[100,34,2n*cnet]])
+		const call = { array:'cl',to:contract,data:r.data,sources:r.sources.map((source) => ({ ...source, beneficiary:wallet })) }
+		const parent = { ...r.reservation,fingerprint:clJobFingerprint(call) }
+		ledger.acceptJob(parent,call,clJobSourceRows(call.data,call.sources).rows)
+		const child = ledger.nextJobs(1)[0]!.job
+		const hash = '0x'+'aa'.repeat(32)
+		ledger.beginSigning(child,wallet,0)
+		ledger.recordSigned(child,wallet,0,hash)
+		const actualBeneficiary = [wallet,'0x'+'23'.repeat(20)]
+		const logs = r.events.map((event,i) => ({
+			address:contract, ...iface.encodeEventLog('NodeRewardSettled',[5n,actualBeneficiary[i]!,2n*cnet,event]),
+		}))
+		const expected = new Map(ledger.childPayees(child).map((row) => [row.eventKey,row.beneficiary]))
+		assert.deepEqual(clReceiptPaymentKeys(contract,r.data,logs,expected),[r.events[0]])
+		assert.deepEqual(clReceiptPaymentKeys(contract,r.data,[logs[0]!],expected),[r.events[0]])
+		ledger.recordChildPayments(child,wallet,0,hash,clReceiptPaymentKeys(contract,r.data,logs,expected)!)
+		ledger.close()
+
+		ledger = new ClAdmission(dir,ledgerConfig)
+		assert.deepEqual(ledger.jobStatus(parent),{status:'UNKNOWN',rows:[
+			{eventKey:r.events[0],status:'PAID',txHash:hash},
+			{eventKey:r.events[1],status:'UNKNOWN',txHash:hash},
+		]})
+		assert.equal(ledger.nextJobs(2).length,0)
+		assert.throws(() => ledger.beginSigning(child,wallet,1),/already claimed/)
+		const repeated = request('lab',[[100,34,1n]])
+		assert.throws(() => ledger.admit(repeated.reservation,clSourceRows(repeated.data,repeated.sources)),/already reserved or paid/)
+		ledger.close()
+	} finally {
+		rmSync(dir,{recursive:true,force:true})
+	}
+})
+
+
+test('guarded ABI binds authenticated recipients and keeps a finalized skipped event reserved across restart', () => {
+	const dir = mkdtempSync(join(tmpdir(),'cl-guarded-receipt-'))
+	try {
+		initializeClAdmission(dir,ledgerConfig)
+		let ledger = new ClAdmission(dir,ledgerConfig)
+		const r = request('claim',[[100,35,2n*cnet],[100,36,2n*cnet]])
+		const changed = '0x' + '23'.repeat(20)
+		const oldPayees = [wallet,wallet]
+		const data = clChildCalldata(r.data,[0,1],oldPayees)
+		assert.equal(data.slice(0,10),'0xe806e977')
+		assert.deepEqual(Array.from(iface.decodeFunctionData('settleNodeRewardsGuarded',data)[3]),oldPayees)
+		const sources = r.sources.map((source) => ({ ...source, beneficiary: wallet }))
+		assert.throws(() => clJobSourceRows(data,[sources[0],{ ...sources[1], beneficiary: changed }]),/authenticated source row/)
+		const call = { array: 'cl', to: contract, data, sources }
+		const parent = { client: 'claim', paymentKey: 'vdr-settle:' + keccak256(data), fingerprint: clJobFingerprint(call) }
+		ledger.acceptJob(parent,call,clJobSourceRows(data,sources).rows)
+		const child = ledger.nextJobs(1)[0]!.job
+		const hash = '0x' + 'ab'.repeat(32)
+		ledger.beginSigning(child,wallet,0)
+		ledger.recordSigned(child,wallet,0,hash)
+		const paid = { address: contract, ...iface.encodeEventLog('NodeRewardSettled',[5n,wallet,2n*cnet,r.events[0]]) }
+		const skipped = { address: contract, ...iface.encodeEventLog('NodeRewardBeneficiaryMismatch',[5n,r.events[1],wallet,changed]) }
+		assert.deepEqual(clReceiptSkippedKeys(contract,data,[paid,skipped]),[r.events[1]])
+		assert.deepEqual(clReceiptSkippedKeys(contract,data,[paid,skipped,skipped]),[])
+		assert.deepEqual(clReceiptSkippedKeys(contract,data,[{ ...skipped,address: wallet }]),[])
+		assert.deepEqual(clReceiptSkippedKeys(contract,r.data,[paid,skipped]),[])
+		const conflict = { address: contract, ...iface.encodeEventLog('NodeRewardSettled',[5n,wallet,2n*cnet,r.events[1]]) }
+		assert.deepEqual(clReceiptSkippedKeys(contract,data,[paid,skipped,conflict]),[])
+		assert.deepEqual(clReceiptPaymentKeys(contract,data,[paid,skipped,conflict]),[r.events[0]])
+		const recipients = new Map(ledger.childPayees(child).map(({ eventKey,beneficiary }) => [eventKey,beneficiary]))
+		ledger.recordChildPayments(child,wallet,0,hash,clReceiptPaymentKeys(contract,data,[paid,skipped],recipients)!,
+			clReceiptSkippedKeys(contract,data,[paid,skipped]),data)
+		ledger.close()
+
+		ledger = new ClAdmission(dir,ledgerConfig)
+		assert.deepEqual(ledger.jobStatus(parent),{ status: 'HELD',rows: [
+			{ eventKey: r.events[0],status: 'PAID',txHash: hash },
+			{ eventKey: r.events[1],status: 'SKIPPED',txHash: hash },
+		] })
+		assert.equal(ledger.nextJobs(1).length,0)
+		const repeated = request('lab',[[100,36,1n]])
+		const excess = request('lab',[[100,37,1n]])
+		assert.throws(() => ledger.admit(repeated.reservation,clSourceRows(repeated.data,repeated.sources)),/already reserved or paid/)
+		assert.throws(() => ledger.admit(excess.reservation,clSourceRows(excess.data,excess.sources)),/cap exceeded/)
+		ledger.close()
+	} finally {
+		rmSync(dir,{ recursive: true,force: true })
+	}
+})
+
+
+test('a restored legacy settlement record is checked by its original hash and never sent again', async () => {
+	const { TxManager } = await import('../src/txManager')
+	const { Keyring } = await import('../src/keyring')
+	const { HdRoot } = await import('../src/hd')
+	const { AuditLog } = await import('../src/audit')
+	const dir = mkdtempSync(join(tmpdir(),'cl-legacy-observe-'))
+	try {
+		const r = request('claim',[[100,38,1n]])
+		const hash = '0x' + 'cd'.repeat(32)
+		const now = new Date().toISOString()
+		const root = HdRoot.fromEntropy(new Uint8Array(32))
+		const keyring = new Keyring()
+		keyring.load(root,null)
+		const journal = join(dir,'journal')
+		writeFileSync(journal,JSON.stringify({
+			id: 'legacy-observation-only', client: 'claim', array: 'cl', chainId: 224422, from: wallet, to: contract, nonce: 0,
+			data: r.data, value: '0', gasLimit: '21000', gasPrice: '1', idempotencyKey: r.reservation.paymentKey,
+			hash, hashes: [hash], raw: '0x00', status: 'sent',resends: 0,createdAt: now,updatedAt: now,lastSentAt: 0,
+			clReservation: r.reservation,
+		})+'\n')
+		const txm = new TxManager({ 224422: { rpcUrls: ['http://127.0.0.1:1'] } },keyring,new AuditLog(join(dir,'audit')),{ send() {} },journal,1)
+		const provider = txm.provider(224422)
+		const reads: string[] = []
+		let sends = 0
+		provider.getTransactionReceipt = async (original) => { reads.push(original); return null }
+		provider.broadcastTransaction = async () => { sends++; throw new Error('legacy broadcast forbidden') }
+		await (txm as unknown as { tick(): Promise<void> }).tick()
+		assert.deepEqual(reads,[hash])
+		assert.equal(sends,0)
+		assert.equal(txm.getTrustedTransaction('claim',r.reservation.paymentKey)?.hash,hash)
+		keyring.wipe()
+		root.wipe()
+	} finally {
+		rmSync(dir,{ recursive: true,force: true })
+	}
+})

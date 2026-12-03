@@ -1,3 +1,4 @@
+import { CL_PAYMENT_PATH, type ClPaymentTls, type VerifiedClRequest } from './clPaymentIngress'
 import type { ScopeWork } from './clScopeStop'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
@@ -29,7 +30,7 @@ const KNOWN_PROXY_HEADERS = new Set<string>(Object.values(PROXY_HEADERS))
 /** Client names are certificate CNs; anything outside this set is refused, whatever nginx sent. */
 const CN_PATTERN = /^[A-Za-z0-9._-]{1,64}$/
 
-type Via = 'tls' | 'unix' | 'proxied'
+type Via = 'tls' | 'unix' | 'proxied' | 'cl-payment-tls'
 type Identity = { client: string; via: Via; fingerprint?: string; serial?: string; remoteAddr?: string }
 
 /**
@@ -56,7 +57,7 @@ export type ListenerEvent = { client: string; path: string; event: 'listening' |
 
 export function startRpcServers(
 	svc: SignerService,
-	cfg: { tls?: TlsListen; unix?: UnixListen[]; proxied?: ProxiedListen },
+	cfg: { tls?: TlsListen; unix?: UnixListen[]; proxied?: ProxiedListen; clPaymentTls?: ClPaymentTls },
 	onEvent: (e: ListenerEvent) => void = () => undefined,
 ): Server[] {
 	const servers: Server[] = []
@@ -81,6 +82,44 @@ export function startRpcServers(
 		)
 		srv.listen(t.port, t.host)
 		servers.push(srv)
+	}
+	if (cfg.clPaymentTls && svc.guardedClIngress) {
+		const cl = cfg.clPaymentTls
+		try {
+			const srv = createHttpsServer({
+				key: readFileSync(cl.key), cert: readFileSync(cl.cert), ca: readFileSync(cl.ca),
+				requestCert: true, rejectUnauthorized: true, minVersion: 'TLSv1.3',
+			}, (req, res) => {
+				if (rejectForgedProxyHeaders(svc, req, res, 'cl-payment-tls')) return
+				const socket = req.socket as TLSSocket
+				const cert = socket.getPeerCertificate()
+				const identity = socket.authorized && cert?.subject?.CN ? String(cert.subject.CN) : ''
+				if (socket.localAddress !== '127.0.0.1' || socket.remoteFamily !== 'IPv4' ||
+					socket.remoteAddress !== '127.0.0.1' || req.url !== CL_PAYMENT_PATH ||
+					!svc.guardedClIngress?.matchClient(identity, cert?.fingerprint256 ?? '')) {
+					return send(res, 403, { error: 'CL TLS identity or path refused' })
+				}
+				if (req.method === 'GET') return send(res, 200, { generation: svc.clRpcAdmissionGeneration() })
+				void handle(svc, { client: identity, via: 'cl-payment-tls', fingerprint: cert.fingerprint256 }, req, res)
+			})
+			srv.on('error', () => {
+				svc.guardedClIngress?.setListening(false)
+				onEvent({ client: 'vdr-payout', path: CL_PAYMENT_PATH, event: 'bind_failed' })
+			})
+			srv.on('close', () => svc.guardedClIngress?.setListening(false))
+			srv.listen(cl.port,'127.0.0.1', () => {
+				const address = srv.address()
+				if (!address || typeof address === 'string' || address.address !== '127.0.0.1' || address.family !== 'IPv4') {
+					srv.close()
+					return
+				}
+				svc.guardedClIngress?.setListening(true)
+				onEvent({ client: 'vdr-payout', path: CL_PAYMENT_PATH, event: 'listening' })
+			})
+			servers.push(srv)
+		} catch {
+			onEvent({ client: 'vdr-payout', path: CL_PAYMENT_PATH, event: 'bind_failed' })
+		}
 	}
 	if (cfg.proxied) {
 		const p = cfg.proxied
@@ -200,13 +239,27 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 		const body = await readBody(req)
 		let parsed: RpcRequest
 		try {
-			parsed = JSON.parse(body) as RpcRequest
+			parsed = JSON.parse(body.toString('utf8')) as RpcRequest
 		} catch {
 			return send(res, 200, rpcError(null, new SignerError(ErrorCode.PARSE_ERROR, 'parse error')))
 		}
 		try {
+			const admission = String(parsed.method) === 'signer_sendTransaction' &&
+				parsed.params !== null && typeof parsed.params === 'object' && Object.hasOwn(parsed.params, 'admissionVersion')
+			let authenticatedIngress: VerifiedClRequest | null = null
+			if (id.via === 'cl-payment-tls' && !admission) {
+				throw new SignerError(ErrorCode.UNAUTHORIZED, 'dedicated CL payment TLS route accepts only guarded admission')
+			}
+			if (admission) {
+				const ingress = svc.guardedClIngress
+				if (!ingress || id.via !== 'cl-payment-tls' || !id.fingerprint || req.url !== ingress.path) {
+					throw new SignerError(ErrorCode.UNAUTHORIZED, 'CL payment ingress requires loopback mTLS and a verified request')
+				}
+				authenticatedIngress = ingress.verify(client, id.fingerprint, 'POST', req.url, body, req.headersDistinct)
+				if (!authenticatedIngress || (generation !== null && authenticatedIngress.generation !== generation)) throw new SignerError(ErrorCode.UNAUTHORIZED, 'CL payment request signature, freshness or generation refused')
+			}
 			const respond = async (work?: ScopeWork) => {
-				const result = await dispatch(svc, client, parsed)
+				const result = await dispatch(svc, client, parsed, id.via, req.url === '/rpc', work, authenticatedIngress)
 				const delivery = { jsonrpc: '2.0', id: parsed.id ?? null, result }
 				if (!work) return send(res, 200, delivery)
 				const digest = createHash('sha256').update(JSON.stringify(result)).digest('hex')
@@ -242,7 +295,7 @@ function checkToken(svc: SignerService, client: string, req: IncomingMessage): v
 	if (exp.length !== got.length || !timingSafeEqual(exp, got)) throw new SignerError(ErrorCode.UNAUTHORIZED, 'bad token')
 }
 
-async function dispatch(svc: SignerService, client: string, r: RpcRequest): Promise<unknown> {
+async function dispatch(svc: SignerService, client: string, r: RpcRequest, via: Via, rpcPath: boolean, work: ScopeWork | undefined, authenticatedIngress: VerifiedClRequest | null): Promise<unknown> {
 	const refusal = gasTopupRpcRefusal(String(r.method ?? ''), client)
 	if (refusal === 'oracle-daemon') throw new SignerError(ErrorCode.UNAUTHORIZED, 'oracle-daemon cannot call the gas keeper')
 	if (refusal === 'client-rpc') throw new SignerError(ErrorCode.METHOD_NOT_FOUND, 'gas top-up is not a client RPC method')
@@ -265,7 +318,27 @@ async function dispatch(svc: SignerService, client: string, r: RpcRequest): Prom
 			return svc.boundAddress(client, obj?.keyArray as string | undefined)
 		case 'signer_sendTransaction':
 			if (!obj) throw new SignerError(ErrorCode.INVALID_PARAMS, 'params object required')
+			if (Object.hasOwn(obj, 'admissionVersion')) {
+				if (r.jsonrpc !== '2.0' || (typeof r.id !== 'string' && typeof r.id !== 'number') || Array.isArray(p)) {
+					throw new SignerError(ErrorCode.INVALID_PARAMS,'CL admission requires a correlated request object')
+				}
+				return svc.acceptClPayment(client,obj as never,authenticatedIngress,work)
+			}
 			return svc.sendTransaction(client, obj as never)
+		case 'signer_getClPayment':
+			if (!obj || r.jsonrpc !== '2.0' || (typeof r.id !== 'string' && typeof r.id !== 'number') || Array.isArray(p)) {
+				throw new SignerError(ErrorCode.INVALID_PARAMS,'CL status requires a correlated request object')
+			}
+			return svc.getClPayment(client,obj as never,via === 'unix' && rpcPath)
+		case 'signer_fenceClTicket':
+			if (!obj) throw new SignerError(ErrorCode.INVALID_PARAMS, 'params object required')
+			if (Object.hasOwn(obj, 'proofVersion')) {
+				if (via !== 'unix') throw new SignerError(ErrorCode.UNAUTHORIZED, 'CL observation requires the Unix listener')
+				if (r.jsonrpc !== '2.0' || typeof r.id !== 'string' || !r.id || Array.isArray(p)) {
+					throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL observation requires a correlated JSON-RPC request')
+				}
+			}
+			return svc.fenceClTicket(client, obj as never)
 		case 'signer_getTransaction':
 			return svc.getTransaction(client, (obj ?? {}) as { idempotencyKey?: string; hash?: string })
 		case 'eth_signTransaction':
@@ -298,7 +371,7 @@ function send(res: ServerResponse, status: number, body: unknown): void {
 	res.end(text)
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+function readBody(req: IncomingMessage): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
 		let size = 0
 		const chunks: Buffer[] = []
@@ -311,7 +384,7 @@ function readBody(req: IncomingMessage): Promise<string> {
 			}
 			chunks.push(c)
 		})
-		req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+		req.on('end', () => resolve(Buffer.concat(chunks)))
 		req.on('error', reject)
 	})
 }

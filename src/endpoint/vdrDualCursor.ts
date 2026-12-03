@@ -8,10 +8,9 @@
  * history still advances every flush tick.
  */
 
-import fs from 'node:fs'
 import path from 'node:path'
 import { ethers } from 'ethers'
-import { buildVdrSignerTx, type VdrSignerTx } from './vdrPayoutSigner'
+import { buildVdrSignerTx, clJobIdentity, type ClJobPayment, type ClSourceRow, type VdrSignerTx } from './vdrPayoutSigner'
 
 export const VDR_DUAL_CURSOR_VERSION = 2 as const
 
@@ -39,7 +38,18 @@ export type SettleIntentStatus =
 	| 'broadcast' // signer accepted / hash known (or ACK lost but fingerprint retained)
 	| 'confirmed' // receipt status=1
 	| 'uncertain' // receipt unknown — do not blind resend
+	| 'review_hold' // single-row P-4 review hold; open, reserved, and never sent by generic recovery
+	| 'reconciled' // terminal P-4 batch close with structured per-row disposition proof
+	| 'gas_refused' // exact signer key durably closed before admission
 	| 'failed'
+
+export type P4ClosureRecord = {
+	version: 1
+	requestFingerprint: string
+	eventKeys: string[]
+	outcomes: Array<{ eventKey: string; disposition: 'normal' | 'not_present' | 'consumed' | 'unknown'; reason: string }>
+	closedAt: string
+}
 
 export type SettleIntent = {
 	intentId: string
@@ -50,10 +60,11 @@ export type SettleIntent = {
 	guardianIds: string[]
 	amounts: string[]
 	eventKeys: string[]
-	gasLimit: number
+	/** Present only on intents created before the autonomous signer protocol. */
+	gasLimit?: number
 	/** Same key signer expects — derived from settle calldata. */
 	idempotencyKey: string
-	/** keccak256 of canonical request fingerprint (chainId|to|data|value|gasLimit|keyArray). */
+	/** Fingerprint matching the protocol of the original offer. */
 	requestFingerprint: string
 	/** Calldata hex used to rebuild the original batch. */
 	data: string
@@ -61,7 +72,27 @@ export type SettleIntent = {
 	txHash?: string
 	receiptStatus?: number
 	note?: string
+	p4Closure?: P4ClosureRecord
+	clJob?: { sourceRows: ClSourceRow[]; paidRows: ClJobPaidRow[]; skippedRows?: ClJobPaidRow[] }
 }
+
+export type ClJobPaidRow = { eventKey: string; txHash: string; blockNumber: number; blockHash: string }
+
+export type SignerPermitState = {
+	id: string
+	status: 'available' | 'consumed'
+	intentId: string
+	idempotencyKey: string
+	requestFingerprint: string
+	replaces?: {
+		idempotencyKey: string
+		txHash: string
+		requestFingerprint: string
+	}
+}
+
+/** Optional durable signer control. Missing state is fail-closed. */
+export type SignerControlState = { stop: boolean; permit?: SignerPermitState }
 
 /** Inclusive block range [from, to] that the realtime line already scanned and committed under an earlier boundary. */
 export type RealtimeSpan = { from: number; to: number }
@@ -93,6 +124,137 @@ export type DualCursorMetrics = {
 	realtimeSpans?: RealtimeSpan[]
 	/** Boundaries replaced by a later start, in order (old H, its hash, and both cursors at replacement). */
 	retiredBoundaries?: RetiredBoundary[]
+	/** Reward event keys that are never selected for payment again by this daemon. See applyStartupHolds. */
+	explicitHolds?: ExplicitHolds
+}
+
+/**
+ * Durable payment holds, independent of intent status and of any signer-side state. Inside metrics so that older
+ * loaders (which accept unknown metrics fields) can still read the ledger. Nothing removes an entry.
+ *  - frozen: payments whose outcome was left unknown before this code took over the ledger (every open intent at
+ *    the first start, and every failed intent noted `signer_failed:` at any start). Recovery does not touch them:
+ *    no resend, no rebuild, no credit, no status change.
+ *  - held: any other key kept out of selection (failed or reverted intents, outcomes that became unknown later,
+ *    open intents found at later starts). Recovery may still credit them from finalized chain proof.
+ */
+export type ExplicitHolds = { version: 1; frozen: string[]; held: string[] }
+
+const LEGACY_UNKNOWN_NOTE_PREFIX = 'signer_failed:'
+/** An intent the signer refused before any signature, for a passing reason: same ticket and content may be offered again. */
+export const NOT_SIGNED_RETRY_NOTE_PREFIX = 'signer_refused_not_signed:'
+/** A new final refusal without ticket-scoped evidence stays whole-batch open and never becomes a permanent hold. */
+export const UNVERIFIED_FINAL_REFUSAL_NOTE_PREFIX = 'signer_refused_unverified:'
+export const TRANSIENT_NOT_SIGNED_CODES: ReadonlySet<number> = new Set([-32001, -32004, -32005, -32006, -32010, -32011])
+
+export function isUnverifiedFinalRefusalNote(note: string): boolean {
+	const match = /^signer_refused_unverified:(0|-?[1-9][0-9]*)$/.exec(note)
+	if (!match) return false
+	const code = Number(match[1])
+	return Number.isSafeInteger(code) && !TRANSIENT_NOT_SIGNED_CODES.has(code)
+}
+
+export function isP4ReconciledIntent(intent: SettleIntent): boolean {
+	const closure = intent.p4Closure
+	if (intent.status !== 'reconciled' || !closure || closure.version !== 1 || closure.requestFingerprint !== intent.requestFingerprint ||
+		!/^0x[0-9a-f]{64}$/.test(closure.requestFingerprint) || intent.txHash !== undefined || intent.receiptStatus !== undefined ||
+		typeof closure.closedAt !== 'string' || !Number.isFinite(Date.parse(closure.closedAt)) || !Array.isArray(closure.eventKeys) ||
+		!Array.isArray(closure.outcomes) || closure.eventKeys.length !== intent.eventKeys.length || closure.outcomes.length !== intent.eventKeys.length) return false
+	for (let index = 0; index < intent.eventKeys.length; index++) {
+		const key = intent.eventKeys[index]!.toLowerCase()
+		const outcome = closure.outcomes[index]
+		if (typeof closure.eventKeys[index] !== 'string' || closure.eventKeys[index]!.toLowerCase() !== key || !outcome ||
+			typeof outcome.eventKey !== 'string' || outcome.eventKey.toLowerCase() !== key ||
+			!['normal', 'not_present', 'consumed', 'unknown'].includes(outcome.disposition) || typeof outcome.reason !== 'string' || !outcome.reason.trim()) return false
+	}
+	return true
+}
+
+export const SIGNER_ADMISSION_OFFER_NOTE = 'signer_admission_original_offer'
+export const SIGNER_ADMISSION_RETRY_NOTE = 'signer_admission_retry_same_request'
+
+export function isRetryableRefusal(intent: Pick<SettleIntent, 'status' | 'note'>): boolean {
+	return intent.status === 'prepared' && (intent.note === SIGNER_ADMISSION_RETRY_NOTE || (intent.note ?? '').startsWith(NOT_SIGNED_RETRY_NOTE_PREFIX))
+}
+
+/** Set the note of an open intent and keep it `prepared`. */
+export function noteOpenIntent(state: DualCursorState, idempotencyKey: string, note: string): DualCursorState {
+	const now = new Date().toISOString()
+	const settleIntents = state.settleIntents.map((i) =>
+		i.idempotencyKey === idempotencyKey && i.status === 'prepared' ? { ...i, note, updatedAt: now } : i)
+	return { ...state, settleIntents, updatedAt: now }
+}
+
+/** The hold lists only grow: no key may leave them and no frozen key may become merely held. */
+export function assertHoldsNotShrunk(previous: Pick<DualCursorState, 'metrics'>, next: Pick<DualCursorState, 'metrics'>): void {
+	if (!previous.metrics?.explicitHolds) return
+	const before = explicitHoldSets(previous)
+	const after = explicitHoldSets(next)
+	if (!next.metrics?.explicitHolds || [...before.frozen].some((k) => !after.frozen.has(k)) || [...before.all].some((k) => !after.all.has(k))) {
+		throw new Error('CLAIM_HOLDS_CANNOT_SHRINK')
+	}
+}
+
+export function explicitHoldSets(state: Pick<DualCursorState, 'metrics'>): { frozen: Set<string>; held: Set<string>; all: Set<string> } {
+	const holds = state.metrics?.explicitHolds
+	const frozen = new Set((holds?.frozen ?? []).map(normalizeEventKey))
+	const held = new Set((holds?.held ?? []).map(normalizeEventKey))
+	return { frozen, held, all: new Set([...frozen, ...held]) }
+}
+
+function withHolds(state: DualCursorState, frozen: Set<string>, held: Set<string>): DualCursorState {
+	for (const k of frozen) held.delete(k)
+	const next: ExplicitHolds = { version: 1, frozen: [...frozen].sort(), held: [...held].sort() }
+	const prior = state.metrics.explicitHolds
+	if (prior && prior.frozen.join() === next.frozen.join() && prior.held.join() === next.held.join()) return state
+	return { ...state, metrics: { ...state.metrics, explicitHolds: next } }
+}
+
+/** Add keys to the held list. Returns the same object when nothing changes. */
+export function holdEventKeys(state: DualCursorState, eventKeys: readonly string[]): DualCursorState {
+	const sets = explicitHoldSets(state)
+	for (const k of eventKeys) sets.held.add(normalizeEventKey(k))
+	return withHolds(state, sets.frozen, sets.held)
+}
+
+/**
+ * Run by the resident before any worker. The first start of this code (no explicitHolds yet) freezes every legacy
+ * open intent. P-4 review_hold remains open/reserved without entering permanent holds. Every start freezes failed
+ * intents noted as signer failures (written only by older code, which recorded unknown outcomes that way) and holds
+ * every other failed or open legacy intent.
+ */
+export function applyStartupHolds(state: DualCursorState, openStatuses: ReadonlySet<string>): DualCursorState {
+	const first = state.metrics.explicitHolds === undefined
+	const sets = explicitHoldSets(state)
+	for (const intent of state.settleIntents) {
+		// New protocol offers own their original keys until each row is proven paid.
+		if (intent.clJob) continue
+		// P-4 batch reconciliation is a durable terminal record. Its per-row ownership
+		// has already been atomically transferred to pending, explicit holds, or review_hold.
+		if (isP4ReconciledIntent(intent)) continue
+		// P-4 review holds remain open owners and reserve their amount. Do not turn this
+		// reversible per-row state into the legacy permanent startup hold.
+		if (intent.status === 'review_hold') continue
+		// An admitted candidate may prove the exact original key is still queued. Legacy
+		// intents have neither marker and retain their original startup holds.
+		if (intent.status === 'prepared' &&
+			(intent.note === SIGNER_ADMISSION_OFFER_NOTE || intent.note === SIGNER_ADMISSION_RETRY_NOTE)) continue
+		// A new final refusal with no ticket-scoped proof stays as the same open batch;
+		// startup must not turn that unresolved batch into an irreversible key hold.
+		if (intent.status === 'uncertain' && isUnverifiedFinalRefusalNote(intent.note ?? '')) continue
+		const keys = intent.eventKeys.map(normalizeEventKey)
+		const legacyUnknown = intent.status === 'failed' && (intent.note ?? '').startsWith(LEGACY_UNKNOWN_NOTE_PREFIX)
+		const open = openStatuses.has(intent.status)
+		if (legacyUnknown || (first && open)) for (const k of keys) sets.frozen.add(k)
+		// A signer refusal that signed nothing is a known outcome; it stays open for its retry and is not held.
+		else if (!first && isRetryableRefusal(intent)) continue
+		else if (open || intent.status === 'failed') for (const k of keys) sets.held.add(k)
+	}
+	return withHolds(state, sets.frozen, sets.held)
+}
+
+export function explicitHoldsDigest(state: Pick<DualCursorState, 'metrics'>): string {
+	const sets = explicitHoldSets(state)
+	return ethers.keccak256(ethers.toUtf8Bytes(JSON.stringify([[...sets.frozen].sort(), [...sets.held].sort()])))
 }
 
 export type DualCursorState = {
@@ -108,6 +270,7 @@ export type DualCursorState = {
 	realtimeCursor: number
 	pending: PendingEntryJson[]
 	settleIntents: SettleIntent[]
+	signerControl?: SignerControlState
 	gasWaitStartedAt?: string
 	/**
 	 * Cumulative wei successfully settled under first-batch CAP_B (persists across restart).
@@ -137,6 +300,7 @@ export type LegacyClPayoutState = {
 	historicalCursor?: number
 	realtimeCursor?: number
 	settleIntents?: SettleIntent[]
+	signerControl?: SignerControlState
 	metrics?: DualCursorMetrics
 }
 
@@ -245,6 +409,7 @@ export function migrateLegacyToDualCursor(
 			realtimeCursor: rtCursor,
 			pending: pending.filter(Boolean) as PendingEntryJson[],
 			settleIntents: Array.isArray(raw.settleIntents) ? raw.settleIntents : [],
+			signerControl: raw.signerControl as SignerControlState | undefined,
 			gasWaitStartedAt:
 				typeof raw.gasWaitStartedAt === 'string' && raw.gasWaitStartedAt.trim()
 					? raw.gasWaitStartedAt.trim()
@@ -620,6 +785,7 @@ export function splitEntriesForFlush(
 /**
  * Single-payer scheduling: realtime batches first up to quota, then at least
  * historicalFloor historical batches so history never starves.
+ * Caller must pass a state whose open-intent-owned pending keys were filtered first.
  */
 export function planFlushOrder(
 	state: DualCursorState,
@@ -627,6 +793,7 @@ export function planFlushOrder(
 		maxEntriesPerTx?: number
 		realtimeQuota?: number
 		historicalFloor?: number
+		minBatches?: number
 		nowMs?: number
 	} = {}
 ): FlushPlan {
@@ -646,11 +813,24 @@ export function planFlushOrder(
 	const histBatchesAll = splitEntriesForFlush(hist, maxEntries)
 
 	const rtTake = rtBatchesAll.slice(0, rtQuota)
-	const histTake = histBatchesAll.slice(0, Math.max(histFloor, histBatchesAll.length > 0 ? histFloor : 0))
-
-	// If realtime exhausted quota slots but history has more, still only floor this tick;
-	// remaining history continues next tick (progresses every tick while backlog exists).
+	const histTake = histBatchesAll.slice(0, histFloor)
 	const batches = [...rtTake, ...histTake]
+	// Keep the original lane shares first. A released resident may fill a wider
+	// signing window from remaining work on either lane.
+	const minimum = opts.minBatches ?? 0
+	while (batches.length < minimum) {
+		const nextRealtime = rtBatchesAll[rtTake.length]
+		const nextHistorical = histBatchesAll[histTake.length]
+		if (!nextRealtime && !nextHistorical) break
+		if (nextRealtime) {
+			rtTake.push(nextRealtime)
+			batches.push(nextRealtime)
+		}
+		if (nextHistorical && batches.length < minimum) {
+			histTake.push(nextHistorical)
+			batches.push(nextHistorical)
+		}
+	}
 	const realtimeLatencyMs = rt
 		.filter((p) => rtTake.some((b) => b.includes(p)))
 		.map((p) => Math.max(0, nowMs - (p.enqueuedAtMs ?? nowMs)))
@@ -718,12 +898,77 @@ export function prepareSettleIntent(input: {
 	}
 }
 
+export function prepareClJobIntent(payment: ClJobPayment, entries: readonly PendingEntryJson[]): SettleIntent {
+	const { paymentKey, requestFingerprint } = clJobIdentity(payment)
+	const now = new Date().toISOString()
+	return {
+		intentId: `intent:${requestFingerprint.slice(2, 18)}`,
+		status: 'prepared',
+		createdAt: now,
+		updatedAt: now,
+		to: payment.to,
+		guardianIds: entries.map((entry) => entry.guardianId),
+		amounts: entries.map((entry) => entry.amount),
+		eventKeys: entries.map((entry) => normalizeEventKey(entry.eventKey)),
+		idempotencyKey: paymentKey,
+		requestFingerprint,
+		data: payment.data,
+		scanLines: entries.map((entry) => entry.scanLine ?? 'historical'),
+		clJob: { sourceRows: payment.clSourceRows, paidRows: [] },
+	}
+}
+
+/** A finalized event and its credit are recorded in the same ledger write. */
+export function creditClJobRows(state: DualCursorState, intent: SettleIntent, evidence: readonly ClJobPaidRow[], skippedEvidence: readonly ClJobPaidRow[] = []): DualCursorState {
+	const job = intent.clJob
+	if (!job || intent.status === 'confirmed') return state
+	const current = state.settleIntents.find((item) => item.idempotencyKey === intent.idempotencyKey)
+	if (current !== intent) return state
+	const credited = new Set(job.paidRows.map((row) => row.eventKey))
+	const indices = new Map(intent.eventKeys.map((key, index) => [key, index]))
+	const pending = new Map(state.pending.map((row) => [normalizeEventKey(row.eventKey), row]))
+	const paid: ClJobPaidRow[] = []
+	const priorSkips = new Set((job.skippedRows ?? []).map((row) => row.eventKey))
+	let added = 0n
+	for (const row of evidence) {
+		const index = indices.get(row.eventKey)
+		if (index === undefined || credited.has(row.eventKey) || priorSkips.has(row.eventKey)) continue
+		const entry = pending.get(row.eventKey)
+		const source = job.sourceRows[index]!
+		if (entry && (entry.guardianId !== intent.guardianIds[index] || entry.amount !== intent.amounts[index] ||
+			entry.blockNumber !== source.blockNumber || entry.withdrawalIndex !== source.withdrawalIndex)) continue
+		credited.add(row.eventKey)
+		paid.push(row)
+		added += BigInt(intent.amounts[index]!)
+	}
+	const skips = skippedEvidence.filter((row) => {
+		if (!indices.has(row.eventKey) || credited.has(row.eventKey) || priorSkips.has(row.eventKey)) return false
+		priorSkips.add(row.eventKey)
+		return true
+	})
+	if (!paid.length && !skips.length) return state
+	const now = new Date().toISOString()
+	const next: SettleIntent = {
+		...intent,
+		status: credited.size === intent.eventKeys.length ? 'confirmed' : 'broadcast',
+		clJob: { ...job, paidRows: [...job.paidRows, ...paid], skippedRows: skips.length ? [...(job.skippedRows ?? []),...skips] : job.skippedRows },
+		updatedAt: now,
+	}
+	return removePendingKeys({
+		...state,
+		settleIntents: state.settleIntents.map((item) => item === intent ? next : item),
+		firstBatchSettledWei: (firstBatchSettledWeiOf(state) + added).toString(),
+	}, paid.map((row) => row.eventKey))
+}
+
 export function attachIntentToState(state: DualCursorState, intent: SettleIntent): DualCursorState {
-	// Same key only: a replaced intent with the same fingerprint stays as an audit record (see markIntentReplacedFailed).
-	const others = state.settleIntents.filter((i) => i.idempotencyKey !== intent.idempotencyKey)
+	// Existing IDs are never overwritten automatically. Even a failed intent requires an explicit recovery decision.
+	if (state.settleIntents.some((i) => i.idempotencyKey === intent.idempotencyKey)) {
+		throw new Error('SETTLE_INTENT_IDEMPOTENCY_CONFLICT')
+	}
 	return {
 		...state,
-		settleIntents: [...others, intent],
+		settleIntents: [...state.settleIntents, intent],
 		updatedAt: new Date().toISOString(),
 	}
 }
@@ -819,14 +1064,16 @@ export function firstBatchSettledWeiOf(state: DualCursorState): bigint {
 	}
 }
 
-/** Open settle intents reserve budget until confirmed/failed (survives restart). */
+/** Open settle intents, including per-row review holds, reserve budget until closed. */
 export function inFlightFirstBatchReserveWei(state: DualCursorState): bigint {
 	let sum = 0n
 	for (const i of state.settleIntents) {
-		if (i.status !== 'prepared' && i.status !== 'broadcast' && i.status !== 'uncertain') continue
-		for (const a of i.amounts) {
+		if (i.status !== 'prepared' && i.status !== 'broadcast' && i.status !== 'uncertain' && i.status !== 'review_hold') continue
+		const credited = new Set((i.clJob?.paidRows ?? []).map((row) => row.eventKey))
+		for (const [index, amount] of i.amounts.entries()) {
+			if (credited.has(i.eventKeys[index]!)) continue
 			try {
-				sum += BigInt(a)
+				sum += BigInt(amount)
 			} catch {
 				/* skip */
 			}
@@ -845,6 +1092,7 @@ export function remainingFirstBatchBudgetWei(state: DualCursorState, capWei: big
  * Used when ACK was lost after broadcast — must NOT invent a new batch.
  */
 export function rebuildSignerTxFromIntent(intent: SettleIntent, keyArray: string): VdrSignerTx {
+	if (intent.gasLimit === undefined) throw new Error('CL job must be queried by the original payment identity')
 	if (intent.status === 'uncertain' && !intent.txHash) {
 		// Still allowed to rebuild for signer lookup; caller must not blind-broadcast a new key.
 	}
@@ -926,39 +1174,13 @@ export function recordRealtimeLatency(state: DualCursorState, samplesMs: number[
 	}
 }
 
-/** Crash-safe persist: write temp → fsync → rename. */
-export function atomicWriteState(filePath: string, state: DualCursorState): void {
-	const dir = path.dirname(filePath)
-	fs.mkdirSync(dir, { recursive: true })
-	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
-	const body = JSON.stringify(state, null, 2) + '\n'
-	const fd = fs.openSync(tmp, 'w')
-	try {
-		fs.writeSync(fd, body)
-		fs.fsyncSync(fd)
-	} finally {
-		fs.closeSync(fd)
-	}
-	fs.renameSync(tmp, filePath)
-	try {
-		const dirFd = fs.openSync(dir, 'r')
-		try {
-			fs.fsyncSync(dirFd)
-		} finally {
-			fs.closeSync(dirFd)
-		}
-	} catch {
-		/* some FS ignore dir fsync */
-	}
-}
+export class StateWriteUncertainError extends Error {
+	readonly renamed: boolean
 
-export function readDualCursorStateFile(filePath: string, deployFloor: number): DualCursorState {
-	try {
-		if (!fs.existsSync(filePath)) return createInitialDualCursorState(deployFloor)
-		const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as LegacyClPayoutState
-		return migrateLegacyToDualCursor(raw, deployFloor)
-	} catch {
-		return createInitialDualCursorState(deployFloor)
+	constructor(message: string, renamed: boolean, options?: ErrorOptions) {
+		super(message, options)
+		this.name = 'StateWriteUncertainError'
+		this.renamed = renamed
 	}
 }
 
@@ -1002,6 +1224,7 @@ export function prepareRebuiltSettleIntent(
 	keyArray: string,
 	now?: Date
 ): SettleIntent {
+	if (prev.gasLimit === undefined) throw new Error('CL job cannot be rebuilt')
 	const base = prepareSettleIntent({
 		to: prev.to,
 		guardianIds: prev.guardianIds.map((g) => BigInt(g)),
@@ -1033,4 +1256,21 @@ export function markIntentReplacedFailed(state: DualCursorState, idempotencyKey:
 		return { ...i, status: 'failed' as const, note, updatedAt: now }
 	})
 	return { ...state, settleIntents, updatedAt: now }
+}
+
+/** One bounded window spans the entire prepared flush, including every gas fragment and batch. */
+export async function dispatchClWorkWindow<T>(items: readonly T[], concurrency: number, work: (item: T) => Promise<void>, stopped: () => boolean): Promise<void> {
+	let next = 0
+	let failed = false
+	const dispatch = async () => {
+		try {
+			while (!failed && !stopped() && next < items.length) await work(items[next++]!)
+		} catch (error) {
+			failed = true
+			throw error
+		}
+	}
+	const results = await Promise.allSettled(Array.from({ length: Math.min(concurrency, items.length) }, () => dispatch()))
+	const failure = results.find((result) => result.status === 'rejected')
+	if (failure?.status === 'rejected') throw failure.reason
 }

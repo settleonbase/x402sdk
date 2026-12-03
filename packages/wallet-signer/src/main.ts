@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import './noWebSocket'
+import { createGuardedClIngress, type GuardedClIngress } from './clPaymentIngress'
 import { mkdirSync } from 'node:fs'
 import { startAdminFromConfig } from './adminServer'
 import { assertDataMount, loadConfig, type Config } from './config'
@@ -23,7 +24,12 @@ function main(): void {
 	}
 	mkdirSync(config.dataDir, { recursive: true, mode: 0o700 })
 	mkdirSync(config.logDir, { recursive: true, mode: 0o700 })
-	const svc = new SignerService(config)
+	let clIngress: GuardedClIngress | undefined
+	if (config.rpc.clPaymentTls) {
+		try { clIngress = createGuardedClIngress(config.rpc.clPaymentTls) }
+		catch { process.stderr.write('[wallet-signer] CL payment listener unavailable: registered request verifier failed to load\n') }
+	}
+	const svc = new SignerService(config, undefined, clIngress)
 	const admin = startAdminFromConfig(svc, config)
 	const rpc = startRpcServers(svc, config.rpc, makeListenerSink(svc))
 	svc.start()

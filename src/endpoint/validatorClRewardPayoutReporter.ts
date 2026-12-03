@@ -1,7 +1,7 @@
 /**
  * CL consensus-layer skim payout reporter (VDR production dual-cursor).
  *
- * Dual-line scan:
+ * Dual-line scan (PM-VDR-DUAL-CURSOR-H-2026-11-10):
  * - Lock H = tip−depth once (blockNumber + blockHash); history scans cursor+1…H;
  *   realtime scans H+1…safeTip filling every missing block.
  * - Shared pending + same on-chain eventKey namespace; single settler lane.
@@ -9,27 +9,22 @@
  * - Enqueue+cursor and settle intents persist via atomic fsync rename.
  * - ACK-lost recovery reuses signer idempotencyKey + request fingerprint (no blind resend).
  *
- * Gas: resolveGasLimit default/hard-cap ≤800000 (signer maxGas stays 800000).
- * Amount: FORCE_BLOCK before settle broadcast — CONET_VDR_PAYOUT_MAX_AMOUNT_WEI
- * defaults to CAP_B 44885338300000000 (0.0448853383 CNET). An entry with
- * amount > CAP is held pending (pre-sign, signer never sees that eventKey,
- * no calldata). Sibling entries each ≤ CAP are packed so every settle tx
- * sum ≤ CAP and count ≤ maxEntries (default 29). A single over-CAP amount
- * is never split into under-CAP txs.
- *
- * First-batch cumulative wei budget (default = CAP_B): selectEntriesUnderFirstBatchBudget
- * takes only rows that fit remainingFirstBatchBudgetWei (settled + in-flight reserve).
- * Deferred rows stay pending (no pool wipe). CONET_VDR_FIRST_BATCH_BUDGET_WEI=0 disables
- * the cumulative gate (per-pack CAP + peel still apply). Per-tx n ≤ resolveMaxEntriesPerTx.
+ * The resident offers a business job after persisting its original key. The signer owns
+ * gas, child transactions and execution. Amount qualification remains per reward, and
+ * the signer enforces the 4 CNET source-block budget across wallets and beneficiary classes.
+ * The existing first-batch release budget remains independent of that admission cap.
  *
  * Live cutover NOT performed here — enablement remains env-gated for
- * approval recorded elsewhere.
+ * project-owner approval.
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
-import { homedir } from 'node:os'
+import net from 'node:net'
+import { request as httpRequest } from 'node:http'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { ethers } from 'ethers'
 import Colors from 'colors/safe'
 import { logger } from '../logger'
@@ -58,34 +53,69 @@ function resolveValidatorDepositRedeemAddress(): string | null {
 }
 import {
 	buildVdrSignerTx,
+	buildClJobPayment,
+	clJobIdentity,
+	encodeSettleNodeRewards,
+	encodeGuardedSettlement,
+	GUARDED_SETTLE_SELECTOR,
+	isGuardedSettlement,
+	readClJobPayment,
+	sendClJobPayment,
+	SETTLE_ENTRY_MAX,
+	claimTicketRef,
 	readVdrSignerConfig,
-	signerSendOnce,
+	readSignerP4Observation,
+	signerRequestFingerprint,
+	signerReadiness,
+	buildSignerClRequestBody,
+	readSignerHttpResponse,
+	SignerOutcomeUnknownError,
+	type SignerReadiness,
+	type SignerP4Observation,
+	type VdrSignerConfig,
 	type VdrSignerTx,
+	type ClJobIdentity,
+	type ClJobObservation,
+	type ClJobPayment,
 } from './vdrPayoutSigner'
 import {
 	type DualCursorState,
 	type PendingEntryJson,
 	type ScanLine,
+	type SignerControlState,
 	type SettleIntent,
+	type ClJobPaidRow,
+	StateWriteUncertainError,
 	applyReorgRollback,
+	applyStartupHolds,
+	assertHoldsNotShrunk,
 	attachIntentToState,
-	atomicWriteState,
 	commitScanProgress,
+	creditClJobRows,
+	explicitHoldSets,
+	explicitHoldsDigest,
 	fixBoundaryAtStart,
+	holdEventKeys,
+	isUnverifiedFinalRefusalNote,
+	isP4ReconciledIntent,
+	isRetryableRefusal,
+	noteOpenIntent,
+	NOT_SIGNED_RETRY_NOTE_PREFIX,
+	SIGNER_ADMISSION_RETRY_NOTE,
+	dispatchClWorkWindow,
+	SIGNER_ADMISSION_OFFER_NOTE,
+	TRANSIENT_NOT_SIGNED_CODES,
 	isHistoricalComplete,
 	needsSpanSkip,
 	skipHistoricalOverSpans,
 	markIntentBroadcast,
 	markIntentConfirmed,
-	markIntentFailed,
-	markIntentReplacedFailed,
 	markIntentUncertain,
 	migrateLegacyToDualCursor,
 	planFlushOrder,
 	planScanRanges,
-	nextRebuildSeq,
-	prepareRebuiltSettleIntent,
 	prepareSettleIntent,
+	prepareClJobIntent,
 	rebuildSignerTxFromIntent,
 	recordRealtimeLatency,
 	remainingFirstBatchBudgetWei,
@@ -93,16 +123,53 @@ import {
 	resolveConfirmationDepth,
 	resolveHistoricalFlushFloor,
 	resolveRealtimeFlushQuota,
+	UNVERIFIED_FINAL_REFUSAL_NOTE_PREFIX,
 	withdrawalEventKey,
 	type LegacyClPayoutState,
 } from './vdrDualCursor'
+import {
+	applyP4DispositionAtomically,
+	captureP4CommitSnapshot,
+	classifyP4Rows,
+	retainP4OriginalSignerAck,
+	type P4RowEvidence,
+	type P4UnsignedEvidence,
+} from './p4ReviewDisposition'
+import {
+	OPS_SOCKET_ENV,
+	appendStopAudit,
+	resolveOpsSocketPath,
+	startStopControlServer,
+	type StopControlCommand,
+	type StopControlServer,
+} from './claimStopControl'
+import {
+	CL_REWARD_MAX_WEI,
+	ATTRIBUTION_CONFIG_ENV,
+	DepositHistory,
+	VerdictStore,
+	blockTable,
+	judgeWithdrawal,
+	loadAttributionRules,
+	payeeStillCurrent,
+	type JudgedWithdrawal,
+	type AttributionRules,
+	type ChainReads,
+	type DepositLog,
+	type SavedVerdict,
+	type ValidatorRecord,
+} from './clAttribution'
 
 const PAYOUT_ABI = [
 	'function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys) external',
 	'function getNodeByValidatorPubkeyHash(bytes32 pubkeyHash) view returns (uint256 guardianId)',
 	'function guardianIdBeneficiary(uint256 guardianId) view returns (address)',
 	'function consumedRewardEventKey(bytes32 key) view returns (bool)',
+	'function getNodeValidator(uint256 guardianId) view returns (bytes pubkey, address withdrawalBeneficiary, uint64 registeredAt, uint64 exitedAt, bool active)',
 ] as const
+const SETTLED_EVENT = new ethers.Interface([
+	'event NodeRewardSettled(uint256 indexed guardianId,address indexed beneficiary,uint256 amount,bytes32 indexed eventKey)',
+])
 
 function resolveClaimRpcUrl(): string {
 	return requireClaimRpcUrlEnv()
@@ -124,22 +191,220 @@ export type FlushTestHooks = {
 	contract?: (addr: string) => unknown
 	signerConfig?: { socketPath: string; keyArray: string }
 	signerSend?: (tx: VdrSignerTx) => Promise<{ hash: string }>
+	clJob?: {
+		beneficiary?: (entry: PayoutEntry) => string
+		send: (payment: ClJobPayment) => Promise<void>
+		read: (identity: ClJobIdentity, expectedKeys: readonly string[]) => Promise<ClJobObservation>
+	}
+	beforeSignerDispatch?: () => Promise<void>
+	/** Readiness stand-in. Without signerSend it does not open any transport. */
+	signerStatus?: () => Promise<SignerReadiness>
+	/** Local harness injection only; production has no provider until an approved signer/ledger interface exists. */
+	p4EvidenceProvider?: (intent: SettleIntent, snapshot: ReturnType<typeof captureP4CommitSnapshot>) => Promise<{
+		ledgerId: string
+		evidence: P4UnsignedEvidence
+		rows: P4RowEvidence[]
+		release: () => void | Promise<void>
+	} | null>
 	workerTimeoutMs?: number
 	/** Flush job watchdog cap in ms (test only; production reads CONET_VALIDATOR_CL_FLUSH_JOB_WATCHDOG_MS). */
 	flushJobWatchdogMs?: number
+	/** The judgement's rules and chain reads (test only). Without it a test build treats queued rows as cleared. */
+	attribution?: { rules: AttributionRules | null; reads?: ChainReads }
 	/** Observe every committed scan window (test only). */
 	onScanCommit?: (rec: { line: ScanLine; from: number; okThrough: number }) => void
 	/** Observe a history skip over a realtime span (test only). */
 	onSpanSkip?: (rec: { from: number; to: number }) => void
 }
 let flushTestHooks: FlushTestHooks = {}
+/**
+ * The one writer of the ledger file. Not exported: nothing outside this module can replace the ledger through it.
+ */
+function atomicWriteState(filePath: string, state: DualCursorState): void {
+	const dir = path.dirname(filePath)
+	fs.mkdirSync(dir, { recursive: true })
+	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+	const body = Buffer.from(JSON.stringify(state, null, 2) + '\n', 'utf8')
+	let fd: number | undefined
+	let tempCreated = false
+	let renamed = false
+	try {
+		fd = fs.openSync(tmp, 'wx')
+		tempCreated = true
+		const written = fs.writeSync(fd, body, 0, body.length, null)
+		if (written !== body.length) throw new Error(`short state write: ${written}/${body.length}`)
+		fs.fsyncSync(fd)
+		fs.closeSync(fd)
+		fd = undefined
+		fs.renameSync(tmp, filePath)
+		renamed = true
+		const dirFd = fs.openSync(dir, 'r')
+		try {
+			fs.fsyncSync(dirFd)
+		} finally {
+			fs.closeSync(dirFd)
+		}
+	} catch (error) {
+		if (fd !== undefined) {
+			try { fs.closeSync(fd) } catch { /* preserve the original write error */ }
+		}
+		if (tempCreated && !renamed) {
+			try { fs.unlinkSync(tmp) } catch { /* best-effort cleanup of this call's exclusive temp */ }
+		}
+		throw new StateWriteUncertainError(
+			`state write durability uncertain (renamed=${renamed})`,
+			renamed,
+			{ cause: error }
+		)
+	}
+}
 export function __setFlushTestHooks(h: FlushTestHooks | null): void {
+	refuseInResident('__setFlushTestHooks')
 	flushTestHooks = h ?? {}
+	if (h) clearSignerBackoff()
 }
 
-async function sendSignerTx(tx: VdrSignerTx, socketPath: string): Promise<{ hash: string }> {
-	if (flushTestHooks.signerSend) return flushTestHooks.signerSend(tx)
-	return signerSendOnce(tx, socketPath)
+/** Test and harness entry points must not reach a resident writer: it is controlled only through the ops entry. */
+function refuseInResident(name: string): void {
+	if (residentStateWriterLease || residentClaimStopProjection) throw new Error(`CLAIM_TEST_ENTRY_REFUSED_IN_RESIDENT ${name}`)
+}
+
+function signerTransportAvailable(): boolean {
+	// @send-stand-in-begin (removed from the production build)
+	if (typeof flushTestHooks.signerSend === 'function' || flushTestHooks.clJob) return true
+	// @send-stand-in-end
+	return realTransportAllowed()
+}
+
+function usesAutonomousSigner(): boolean {
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.clJob) return true
+	// @send-stand-in-end
+	return realTransportAllowed()
+}
+
+class SyntheticSignerDispatchBlocked extends Error {}
+
+function resolveSignerConfig(): VdrSignerConfig | null {
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.signerConfig) return flushTestHooks.signerConfig
+	// @send-stand-in-end
+	return readVdrSignerConfig()
+}
+
+async function sendSignerTx(tx: VdrSignerTx): Promise<{ hash: string }> {
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.signerSend) {
+		assertReporterStopProjectionOpen()
+		const latest = peekLatestState()
+		const intent = latest.settleIntents.find((item) => item.idempotencyKey === tx.idempotencyKey)
+		if (stateWriteUncertain || intent?.status !== 'prepared' || !ownsPayment(latest, intent)) {
+			throw new SyntheticSignerDispatchBlocked('CLAIM_SYNTHETIC_DISPATCH_BLOCKED_AFTER_COMMIT')
+		}
+		return flushTestHooks.signerSend(tx)
+	}
+	// @send-stand-in-end
+	throw new SyntheticSignerDispatchBlocked('CLAIM_LEGACY_SEND_UNAVAILABLE')
+}
+
+// @send-stand-in-begin (removed from the production build)
+/** Test-only transport for legacy wire response and hold fixtures. */
+function postSignerClRequest(tx: VdrSignerTx, socketPath: string, timeoutMs = 60_000): Promise<{ hash: string }> {
+	if (!socketPath.trim()) return Promise.reject(new Error('vdr payout signer socket is not configured'))
+	let body: string
+	try {
+		body = buildSignerClRequestBody(tx)
+	} catch (e) {
+		return Promise.reject(e)
+	}
+	return new Promise((resolve, reject) => {
+		let settled = false
+		const fail = (reason: string) => {
+			if (settled) return
+			settled = true
+			reject(new SignerOutcomeUnknownError(reason))
+		}
+		const req = httpRequest(
+			{ socketPath, path: '/rpc', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } },
+			(res) => { void readSignerHttpResponse(res).then(resolve, reject) }
+		)
+		req.setTimeout(timeoutMs, () => {
+			fail('request_timeout')
+			req.destroy()
+		})
+		req.on('error', () => fail('request_error'))
+		req.on('abort', () => fail('request_aborted'))
+		req.end(body)
+	})
+}
+// @send-stand-in-end
+
+/** Transport check for test builds only; the production package is built without it. */
+/** Test builds only: one scan of a block range, as a scan worker reads it (no ledger write). */
+export function __engHarnessScanBlocks(provider: unknown, contract: unknown, proxy: string, from: number, to: number, line: ScanLine = 'historical') {
+	refuseInResident('__engHarnessScanBlocks')
+	return scanBlocksIntoPending(provider as ethers.JsonRpcProvider, contract as ethers.Contract, proxy, from, to, line)
+}
+
+export function __engHarnessSignerSendOnce(tx: VdrSignerTx, socketPath: string, timeoutMs?: number): Promise<{ hash: string }> {
+	refuseInResident('__engHarnessSignerSendOnce')
+	return postSignerClRequest(tx, socketPath, timeoutMs)
+}
+
+/** The real signer transport exists only for a resident writer whose STOP was released through the ops entry. */
+function realTransportAllowed(): boolean {
+	return residentStateWriterLease !== null && residentClaimStopProjection !== null && residentStopReleased
+}
+
+async function readSignerReadiness(config: VdrSignerConfig): Promise<SignerReadiness> {
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.signerStatus) return flushTestHooks.signerStatus()
+	if (flushTestHooks.signerSend) return { ready: true, reason: 'test stand-in' }
+	// @send-stand-in-end
+	if (!realTransportAllowed()) return { ready: false, reason: 'not_a_released_resident' }
+	return signerReadiness(config)
+}
+
+/** Refusals that pass by themselves (locked, rate or budget, busy keys, fee cap, registry, upstream). */
+const SIGNER_BACKOFF_MAX_MS = 600_000
+/** Reasons that hold for every batch alike (locked, no free key, fee cap, registry): a repeat refused so ends the round. */
+const SHARED_REFUSAL_CODES: ReadonlySet<number> = new Set([-32001, -32005, -32006, -32010])
+/** With this many batches waiting as refused-and-not-signed, every round says so. It stops nothing. */
+const WAITING_NOT_SIGNED_ALERT = 8
+/** In-memory order of repeat turns: the intent that has waited longest for one goes next. */
+const repeatTurns = new Map<string, number>()
+let repeatTurnCounter = 0
+let roundRepeatRefused = false
+let roundSigned = false
+let signerBackoffUntil = 0
+let signerBackoffMs = 0
+/** Set by a signer failure that ends the round: no further batch is offered in the same round. */
+let flushRoundStopped = false
+
+function stopFlushRound(reason: string): void {
+	flushRoundStopped = true
+	extendSignerBackoff(`flush round stopped (${reason})`)
+}
+
+function extendSignerBackoff(what: string): void {
+	signerBackoffMs = Math.min(SIGNER_BACKOFF_MAX_MS, Math.max(resolveTickMs(), signerBackoffMs * 2))
+	signerBackoffUntil = Date.now() + signerBackoffMs
+	logger(Colors.yellow(`[validatorClRewardPayout] ${what}; next attempt in ${Math.round(signerBackoffMs / 1000)}s`))
+}
+
+function clearSignerBackoff(): void {
+	signerBackoffMs = 0
+	signerBackoffUntil = 0
+}
+
+function assertReporterStopProjectionOpen(): void {
+	const paths = residentClaimStopProjection
+	if (!paths) return
+	try {
+		if (!residentStopReleased || readStopProjection(paths) !== false) throw new Error('CLAIM_STOP_PROJECTION_CLOSED')
+	} catch {
+		throw new SyntheticSignerDispatchBlocked('CLAIM_STOP_PROJECTION_NOT_OPEN')
+	}
 }
 
 function makeReadContract(addr: string, provider: ethers.JsonRpcProvider): ethers.Contract {
@@ -154,6 +419,16 @@ function createClaimRpcProvider(): ethers.JsonRpcProvider {
 	return new ethers.JsonRpcProvider(req, undefined, { staticNetwork: true, batchMaxCount: 1 })
 }
 
+async function requireClaimChain(provider: ethers.JsonRpcProvider): Promise<void> {
+	let network: ethers.Network
+	try {
+		network = await provider.getNetwork()
+	} catch {
+		throw new Error('RPC_CHAIN_ID_UNKNOWN')
+	}
+	if (network.chainId !== 224422n) throw new Error('RPC_CHAIN_ID_MISMATCH')
+}
+
 type BlockWithdrawal = {
 	index: string
 	validatorIndex: string
@@ -164,10 +439,12 @@ type BlockWithdrawal = {
 type RpcBlock = {
 	number?: string
 	hash?: string
+	timestamp?: string
 	withdrawals?: BlockWithdrawal[]
 }
 
 type PayoutEntry = {
+	expectedBeneficiary?: string
 	guardianId: bigint
 	amount: bigint
 	eventKey: string
@@ -192,9 +469,11 @@ function assertAmountCapOrAbort(entries: PayoutEntry[]): {
 	batchSumWei: string
 	capWei: string
 } {
-	const capWei = resolveMaxAmountWei()
+	const capWei = CL_SOURCE_BLOCK_CAP_WEI
 	const sum = batchSumWei(entries)
-	if (sum > capWei) {
+	const blockTotals = new Map<number, bigint>()
+	for (const entry of entries) blockTotals.set(entry.blockNumber, (blockTotals.get(entry.blockNumber) ?? 0n) + entry.amount)
+	if ([...blockTotals.values()].some((amount) => amount > capWei)) {
 		return {
 			ok: false,
 			reason: 'amount_cap_block',
@@ -211,14 +490,753 @@ let payoutStarted = false
  * It is never rebuilt from the in-memory pending Map; pending lives only in state.pending.
  */
 let stateCache: { file: string; state: DualCursorState } | null = null
+let stateWriteUncertain: StateWriteUncertainError | null = null
+// Process-local cache version only. It is not a durable commit credential.
+let reporterCacheVersion = 0
+// True only when this process's latest cached object came from a successful atomicWriteState return.
+let reporterCacheHasDurableWriteProof = false
 /** Merge queue: every ledger write runs one at a time, each on the latest committed state. */
 let stateQueue: Promise<unknown> = Promise.resolve()
+type StateWriterLease = {
+	readonly filePath: string
+	readonly parentPath: string
+	readonly parentDev: number
+	readonly parentIno: number
+	readonly lockDev: number
+	readonly lockIno: number
+	readonly lockFd: number
+	readonly generation: string
+	readonly ownerDev: number
+	readonly ownerIno: number
+	ledgerDev: number | null
+	ledgerIno: number | null
+	updateLedgerIdentity(): void
+	readonly lockDir: string
+	readonly ownerPath: string
+	readonly ownerText: string
+	release(): void
+}
+let residentStateWriterLease: StateWriterLease | null = null
+let activeStateWriterLease: StateWriterLease | null = null
+let residentWriterAcceptingMutations = false
+const activeReporterJobs = new Set<Promise<void>>()
+let reporterStopPromise: Promise<void> | null = null
+let reporterStopping = false
+type ClaimStopProjectionPaths = Readonly<{ filePath: string; fencePath: string; parentPath: string; parentDev: number; parentIno: number; gid: number; writerLeaseFile: string; challengeSocket: string }>
+type ClaimWriterProjectionIdentity = Readonly<{
+	bootId: string
+	pid: number
+	startTicks: string
+	uid: number
+	generation: string
+	lockDev: number
+	lockIno: number
+	witnessDev: number
+	witnessIno: number
+}>
+const CLAIM_STOP_PROJECTION_ENV = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION'
+const CLAIM_STOP_PROJECTION_GID_ENV = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION_GID'
+const CLAIM_WRITER_LEASE_FILE_ENV = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_WRITER_LEASE_FILE'
+const CLAIM_STOP_CHALLENGE_SOCKET_ENV = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_CHALLENGE_SOCKET'
+const CLAIM_STOP_FENCE_BYTES = Buffer.from('CONET_CLAIM_STOP_FENCE_V1\n', 'utf8')
+/**
+ * Set only by a committed release through the ops entry and cleared by every committed STOP. A resident never
+ * pays while it is false, whatever the cached ledger object says. It does not survive the process.
+ */
+let residentStopReleased = false
+let stopControlServer: StopControlServer | null = null
+let residentClaimStopProjection: ClaimStopProjectionPaths | null = null
+let claimStopFenceOwned = false
+
+function resolveClaimStopProjection(stateFile: string, required = false): ClaimStopProjectionPaths | null {
+	const configured = process.env[CLAIM_STOP_PROJECTION_ENV]?.trim() ?? ''
+	if (!configured) {
+		if (required) throw new Error('CLAIM_STOP_PROJECTION_PATH_REQUIRED')
+		return null
+	}
+	if (!path.isAbsolute(configured)) throw new Error('CLAIM_STOP_PROJECTION_PATH_MUST_BE_ABSOLUTE')
+	const leaseFile = process.env[CLAIM_WRITER_LEASE_FILE_ENV]?.trim() ?? ''
+	const challengeSocket = process.env[CLAIM_STOP_CHALLENGE_SOCKET_ENV]?.trim() ?? ''
+	const gidText = process.env[CLAIM_STOP_PROJECTION_GID_ENV]?.trim() ?? ''
+	if (!path.isAbsolute(leaseFile) || !path.isAbsolute(challengeSocket) || !/^\d+$/.test(gidText)) throw new Error('CLAIM_STOP_SHARED_BINDING_REQUIRED')
+	const ledger = path.resolve(stateFile)
+	const filePath = path.resolve(configured)
+	const parentPath = path.dirname(filePath)
+	const resolvedLease = path.resolve(leaseFile)
+	const resolvedSocket = path.resolve(challengeSocket)
+	const names = [path.basename(filePath), path.basename(`${filePath}.fence`), path.basename(resolvedLease), path.basename(resolvedSocket)]
+	if (new Set(names).size !== names.length || filePath === ledger || `${filePath}.fence` === ledger || parentPath === path.dirname(ledger) ||
+		path.dirname(resolvedLease) !== parentPath || path.dirname(resolvedSocket) !== parentPath || resolvedLease === resolvedSocket) {
+		throw new Error('CLAIM_STOP_PROJECTION_DIRECTORY_BINDING_INVALID')
+	}
+	const parent = fs.lstatSync(parentPath)
+	const uid = typeof process.geteuid === 'function' ? process.geteuid() : -1
+	const gid = Number(gidText)
+	if (!parent.isDirectory() || parent.isSymbolicLink() || fs.realpathSync(parentPath) !== parentPath ||
+		parent.uid !== uid || parent.gid !== gid || (parent.mode & 0o7777) !== 0o2710) {
+		throw new Error('CLAIM_STOP_PROJECTION_PARENT_UNTRUSTED')
+	}
+	const lease = fs.lstatSync(resolvedLease)
+	if (!lease.isFile() || lease.isSymbolicLink() || lease.nlink !== 1 || lease.uid !== uid || lease.gid !== gid || (lease.mode & 0o777) !== 0o640) {
+		throw new Error('CLAIM_WRITER_FLOCK_FILE_UNTRUSTED')
+	}
+	return Object.freeze({
+		filePath,
+		fencePath: `${filePath}.fence`,
+		parentPath,
+		parentDev: parent.dev,
+		parentIno: parent.ino,
+		gid,
+		writerLeaseFile: resolvedLease,
+		challengeSocket: resolvedSocket,
+	})
+}
+
+function assertStopProjectionParent(paths: ClaimStopProjectionPaths): void {
+	const current = fs.lstatSync(paths.parentPath)
+	if (!current.isDirectory() || current.isSymbolicLink() || current.dev !== paths.parentDev || current.ino !== paths.parentIno ||
+		current.uid !== currentUid() || current.gid !== paths.gid || (current.mode & 0o7777) !== 0o2710 ||
+		fs.realpathSync(paths.parentPath) !== paths.parentPath) throw new Error('CLAIM_STOP_PROJECTION_PARENT_CHANGED')
+}
+
+function currentUid(): number {
+	if (typeof process.geteuid !== 'function') throw new Error('CLAIM_UID_UNAVAILABLE')
+	return process.geteuid()
+}
+
+const BOOT_ID_ENV = 'CONET_CLAIM_BOOT_ID'
+
+/** 32 hex digits, with or without the dashes of the kernel file, as the dashed lower-case form. */
+function bootIdForm(raw: string): string | null {
+	const text = raw.trim().toLowerCase()
+	if (!/^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/.test(text)) return null
+	const hex = text.replace(/-/g, '')
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+/**
+ * The id of the present boot. A unit hardened with ProcSubset=pid hides /proc/sys, so the unit passes the same id
+ * from the service manager (Environment=CONET_CLAIM_BOOT_ID=%b). Where the kernel file can be read it decides, and a
+ * unit value that differs from it refuses. With neither there is no identity.
+ */
+export function resolveBootId(readKernel: () => string, fromUnit: string | undefined): string {
+	let kernel: string | null = null
+	try {
+		kernel = readKernel()
+	} catch (e) {
+		const code = (e as NodeJS.ErrnoException).code
+		if (code !== 'ENOENT' && code !== 'EACCES' && code !== 'EPERM') throw e
+	}
+	const unit = fromUnit === undefined || fromUnit.trim() === '' ? null : bootIdForm(fromUnit)
+	if (fromUnit !== undefined && fromUnit.trim() !== '' && unit === null) throw new Error('CLAIM_WRITER_BOOT_ID_INVALID')
+	if (kernel !== null) {
+		const seen = bootIdForm(kernel)
+		if (seen === null) throw new Error('CLAIM_WRITER_BOOT_ID_INVALID')
+		if (unit !== null && unit !== seen) throw new Error('CLAIM_WRITER_BOOT_ID_MISMATCH')
+		return seen
+	}
+	if (unit === null) throw new Error('CLAIM_WRITER_BOOT_ID_UNAVAILABLE')
+	return unit
+}
+
+function linuxProcessStartTicks(pid: number): { bootId: string; startTicks: string; uid: number } {
+	if (process.platform !== 'linux' || !Number.isSafeInteger(pid) || pid <= 0) throw new Error('CLAIM_WRITER_IDENTITY_UNSUPPORTED')
+	const bootId = resolveBootId(() => fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8'), process.env[BOOT_ID_ENV])
+	const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+	const close = stat.lastIndexOf(')')
+	if (close < 0) throw new Error('CLAIM_WRITER_PROC_STAT_INVALID')
+	const fields = stat.slice(close + 1).trim().split(/\s+/)
+	const startTicks = fields[19]
+	if (!startTicks || !/^\d+$/.test(startTicks)) throw new Error('CLAIM_WRITER_START_TICKS_INVALID')
+	const procStat = fs.statSync(`/proc/${pid}`)
+	if (!Number.isSafeInteger(procStat.uid) || procStat.uid < 0) throw new Error('CLAIM_WRITER_PROC_UID_INVALID')
+	return { bootId, startTicks, uid: procStat.uid }
+}
+
+function currentClaimWriterIdentity(): ClaimWriterProjectionIdentity {
+	const lease = activeStateWriterLease ?? residentStateWriterLease
+	if (!lease || typeof process.geteuid !== 'function') throw new Error('CLAIM_WRITER_LEASE_IDENTITY_UNAVAILABLE')
+	const kernel = linuxProcessStartTicks(process.pid)
+	const lockFdStat = fs.fstatSync(lease.lockFd)
+	const lockPathStat = fs.lstatSync(lease.lockDir)
+	const uid = process.geteuid()
+	if (kernel.uid !== uid || lockFdStat.dev !== lease.lockDev || lockFdStat.ino !== lease.lockIno ||
+		!lockPathStat.isDirectory() || lockPathStat.isSymbolicLink() || lockPathStat.dev !== lease.lockDev ||
+		lockPathStat.ino !== lease.lockIno || lockPathStat.uid !== uid || (lockPathStat.mode & 0o777) !== 0o700) {
+		throw new Error('CLAIM_WRITER_LEASE_IDENTITY_CHANGED')
+	}
+	const projection = residentClaimStopProjection
+	if (!projection) throw new Error('CLAIM_STOP_PROJECTION_REQUIRED')
+	const witness = assertKernelFlockHeld(projection.writerLeaseFile, process.pid, uid, projection.gid)
+	return Object.freeze({ bootId: kernel.bootId, pid: process.pid, startTicks: kernel.startTicks, uid, generation: lease.generation,
+		lockDev: lease.lockDev, lockIno: lease.lockIno, witnessDev: witness.dev, witnessIno: witness.ino })
+}
+
+function linuxDeviceParts(dev: number): { major: bigint; minor: bigint } {
+	const value = BigInt(dev)
+	return { major: ((value >> 8n) & 0xfffn) | ((value >> 32n) & ~0xfffn), minor: (value & 0xffn) | ((value >> 12n) & ~0xffn) }
+}
+
+/** True if one of the fdinfo texts shows an exclusive flock of this pid on exactly this device and inode. */
+export function fdinfoShowsLock(fdinfos: readonly string[], pid: number, dev: number, ino: number): boolean {
+	const { major, minor } = linuxDeviceParts(dev)
+	return fdinfos.some((text) => text.split('\n').some((line) => {
+		const m = /^lock:\s*\d+:\s+FLOCK\s+ADVISORY\s+WRITE\s+(\d+)\s+([0-9a-f]+):([0-9a-f]+):(\d+)\s/i.exec(`${line} `)
+		return !!m && Number(m[1]) === pid && BigInt(`0x${m[2]}`) === major && BigInt(`0x${m[3]}`) === minor && BigInt(m[4]!) === BigInt(ino)
+	}))
+}
+
+function ownFdinfos(): string[] {
+	const out: string[] = []
+	for (const fd of fs.readdirSync('/proc/self/fdinfo')) {
+		try {
+			out.push(fs.readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8'))
+		} catch {
+			// a descriptor that closed since the listing, such as the one used to list
+		}
+	}
+	return out
+}
+
+function assertKernelFlockHeld(file: string, pid: number, uid: number, expectedGid: number): { dev: number; ino: number } {
+	if (!file || process.platform !== 'linux') throw new Error('CLAIM_WRITER_FLOCK_UNAVAILABLE')
+	const before = fs.lstatSync(file)
+	if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.uid !== uid ||
+		before.gid !== expectedGid || (before.mode & 0o777) !== 0o640) {
+		throw new Error('CLAIM_WRITER_FLOCK_PATH_UNTRUSTED')
+	}
+	const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+	let st: fs.Stats
+	try {
+		st = fs.fstatSync(fd)
+		if (!st.isFile() || st.dev !== before.dev || st.ino !== before.ino || st.nlink !== 1) throw new Error('CLAIM_WRITER_FLOCK_FD_REBOUND')
+	} finally { fs.closeSync(fd) }
+	if (pid !== process.pid) throw new Error('CLAIM_WRITER_FLOCK_UNAVAILABLE')
+	// The lock is listed under this process's own descriptor inherited from flock --no-fork; unlike /proc/locks that
+	// stays visible in a unit hardened with ProcSubset=pid.
+	const held = fdinfoShowsLock(ownFdinfos(), pid, st.dev, st.ino)
+	const after = fs.lstatSync(file)
+	if (!held || after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size || after.mode !== before.mode ||
+		after.uid !== before.uid || after.gid !== before.gid) throw new Error('CLAIM_WRITER_FLOCK_NOT_HELD_BY_PROCESS')
+	return { dev: before.dev, ino: before.ino }
+}
+
+function statOptional(file: string): fs.Stats | null {
+	try { return fs.lstatSync(file) } catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null
+		throw error
+	}
+}
+
+function assertProjectionFileStat(stat: fs.Stats, maxBytes = 1024): void {
+	const euid = typeof process.geteuid === 'function' ? process.geteuid() : -1
+	if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size <= 0 || stat.size > maxBytes ||
+	(stat.mode & 0o777) !== 0o640 || (euid >= 0 && stat.uid !== euid) || !residentClaimStopProjection || stat.gid !== residentClaimStopProjection.gid) {
+		throw new Error('CLAIM_STOP_PROJECTION_FILE_UNTRUSTED')
+	}
+}
+
+function assertProjectionGroup(filePath: string, expectedGid: number): void {
+	const parent = fs.lstatSync(path.dirname(filePath))
+	const file = fs.lstatSync(filePath)
+	if (!parent.isDirectory() || parent.isSymbolicLink() || parent.uid !== currentUid() || parent.gid !== expectedGid ||
+		(parent.mode & 0o7777) !== 0o2710 || !file.isFile() || file.isSymbolicLink() || file.uid !== currentUid() ||
+		file.gid !== expectedGid || (file.mode & 0o777) !== 0o640) throw new Error('CLAIM_STOP_PROJECTION_GROUP_INVALID')
+}
+
+function projectionFencePresent(paths: ClaimStopProjectionPaths): boolean {
+	assertStopProjectionParent(paths)
+	const stat = statOptional(paths.fencePath)
+	if (!stat) return false
+	const euid = typeof process.geteuid === 'function' ? process.geteuid() : -1
+	if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size < 0 || stat.size > CLAIM_STOP_FENCE_BYTES.length ||
+		(stat.mode & 0o022) !== 0 || (euid >= 0 && stat.uid !== euid && stat.uid !== 0)) throw new Error('CLAIM_STOP_FENCE_INVALID')
+	let fd: number | undefined
+	try {
+		fd = fs.openSync(paths.fencePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+		const beforeFd = fs.fstatSync(fd)
+		if (!beforeFd.isFile() || beforeFd.dev !== stat.dev || beforeFd.ino !== stat.ino || beforeFd.size !== stat.size) throw new Error('CLAIM_STOP_FENCE_CHANGED_BEFORE_READ')
+		const bytes = Buffer.alloc(CLAIM_STOP_FENCE_BYTES.length + 1)
+		let length = 0
+		while (length < bytes.length) {
+			const count = fs.readSync(fd, bytes, length, bytes.length - length, null)
+			if (count === 0) break
+			length += count
+		}
+		const afterFd = fs.fstatSync(fd)
+		const afterPath = fs.lstatSync(paths.fencePath)
+		if (length !== CLAIM_STOP_FENCE_BYTES.length || !bytes.subarray(0, length).equals(CLAIM_STOP_FENCE_BYTES) ||
+			afterFd.dev !== beforeFd.dev || afterFd.ino !== beforeFd.ino || afterFd.size !== beforeFd.size ||
+			afterFd.mtimeMs !== beforeFd.mtimeMs || afterFd.ctimeMs !== beforeFd.ctimeMs ||
+			afterPath.dev !== beforeFd.dev || afterPath.ino !== beforeFd.ino) throw new Error('CLAIM_STOP_FENCE_INVALID')
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd)
+	}
+	return true
+}
+
+function assertNoProjectionFence(paths: ClaimStopProjectionPaths): void {
+	if (projectionFencePresent(paths)) throw new Error('CLAIM_STOP_FENCE_ACTIVE')
+}
+
+function syncProjectionParent(paths: ClaimStopProjectionPaths): void {
+	assertStopProjectionParent(paths)
+	const fd = fs.openSync(paths.parentPath, 'r')
+	try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+}
+
+function installProjectionFence(paths: ClaimStopProjectionPaths): void {
+	assertStopProjectionParent(paths)
+	if (claimStopFenceOwned) {
+		if (!projectionFencePresent(paths)) throw new Error('CLAIM_STOP_FENCE_OWNERSHIP_LOST')
+		return
+	}
+	if (projectionFencePresent(paths)) throw new Error('CLAIM_STOP_FENCE_UNRESOLVED')
+	let fd: number | undefined
+	try {
+		fd = fs.openSync(paths.fencePath, 'wx', 0o600)
+		claimStopFenceOwned = true
+		const stat = fs.fstatSync(fd)
+		const euid = typeof process.geteuid === 'function' ? process.geteuid() : -1
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size !== 0 || (stat.mode & 0o022) !== 0 ||
+			(euid >= 0 && stat.uid !== euid && stat.uid !== 0)) throw new Error('CLAIM_STOP_FENCE_FILE_UNTRUSTED')
+		let offset = 0
+		while (offset < CLAIM_STOP_FENCE_BYTES.length) {
+			const count = fs.writeSync(fd, CLAIM_STOP_FENCE_BYTES, offset, CLAIM_STOP_FENCE_BYTES.length - offset, null)
+			if (count <= 0) throw new Error('CLAIM_STOP_FENCE_SHORT_WRITE')
+			offset += count
+		}
+		fs.fsyncSync(fd)
+		fs.closeSync(fd)
+		fd = undefined
+		syncProjectionParent(paths)
+		if (!projectionFencePresent(paths)) throw new Error('CLAIM_STOP_FENCE_NOT_VISIBLE')
+	} catch (error) {
+		if (fd !== undefined) { try { fs.closeSync(fd) } catch { /* retain original failure */ } }
+		throw new Error('CLAIM_STOP_FENCE_DURABILITY_UNKNOWN', { cause: error })
+	}
+}
+
+function readStopProjection(paths: ClaimStopProjectionPaths, checkFence = true): boolean {
+	let fd: number | undefined
+	try {
+		assertStopProjectionParent(paths)
+		assertProjectionGroup(paths.filePath, paths.gid)
+		if (checkFence) assertNoProjectionFence(paths)
+		const beforePath = fs.lstatSync(paths.filePath)
+		assertProjectionFileStat(beforePath)
+		fd = fs.openSync(paths.filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+		const beforeFd = fs.fstatSync(fd)
+		if (!beforeFd.isFile() || beforeFd.dev !== beforePath.dev || beforeFd.ino !== beforePath.ino || beforeFd.size !== beforePath.size) {
+			throw new Error('CLAIM_STOP_PROJECTION_CHANGED_BEFORE_READ')
+		}
+		const bounded = Buffer.alloc(1025)
+		let length = 0
+		while (length < bounded.length) {
+			const count = fs.readSync(fd, bounded, length, bounded.length - length, null)
+			if (count === 0) break
+			length += count
+		}
+		if (length > 1024 || length !== beforeFd.size) throw new Error('CLAIM_STOP_PROJECTION_SIZE_CHANGED')
+		const afterFd = fs.fstatSync(fd)
+		const afterPath = fs.lstatSync(paths.filePath)
+		if (afterFd.dev !== beforeFd.dev || afterFd.ino !== beforeFd.ino || afterFd.size !== beforeFd.size ||
+			afterFd.mtimeMs !== beforeFd.mtimeMs || afterFd.ctimeMs !== beforeFd.ctimeMs ||
+			afterPath.dev !== beforeFd.dev || afterPath.ino !== beforeFd.ino) throw new Error('CLAIM_STOP_PROJECTION_CHANGED_DURING_READ')
+		const text = new TextDecoder('utf-8', { fatal: true }).decode(bounded.subarray(0, length))
+		const parsed: unknown = JSON.parse(text)
+		if (JSON.stringify(parsed, null, 2) + '\n' !== text || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+			throw new Error('CLAIM_STOP_PROJECTION_NOT_CANONICAL')
+		}
+		const root = parsed as Record<string, unknown>
+		if (!root.signerControl || typeof root.signerControl !== 'object' || Array.isArray(root.signerControl)) throw new Error('CLAIM_STOP_PROJECTION_SCHEMA_INVALID')
+		const control = root.signerControl as Record<string, unknown>
+		if (Object.keys(control).length !== 1 || typeof control.stop !== 'boolean') throw new Error('CLAIM_STOP_PROJECTION_SCHEMA_INVALID')
+		if (root.version === 2 && Object.keys(root).length === 2) {
+			if (control.stop !== true) throw new Error('CLAIM_STOP_LEGACY_OPEN_UNTRUSTED')
+		} else if (root.version === 4 && Object.keys(root).length === 3 && root.writer && typeof root.writer === 'object' && !Array.isArray(root.writer)) {
+			const writer = root.writer as Record<string, unknown>
+			if (Object.keys(writer).length !== 9 || typeof writer.bootId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(writer.bootId) ||
+				typeof writer.pid !== 'number' || !Number.isSafeInteger(writer.pid) || writer.pid <= 0 ||
+				typeof writer.startTicks !== 'string' || !/^\d+$/.test(writer.startTicks) ||
+				typeof writer.uid !== 'number' || !Number.isSafeInteger(writer.uid) || writer.uid < 0 ||
+				typeof writer.generation !== 'string' || !/^[0-9a-f]{32}$/.test(writer.generation) ||
+				typeof writer.lockDev !== 'number' || !Number.isSafeInteger(writer.lockDev) || writer.lockDev < 0 ||
+				typeof writer.lockIno !== 'number' || !Number.isSafeInteger(writer.lockIno) || writer.lockIno <= 0 ||
+				typeof writer.witnessDev !== 'number' || !Number.isSafeInteger(writer.witnessDev) || writer.witnessDev < 0 ||
+				typeof writer.witnessIno !== 'number' || !Number.isSafeInteger(writer.witnessIno) || writer.witnessIno <= 0) {
+				throw new Error('CLAIM_STOP_PROJECTION_WRITER_INVALID')
+			}
+			if (!control.stop) {
+				if (residentClaimStopProjection?.filePath !== paths.filePath) throw new Error('CLAIM_STOP_PROJECTION_RESIDENT_PATH_MISMATCH')
+				const current = currentClaimWriterIdentity()
+				if (writer.bootId !== current.bootId || writer.pid !== current.pid || writer.startTicks !== current.startTicks ||
+					writer.uid !== current.uid || writer.generation !== current.generation || writer.lockDev !== current.lockDev ||
+					writer.lockIno !== current.lockIno || writer.witnessDev !== current.witnessDev || writer.witnessIno !== current.witnessIno) {
+					throw new Error('CLAIM_STOP_PROJECTION_WRITER_IDENTITY_MISMATCH')
+				}
+			}
+		} else throw new Error('CLAIM_STOP_PROJECTION_SCHEMA_INVALID')
+		const finalFd = fs.fstatSync(fd)
+		const finalPath = fs.lstatSync(paths.filePath)
+		if (finalFd.dev !== beforeFd.dev || finalFd.ino !== beforeFd.ino || finalFd.size !== beforeFd.size ||
+			finalFd.mtimeMs !== beforeFd.mtimeMs || finalFd.ctimeMs !== beforeFd.ctimeMs || finalPath.dev !== beforeFd.dev || finalPath.ino !== beforeFd.ino) {
+			throw new Error('CLAIM_STOP_PROJECTION_CHANGED_AFTER_PARSE')
+		}
+		if (checkFence) assertNoProjectionFence(paths)
+		return control.stop
+	} catch {
+		throw new Error('CLAIM_STOP_PROJECTION_UNKNOWN')
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd)
+	}
+}
+
+function writeStopProjection(paths: ClaimStopProjectionPaths, stop: boolean): void {
+	assertStopProjectionParent(paths)
+	const existing = statOptional(paths.filePath)
+	if (existing) assertProjectionFileStat(existing)
+	const value = stop
+		? { version: 2, signerControl: { stop: true } }
+		: { version: 4, signerControl: { stop: false }, writer: currentClaimWriterIdentity() }
+	const bytes = Buffer.from(JSON.stringify(value, null, 2) + '\n', 'utf8')
+	const temp = `${paths.filePath}.${process.pid}.${randomBytes(12).toString('hex')}.tmp`
+	let fd: number | undefined
+	let renamed = false
+	try {
+		fd = fs.openSync(temp, 'wx', 0o600)
+		let offset = 0
+		while (offset < bytes.length) {
+			const count = fs.writeSync(fd, bytes, offset, bytes.length - offset, null)
+			if (count <= 0) throw new Error('CLAIM_STOP_PROJECTION_SHORT_WRITE')
+			offset += count
+		}
+		fs.fchmodSync(fd, 0o640)
+		const writtenStat = fs.fstatSync(fd)
+		if (!writtenStat.isFile() || writtenStat.nlink !== 1 || writtenStat.uid !== currentUid() || writtenStat.gid !== paths.gid ||
+			(writtenStat.mode & 0o777) !== 0o640 || writtenStat.size !== bytes.length) throw new Error('CLAIM_STOP_PROJECTION_TEMP_UNTRUSTED')
+		fs.fsyncSync(fd)
+		fs.closeSync(fd)
+		fd = undefined
+		const tempStat = fs.lstatSync(temp)
+		if (!tempStat.isFile() || tempStat.isSymbolicLink() || tempStat.uid !== currentUid() || tempStat.gid !== paths.gid ||
+			(tempStat.mode & 0o777) !== 0o640 || tempStat.nlink !== 1 || tempStat.dev !== writtenStat.dev || tempStat.ino !== writtenStat.ino ||
+			tempStat.size !== writtenStat.size || tempStat.mtimeMs !== writtenStat.mtimeMs || tempStat.ctimeMs !== writtenStat.ctimeMs) throw new Error('CLAIM_STOP_PROJECTION_TEMP_REBOUND')
+		assertStopProjectionParent(paths)
+		const current = statOptional(paths.filePath)
+		if (current) {
+			assertProjectionFileStat(current)
+			if (!existing || current.dev !== existing.dev || current.ino !== existing.ino) throw new Error('CLAIM_STOP_PROJECTION_REBOUND')
+		} else if (existing) throw new Error('CLAIM_STOP_PROJECTION_REMOVED')
+		fs.renameSync(temp, paths.filePath)
+		renamed = true
+		syncProjectionParent(paths)
+		if (readStopProjection(paths, false) !== stop) throw new Error('CLAIM_STOP_PROJECTION_READBACK_MISMATCH')
+	} catch (error) {
+		throw new Error(`CLAIM_STOP_PROJECTION_WRITE_UNCERTAIN; renamed=${renamed}`, { cause: error })
+	} finally {
+		if (fd !== undefined) { try { fs.closeSync(fd) } catch { /* preserve write failure */ } }
+		if (!renamed) { try { fs.unlinkSync(temp) } catch { /* best effort for only this exclusive temporary */ } }
+	}
+}
+
+let claimChallengeServer: net.Server | null = null
+let claimChallengeSocketIdentity: { dev: number; ino: number } | null = null
+
+function startClaimChallengeServer(paths: ClaimStopProjectionPaths, onReady: () => void): void {
+	if (claimChallengeServer) throw new Error('CLAIM_CHALLENGE_ALREADY_RUNNING')
+	const existing = statOptional(paths.challengeSocket)
+	if (existing) throw new Error('CLAIM_CHALLENGE_SOCKET_ALREADY_EXISTS')
+	const server = net.createServer((socket) => {
+		socket.setEncoding('utf8')
+		socket.on('error', () => undefined)
+		let raw = ''
+		const timer = setTimeout(() => socket.destroy(), 750)
+		socket.on('data', (chunk: string) => {
+			raw += chunk
+			if (raw.length > 512) { socket.destroy(); return }
+			const end = raw.indexOf('\n')
+			if (end < 0) return
+			clearTimeout(timer)
+			try {
+				const request = JSON.parse(raw.slice(0, end)) as Record<string, unknown>
+				if (request.v !== 1 || typeof request.nonce !== 'string' || !/^[0-9a-f]{48}$/.test(request.nonce)) throw new Error('challenge request invalid')
+				if (reporterStopping || stateWriteUncertain) throw new Error('challenge reporter unavailable')
+				assertStateWriterLeaseCurrent()
+				const writer = currentClaimWriterIdentity()
+				const projection = residentClaimStopProjection
+				if (!projection || projection.filePath !== paths.filePath) throw new Error('challenge projection changed')
+				assertChallengeSocketIdentity(paths)
+				const stop = readStopProjection(paths)
+				if (stop) throw new Error('challenge stop active')
+				socket.end(JSON.stringify({ v: 1, nonce: request.nonce, pid: writer.pid, uid: writer.uid, bootId: writer.bootId,
+					startTicks: writer.startTicks, generation: writer.generation, lockDev: writer.lockDev, lockIno: writer.lockIno,
+					witnessDev: writer.witnessDev, witnessIno: writer.witnessIno, live: true }) + '\n')
+			} catch {
+				socket.end('{"v":1,"live":false}\n')
+			}
+		})
+		socket.on('close', () => clearTimeout(timer))
+	})
+	server.on('error', () => {
+		claimChallengeServer = null; claimChallengeSocketIdentity = null; reporterStopping = true; residentWriterAcceptingMutations = false
+		stateWriteUncertain = new StateWriteUncertainError('Claim challenge endpoint failed', false)
+	})
+	server.listen(paths.challengeSocket, () => {
+		try {
+			fs.chmodSync(paths.challengeSocket, 0o620)
+			const st = fs.lstatSync(paths.challengeSocket)
+			if (!st.isSocket() || st.isSymbolicLink() || st.uid !== currentUid() || st.gid !== paths.gid || (st.mode & 0o777) !== 0o620) {
+				throw new Error('CLAIM_CHALLENGE_SOCKET_UNTRUSTED')
+			}
+			claimChallengeSocketIdentity = { dev: st.dev, ino: st.ino }
+			assertChallengeSocketIdentity(paths)
+			onReady()
+		} catch {
+			reporterStopping = true
+			residentWriterAcceptingMutations = false
+			stateWriteUncertain = new StateWriteUncertainError('Claim challenge endpoint could not be safely bound', false)
+			try { server.close() } catch { /* retain STOP and original writer lease */ }
+		}
+	})
+	claimChallengeServer = server
+}
+
+function assertChallengeSocketIdentity(paths: ClaimStopProjectionPaths): void {
+	const expected = claimChallengeSocketIdentity
+	if (!expected) throw new Error('CLAIM_CHALLENGE_SOCKET_IDENTITY_UNAVAILABLE')
+	const parent = fs.lstatSync(paths.parentPath)
+	const socket = fs.lstatSync(paths.challengeSocket)
+	if (!parent.isDirectory() || parent.isSymbolicLink() || parent.uid !== currentUid() || parent.gid !== paths.gid ||
+		(parent.mode & 0o7777) !== 0o2710 || !socket.isSocket() || socket.isSymbolicLink() || socket.uid !== currentUid() ||
+		socket.gid !== paths.gid || (socket.mode & 0o777) !== 0o620 || socket.dev !== expected.dev || socket.ino !== expected.ino) {
+		throw new Error('CLAIM_CHALLENGE_SOCKET_REBOUND')
+	}
+}
+
+async function stopClaimChallengeServer(paths: ClaimStopProjectionPaths): Promise<void> {
+	const server = claimChallengeServer
+	if (!server) return
+	assertChallengeSocketIdentity(paths)
+	await new Promise<void>((resolvePromise, reject) => server.close(error => error ? reject(error) : resolvePromise()))
+	claimChallengeServer = null
+	const expected = claimChallengeSocketIdentity
+	claimChallengeSocketIdentity = null
+	const afterClose = statOptional(paths.challengeSocket)
+	if (afterClose) {
+		if (!expected || !afterClose.isSocket() || afterClose.dev !== expected.dev || afterClose.ino !== expected.ino ||
+			afterClose.uid !== currentUid() || afterClose.gid !== paths.gid || (afterClose.mode & 0o777) !== 0o620) {
+			throw new Error('CLAIM_CHALLENGE_SOCKET_CLEANUP_UNKNOWN')
+		}
+		fs.unlinkSync(paths.challengeSocket)
+		const dirFd = fs.openSync(paths.parentPath, 'r')
+		try { fs.fsyncSync(dirFd) } finally { fs.closeSync(dirFd) }
+	}
+}
+
+function clearProjectionFence(paths: ClaimStopProjectionPaths): void {
+	assertStopProjectionParent(paths)
+	if (!claimStopFenceOwned || !projectionFencePresent(paths)) throw new Error('CLAIM_STOP_FENCE_OWNERSHIP_UNKNOWN')
+	fs.unlinkSync(paths.fencePath)
+	try {
+		syncProjectionParent(paths)
+	} catch (error) {
+		// Re-close the projection first, then restore the fence if possible. An OPEN
+		// projection must never be the only surviving state after uncertain fence removal.
+		try { writeStopProjection(paths, true) } catch { /* retain the durable/visible fence where possible */ }
+		try {
+			const fd = fs.openSync(paths.fencePath, 'wx', 0o600)
+			try {
+				let offset = 0
+				while (offset < CLAIM_STOP_FENCE_BYTES.length) {
+					const count = fs.writeSync(fd, CLAIM_STOP_FENCE_BYTES, offset, CLAIM_STOP_FENCE_BYTES.length - offset, null)
+					if (count <= 0) throw new Error('CLAIM_STOP_FENCE_RESTORE_SHORT_WRITE')
+					offset += count
+				}
+				fs.fsyncSync(fd)
+			} finally { fs.closeSync(fd) }
+			try { syncProjectionParent(paths) } catch { /* still report the original durability failure */ }
+		} catch { /* absent marker remains an explicit durability unknown to the owning process */ }
+		throw new Error('CLAIM_STOP_FENCE_CLEAR_DURABILITY_UNKNOWN', { cause: error })
+	}
+	if (projectionFencePresent(paths)) throw new Error('CLAIM_STOP_FENCE_STILL_PRESENT')
+	claimStopFenceOwned = false
+}
+
+/**
+ * Candidate-local cross-process writer exclusion. The lock directory is adjacent to the canonical ledger path,
+ * created atomically and deliberately left behind after a crash or uncertain write; stale locks require manual
+ * recovery. Older binaries do not honor this lock, so this is not evidence that an uncoordinated old writer is absent.
+ */
+function acquireStateWriterLease(filePath: string): StateWriterLease {
+	const absolute = path.resolve(filePath)
+	const parent = fs.realpathSync(path.dirname(absolute))
+	const parentStat = fs.statSync(parent)
+	const canonicalFile = path.join(parent, path.basename(absolute))
+	let ledgerIdentity: { dev: number; ino: number } | null = null
+	try {
+		const fileStat = fs.lstatSync(canonicalFile)
+		if (!fileStat.isFile() || fileStat.isSymbolicLink() || fileStat.nlink !== 1) throw new Error('STATE_PATH_NOT_REGULAR_OR_UNIQUE')
+		ledgerIdentity = { dev: fileStat.dev, ino: fileStat.ino }
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+	}
+	const lockDir = path.join(parent, `.${path.basename(canonicalFile)}.claim-writer-lock`)
+	try {
+		fs.mkdirSync(lockDir, { mode: 0o700 })
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') {
+			throw new Error('STATE_WRITER_LOCKED; existing lock is never auto-cleared')
+		}
+		throw error
+	}
+	const token = randomBytes(32).toString('hex')
+	const generation = randomBytes(16).toString('hex')
+	const ownerPath = path.join(lockDir, 'owner.json')
+	const ownerText = JSON.stringify({ pid: process.pid, token, ledger: canonicalFile }) + '\n'
+	let fd: number | undefined
+	let lockFd: number | undefined
+	let lockIdentity: { dev: number; ino: number } | undefined
+	let ownerIdentity: { dev: number; ino: number } | undefined
+	try {
+		lockFd = fs.openSync(lockDir, 'r')
+		const lockFdStat = fs.fstatSync(lockFd)
+		lockIdentity = { dev: lockFdStat.dev, ino: lockFdStat.ino }
+		fd = fs.openSync(ownerPath, 'wx', 0o600)
+		const ownerStat = fs.fstatSync(fd)
+		ownerIdentity = { dev: ownerStat.dev, ino: ownerStat.ino }
+		const lockStat = fs.lstatSync(lockDir)
+		const euid = typeof process.geteuid === 'function' ? process.geteuid() : -1
+		if (!ownerStat.isFile() || ownerStat.nlink !== 1 || (ownerStat.mode & 0o777) !== 0o600 ||
+			(euid >= 0 && ownerStat.uid !== euid) || lockStat.isSymbolicLink() || !lockStat.isDirectory() ||
+			(lockStat.mode & 0o777) !== 0o700 || (euid >= 0 && lockStat.uid !== euid)) {
+			throw new Error('STATE_WRITER_LOCK_MODE_OR_IDENTITY_INVALID')
+		}
+		fs.writeFileSync(fd, ownerText, 'utf8')
+		fs.fsyncSync(fd)
+		fs.closeSync(fd)
+		fd = undefined
+		fs.fsyncSync(lockFd)
+		const parentFd = fs.openSync(parent, 'r')
+		try { fs.fsyncSync(parentFd) } finally { fs.closeSync(parentFd) }
+	} catch (error) {
+		if (fd !== undefined) { try { fs.closeSync(fd) } catch { /* preserve cause */ } }
+		if (lockFd !== undefined) { try { fs.closeSync(lockFd) } catch { /* preserve cause */ } }
+		// Keep the exclusive directory as a fail-closed recovery marker.
+		throw new Error('STATE_WRITER_LOCK_SETUP_UNCERTAIN; lock retained', { cause: error })
+	}
+	let released = false
+	if (lockFd === undefined || !lockIdentity || !ownerIdentity) throw new Error('STATE_WRITER_LOCK_IDENTITY_UNAVAILABLE; lock retained')
+	const assertOwned = (): void => {
+		if (fs.realpathSync(path.dirname(canonicalFile)) !== parent) throw new Error('STATE_WRITER_PARENT_REBOUND; lock retained')
+		const currentParent = fs.statSync(parent)
+		const lockNow = fs.lstatSync(lockDir)
+		const ownerNow = fs.lstatSync(ownerPath)
+		const openLock = fs.fstatSync(lockFd!)
+		if (currentParent.dev !== parentStat.dev || currentParent.ino !== parentStat.ino ||
+			openLock.dev !== lockIdentity!.dev || openLock.ino !== lockIdentity!.ino ||
+			lockNow.dev !== lockIdentity.dev || lockNow.ino !== lockIdentity.ino || !lockNow.isDirectory() || lockNow.isSymbolicLink() || (lockNow.mode & 0o777) !== 0o700 ||
+			ownerNow.dev !== ownerIdentity.dev || ownerNow.ino !== ownerIdentity.ino || !ownerNow.isFile() || ownerNow.isSymbolicLink() || (ownerNow.mode & 0o777) !== 0o600 ||
+			fs.readFileSync(ownerPath, 'utf8') !== ownerText) {
+			throw new Error('STATE_WRITER_OWNERSHIP_UNKNOWN; lock retained')
+		}
+		try {
+			const ledgerNow = fs.lstatSync(canonicalFile)
+			if (!ledgerNow.isFile() || ledgerNow.isSymbolicLink() || ledgerNow.nlink !== 1 ||
+				ledgerNow.dev !== ledgerIdentity?.dev || ledgerNow.ino !== ledgerIdentity?.ino) {
+				throw new Error('STATE_WRITER_LEDGER_IDENTITY_CHANGED; lock retained')
+			}
+		} catch (error) {
+			if (!ledgerIdentity && (error as NodeJS.ErrnoException)?.code === 'ENOENT') return
+			throw error
+		}
+	}
+	return {
+		filePath: canonicalFile,
+		parentPath: parent,
+		parentDev: parentStat.dev,
+		parentIno: parentStat.ino,
+		lockDev: lockIdentity.dev,
+		lockIno: lockIdentity.ino,
+		lockFd,
+		generation,
+		ownerDev: ownerIdentity.dev,
+		ownerIno: ownerIdentity.ino,
+		ledgerDev: ledgerIdentity?.dev ?? null,
+		ledgerIno: ledgerIdentity?.ino ?? null,
+		updateLedgerIdentity(): void {
+			const st = fs.lstatSync(canonicalFile)
+			if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) throw new Error('STATE_WRITER_LEDGER_NOT_REGULAR_OR_UNIQUE')
+			ledgerIdentity = { dev: st.dev, ino: st.ino }
+			this.ledgerDev = st.dev
+			this.ledgerIno = st.ino
+		},
+		lockDir,
+		ownerPath,
+		ownerText,
+		release(): void {
+			if (released) throw new Error('STATE_WRITER_LOCK_RELEASE_DUPLICATE')
+			assertOwned()
+			const lockStat = fs.lstatSync(lockDir)
+			const ownerStat = fs.lstatSync(ownerPath)
+			if (!lockStat.isDirectory() || lockStat.isSymbolicLink() || (lockStat.mode & 0o777) !== 0o700 ||
+				!ownerStat.isFile() || ownerStat.isSymbolicLink() || ownerStat.nlink !== 1 || (ownerStat.mode & 0o777) !== 0o600 ||
+				fs.readFileSync(ownerPath, 'utf8') !== ownerText) {
+				throw new Error('STATE_WRITER_LOCK_OWNERSHIP_UNKNOWN; lock retained')
+			}
+			fs.unlinkSync(ownerPath)
+			fs.rmdirSync(lockDir)
+			released = true
+			const parentFd = fs.openSync(parent, 'r')
+			try { fs.fsyncSync(parentFd) } finally { fs.closeSync(parentFd) }
+			fs.closeSync(lockFd!)
+		},
+	}
+}
+
+function assertStateWriterLeaseCurrent(): void {
+	const lease = activeStateWriterLease ?? residentStateWriterLease
+	if (!lease) return
+	const parent = fs.realpathSync(path.dirname(lease.filePath))
+	const parentStat = fs.statSync(lease.parentPath)
+	const lockStat = fs.lstatSync(lease.lockDir)
+	const openLockStat = fs.fstatSync(lease.lockFd)
+	const ownerStat = fs.lstatSync(lease.ownerPath)
+	const euid = typeof process.geteuid === 'function' ? process.geteuid() : -1
+	if (parent !== lease.parentPath || parentStat.dev !== lease.parentDev || parentStat.ino !== lease.parentIno ||
+		openLockStat.dev !== lease.lockDev || openLockStat.ino !== lease.lockIno ||
+		lockStat.dev !== lease.lockDev || lockStat.ino !== lease.lockIno || !lockStat.isDirectory() || lockStat.isSymbolicLink() || (lockStat.mode & 0o777) !== 0o700 ||
+		(euid >= 0 && lockStat.uid !== euid) || ownerStat.dev !== lease.ownerDev || ownerStat.ino !== lease.ownerIno || !ownerStat.isFile() || ownerStat.isSymbolicLink() ||
+		(ownerStat.mode & 0o777) !== 0o600 || (euid >= 0 && ownerStat.uid !== euid) ||
+		fs.readFileSync(lease.ownerPath, 'utf8') !== lease.ownerText) {
+		throw new Error('STATE_WRITER_OWNERSHIP_UNKNOWN')
+	}
+	try {
+		const ledgerStat = fs.lstatSync(lease.filePath)
+		if (!ledgerStat.isFile() || ledgerStat.isSymbolicLink() || ledgerStat.nlink !== 1 ||
+			ledgerStat.dev !== lease.ledgerDev || ledgerStat.ino !== lease.ledgerIno) {
+			throw new Error('STATE_WRITER_LEDGER_IDENTITY_CHANGED')
+		}
+	} catch (error) {
+		if (lease.ledgerDev === null && (error as NodeJS.ErrnoException)?.code === 'ENOENT') return
+		throw error
+	}
+}
 
 function resolveStateFile(): string {
-	return (
-		process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE?.trim() ||
+	if (residentStateWriterLease) return residentStateWriterLease.filePath
+	const configured = process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE?.trim() ||
 		path.join(homedir(), '.conet-validator-cl-reward-payout-state.json')
-	)
+	const absolute = path.resolve(configured)
+	const parent = fs.realpathSync(path.dirname(absolute))
+	const canonical = path.join(parent, path.basename(absolute))
+	try {
+		const st = fs.lstatSync(canonical)
+		if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) throw new Error('STATE_PATH_NOT_REGULAR_OR_UNIQUE')
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+	}
+	return canonical
 }
 
 function resolveBeaconRestUrl(): string {
@@ -251,7 +1269,7 @@ const VDR_PAYOUT_GAS_LIMIT_DEFAULT = 800_000
 const VDR_PAYOUT_GAS_LIMIT_TIER_MAX = 2_000_000
 
 /** CAP_B — first-batch executable amount hard gate (wei). */
-const VDR_PAYOUT_MAX_AMOUNT_WEI_DEFAULT = 44_885_338_300_000_000n
+const CL_SOURCE_BLOCK_CAP_WEI = 4_000_000_000_000_000_000n
 
 function resolveGasLimit(): number {
 	const raw = process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_GAS_LIMIT?.trim()
@@ -351,33 +1369,18 @@ function loadRuntimeAllowlistOrAbort():
 }
 
 /**
- * Max CNET (wei) allowed in one settleNodeRewards broadcast.
- * Unset / invalid / 0 → CAP_B (gate cannot be disabled by accident).
- */
-function resolveMaxAmountWei(): bigint {
-	const raw = process.env.CONET_VDR_PAYOUT_MAX_AMOUNT_WEI?.trim()
-	if (!raw) return VDR_PAYOUT_MAX_AMOUNT_WEI_DEFAULT
-	try {
-		const v = BigInt(raw)
-		return v > 0n ? v : VDR_PAYOUT_MAX_AMOUNT_WEI_DEFAULT
-	} catch {
-		return VDR_PAYOUT_MAX_AMOUNT_WEI_DEFAULT
-	}
-}
-
-/**
  * First-batch cumulative wei budget (settled + in-flight reserve).
- * Unset → CAP_B. Explicit `0` disables cumulative select (peel/pack still enforce per-pack CAP).
+ * Applied only when an explicit positive release-specific limit was configured.
  */
 function resolveFirstBatchBudgetWei(): bigint | null {
 	const raw = process.env.CONET_VDR_FIRST_BATCH_BUDGET_WEI?.trim()
-	if (raw === undefined || raw === '') return resolveMaxAmountWei()
+	if (raw === undefined || raw === '') return null
 	try {
 		const v = BigInt(raw)
 		if (v === 0n) return null
-		return v > 0n ? v : resolveMaxAmountWei()
+		return v > 0n ? v : null
 	} catch {
-		return resolveMaxAmountWei()
+		return null
 	}
 }
 
@@ -422,32 +1425,6 @@ function resolveMaxCalldataBytes(): number {
 function resolveCalldataBytesPerEntry(): number {
 	const n = Number(process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_CALLDATA_PER_ENTRY || 128)
 	return Number.isFinite(n) && n >= 64 ? Math.floor(n) : 128
-}
-
-function resolveMaxGasPriceWei(): bigint {
-	const gwei = Number(process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_MAX_GAS_PRICE_GWEI || 2)
-	const safe = Number.isFinite(gwei) && gwei > 0 ? gwei : 2
-	return ethers.parseUnits(String(safe), 'gwei')
-}
-
-function resolveGasWaitForceMs(): number {
-	const n = Number(process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_GAS_WAIT_FORCE_MS || 180_000)
-	return Number.isFinite(n) && n >= 30_000 ? Math.floor(n) : 180_000
-}
-
-/** Pure: the same state without gasWaitStartedAt; returns the input object when there is nothing to clear. */
-function withGasWaitCleared(state: DualCursorState): DualCursorState {
-	if (!state.gasWaitStartedAt) return state
-	const { gasWaitStartedAt: _cleared, ...rest } = state
-	return rest
-}
-
-function formatWaitCountdown(elapsedMs: number, forceMs: number): string {
-	const leftMs = Math.max(0, forceMs - elapsedMs)
-	const elapsedSec = Math.floor(elapsedMs / 1000)
-	const leftSec = Math.ceil(leftMs / 1000)
-	const forceSec = Math.floor(forceMs / 1000)
-	return `${elapsedSec}s/${forceSec}s (force in ${leftSec}s)`
 }
 
 function payoutDryRun(): boolean {
@@ -517,6 +1494,7 @@ const STATE_V2_KEYS = new Set([
 	'realtimeCursor',
 	'pending',
 	'settleIntents',
+	'signerControl',
 	'gasWaitStartedAt',
 	'firstBatchSettledWei',
 	'metrics',
@@ -558,14 +1536,23 @@ const STATE_INTENT_KEYS = new Set([
 	'txHash',
 	'receiptStatus',
 	'note',
+	'p4Closure',
+	'clJob',
 ])
 const STATE_BOUNDARY_KEYS = new Set(['blockNumber', 'blockHash'])
-const STATE_INTENT_STATUSES = new Set(['prepared', 'broadcast', 'confirmed', 'uncertain', 'failed'])
+const STATE_SIGNER_CONTROL_KEYS = new Set(['stop', 'permit'])
+// Accept historical deadline metadata without using it to decide payment eligibility.
+const STATE_SIGNER_PERMIT_KEYS = new Set(['id', 'status', 'intentId', 'idempotencyKey', 'requestFingerprint', 'replaces', 'expiresAtMs'])
+const STATE_SIGNER_REPLACEMENT_KEYS = new Set(['idempotencyKey', 'txHash', 'requestFingerprint'])
+const STATE_INTENT_STATUSES = new Set(['prepared', 'broadcast', 'confirmed', 'uncertain', 'review_hold', 'reconciled', 'gas_refused', 'failed'])
 const STATE_HEX32_RE = /^0x[0-9a-fA-F]{64}$/
 const STATE_ADDR_RE = /^0x[0-9a-fA-F]{40}$/
 const STATE_HEX_RE = /^0x(?:[0-9a-fA-F]{2})*$/
 const STATE_DEC_RE = /^(?:0|[1-9][0-9]*)$/
 const STATE_SETTLE_SELECTOR = '0x21c7587a'
+const STATE_CL_JOB_KEYS = new Set(['sourceRows', 'paidRows', 'skippedRows'])
+const STATE_CL_SOURCE_ROW_KEYS = new Set(['blockNumber', 'withdrawalIndex', 'beneficiary'])
+const STATE_CL_PAID_ROW_KEYS = new Set(['eventKey', 'txHash', 'blockNumber', 'blockHash'])
 
 function stateRefuse(code: string, msg: string): never {
 	throw new Error(`[reason=${code}] ${msg}`)
@@ -628,11 +1615,11 @@ function checkIntentRows(rows: unknown[]): void {
 			stateRefuse('STATE_INTENT_INVALID', `${at}.status invalid`)
 		}
 		if (typeof row.to !== 'string' || !STATE_ADDR_RE.test(row.to)) stateRefuse('STATE_INTENT_INVALID', `${at}.to invalid`)
-		if (typeof row.data !== 'string' || !STATE_HEX_RE.test(row.data) || !row.data.toLowerCase().startsWith(STATE_SETTLE_SELECTOR)) {
+		if (typeof row.data !== 'string' || !STATE_HEX_RE.test(row.data) || !(row.data.toLowerCase().startsWith(STATE_SETTLE_SELECTOR) || (row.clJob !== undefined && isGuardedSettlement(row.data)))) {
 			stateRefuse('STATE_INTENT_INVALID', `${at}.data is not settleNodeRewards calldata`)
 		}
 		if (!isHex32NonZero(row.requestFingerprint)) stateRefuse('STATE_INTENT_INVALID', `${at}.requestFingerprint invalid`)
-		if (!isIntAtLeast(row.gasLimit, 1)) stateRefuse('STATE_INTENT_INVALID', `${at}.gasLimit invalid`)
+		if (row.clJob === undefined && !isIntAtLeast(row.gasLimit, 1)) stateRefuse('STATE_INTENT_INVALID', `${at}.gasLimit invalid`)
 		const gids = row.guardianIds
 		const amts = row.amounts
 		const keys = row.eventKeys
@@ -649,16 +1636,132 @@ function checkIntentRows(rows: unknown[]): void {
 		for (const l of lines) {
 			if (l !== 'historical' && l !== 'realtime') stateRefuse('STATE_INTENT_INVALID', `${at}.scanLines entry invalid`)
 		}
+		if (row.clJob !== undefined) checkClJobIntent(row, keys as string[], at)
 		if (row.txHash !== undefined && !(typeof row.txHash === 'string' && STATE_HEX32_RE.test(row.txHash))) {
 			stateRefuse('STATE_INTENT_INVALID', `${at}.txHash invalid`)
 		}
 		if (row.receiptStatus !== undefined && row.receiptStatus !== 0 && row.receiptStatus !== 1) {
 			stateRefuse('STATE_INTENT_INVALID', `${at}.receiptStatus invalid`)
 		}
-		if (row.status === 'confirmed' && row.receiptStatus !== 1) stateRefuse('STATE_INTENT_INVALID', `${at} confirmed without receiptStatus 1`)
+		if (row.status === 'review_hold' && (keys.length !== 1 || typeof row.note !== 'string' || row.note.length <= 'review_hold:'.length || !row.note.startsWith('review_hold:') || row.txHash !== undefined || row.receiptStatus !== undefined)) {
+			stateRefuse('STATE_INTENT_INVALID', `${at} review_hold must be a single unsent row with a review_hold note`)
+		}
+		if (row.status === 'gas_refused' && (row.txHash !== undefined || row.receiptStatus !== undefined ||
+			typeof row.note !== 'string' || !/^signer_gas_cap_closed:0x[0-9a-f]{64}$/.test(row.note))) {
+			stateRefuse('STATE_INTENT_INVALID', `${at} gas refusal must record the exact signer digest and no transaction`)
+		}
+		if (row.clJob === undefined && row.status === 'confirmed' && row.receiptStatus !== 1) stateRefuse('STATE_INTENT_INVALID', `${at} confirmed without receiptStatus 1`)
 		if (row.status === 'failed' && row.receiptStatus === 1) stateRefuse('STATE_INTENT_INVALID', `${at} failed with receiptStatus 1`)
+		if (row.status === 'reconciled') {
+			if (!isPlainRecord(row.p4Closure)) stateRefuse('STATE_INTENT_INVALID', `${at}.p4Closure invalid`)
+			checkUnknownKeys(row.p4Closure, new Set(['version', 'requestFingerprint', 'eventKeys', 'outcomes', 'closedAt']), 'STATE_INTENT_INVALID', `${at}.p4Closure`)
+			if (Array.isArray(row.p4Closure.outcomes)) for (const [outcomeIndex, outcome] of row.p4Closure.outcomes.entries()) {
+				if (!isPlainRecord(outcome)) stateRefuse('STATE_INTENT_INVALID', `${at}.p4Closure.outcomes[${outcomeIndex}] invalid`)
+				checkUnknownKeys(outcome, new Set(['eventKey', 'disposition', 'reason']), 'STATE_INTENT_INVALID', `${at}.p4Closure.outcomes[${outcomeIndex}]`)
+			}
+			if (!isP4ReconciledIntent(row as unknown as SettleIntent)) stateRefuse('STATE_INTENT_INVALID', `${at} has invalid P-4 closure record`)
+		}
+		if (row.status !== 'reconciled' && row.p4Closure !== undefined) stateRefuse('STATE_INTENT_INVALID', `${at}.p4Closure is only valid for reconciled status`)
 		if (row.note !== undefined && typeof row.note !== 'string') stateRefuse('STATE_INTENT_INVALID', `${at}.note invalid`)
+		if (typeof row.note === 'string' && row.note.startsWith(UNVERIFIED_FINAL_REFUSAL_NOTE_PREFIX) &&
+			(row.status !== 'uncertain' || !isUnverifiedFinalRefusalNote(row.note))) {
+			stateRefuse('STATE_INTENT_INVALID', `${at}.note invalid unverified final refusal marker`)
+		}
+		if (typeof row.note === 'string' && row.note.startsWith('p4_reconciled:')) stateRefuse('STATE_INTENT_INVALID', `${at}.note cannot replace the structured P-4 closure record`)
 	})
+}
+
+function checkClJobIntent(row: Record<string, unknown>, keys: string[], at: string): void {
+	const job = row.clJob
+	if (!isPlainRecord(job) || row.gasLimit !== undefined || row.txHash !== undefined || row.receiptStatus !== undefined ||
+		(row.status !== 'prepared' && row.status !== 'broadcast' && row.status !== 'confirmed') ||
+		!Array.isArray(job.sourceRows) || job.sourceRows.length !== keys.length || keys.length > SETTLE_ENTRY_MAX ||
+		!Array.isArray(job.paidRows) || row.idempotencyKey !== `vdr-settle:${ethers.keccak256(row.data as string)}` ||
+		new Set(keys).size !== keys.length) stateRefuse('STATE_INTENT_INVALID', `${at} invalid autonomous CL job`)
+	const guardianIds = (row.guardianIds as string[]).map(BigInt)
+	const amounts = (row.amounts as string[]).map(BigInt)
+	if (job.skippedRows !== undefined && !Array.isArray(job.skippedRows)) stateRefuse('STATE_INTENT_INVALID',`${at}.clJob.skippedRows invalid`)
+	checkUnknownKeys(job, STATE_CL_JOB_KEYS, 'STATE_INTENT_INVALID', `${at}.clJob`)
+	for (const [index, source] of job.sourceRows.entries()) {
+		if (!isPlainRecord(source) || !isIntAtLeast(source.blockNumber, 0) || !isIntAtLeast(source.withdrawalIndex, 0) ||
+			typeof source.beneficiary !== 'string' || !ethers.isAddress(source.beneficiary) ||
+			ethers.getAddress(source.beneficiary) === ethers.ZeroAddress ||
+			withdrawalEventKey(source.blockNumber, source.withdrawalIndex) !== keys[index]) stateRefuse('STATE_INTENT_INVALID', `${at} invalid CL source event`)
+		checkUnknownKeys(source, STATE_CL_SOURCE_ROW_KEYS, 'STATE_INTENT_INVALID', `${at}.clJob.sourceRows[${index}]`)
+	}
+	const guarded = isGuardedSettlement(row.data as string)
+	const rebuilt = guarded
+		? encodeGuardedSettlement(guardianIds,amounts,keys,job.sourceRows.map((source) => source.beneficiary as string))
+		: encodeSettleNodeRewards(guardianIds,amounts,keys)
+	if (row.data !== rebuilt) stateRefuse('STATE_INTENT_INVALID', `${at} CL job calldata differs from ledger rows`)
+	const openKeys = new Set(keys)
+	for (const [index, paid] of job.paidRows.entries()) {
+		if (!isPlainRecord(paid) || typeof paid.eventKey !== 'string' || !openKeys.delete(paid.eventKey) ||
+			!isHex32NonZero(paid.txHash) || !isIntAtLeast(paid.blockNumber, 0) || !isHex32NonZero(paid.blockHash)) {
+			stateRefuse('STATE_INTENT_INVALID', `${at} invalid finalized CL payment evidence`)
+		}
+		checkUnknownKeys(paid, STATE_CL_PAID_ROW_KEYS, 'STATE_INTENT_INVALID', `${at}.clJob.paidRows[${index}]`)
+	}
+	const skippedKeys = new Set<string>()
+	for (const [index, skipped] of (job.skippedRows ?? []).entries()) {
+		if (!isPlainRecord(skipped) || typeof skipped.eventKey !== 'string' || !openKeys.has(skipped.eventKey) ||
+			skippedKeys.has(skipped.eventKey) || !isHex32NonZero(skipped.txHash) ||
+			!isIntAtLeast(skipped.blockNumber,0) || !isHex32NonZero(skipped.blockHash)) {
+			stateRefuse('STATE_INTENT_INVALID',`${at} invalid finalized CL skip evidence`)
+		}
+		skippedKeys.add(skipped.eventKey)
+		checkUnknownKeys(skipped,STATE_CL_PAID_ROW_KEYS,'STATE_INTENT_INVALID',`${at}.clJob.skippedRows[${index}]`)
+	}
+	if ((row.status === 'confirmed') !== (openKeys.size === 0) ||
+		(row.status === 'prepared' && (job.paidRows.length > 0 || skippedKeys.size > 0))) {
+		stateRefuse('STATE_INTENT_INVALID', `${at} CL job status disagrees with its finalized rows`)
+	}
+}
+
+function checkSignerControl(raw: unknown): void {
+	if (!isPlainRecord(raw)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'signerControl must be an object')
+	checkUnknownKeys(raw, STATE_SIGNER_CONTROL_KEYS, 'STATE_SIGNER_CONTROL_INVALID', 'signerControl')
+	if (typeof raw.stop !== 'boolean') stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'signerControl.stop must be boolean')
+	if (raw.permit === undefined) return
+	const permit = raw.permit
+	if (!isPlainRecord(permit)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'signerControl.permit must be an object')
+	checkUnknownKeys(permit, STATE_SIGNER_PERMIT_KEYS, 'STATE_SIGNER_CONTROL_INVALID', 'signerControl.permit')
+	if (typeof permit.id !== 'string' || !/^[A-Za-z0-9._:-]{1,96}$/.test(permit.id)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.id invalid')
+	if (permit.status !== 'available' && permit.status !== 'consumed') stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.status invalid')
+	if (typeof permit.intentId !== 'string' || !/^intent:[A-Za-z0-9._:-]{1,96}$/.test(permit.intentId)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.intentId invalid')
+	if (typeof permit.idempotencyKey !== 'string' || !/^vdr-settle:0x[0-9a-fA-F]{64}$/.test(permit.idempotencyKey)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.idempotencyKey invalid')
+	if (!isHex32NonZero(permit.requestFingerprint)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.requestFingerprint invalid')
+	if (permit.replaces !== undefined) {
+		const replaces = permit.replaces
+		if (!isPlainRecord(replaces)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.replaces must be an object')
+		checkUnknownKeys(replaces, STATE_SIGNER_REPLACEMENT_KEYS, 'STATE_SIGNER_CONTROL_INVALID', 'signerControl.permit.replaces')
+		if (typeof replaces.idempotencyKey !== 'string' || !/^vdr-settle:0x[0-9a-fA-F]{64}$/.test(replaces.idempotencyKey)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.replaces.idempotencyKey invalid')
+		if (typeof replaces.txHash !== 'string' || !STATE_HEX32_RE.test(replaces.txHash)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.replaces.txHash invalid')
+		if (!isHex32NonZero(replaces.requestFingerprint)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.replaces.requestFingerprint invalid')
+	}
+}
+
+function checkSignerControlBinding(controlRaw: unknown, intentsRaw: unknown[]): void {
+	if (controlRaw === undefined) return
+	const control = controlRaw as SignerControlState
+	const permit = control.permit
+	if (!permit) return
+	const intents = intentsRaw as SettleIntent[]
+	const target = intents.find((item) => item.idempotencyKey === permit.idempotencyKey)
+	if (permit.status === 'consumed') {
+		if (!target || target.intentId !== permit.intentId || target.requestFingerprint !== permit.requestFingerprint) {
+			stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'consumed permit has no matching durable intent')
+		}
+		return
+	}
+	if (target) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'available permit target intent already exists')
+	if (permit.replaces) {
+		const replaced = intents.find((item) => item.idempotencyKey === permit.replaces!.idempotencyKey)
+		if (!replaced || !OPEN_INTENT_STATUSES.has(replaced.status) || replaced.txHash !== permit.replaces.txHash ||
+			replaced.requestFingerprint !== permit.replaces.requestFingerprint) {
+			stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'available replacement permit owner does not match live intent')
+		}
+	}
 }
 
 /**
@@ -668,6 +1771,16 @@ function checkIntentRows(rows: unknown[]): void {
 function checkSpanMetrics(raw: Record<string, unknown>, boundaryH: number | null): void {
 	const m = raw.metrics
 	if (!isPlainRecord(m)) return
+	if (m.explicitHolds !== undefined) {
+		const h = m.explicitHolds
+		if (!isPlainRecord(h) || h.version !== 1 || !Array.isArray(h.frozen) || !Array.isArray(h.held)) stateRefuse('STATE_HOLDS_INVALID', 'metrics.explicitHolds invalid')
+		checkUnknownKeys(h, new Set(['version', 'frozen', 'held']), 'STATE_HOLDS_INVALID', 'metrics.explicitHolds')
+		const seen = new Set<string>()
+		for (const k of [...(h.frozen as unknown[]), ...(h.held as unknown[])]) {
+			if (typeof k !== 'string' || !/^0x[0-9a-f]{64}$/.test(k) || seen.has(k)) stateRefuse('STATE_HOLDS_INVALID', 'metrics.explicitHolds keys must be unique lower-case 32-byte hex')
+			seen.add(k)
+		}
+	}
 	if (m.realtimeSpans !== undefined) {
 		if (!Array.isArray(m.realtimeSpans)) stateRefuse('STATE_SPAN_INVALID', 'metrics.realtimeSpans must be an array')
 		let prevTo = -1
@@ -757,6 +1870,8 @@ export function assertLoadableState(raw: unknown, cursorMin = -1): void {
 	checkPendingRows(raw.pending)
 	if (!Array.isArray(raw.settleIntents)) stateRefuse('STATE_INTENT_INVALID', 'settleIntents must be an array')
 	checkIntentRows(raw.settleIntents)
+	if (raw.signerControl !== undefined) checkSignerControl(raw.signerControl)
+	checkSignerControlBinding(raw.signerControl, raw.settleIntents as unknown[])
 	checkSpanMetrics(raw, raw.boundaryH === null ? null : (raw.boundaryH as { blockNumber: number }).blockNumber)
 	if (raw.firstBatchSettledWei !== undefined && !(typeof raw.firstBatchSettledWei === 'string' && STATE_DEC_RE.test(raw.firstBatchSettledWei))) {
 		stateRefuse('STATE_SCHEMA_INVALID', 'firstBatchSettledWei invalid')
@@ -772,12 +1887,15 @@ export function assertLoadableState(raw: unknown, cursorMin = -1): void {
 
 /** Fail-closed state load: any read/parse/schema failure refuses (reason code in message). Never resets. */
 function loadState(): DualCursorState {
+	assertStateWriterLeaseCurrent()
 	const file = resolveStateFile()
 	const floor = resolveDeployBlockFloor()
 	if (!fs.existsSync(file)) {
 		if (process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE === '1') {
 			logger(Colors.yellow(`[validatorClRewardPayout] fresh state allowed (ALLOW_FRESH_STATE=1) file=${file}`))
-			return migrateLegacyToDualCursor(null, floor)
+			const fresh = migrateLegacyToDualCursor(null, floor)
+			assertStateWriterLeaseCurrent()
+			return fresh
 		}
 		throw new Error(`[reason=STATE_MISSING] state file missing (ALLOW_FRESH_STATE not set): ${file}`)
 	}
@@ -798,13 +1916,21 @@ function loadState(): DualCursorState {
 	} catch (e: unknown) {
 		throw new Error(`${(e as Error)?.message ?? e} file=${file}`)
 	}
-	return migrateLegacyToDualCursor(raw as LegacyClPayoutState, floor)
+	const loaded = migrateLegacyToDualCursor(raw as LegacyClPayoutState, floor)
+	assertStateWriterLeaseCurrent()
+	return loaded
 }
 
 /** Latest committed state. Synchronous: never hold the returned object across an await. */
 function latestStateSync(): DualCursorState {
+	assertStateWriterLeaseCurrent()
 	const file = resolveStateFile()
-	if (!stateCache || stateCache.file !== file) stateCache = { file, state: loadState() }
+	if (!stateCache || stateCache.file !== file) {
+		stateCache = { file, state: loadState() }
+		reporterCacheVersion += 1
+		reporterCacheHasDurableWriteProof = false
+		invalidatePreaggregatedProjection('cache-load')
+	}
 	return stateCache.state
 }
 
@@ -827,28 +1953,999 @@ function enqueueStateJob<T>(job: () => T): Promise<T> {
  * outside and merge the result here, so no state is held across an await.
  */
 export function mutateState(fn: (latest: DualCursorState) => DualCursorState): Promise<DualCursorState> {
+	return commitStateMutation(fn, false)
+}
+
+/**
+ * How many ledger writes of this process have moved a line cursor back. Every reorganisation rollback does: the ledger keeps
+ * the realtime cursor at or above the boundary, and a rollback cuts below the block it found replaced. A scan notes the
+ * number when it plans its range. Kept in memory: scans and rollbacks run in the one process that holds the ledger.
+ */
+let cursorRollbacks = 0
+
+/** Why a scan may not write what it read: a cursor went back while it read, or, without that, its line is elsewhere. */
+export type ScanDiscardReason = 'rollback' | 'cursor_mismatch'
+/** One scan as planned. `refused` is set by the commit that may not write. */
+type ScanTicket = { rollbacks: number; refused?: ScanDiscardReason }
+
+/**
+ * Null when the scan may write, asked inside that very write: no cursor has gone back since the range was planned, and the
+ * cursor of its line is still the expected one. The cursor alone is not enough: a rollback of the other line may leave it
+ * where it was, and after a rollback it can be brought back to the same height over blocks read before the chain changed.
+ */
+function scanRefusal(state: DualCursorState, line: ScanLine, cursor: number, ticket: ScanTicket): ScanDiscardReason | null {
+	if (cursorRollbacks !== ticket.rollbacks) return 'rollback'
+	return (line === 'historical' ? state.historicalCursor : state.realtimeCursor) === cursor ? null : 'cursor_mismatch'
+}
+
+/** This many discarded steps in a row on one line turn the alert red. */
+const SCAN_DISCARD_RED_AFTER = 3
+type LineDiscards = { inARow: number; rollback: number; cursorMismatch: number }
+const noDiscards = (): Record<ScanLine, LineDiscards> => ({ historical: { inARow: 0, rollback: 0, cursorMismatch: 0 }, realtime: { inARow: 0, rollback: 0, cursorMismatch: 0 } })
+/** Since this process started; read through the ops entry's status. Not part of the ledger. */
+let scanDiscards = noDiscards()
+
+function noteScanDiscarded(line: ScanLine, from: number, to: number, reason: ScanDiscardReason): void {
+	const count = scanDiscards[line]
+	count.inARow++
+	if (reason === 'rollback') count.rollback++
+	else count.cursorMismatch++
+	const why = reason === 'rollback'
+		? 'reason=rollback: the ledger was rolled back while the range was read'
+		: 'reason=cursor_mismatch: ABNORMAL, no rollback, yet the cursor of this line is not where the range was planned (a late step of this line, or a defect)'
+	const text = `[validatorClRewardPayout] ALERT ${line} scan ${from}..${to} discarded, nothing of it is written, the range is read again; ${why}; ` +
+		`discarded_in_a_row=${count.inARow} after_rollback=${count.rollback} cursor_mismatch=${count.cursorMismatch}`
+	logger(count.inARow >= SCAN_DISCARD_RED_AFTER ? Colors.red(text) : Colors.yellow(text))
+}
+
+/** A step that wrote what it read, with nothing discarded, ends the run of discards of its line. */
+function noteScanWritten(line: ScanLine): void {
+	scanDiscards[line].inARow = 0
+}
+
+function scanDiscardStatus(): { alert: boolean; redAfter: number; historical: LineDiscards; realtime: LineDiscards } {
+	const { historical, realtime } = scanDiscards
+	return { alert: historical.inARow >= SCAN_DISCARD_RED_AFTER || realtime.inARow >= SCAN_DISCARD_RED_AFTER, redAfter: SCAN_DISCARD_RED_AFTER, historical: { ...historical }, realtime: { ...realtime } }
+}
+
+/** allowStopRelease is passed only by the ops entry's release command. */
+function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, allowStopRelease: boolean): Promise<DualCursorState> {
 	return enqueueStateJob(() => {
-		const base = latestStateSync()
-		const next = fn(base)
-		if (next === base) return base
-		const file = resolveStateFile()
-		const committed: DualCursorState = {
-			...next,
-			lastProcessedBlock: next.historicalCursor,
-			updatedAt: new Date().toISOString(),
+		const resident = residentStateWriterLease
+		if (resident && !residentWriterAcceptingMutations) throw new Error('STATE_WRITER_DRAINING')
+		const transient = resident === null
+		const lease = resident ?? acquireStateWriterLease(resolveStateFile())
+		if (transient) activeStateWriterLease = lease
+		let preserveLease = false
+		let primaryError: unknown
+		let projectionFailure = false
+		let projectionTransitionStarted = false
+		let activeProjection: ClaimStopProjectionPaths | null = null
+		try {
+			if (stateWriteUncertain) throw stateWriteUncertain
+			assertStateWriterLeaseCurrent()
+			const configuredProjection = resolveClaimStopProjection(lease.filePath, residentClaimStopProjection !== null)
+			const projection = residentClaimStopProjection ?? configuredProjection
+			activeProjection = projection
+			if (residentClaimStopProjection && configuredProjection?.filePath !== residentClaimStopProjection.filePath) {
+				projectionFailure = true
+				throw new Error('CLAIM_STOP_PROJECTION_PATH_CHANGED')
+			}
+			if (projection) {
+				try {
+					assertStopProjectionParent(projection)
+					if (claimStopFenceOwned) {
+						if (!projectionFencePresent(projection)) throw new Error('CLAIM_STOP_FENCE_OWNERSHIP_LOST')
+					} else assertNoProjectionFence(projection)
+				} catch (error) {
+				projectionFailure = true
+				throw error
+				}
+			}
+			// One-off harness writers reload under the cross-process lock; the resident owns the ledger for its full life.
+			if (transient) {
+				stateCache = null
+				invalidatePreaggregatedProjection('cross-process-lock-refresh')
+			}
+			// Any mutator entry may alter the current object; revoke preaggregation before calling it.
+			reporterCacheHasDurableWriteProof = false
+			reporterCacheVersion += 1
+			invalidatePreaggregatedProjection('mutation-start')
+			const base = latestStateSync()
+			let next = fn(base)
+			if (projection && reporterStopping && next.signerControl?.stop !== true) {
+				next = { ...next, signerControl: { ...(next.signerControl ?? {}), stop: true } }
+			}
+			if (next === base) return base
+			assertHoldsNotShrunk(base, next)
+			// Every ledger write passes here. Counted before the write: a failed write only costs one more reading of a range.
+			if (next.historicalCursor < base.historicalCursor || next.realtimeCursor < base.realtimeCursor) {
+				cursorRollbacks++
+				withdrawDepositHistories(Math.min(...[next.historicalCursor < base.historicalCursor ? next.historicalCursor : Infinity, next.realtimeCursor < base.realtimeCursor ? next.realtimeCursor : Infinity]))
+			}
+			// In the resident only the ops entry opens the business STOP; no other writer can, directly or by
+			// first editing the cached object.
+			const opensStop = next.signerControl?.stop === false
+			if (projection && residentClaimStopProjection && opensStop && !residentStopReleased && !allowStopRelease) {
+				throw new Error('CLAIM_STOP_RELEASE_ONLY_VIA_OPS_ENTRY')
+			}
+			if (!opensStop) residentStopReleased = false
+			// Every durable ledger mutation closes the signer projection first. A
+			// projection that remains OPEN while an ordinary cursor/queue write is
+			// in progress could otherwise authorize a background send across a
+			// failed or interrupted commit.
+			const projectionWrite = projection !== null
+			if (projectionWrite) {
+				projectionTransitionStarted = true
+				try {
+					installProjectionFence(projection!)
+					writeStopProjection(projection!, true)
+				} catch (error) {
+					projectionFailure = true
+					throw error
+				}
+			}
+			const file = lease.filePath
+			const committed: DualCursorState = {
+				...next,
+				lastProcessedBlock: next.historicalCursor,
+				updatedAt: new Date().toISOString(),
+			}
+			try {
+				atomicWriteState(file, committed)
+				lease.updateLedgerIdentity()
+			} catch (error) {
+				reporterCacheHasDurableWriteProof = false
+				invalidatePreaggregatedProjection('write-uncertain')
+				stateWriteUncertain = error instanceof StateWriteUncertainError
+					? error
+					: new StateWriteUncertainError('state write failed; future writes are blocked', false, { cause: error })
+				preserveLease = true
+				if (transient) residentStateWriterLease = lease
+				throw stateWriteUncertain
+			}
+			if (projectionWrite) {
+				try {
+					assertStateWriterLeaseCurrent()
+					if (allowStopRelease && committed.signerControl?.stop === false) residentStopReleased = true
+					writeStopProjection(projection!, committed.signerControl?.stop !== false)
+					clearProjectionFence(projection!)
+					projectionTransitionStarted = false
+				} catch (error) {
+					projectionFailure = true
+					throw error
+				}
+			}
+			stateCache = { file, state: committed }
+			reporterCacheVersion += 1
+			reporterCacheHasDurableWriteProof = true
+			invalidatePreaggregatedProjection('commit')
+			return committed
+		} catch (error) {
+			primaryError = error
+			if (allowStopRelease) residentStopReleased = false
+			if (projectionFailure || projectionTransitionStarted) {
+				stateWriteUncertain = stateWriteUncertain ?? new StateWriteUncertainError('Claim STOP projection or ledger ordering is uncertain; writer lease retained', false, { cause: error })
+				preserveLease = true
+				if (transient) residentStateWriterLease = lease
+				// If neither a durable STOP projection nor a visible fence can be
+				// established, keeping this process alive would leave an old OPEN
+				// projection as the signer's only authorization signal. Exit without
+				// running graceful cleanup; the writer lease is intentionally left.
+				let blocked = false
+				if (activeProjection) {
+					try { blocked = projectionFencePresent(activeProjection) || readStopProjection(activeProjection, false) } catch { blocked = false }
+				}
+				if (!blocked) process.exit(2)
+			}
+			throw error
+		} finally {
+			if (transient && !preserveLease) {
+				try {
+					lease.release()
+				} catch (releaseError) {
+					stateWriteUncertain = new StateWriteUncertainError('writer lock release uncertain; future writes are blocked', true, { cause: releaseError })
+					residentStateWriterLease = lease
+					if (primaryError === undefined) throw stateWriteUncertain
+				} finally {
+					activeStateWriterLease = null
+				}
+			}
 		}
-		atomicWriteState(file, committed)
-		stateCache = { file, state: committed }
-		return committed
 	})
+}
+
+/**
+ * The only payment admission: the business STOP is open (in a resident, opened through the ops entry in this
+ * process). Whether a payment may be signed once or at all is the signer's one-use ticket and per-block cap.
+ */
+function paymentLaneOpen(state: DualCursorState): boolean {
+	return signerTransportAvailable() && state.signerControl?.stop === false &&
+		(residentClaimStopProjection === null || residentStopReleased)
+}
+
+/** Bookkeeping for a payment is written only while the lane is open and the durable intent still matches. */
+function ownsPayment(state: DualCursorState, expected: SettleIntent): boolean {
+	if (!paymentLaneOpen(state)) return false
+	const live = state.settleIntents.find((item) => item.idempotencyKey === expected.idempotencyKey)
+	return Boolean(live && live.status !== 'review_hold' && live.intentId === expected.intentId && live.requestFingerprint === expected.requestFingerprint)
+}
+
+async function mutatePaymentState(
+	fn: (latest: DualCursorState) => DualCursorState,
+	intent: SettleIntent,
+	requirePreparedDispatch = false
+): Promise<{ state: DualCursorState; allowed: boolean }> {
+	let allowed = false
+	const state = await mutateState((latest) => {
+		if (!ownsPayment(latest, intent)) return latest
+		if (requirePreparedDispatch && !stillPreparedForDispatch(latest, intent)) return latest
+		allowed = true
+		return fn(latest)
+	})
+	return { state, allowed }
 }
 
 /** Re-read the ledger file inside the queue (tick start, harness). Fail-closed: loadState throws on any problem. */
 function refreshStateFromDisk(): Promise<DualCursorState> {
 	return enqueueStateJob(() => {
-		stateCache = null
-		return latestStateSync()
+		const resident = residentStateWriterLease
+		const transient = resident === null
+		const lease = resident ?? acquireStateWriterLease(resolveStateFile())
+		if (transient) activeStateWriterLease = lease
+		let result: DualCursorState | undefined
+		let primaryError: unknown
+		try {
+			assertStateWriterLeaseCurrent()
+			stateCache = null
+			invalidatePreaggregatedProjection('refresh')
+			result = latestStateSync()
+		} catch (error) {
+			primaryError = error
+		}
+		if (transient) {
+			try {
+				lease.release()
+			} catch (error) {
+				stateWriteUncertain = new StateWriteUncertainError('writer lock release uncertain after refresh', false, { cause: error })
+				residentStateWriterLease = lease
+				primaryError ??= stateWriteUncertain
+			} finally {
+				activeStateWriterLease = null
+			}
+		}
+		if (primaryError !== undefined) throw primaryError
+		if (!result) throw new Error('STATE_REFRESH_RESULT_UNKNOWN')
+		return result
 	})
+}
+
+/**
+ * Bounded, read-only projection for isolated engineering proof only. This is not a
+ * service endpoint and deliberately refuses cache misses: its queue callback must
+ * never call loadState()/latestStateSync(), perform disk I/O, or touch RPC/signer.
+ */
+const QUEUE_PROJECTION_MAX_PENDING = 4096
+const QUEUE_PROJECTION_MAX_INTENTS = 4096
+const QUEUE_PROJECTION_MAX_OWNER_KEYS = 4096
+let engProjectionExpiredLateCallbacks = 0
+
+type QueueProjectionLane = {
+	pending: number
+	openOwned: number
+	structurallyAvailable: number
+	selectedWithinQuota: number
+	outsideQuota: number
+	quotaSlots: number
+	postPlanUnselectableCount: null
+	postPlanUnselectableStatus: 'unknown'
+}
+
+export type ClaimQueueProjection =
+	| {
+			status: 'ok'
+			source: 'reporter_state_queue_cache' | 'reporter_preaggregated_synthetic_snapshot'
+			generation: number
+			committedAt: string
+			boundaryBlockNumber: number | null
+			boundaryHashPresent: boolean
+			historicalCursor: number
+			realtimeCursor: number
+			pendingCount: number
+			openIntentCount: number
+			realtime: QueueProjectionLane
+			historical: QueueProjectionLane
+			legacyPaymentFinality: 'unknown_hold'
+		}
+	| { status: 'unknown'; reason: string }
+
+type SyntheticProjectionProof = {
+	file: string
+	stateRef: DualCursorState
+	cacheVersion: number
+	processGeneration: number
+	epoch: number
+	quotaVersion: string
+	identity: string
+	sha256: string
+	token: string
+}
+
+type PreaggregateCapture = {
+	proof: SyntheticProjectionProof
+	stateRef: DualCursorState
+}
+
+type PreaggregateResponse =
+	| { status: 'ok'; versionToken: string; projection: ClaimQueueProjection; payability: 'unknown'; legacyPaymentFinality: 'unknown_hold' }
+	| { status: 'sealed'; versionToken: string }
+	| { status: 'unknown'; reason: string }
+type PreaggregateResult = PreaggregateResponse | { status: 'capture'; value: PreaggregateCapture }
+
+const PREAGGREGATE_SYNTHETIC_MAX_BYTES = 1_048_576
+const PREAGGREGATE_SYNTHETIC_MAX_MS = 250
+let preaggregateSyntheticMode = false
+let preaggregateEpoch = 0
+let preaggregateProof: SyntheticProjectionProof | null = null
+let preaggregateSummary: { token: string; value: ClaimQueueProjection } | null = null
+let preaggregateFlight: { token: string; promise: Promise<PreaggregateResponse> } | null = null
+let preaggregateBuildGateForTest: (() => Promise<void>) | null = null
+
+function invalidatePreaggregatedProjection(_reason: string): void {
+	preaggregateEpoch += 1
+	preaggregateProof = null
+	preaggregateSummary = null
+}
+
+function syntheticProjectionPath(file: string): boolean {
+	const root = path.resolve(tmpdir())
+	const full = path.resolve(file)
+	const relative = path.relative(root, full)
+	return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative) &&
+		path.basename(full) === 'synthetic-state.json' &&
+		path.basename(path.dirname(full)).startsWith('claim-reporter-preaggregate-')
+}
+
+function statIdentity(stat: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint; uid: bigint; nlink: bigint; mode: bigint }): string {
+	return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.uid, stat.nlink, stat.mode].map(String).join(':')
+}
+
+function currentProjectionQuotaVersion(): string {
+	return `${resolveMaxEntriesPerTx()}|${resolveRealtimeFlushQuota()}|${resolveHistoricalFlushFloor()}`
+}
+
+function withinSyntheticProjectionBudget(state: DualCursorState): boolean {
+	if (state.pending.length > QUEUE_PROJECTION_MAX_PENDING || state.settleIntents.length > QUEUE_PROJECTION_MAX_INTENTS) return false
+	let estimatedBytes = 1024
+	let nodes = 0
+	const stack: unknown[] = [state]
+	while (stack.length > 0) {
+		if (++nodes > 20_000) return false
+		const value = stack.pop()
+		if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'number') {
+			estimatedBytes += 16
+		} else if (typeof value === 'string') {
+			estimatedBytes += value.length * 6 + 8
+		} else if (Array.isArray(value)) {
+			if (value.length > QUEUE_PROJECTION_MAX_PENDING + QUEUE_PROJECTION_MAX_INTENTS + QUEUE_PROJECTION_MAX_OWNER_KEYS) return false
+			for (const item of value) stack.push(item)
+		} else if (typeof value === 'object') {
+			for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+				estimatedBytes += key.length * 6 + 8
+				stack.push(item)
+			}
+		} else return false
+		if (estimatedBytes > PREAGGREGATE_SYNTHETIC_MAX_BYTES) return false
+	}
+	return true
+}
+
+function deepFreezeSyntheticJson(value: unknown, seen = new WeakSet<object>()): boolean {
+	if (value === null || typeof value !== 'object') return true
+	if (seen.has(value)) return false
+	seen.add(value)
+	const proto = Object.getPrototypeOf(value)
+	if (proto !== Object.prototype && proto !== Array.prototype && proto !== null) return false
+	for (const child of Object.values(value as Record<string, unknown>)) {
+		if (!deepFreezeSyntheticJson(child, seen)) return false
+	}
+	Object.freeze(value)
+	return true
+}
+
+function readSyntheticSnapshot(file: string): { status: 'ok'; bytes: Buffer; identity: string; sha256: string } | { status: 'unknown'; reason: string } {
+	if (!syntheticProjectionPath(file)) return { status: 'unknown', reason: 'synthetic_path_rejected' }
+	const noFollow = fs.constants.O_NOFOLLOW
+	if (typeof noFollow !== 'number') return { status: 'unknown', reason: 'nofollow_unavailable' }
+	let fd: number | undefined
+	try {
+		const canonicalParent = fs.realpathSync(path.dirname(file))
+		if (canonicalParent !== path.resolve(path.dirname(file))) return { status: 'unknown', reason: 'synthetic_parent_rebound' }
+		const parentStat = fs.statSync(canonicalParent, { bigint: true })
+		const uid = typeof process.getuid === 'function' ? BigInt(process.getuid()) : -1n
+		if (uid < 0n || parentStat.uid !== uid || (parentStat.mode & 0o077n) !== 0n) return { status: 'unknown', reason: 'synthetic_parent_owner_or_mode' }
+		const pathBefore = fs.lstatSync(file, { bigint: true })
+		if (!pathBefore.isFile() || pathBefore.isSymbolicLink() || pathBefore.nlink !== 1n || pathBefore.uid !== uid ||
+			(pathBefore.mode & 0o022n) !== 0n || pathBefore.size < 1n || pathBefore.size > BigInt(PREAGGREGATE_SYNTHETIC_MAX_BYTES)) {
+			return { status: 'unknown', reason: 'snapshot_metadata_unknown' }
+		}
+		fd = fs.openSync(file, fs.constants.O_RDONLY | noFollow)
+		const fdBefore = fs.fstatSync(fd, { bigint: true })
+		if (!fdBefore.isFile() || fdBefore.nlink !== 1n || fdBefore.uid !== uid || (fdBefore.mode & 0o022n) !== 0n ||
+			statIdentity(fdBefore) !== statIdentity(pathBefore)) return { status: 'unknown', reason: 'snapshot_identity_mismatch' }
+		const capacity = Number(fdBefore.size) + 1
+		const buffer = Buffer.alloc(capacity)
+		let length = 0
+		while (length < capacity) {
+			const read = fs.readSync(fd, buffer, length, capacity - length, null)
+			if (read === 0) break
+			length += read
+		}
+		if (length !== Number(fdBefore.size) || length > PREAGGREGATE_SYNTHETIC_MAX_BYTES) return { status: 'unknown', reason: 'snapshot_size_changed' }
+		const fdAfter = fs.fstatSync(fd, { bigint: true })
+		const pathAfter = fs.lstatSync(file, { bigint: true })
+		if (statIdentity(fdBefore) !== statIdentity(fdAfter) || statIdentity(fdBefore) !== statIdentity(pathAfter) || pathAfter.isSymbolicLink()) {
+			return { status: 'unknown', reason: 'snapshot_changed_or_rebound' }
+		}
+		const bytes = buffer.subarray(0, length)
+		const result = { status: 'ok' as const, bytes, identity: statIdentity(fdAfter), sha256: createHash('sha256').update(bytes).digest('hex') }
+		fs.closeSync(fd)
+		fd = undefined
+		return result
+	} catch {
+		return { status: 'unknown', reason: 'snapshot_read_failed' }
+	} finally {
+		if (fd !== undefined) {
+			try { fs.closeSync(fd) } catch { /* a close failure is handled below by the next read gate */ }
+		}
+	}
+}
+
+function preaggregateUnknown(reason: string): PreaggregateResponse {
+	return { status: 'unknown', reason }
+}
+
+function preaggregateOk(versionToken: string, projection: ClaimQueueProjection): PreaggregateResponse {
+	return {
+		status: 'ok',
+		versionToken,
+		projection,
+		payability: 'unknown',
+		legacyPaymentFinality: 'unknown_hold',
+	}
+}
+
+/**
+ * Test-only synthetic commit seal. The default mode remains off. It accepts no path
+ * argument and only seals a just-committed file in the fixed task-temp namespace.
+ */
+export async function __engHarnessEnableSyntheticPreaggregationForTest(): Promise<PreaggregateResponse> {
+	refuseInResident('__engHarnessEnableSyntheticPreaggregationForTest')
+	const captured = await enqueueStateJob(() => {
+		if (stateWriteUncertain) return preaggregateUnknown('state_write_uncertain')
+		if (!reporterCacheHasDurableWriteProof) return preaggregateUnknown('durable_write_proof_missing')
+		const cache = stateCache
+		if (!cache) return preaggregateUnknown('cache_cold')
+		if (cache.file !== resolveStateFile() || !syntheticProjectionPath(cache.file)) return preaggregateUnknown('synthetic_path_rejected')
+		return {
+			status: 'capture' as const,
+			file: cache.file,
+			stateRef: cache.state,
+			cacheVersion: reporterCacheVersion,
+			processGeneration: bootGen,
+			epoch: preaggregateEpoch,
+		}
+	})
+	if (captured.status !== 'capture') return captured
+	if (!withinSyntheticProjectionBudget(captured.stateRef)) return preaggregateUnknown('resource_bound_exceeded')
+	const fileSnapshot = readSyntheticSnapshot(captured.file)
+	if (fileSnapshot.status !== 'ok') return fileSnapshot
+	const quotaVersion = currentProjectionQuotaVersion()
+	let expectedBytes: Buffer
+	try {
+		expectedBytes = Buffer.from(`${JSON.stringify(captured.stateRef, null, 2)}\n`, 'utf8')
+	} catch {
+		return preaggregateUnknown('snapshot_serialize_failed')
+	}
+	if (expectedBytes.length > PREAGGREGATE_SYNTHETIC_MAX_BYTES || !expectedBytes.equals(fileSnapshot.bytes)) {
+		return preaggregateUnknown('snapshot_not_same_commit')
+	}
+	const token = createHash('sha256')
+		.update(`${fileSnapshot.identity}|${fileSnapshot.sha256}|${captured.cacheVersion}|${captured.processGeneration}|${captured.epoch + 1}|${quotaVersion}`)
+		.digest('hex')
+	return enqueueStateJob(() => {
+		if (stateWriteUncertain) return preaggregateUnknown('state_write_uncertain')
+		if (currentProjectionQuotaVersion() !== quotaVersion) return preaggregateUnknown('quota_changed')
+		if (preaggregateFlight) return preaggregateUnknown('rebuild_busy')
+		const current = stateCache
+		if (preaggregateEpoch !== captured.epoch || bootGen !== captured.processGeneration || reporterCacheVersion !== captured.cacheVersion ||
+			!current || current.state !== captured.stateRef || current.file !== captured.file || current.file !== resolveStateFile()) {
+			return preaggregateUnknown('commit_changed_during_seal')
+		}
+		preaggregateEpoch += 1
+		preaggregateSyntheticMode = true
+		const proof: SyntheticProjectionProof = {
+			file: captured.file,
+			stateRef: captured.stateRef,
+			cacheVersion: captured.cacheVersion,
+			processGeneration: captured.processGeneration,
+			epoch: preaggregateEpoch,
+			quotaVersion,
+			identity: fileSnapshot.identity,
+			sha256: fileSnapshot.sha256,
+			token,
+		}
+		preaggregateProof = proof
+		preaggregateSummary = null
+		return { status: 'sealed', versionToken: token }
+	})
+}
+
+/** Test-only global gate for proving default-off and revocation behavior. */
+export function __engHarnessDisablePreaggregationForTest(): void {
+	refuseInResident('__engHarnessDisablePreaggregationForTest')
+	preaggregateSyntheticMode = false
+	invalidatePreaggregatedProjection('disabled')
+}
+
+/** Test-only barrier runs outside the writer queue before bounded snapshot work. */
+export function __engHarnessSetPreaggregateBuildGateForTest(gate: (() => Promise<void>) | null): void {
+	refuseInResident('__engHarnessSetPreaggregateBuildGateForTest')
+	preaggregateBuildGateForTest = gate
+}
+
+async function buildAndPublishPreaggregate(
+	capture: PreaggregateCapture,
+	deadline: number,
+	isExpired: () => boolean,
+): Promise<PreaggregateResponse> {
+	const proof = capture.proof
+	const gate = preaggregateBuildGateForTest
+	preaggregateBuildGateForTest = null
+	const fileSnapshot = readSyntheticSnapshot(proof.file)
+	if (fileSnapshot.status !== 'ok') return fileSnapshot
+	if (fileSnapshot.identity !== proof.identity || fileSnapshot.sha256 !== proof.sha256) return preaggregateUnknown('snapshot_changed_or_rebound')
+	let parsed: DualCursorState
+	try {
+		parsed = JSON.parse(fileSnapshot.bytes.toString('utf8')) as DualCursorState
+	} catch {
+		return preaggregateUnknown('snapshot_parse_failed')
+	}
+	if (!withinSyntheticProjectionBudget(parsed)) return preaggregateUnknown('resource_bound_exceeded')
+	if (!deepFreezeSyntheticJson(parsed)) return preaggregateUnknown('snapshot_not_freezable')
+	if (parsed.boundaryH === null && parsed.pending.some((row) => row.scanLine === undefined)) {
+		return preaggregateUnknown('boundary_inference_unknown')
+	}
+	if (currentProjectionQuotaVersion() !== proof.quotaVersion) return preaggregateUnknown('quota_changed')
+	const computed = projectCommittedQueueState({ file: proof.file, state: parsed })
+	if (computed.status !== 'ok') return computed
+	if (isExpired() || performance.now() >= deadline) return preaggregateUnknown('queue_timeout')
+	if (gate) await gate()
+	if (isExpired() || performance.now() >= deadline) return preaggregateUnknown('queue_timeout')
+	const projection = Object.freeze({
+		...computed,
+		source: 'reporter_preaggregated_synthetic_snapshot' as const,
+		realtime: Object.freeze({ ...computed.realtime }),
+		historical: Object.freeze({ ...computed.historical }),
+	})
+	return enqueueStateJob(() => {
+		if (isExpired() || performance.now() >= deadline) return preaggregateUnknown('queue_timeout')
+		if (!preaggregateSyntheticMode || preaggregateEpoch !== proof.epoch) return preaggregateUnknown('projection_revoked')
+		if (stateWriteUncertain) return preaggregateUnknown('state_write_uncertain')
+		if (currentProjectionQuotaVersion() !== proof.quotaVersion) return preaggregateUnknown('quota_changed')
+		const current = stateCache
+		if (!current || current.state !== proof.stateRef || current.file !== proof.file || current.file !== resolveStateFile() ||
+			reporterCacheVersion !== proof.cacheVersion || bootGen !== proof.processGeneration || preaggregateProof?.token !== proof.token) {
+			return preaggregateUnknown('commit_changed_during_rebuild')
+		}
+		preaggregateSummary = { token: proof.token, value: projection }
+		return preaggregateOk(proof.token, projection)
+	})
+}
+
+/**
+ * Test-only read path: stateQueue captures/checks the version in O(1); bytes are
+ * read and summarized outside that queue; publication returns through a version CAS.
+ */
+export async function __engHarnessReadPreaggregatedProjectionForTest(opts: {
+	timeoutMs?: number
+	expectedVersionToken?: string
+} = {}): Promise<PreaggregateResponse> {
+	refuseInResident('__engHarnessReadPreaggregatedProjectionForTest')
+	const requested = opts.timeoutMs ?? 100
+	if (!Number.isFinite(requested) || requested < 0) return preaggregateUnknown('timeout_invalid')
+	const timeoutMs = Math.max(1, Math.min(PREAGGREGATE_SYNTHETIC_MAX_MS, Math.floor(requested)))
+	const deadline = performance.now() + timeoutMs
+	let expired = false
+	let timer: NodeJS.Timeout | undefined
+	const work = (async (): Promise<PreaggregateResponse> => {
+		const captured: PreaggregateResult = await enqueueStateJob(() => {
+			if (expired || performance.now() >= deadline) return preaggregateUnknown('queue_timeout')
+			if (!preaggregateSyntheticMode) return preaggregateUnknown('projection_disabled')
+			if (stateWriteUncertain) return preaggregateUnknown('state_write_uncertain')
+			const cache = stateCache
+			const proof = preaggregateProof
+			if (!cache || !proof) return preaggregateUnknown('snapshot_credential_missing')
+			if (proof.processGeneration !== bootGen || proof.cacheVersion !== reporterCacheVersion || proof.epoch !== preaggregateEpoch ||
+				proof.stateRef !== cache.state || proof.file !== cache.file || cache.file !== resolveStateFile()) {
+				return preaggregateUnknown('commit_identity_unknown')
+			}
+		if (currentProjectionQuotaVersion() !== proof.quotaVersion) return preaggregateUnknown('quota_changed')
+		if (opts.expectedVersionToken && opts.expectedVersionToken !== proof.token) return preaggregateUnknown('version_mismatch')
+		if (preaggregateSummary?.token === proof.token) {
+			return preaggregateOk(proof.token, preaggregateSummary.value)
+		}
+		if (preaggregateFlight && preaggregateFlight.token !== proof.token) return preaggregateUnknown('rebuild_busy')
+		return { status: 'capture', value: { proof, stateRef: cache.state } }
+		})
+		if (captured.status !== 'capture') return captured
+		const capture = captured.value
+		if (preaggregateFlight) {
+			if (preaggregateFlight.token === capture.proof.token) return preaggregateFlight.promise
+			return preaggregateUnknown('rebuild_busy')
+		}
+		const task = buildAndPublishPreaggregate(capture, deadline, () => expired).catch(() => preaggregateUnknown('projection_build_failed'))
+		preaggregateFlight = { token: capture.proof.token, promise: task }
+		try {
+			return await task
+		} finally {
+			if (preaggregateFlight?.promise === task) preaggregateFlight = null
+		}
+	})()
+	const timeout = new Promise<PreaggregateResponse>((resolve) => {
+		timer = setTimeout(() => {
+			expired = true
+			resolve(preaggregateUnknown('queue_timeout'))
+		}, timeoutMs)
+	})
+	const result = await Promise.race([work, timeout])
+	if (result.status !== 'ok') {
+		if (timer) clearTimeout(timer)
+		return result
+	}
+	// A shared single-flight build can finish before this caller's own timer callback
+	// gets an event-loop turn. Re-check this waiter's deadline and proof at delivery.
+	const delivery = enqueueStateJob(() => {
+		if (expired || performance.now() >= deadline) return preaggregateUnknown('queue_timeout')
+		const proof = preaggregateProof
+		if (!preaggregateSyntheticMode || !proof || proof.token !== result.versionToken || preaggregateEpoch !== proof.epoch) {
+			return preaggregateUnknown('projection_revoked')
+		}
+		if (currentProjectionQuotaVersion() !== proof.quotaVersion) return preaggregateUnknown('quota_changed')
+		return result
+	})
+	return Promise.race([delivery, timeout]).finally(() => { if (timer) clearTimeout(timer) })
+}
+
+type SyntheticUnixReaderStart =
+	| { status: 'started'; close: () => Promise<void> }
+	| { status: 'unknown'; reason: string }
+
+/**
+ * Test-only, default-off Unix framing around the same reporter projection.
+ * A caller must explicitly opt into synthetic mode and provide a peer verifier;
+ * no production startup path calls this function.
+ */
+export async function __engHarnessStartSyntheticProjectionUnixReaderForTest(opts: {
+	enabled: boolean
+	socketPath: string
+	peerVerifier: (socket: net.Socket) => boolean | Promise<boolean>
+}): Promise<SyntheticUnixReaderStart> {
+	refuseInResident('__engHarnessStartSyntheticProjectionUnixReaderForTest')
+	if (opts.enabled !== true) return { status: 'unknown', reason: 'reader_disabled' }
+	if (typeof opts.peerVerifier !== 'function') return { status: 'unknown', reason: 'peer_verifier_missing' }
+	const socketPath = path.resolve(opts.socketPath)
+	const parent = path.dirname(socketPath)
+	const root = path.resolve(tmpdir())
+	const relative = path.relative(root, parent)
+	if (path.basename(socketPath) !== 'projection.sock' || relative === '' || relative.startsWith('..') || path.isAbsolute(relative) ||
+		!path.basename(parent).startsWith('claim-reporter-preaggregate-')) {
+		return { status: 'unknown', reason: 'synthetic_socket_path_rejected' }
+	}
+	try {
+		if (fs.realpathSync(parent) !== parent) return { status: 'unknown', reason: 'synthetic_socket_parent_rebound' }
+		const parentStat = fs.lstatSync(parent, { bigint: true })
+		const uid = typeof process.getuid === 'function' ? BigInt(process.getuid()) : -1n
+		if (uid < 0n || !parentStat.isDirectory() || parentStat.isSymbolicLink() || parentStat.uid !== uid ||
+			(parentStat.mode & 0o077n) !== 0n) return { status: 'unknown', reason: 'synthetic_socket_parent_owner_or_mode' }
+		try {
+			fs.lstatSync(socketPath)
+			return { status: 'unknown', reason: 'synthetic_socket_path_exists' }
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return { status: 'unknown', reason: 'synthetic_socket_path_unreadable' }
+		}
+	} catch {
+		return { status: 'unknown', reason: 'synthetic_socket_parent_unavailable' }
+	}
+
+	let active = false
+	const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+		if (active) {
+			socket.destroy()
+			return
+		}
+		active = true
+		let finished = false
+		let request = Buffer.alloc(0)
+		const finish = (response: Record<string, unknown>) => {
+			if (finished) return
+			finished = true
+			clearTimeout(timer)
+			const body = Buffer.from(`${JSON.stringify(response)}\n`, 'utf8')
+			if (body.length > 4096) socket.end('{"status":"unknown","reason":"response_bound_exceeded"}\n')
+			else socket.end(body)
+		}
+		const timer = setTimeout(() => {
+			finish({ status: 'unknown', reason: 'request_timeout' })
+			socket.destroy()
+		}, 250)
+		socket.on('error', () => finish({ status: 'unknown', reason: 'socket_error' }))
+		void Promise.resolve().then(() => opts.peerVerifier(socket)).then((peerOk) => {
+			if (!peerOk) {
+				finish({ status: 'unknown', reason: 'peer_rejected' })
+				socket.destroy()
+				return
+			}
+			socket.on('data', (chunk: Buffer) => {
+				if (request.length + chunk.length > 256) {
+					finish({ status: 'unknown', reason: 'request_bound_exceeded' })
+					socket.destroy()
+					return
+				}
+				request = Buffer.concat([request, chunk])
+			})
+			socket.on('end', () => {
+				if (finished) return
+				if (request.length < 2 || request[request.length - 1] !== 0x0a || request.subarray(0, -1).includes(0x0a)) {
+					finish({ status: 'unknown', reason: 'request_frame_invalid' })
+					return
+				}
+				let frame: unknown
+				try { frame = JSON.parse(request.toString('utf8').slice(0, -1)) } catch {
+					finish({ status: 'unknown', reason: 'request_json_invalid' })
+					return
+				}
+				if (!frame || typeof frame !== 'object' || Array.isArray(frame)) {
+					finish({ status: 'unknown', reason: 'request_shape_invalid' })
+					return
+				}
+				const value = frame as Record<string, unknown>
+				const keys = Object.keys(value).sort().join(',')
+				if ((keys !== 'op,v' && keys !== 'expectedVersionToken,op,v') || value.v !== 1 || value.op !== 'read' ||
+					(value.expectedVersionToken !== undefined && (typeof value.expectedVersionToken !== 'string' || !/^[0-9a-f]{64}$/.test(value.expectedVersionToken)))) {
+					finish({ status: 'unknown', reason: 'request_schema_invalid' })
+					return
+				}
+				void __engHarnessReadPreaggregatedProjectionForTest({
+					timeoutMs: 200,
+					expectedVersionToken: value.expectedVersionToken as string | undefined,
+				}).then((result) => {
+					if (result.status !== 'ok') {
+						const reason = result.status === 'unknown' ? result.reason : 'projection_not_available'
+						finish({ status: 'unknown', reason: /^[a-z0-9_]{1,48}$/.test(reason) ? reason : 'projection_unknown' })
+						return
+					}
+					const p = result.projection
+					if (p.status !== 'ok') {
+						finish({ status: 'unknown', reason: /^[a-z0-9_]{1,48}$/.test(p.reason) ? p.reason : 'projection_unknown' })
+						return
+					}
+					finish({
+						status: 'consistent', versionToken: result.versionToken, generation: p.generation, committedAt: p.committedAt,
+						boundaryBlockNumber: p.boundaryBlockNumber, boundaryHashPresent: p.boundaryHashPresent,
+						historicalCursor: p.historicalCursor, realtimeCursor: p.realtimeCursor, pendingCount: p.pendingCount,
+						openIntentCount: p.openIntentCount, realtime: p.realtime, historical: p.historical,
+						payability: 'unknown', legacyPaymentFinality: 'unknown_hold',
+					})
+				}).catch(() => finish({ status: 'unknown', reason: 'projection_failed' }))
+			})
+		}).catch(() => finish({ status: 'unknown', reason: 'peer_verification_failed' }))
+		socket.on('close', () => {
+			active = false
+			clearTimeout(timer)
+		})
+	})
+	server.maxConnections = 1
+	try {
+		await new Promise<void>((resolve, reject) => {
+			server.once('error', reject)
+			server.listen(socketPath, resolve)
+		})
+		fs.chmodSync(socketPath, 0o600)
+		const socketStat = fs.lstatSync(socketPath, { bigint: true })
+		const uid = BigInt(process.getuid!())
+		if (!socketStat.isSocket() || socketStat.uid !== uid || (socketStat.mode & 0o077n) !== 0n) throw new Error('socket_identity')
+		return {
+			status: 'started',
+			close: async () => {
+				await new Promise<void>((resolve) => server.close(() => resolve()))
+				try {
+					const current = fs.lstatSync(socketPath, { bigint: true })
+					if (current.dev === socketStat.dev && current.ino === socketStat.ino && current.isSocket()) fs.unlinkSync(socketPath)
+				} catch { /* leave unknown replacements untouched */ }
+			},
+		}
+	} catch {
+		await new Promise<void>((resolve) => server.close(() => resolve()))
+		return { status: 'unknown', reason: 'socket_start_failed' }
+	}
+}
+
+function unknownQueueProjection(reason: string): ClaimQueueProjection {
+	return { status: 'unknown', reason }
+}
+
+function projectCommittedQueueState(cache: { file: string; state: DualCursorState }): ClaimQueueProjection {
+	const state = cache.state
+	if (state.version !== 2 || !Array.isArray(state.pending) || !Array.isArray(state.settleIntents)) {
+		return unknownQueueProjection('state_shape_unknown')
+	}
+	if (state.pending.length > QUEUE_PROJECTION_MAX_PENDING || state.settleIntents.length > QUEUE_PROJECTION_MAX_INTENTS) {
+		return unknownQueueProjection('projection_bound_exceeded')
+	}
+	if (!Number.isSafeInteger(state.historicalCursor) || !Number.isSafeInteger(state.realtimeCursor) ||
+		(state.boundaryH !== null && (!Number.isSafeInteger(state.boundaryH?.blockNumber) || state.boundaryH.blockNumber < 0 ||
+			typeof state.boundaryH.blockHash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(state.boundaryH.blockHash)))) {
+		return unknownQueueProjection('cursor_or_boundary_unknown')
+	}
+	if (typeof state.updatedAt !== 'string' || !Number.isFinite(Date.parse(state.updatedAt))) {
+		return unknownQueueProjection('commit_time_unknown')
+	}
+
+	const owned = new Set<string>()
+	let openIntentCount = 0
+	let ownerKeyCount = 0
+	for (const intent of state.settleIntents) {
+		if (!intent || typeof intent.status !== 'string' || !['prepared', 'broadcast', 'uncertain', 'review_hold', 'reconciled', 'gas_refused', 'confirmed', 'failed'].includes(intent.status)) {
+			return unknownQueueProjection('intent_shape_unknown')
+		}
+		if (!OPEN_INTENT_STATUSES.has(intent.status)) continue
+		openIntentCount += 1
+		if (!Array.isArray(intent.eventKeys)) return unknownQueueProjection('intent_owner_unknown')
+		for (const rawKey of intent.eventKeys) {
+			if (typeof rawKey !== 'string' || !/^0x[0-9a-f]{64}$/i.test(rawKey)) return unknownQueueProjection('intent_owner_unknown')
+			ownerKeyCount += 1
+			if (ownerKeyCount > QUEUE_PROJECTION_MAX_OWNER_KEYS) return unknownQueueProjection('projection_bound_exceeded')
+			owned.add(rawKey.toLowerCase())
+		}
+	}
+
+	const lanes: Record<ScanLine, { pending: number; openOwned: number; structurallyAvailable: number }> = {
+	realtime: { pending: 0, openOwned: 0, structurallyAvailable: 0 },
+	historical: { pending: 0, openOwned: 0, structurallyAvailable: 0 },
+	}
+	const seen = new Set<string>()
+	for (const row of state.pending) {
+		if (!row || typeof row.eventKey !== 'string' || !/^0x[0-9a-f]{64}$/i.test(row.eventKey) ||
+			typeof row.guardianId !== 'string' || !/^[1-9][0-9]*$/.test(row.guardianId) ||
+			typeof row.amount !== 'string' || !/^[1-9][0-9]*$/.test(row.amount) ||
+			!Number.isSafeInteger(row.blockNumber) || row.blockNumber < 0 ||
+			!Number.isSafeInteger(row.withdrawalIndex) || row.withdrawalIndex < 0 ||
+			(row.scanLine !== undefined && row.scanLine !== 'historical' && row.scanLine !== 'realtime')) {
+			return unknownQueueProjection('pending_shape_unknown')
+		}
+		const key = row.eventKey.toLowerCase()
+		if (seen.has(key)) return unknownQueueProjection('pending_key_duplicate')
+		seen.add(key)
+		const line: ScanLine = row.scanLine ?? (!state.boundaryH || row.blockNumber <= state.boundaryH.blockNumber ? 'historical' : 'realtime')
+		const lane = lanes[line]
+		lane.pending += 1
+		if (owned.has(key)) lane.openOwned += 1
+		else lane.structurallyAvailable += 1
+	}
+
+	const maxEntries = resolveMaxEntriesPerTx()
+	const realtimeQuota = resolveRealtimeFlushQuota()
+	const historicalFloor = resolveHistoricalFlushFloor()
+	const realtimeSlots = maxEntries * realtimeQuota
+	const historicalSlots = maxEntries * historicalFloor
+	const laneProjection = (line: ScanLine, slots: number): QueueProjectionLane => {
+		const lane = lanes[line]
+		const selectedWithinQuota = Math.min(lane.structurallyAvailable, slots)
+		return {
+			pending: lane.pending,
+			openOwned: lane.openOwned,
+			structurallyAvailable: lane.structurallyAvailable,
+			selectedWithinQuota,
+			outsideQuota: lane.structurallyAvailable - selectedWithinQuota,
+			quotaSlots: slots,
+			postPlanUnselectableCount: null,
+			postPlanUnselectableStatus: 'unknown',
+		}
+	}
+	return {
+		status: 'ok',
+		source: 'reporter_state_queue_cache',
+		generation: bootGen,
+		committedAt: state.updatedAt,
+		boundaryBlockNumber: state.boundaryH?.blockNumber ?? null,
+		boundaryHashPresent: Boolean(state.boundaryH?.blockHash),
+		historicalCursor: state.historicalCursor,
+		realtimeCursor: state.realtimeCursor,
+		pendingCount: state.pending.length,
+		openIntentCount,
+		realtime: laneProjection('realtime', realtimeSlots),
+		historical: laneProjection('historical', historicalSlots),
+		legacyPaymentFinality: 'unknown_hold',
+	}
+}
+
+/**
+ * Isolated proof hook: one aggregate-only read through the actual reporter queue.
+ * A timeout result is immutable; a late queued callback notices its deadline and
+ * cannot return a stale projection. No public listener or production caller exists.
+ */
+function beginQueueProjection(opts: { timeoutMs?: number } = {}): {
+	caller: Promise<ClaimQueueProjection>
+	queued: Promise<ClaimQueueProjection>
+} {
+	const requestedGeneration = bootGen
+	const requestedTimeout = opts.timeoutMs ?? 100
+	if (!Number.isFinite(requestedTimeout) || requestedTimeout < 0) {
+		const invalid = Promise.resolve(unknownQueueProjection('timeout_invalid'))
+		return { caller: invalid, queued: invalid }
+	}
+	const timeoutMs = Math.max(1, Math.min(250, Math.floor(requestedTimeout)))
+	const deadline = performance.now() + timeoutMs
+	let expired = false
+	const queued = enqueueStateJob((): ClaimQueueProjection => {
+		if (expired || performance.now() >= deadline) {
+			engProjectionExpiredLateCallbacks += 1
+			return unknownQueueProjection('expired_in_queue')
+		}
+		if (bootGen !== requestedGeneration) return unknownQueueProjection('generation_changed')
+		if (stateWriteUncertain) return unknownQueueProjection('state_write_uncertain')
+		const cache = stateCache
+		if (!cache) return unknownQueueProjection('cache_cold')
+		if (cache.file !== resolveStateFile()) return unknownQueueProjection('cache_file_drift')
+		const projection = projectCommittedQueueState(cache)
+		if (expired || performance.now() >= deadline) {
+			engProjectionExpiredLateCallbacks += 1
+			return unknownQueueProjection('expired_in_queue')
+		}
+		return projection
+	}).catch(() => unknownQueueProjection('state_queue_error'))
+	let timer: NodeJS.Timeout | undefined
+	const timeout = new Promise<ClaimQueueProjection>((resolve) => {
+		timer = setTimeout(() => {
+			expired = true
+			resolve(unknownQueueProjection('queue_timeout'))
+		}, timeoutMs)
+	})
+	const caller = Promise.race([queued, timeout]).finally(() => {
+		if (timer) clearTimeout(timer)
+	})
+	return { caller, queued }
+}
+
+export function __engHarnessReadQueueProjection(opts: { timeoutMs?: number } = {}): Promise<ClaimQueueProjection> {
+	refuseInResident('__engHarnessReadQueueProjection')
+	return beginQueueProjection(opts).caller
+}
+
+/** Test-only view of the discarded queue result, to prove a late callback returns UNKNOWN. */
+export async function __engHarnessReadQueueProjectionWithLateForTest(opts: { timeoutMs?: number } = {}): Promise<{
+	caller: ClaimQueueProjection
+	queued: ClaimQueueProjection
+}> {
+	refuseInResident('__engHarnessReadQueueProjectionWithLateForTest')
+	const attempt = beginQueueProjection(opts)
+	return { caller: await attempt.caller, queued: await attempt.queued }
+}
+
+/** Test-only queue barrier used to verify timeout/late-callback behavior without I/O. */
+export function __engHarnessHoldStateQueueForTest(ms: number): Promise<void> {
+	refuseInResident('__engHarnessHoldStateQueueForTest')
+	const boundedMs = Math.max(1, Math.min(100, Math.floor(ms)))
+	const run = stateQueue.then(() => new Promise<void>((resolve) => setTimeout(resolve, boundedMs)))
+	stateQueue = run.catch(() => undefined)
+	return run
+}
+
+/** Test-only diagnostic proving that a timed-out late callback was discarded. */
+export function __engHarnessProjectionExpiredLateCount(): number {
+	refuseInResident('__engHarnessProjectionExpiredLateCount')
+	return engProjectionExpiredLateCallbacks
 }
 
 /** Derived view of state.pending keyed by eventKey. Read-only: it is never written back. */
@@ -862,22 +2959,159 @@ function pendingMapFromState(state: DualCursorState): Map<string, PayoutEntry> {
 	return map
 }
 
-const OPEN_INTENT_STATUSES: ReadonlySet<string> = new Set(['prepared', 'broadcast', 'uncertain'])
+const OPEN_INTENT_STATUSES: ReadonlySet<string> = new Set(['prepared', 'broadcast', 'uncertain', 'review_hold'])
 
-/** Keys that may be issued now: pending in the latest state and not owned by an open intent. */
+/**
+ * Keys that may be issued now: pending in the latest state, not explicitly held and not owned by an open intent.
+ * Applied before the flush window is cut, so held rows never occupy a quota slot.
+ */
+/**
+ * Rows the chain showed as already paid at a finalized block although no open intent of this ledger names them (a range
+ * read again after a rollback puts them back, for one). Nothing is removed or booked: the row stays in pending. It takes
+ * no place in the payment window until a cursor goes back or the process starts again, when it is asked about anew.
+ * Remembered per ledger file.
+ * Value: the number of rollbacks when it was seen.
+ */
+const seenUsedOnChain = new Map<string, number>()
+
+/** Neither can ever be paid as things are, so neither may take a place at the head of the window. */
+function takesNoPlaceInWindow(p: PendingEntryJson, key: string): boolean {
+	return seenUsedOnChain.get(seenUsedKey(key)) === cursorRollbacks || BigInt(p.amount) > CL_REWARD_MAX_WEI
+}
+const seenUsedKey = (eventKey: string): string => `${stateCache?.file ?? ''}\n${eventKey}`
+
+/** A row above the limit of one payment is never signed under this configuration: it is said so, apart from the rest. */
+function alertRowsAboveSingleLimit(state: DualCursorState): void {
+	const capWei = CL_REWARD_MAX_WEI
+	const above = state.pending.filter((p) => BigInt(p.amount) > capWei)
+	if (above.length) logger(Colors.red(`[validatorClRewardPayout] ALERT rows_above_the_single_payment_limit=${above.length} wei=${above.reduce((a, p) => a + BigInt(p.amount), 0n)} capWei=${capWei}; they stay in the queue, are not signed and take no place in the payment window`))
+}
+
 function signableKeySet(state: DualCursorState): Set<string> {
 	const inflight = new Set(
 		state.settleIntents
 			.filter((i) => OPEN_INTENT_STATUSES.has(i.status))
 			.flatMap((i) => i.eventKeys.map((k) => k.toLowerCase()))
 	)
-	return new Set(state.pending.map((p) => p.eventKey.toLowerCase()).filter((k) => !inflight.has(k)))
+	const holds = explicitHoldSets(state).all
+	return new Set(state.pending.filter((p) => { const k = p.eventKey.toLowerCase(); return !inflight.has(k) && !holds.has(k) && claimCleared(p) && !takesNoPlaceInWindow(p, k) }).map((p) => p.eventKey.toLowerCase()))
 }
 
+function stateForFlushPlan(state: DualCursorState): DualCursorState {
+	const eligible = signableKeySet(state)
+	return { ...state, pending: state.pending.filter((row) => eligible.has(row.eventKey.toLowerCase())) }
+}
+
+function selectedPendingMatches(latest: DualCursorState, entries: PayoutEntry[]): boolean {
+	const wanted = new Map(entries.map((entry) => [entry.eventKey.toLowerCase(), entry]))
+	if (!entries.length || wanted.size !== entries.length) return false
+	let matched = 0
+	for (const row of latest.pending) {
+		const entry = wanted.get(row.eventKey.toLowerCase())
+		if (!entry) continue
+		const parsed = entryFromJson(row)
+		if (!parsed) return false
+		const line = parsed.scanLine ?? (!latest.boundaryH || parsed.blockNumber <= latest.boundaryH.blockNumber ? 'historical' : 'realtime')
+		if (
+			parsed.guardianId !== entry.guardianId ||
+			parsed.amount !== entry.amount ||
+			parsed.eventKey !== entry.eventKey.toLowerCase() ||
+			parsed.blockNumber !== entry.blockNumber ||
+			parsed.withdrawalIndex !== entry.withdrawalIndex ||
+			line !== (entry.scanLine ?? line)
+		) return false
+		matched += 1
+	}
+	return matched === entries.length
+}
+
+function removePendingEntriesIfCurrent(state: DualCursorState, entries: PayoutEntry[], applied?: { value: boolean }): DualCursorState {
+	if (!selectedPendingMatches(state, entries)) return state
+	const keys = new Set(entries.map((entry) => entry.eventKey.toLowerCase()))
+	if (state.settleIntents.some((intent) => OPEN_INTENT_STATUSES.has(intent.status) && intent.eventKeys.some((key) => keys.has(key.toLowerCase())))) return state
+	if (applied) applied.value = true
+	return removePendingKeys(state, [...keys])
+}
+
+/** Retire only the original prepared payment after the signer has permanently closed its exact key. */
+async function closeGasRefusedIntent(expected: SettleIntent, signerDigest: string): Promise<boolean> {
+	let closed = false
+	await mutatePaymentState((latest) => {
+		if (!stillPreparedForDispatch(latest, expected) || hasOtherOpenOwner(latest, expected)) return latest
+		if (expected.eventKeys.some((key) => explicitHoldSets(latest).all.has(key.toLowerCase()))) return latest
+		closed = true
+		const state: DualCursorState = { ...latest, settleIntents: latest.settleIntents.map((row) =>
+			row.idempotencyKey === expected.idempotencyKey ? {
+				...row, status: 'gas_refused', note: `signer_gas_cap_closed:${signerDigest}`, updatedAt: new Date().toISOString(),
+			} : row) }
+		return expected.eventKeys.length === 1 ? holdEventKeys(state, expected.eventKeys) : state
+	}, expected, true)
+	return closed
+}
+
+function intentMatchesEntries(intent: SettleIntent, entries: PayoutEntry[]): boolean {
+	if (intent.eventKeys.length !== entries.length || intent.guardianIds.length !== entries.length || intent.amounts.length !== entries.length || intent.scanLines.length !== entries.length) return false
+	return entries.every((entry, index) =>
+		intent.eventKeys[index]?.toLowerCase() === entry.eventKey.toLowerCase() &&
+		BigInt(intent.guardianIds[index] ?? '-1') === entry.guardianId &&
+		BigInt(intent.amounts[index] ?? '-1') === entry.amount &&
+		intent.scanLines[index] === (entry.scanLine ?? 'historical')
+	)
+}
+
+
+async function persistIntentBeforeSign(
+	intent: SettleIntent,
+	entries: PayoutEntry[]
+): Promise<'persisted' | 'conflict' | 'uncertain' | 'blocked'> {
+	if (stateWriteUncertain) return 'uncertain'
+	let eligible = false
+	let blocked = false
+	try {
+		await mutateState((latest) => {
+			if (!paymentLaneOpen(latest)) {
+				blocked = true
+				return latest
+			}
+			if (!selectedPendingMatches(latest, entries) || !intentMatchesEntries(intent, entries)) return latest
+			const selectedKeys = new Set(entries.map((entry) => entry.eventKey.toLowerCase()))
+			const holds = explicitHoldSets(latest).all
+			if ([...selectedKeys].some((key) => holds.has(key))) return latest
+			for (const item of latest.settleIntents) {
+				if (OPEN_INTENT_STATUSES.has(item.status) && item.eventKeys.some((key) => selectedKeys.has(key.toLowerCase()))) return latest
+			}
+			if (intent.eventKeys.length !== entries.length || !intent.eventKeys.every((key, index) => key.toLowerCase() === entries[index]?.eventKey.toLowerCase())) {
+				return latest
+			}
+			// Any existing key, including failed, stays held until an explicit recovery decision.
+			if (latest.settleIntents.some((item) => item.idempotencyKey === intent.idempotencyKey)) return latest
+			const budgetWei = resolveFirstBatchBudgetWei()
+			if (budgetWei != null) {
+				try {
+					if (remainingFirstBatchBudgetWei(latest, budgetWei) < batchSumWei(entries)) return latest
+				} catch {
+					return latest
+				}
+			}
+			try {
+				eligible = true
+				return attachIntentToState(latest, intent)
+			} catch {
+				eligible = false
+				return latest
+			}
+		})
+	} catch (error) {
+		if (stateWriteUncertain || error instanceof StateWriteUncertainError) return 'uncertain'
+		throw error
+	}
+	return stateWriteUncertain ? 'uncertain' : eligible ? 'persisted' : blocked ? 'blocked' : 'conflict'
+}
 
 function splitEntriesForOnchain(entries: PayoutEntry[]): PayoutEntry[][] {
 	if (!entries.length) return []
 	const maxEntries = resolveMaxEntriesPerTx()
+	if (usesAutonomousSigner()) return chunkPaymentEntries(entries, Math.min(maxEntries, SETTLE_ENTRY_MAX))
 	const gasLimit = resolveGasLimit()
 	const gasBase = resolveGasBase()
 	const gasPer = resolveGasPerEntry()
@@ -887,10 +3121,12 @@ function splitEntriesForOnchain(entries: PayoutEntry[]): PayoutEntry[][] {
 	const maxByGas = Math.max(1, Math.floor((gasBudget - gasBase) / gasPer))
 	const maxByCalldata = Math.max(1, Math.floor((maxCalldata - 512) / calldataPer))
 	const chunkSize = Math.max(1, Math.min(maxEntries, maxByGas, maxByCalldata))
+	return chunkPaymentEntries(entries, chunkSize)
+}
+
+function chunkPaymentEntries(entries: PayoutEntry[], maxEntries: number): PayoutEntry[][] {
 	const batches: PayoutEntry[][] = []
-	for (let i = 0; i < entries.length; i += chunkSize) {
-		batches.push(entries.slice(i, i + chunkSize))
-	}
+	for (let offset = 0; offset < entries.length; offset += maxEntries) batches.push(entries.slice(offset, offset + maxEntries))
 	return batches
 }
 
@@ -923,34 +3159,6 @@ async function resolveSubmitGasLimit(
 	}
 }
 
-const validatorPubkeyCache = new Map<number, string | null>()
-
-async function fetchValidatorPubkeyByIndex(validatorIndex: number): Promise<string | null> {
-	if (validatorPubkeyCache.has(validatorIndex)) {
-		return validatorPubkeyCache.get(validatorIndex) ?? null
-	}
-	const base = resolveBeaconRestUrl()
-	const url = `${base}/eth/v1/beacon/states/head/validators/${validatorIndex}`
-	try {
-		const res = await fetch(url, { signal: AbortSignal.timeout(20_000) })
-		if (!res.ok) {
-			validatorPubkeyCache.set(validatorIndex, null)
-			return null
-		}
-		const json = (await res.json()) as { data?: { validator?: { pubkey?: string } } }
-		const pk = json?.data?.validator?.pubkey?.trim()
-		if (!pk) {
-			validatorPubkeyCache.set(validatorIndex, null)
-			return null
-		}
-		const normalized = ethers.hexlify(ethers.getBytes(pk.startsWith('0x') ? pk : `0x${pk}`)).toLowerCase()
-		validatorPubkeyCache.set(validatorIndex, normalized)
-		return normalized
-	} catch {
-		return null
-	}
-}
-
 async function fetchBlockWithWithdrawals(
 	provider: ethers.JsonRpcProvider,
 	blockNumber: number
@@ -964,61 +3172,451 @@ async function fetchBlockWithWithdrawals(
 	}
 }
 
-async function resolveGuardianIdForWithdrawal(
-	contract: ethers.Contract,
-	validatorIndex: number
-): Promise<bigint | null> {
-	const pubkey = await fetchValidatorPubkeyByIndex(validatorIndex)
-	if (!pubkey) return null
+// ---------- reward / exit / attribution judgement (clAttribution.ts) ----------
 
-	const pkHash = ethers.keccak256(pubkey)
-	try {
-		const guardianId = await contract.getNodeByValidatorPubkeyHash!(pkHash)
-		const gid = BigInt(guardianId)
-		if (gid <= 0n) return null
-		const beneficiary = String(await contract.guardianIdBeneficiary!(gid))
-		if (beneficiary === ethers.ZeroAddress) return null
-		return gid
-	} catch {
-		return null
+let attributionRulesCache: { value: AttributionRules | null } | null = null
+/** Loaded once per process. A configured file that does not load refuses; no configuration means all unknown. */
+function attributionRules(): AttributionRules | null {
+	if (!attributionRulesCache) {
+		const file = process.env[ATTRIBUTION_CONFIG_ENV]?.trim() ?? ''
+		attributionRulesCache = { value: file ? loadAttributionRules(file) : null }
+	}
+	return attributionRulesCache.value
+}
+
+let verdictStore: VerdictStore | null = null
+function attributionStore(): VerdictStore {
+	const file = `${resolveStateFile()}.attribution.jsonl`
+	if (verdictStore?.file !== file) {
+		verdictStore?.close()
+		verdictStore = new VerdictStore(file)
+	}
+	return verdictStore
+}
+const rulesDigest = (rules: AttributionRules | null): string => rules?.digest ?? 'unconfigured'
+
+async function beaconJson(route: string): Promise<any> {
+	const res = await fetch(`${resolveBeaconRestUrl()}${route}`, { signal: AbortSignal.timeout(20_000) })
+	if (!res.ok) throw new Error(`beacon http ${res.status}`)
+	return res.json()
+}
+
+const decimal = (value: unknown): bigint => {
+	if (typeof value !== 'string' || !/^[0-9]+$/.test(value)) throw new Error('beacon number is malformed')
+	return BigInt(value)
+}
+
+const DEPOSIT_IFACE = new ethers.Interface(['event DepositEvent(bytes pubkey, bytes withdrawal_credentials, bytes amount, bytes signature, bytes index)'])
+
+async function readDepositLogs(provider: ethers.JsonRpcProvider, depositContract: string, fromBlock: number, toBlock: number): Promise<DepositLog[]> {
+	const logs = await provider.getLogs({ address: depositContract, topics: [DEPOSIT_IFACE.getEvent('DepositEvent')!.topicHash], fromBlock, toBlock })
+	return logs.map((log) => {
+		const parsed = DEPOSIT_IFACE.parseLog({ topics: [...log.topics], data: log.data })
+		const amount = ethers.getBytes(parsed!.args.amount as string)
+		if (amount.length !== 8) throw new Error('deposit amount is not 8 bytes')
+		// little-endian gwei
+		const gwei = amount.reduceRight((sum, byte) => (sum << 8n) | BigInt(byte), 0n)
+		return { blockNumber: Number(log.blockNumber), logIndex: Number(log.index), pubkey: String(parsed!.args.pubkey).toLowerCase(), amountGwei: gwei }
+	})
+}
+
+/** One history per rule set for the life of the process: it only ever moves forward over ranges read completely. */
+const depositHistories = new Map<string, DepositHistory>()
+function withdrawDepositHistories(safeBlock: number): void {
+	for (const history of depositHistories.values()) {
+		if (history.withdrawAbove(safeBlock)) logger(Colors.red(`[validatorClRewardPayout] ALERT deposit_history_withdrawn: a cursor went back to block ${safeBlock}, below what the deposit history had read; rewards that need it stay undecided until this process is restarted`))
+	}
+}
+function depositHistory(provider: ethers.JsonRpcProvider, rules: AttributionRules): DepositHistory {
+	let history = depositHistories.get(rules.digest)
+	if (!history) {
+		if (!rules.deposits) throw new Error('deposit history is not configured')
+		const { contract: depositContract, snapshot } = rules.deposits
+		const chunk = Number(process.env.CONET_CL_DEPOSIT_LOG_CHUNK_BLOCKS || 5000)
+		history = new DepositHistory(snapshot, (from, to) => readDepositLogs(provider, depositContract, from, to), Number.isInteger(chunk) && chunk >= 1 && chunk <= 100_000 ? chunk : 5000)
+		depositHistories.set(rules.digest, history)
+	}
+	return history
+}
+
+/** Chain reads for one pass. Nothing is cached across passes and a failure is never cached: it is asked again. */
+function makeChainReads(provider: ethers.JsonRpcProvider, contract: ethers.Contract, rules: AttributionRules | null): ChainReads {
+	const records = new Map<number, Promise<ValidatorRecord>>()
+	let clock: Promise<{ genesis: bigint; secondsPerSlot: bigint; slotsPerEpoch: bigint }> | null = null
+	const keep = <K, V>(map: Map<K, Promise<V>>, key: K, read: () => Promise<V>): Promise<V> => {
+		let hit = map.get(key)
+		if (!hit) {
+			hit = read()
+			map.set(key, hit)
+			void hit.catch(() => map.delete(key))
+		}
+		return hit
+	}
+	return {
+		validatorRecord: (index) => keep(records, index, async () => {
+			const v = (await beaconJson(`/eth/v1/beacon/states/head/validators/${index}`))?.data?.validator
+			const credentials = String(v?.withdrawal_credentials ?? '').toLowerCase()
+			if (!v || typeof v.slashed !== 'boolean' || !/^0x[0-9a-f]{64}$/.test(credentials)) throw new Error('beacon validator record is malformed')
+			return { pubkey: String(v.pubkey).toLowerCase(), withdrawableEpoch: decimal(v.withdrawable_epoch), slashed: v.slashed, credentialPrefix: credentials.slice(0, 4) }
+		}),
+		epochOfBlock: async (blockNumber) => {
+			if (!clock) {
+				clock = (async () => {
+					const [g, spec] = await Promise.all([beaconJson('/eth/v1/beacon/genesis'), beaconJson('/eth/v1/config/spec')])
+					return { genesis: decimal(g?.data?.genesis_time), secondsPerSlot: decimal(spec?.data?.SECONDS_PER_SLOT), slotsPerEpoch: decimal(spec?.data?.SLOTS_PER_EPOCH) }
+				})()
+				void clock.catch(() => { clock = null })
+			}
+			const c = await clock
+			const block = await fetchBlockWithWithdrawals(provider, blockNumber)
+			if (!block?.timestamp || c.secondsPerSlot <= 0n || c.slotsPerEpoch <= 0n) throw new Error('block time is unreadable')
+			const at = BigInt(block.timestamp)
+			if (at < c.genesis) throw new Error('block time is before consensus genesis')
+			return (at - c.genesis) / c.secondsPerSlot / c.slotsPerEpoch
+		},
+		claimBindingAt: async (pubkey, blockNumber) => {
+			// As of the reward block: an old reward is never answered from the current holder.
+			const at = { blockTag: blockNumber }
+			const guardianId = BigInt(await contract.getNodeByValidatorPubkeyHash!(ethers.keccak256(pubkey), at))
+			if (guardianId === 0n) return { guardianId, beneficiary: ethers.ZeroAddress, forwardPubkey: '0x' }
+			const [beneficiary, node] = await Promise.all([contract.guardianIdBeneficiary!(guardianId, at), contract.getNodeValidator!(guardianId, at)])
+			return { guardianId, beneficiary: String(beneficiary), forwardPubkey: String(node[0]).toLowerCase() }
+		},
+		currentBeneficiary: async (guardianId) => String(await contract.guardianIdBeneficiary!(guardianId)),
+		depositOf: async (pubkey, throughBlock) => depositHistory(provider, rules!).entry(pubkey, throughBlock),
 	}
 }
 
+function attributionContext(provider: ethers.JsonRpcProvider, contract: ethers.Contract): { rules: AttributionRules | null; reads: ChainReads } {
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.attribution) {
+		const { rules, reads } = flushTestHooks.attribution
+		// Without reads of its own a test runs the reporter's real chain reads over its stand-in provider and contract.
+		return { rules, reads: reads ?? makeChainReads(provider, contract, rules) }
+	}
+	// @send-stand-in-end
+	const rules = attributionRules()
+	return { rules, reads: makeChainReads(provider, contract, rules) }
+}
+
+/**
+ * A block with a withdrawal that cannot be judged: the cursor does not pass it, so it is read again. Its other
+ * rewards are judged on their own and may be queued meanwhile; `decided` carries them.
+ */
+class AttributionUndecidedError extends Error {
+	readonly decided: PayoutEntry[]
+	constructor(message: string, decided: PayoutEntry[] = []) {
+		super(message)
+		this.decided = decided
+	}
+}
+
+const savedVerdict = (
+	cfg: string,
+	eventKey: string,
+	blockNumber: number,
+	withdrawalIndex: number,
+	amountWei: bigint,
+	validatorIndex: number,
+	v: Exclude<Awaited<ReturnType<typeof judgeWithdrawal>>, { cls: 'unknown' }>
+): SavedVerdict => ({
+	k: eventKey, cfg, cls: v.cls, blockNumber, withdrawalIndex, amountWei: amountWei.toString(), validatorIndex,
+	...(v.cls === 'excluded' ? { reason: v.reason, ...('evidence' in v ? { evidence: v.evidence } : {}) } : { guardianId: v.guardianId.toString(), beneficiary: v.beneficiary }),
+})
+
+type JudgedBlock = { rows: Map<string, JudgedWithdrawal & { withdrawalIndex: number }>; undecided: string | null }
+
+/** Judge every withdrawal a block paid to the proxy. A block that cannot be read, or one undecided withdrawal, leaves it undecided. */
+async function judgeBlock(block: RpcBlock | null, blockNumber: number, proxyLower: string, reads: ChainReads, rules: AttributionRules | null): Promise<JudgedBlock> {
+	const rows: JudgedBlock['rows'] = new Map()
+	if (!block || !Array.isArray(block.withdrawals)) return { rows, undecided: 'block_unreadable' }
+	let undecided: string | null = null
+	for (const w of block.withdrawals) {
+		if (String(w.address ?? '').toLowerCase() !== proxyLower) continue
+		const validatorIndex = Number(w.validatorIndex)
+		const withdrawalIndex = Number(w.index)
+		if (!Number.isSafeInteger(validatorIndex) || validatorIndex < 0 || !Number.isSafeInteger(withdrawalIndex) || withdrawalIndex < 0) return { rows, undecided: 'withdrawal_without_usable_indexes' }
+		const amountWei = BigInt(String(w.amount ?? '0')) * 1_000_000_000n
+		const eventKey = withdrawalEventKey(blockNumber, withdrawalIndex).toLowerCase()
+		const verdict = await judgeWithdrawal({ blockNumber, validatorIndex, amountWei }, reads, rules)
+		rows.set(eventKey, { eventKey, validatorIndex, withdrawalIndex, amountWei, verdict })
+		if (verdict.cls === 'unknown') undecided ??= `block_undecided:${verdict.reason}`
+	}
+	if (rows.size) {
+		const t = blockTable([...rows.values()])
+		logger(Colors.cyan(`[validatorClRewardPayout] block ${blockNumber} participants=${t.participants} payable miners=${t.payable.miners} events=${t.payable.events} wei=${t.payable.amountWei} payees=${t.payable.payees} excluded=${JSON.stringify(t.excluded)} unknown=${JSON.stringify(t.unknown)}`))
+	}
+	return { rows, undecided }
+}
+
+/**
+ * Rows of one block for the pending queue. Every withdrawal to the proxy is judged on its own. Exits and amounts above
+ * the limit are recorded and left out; payable rewards are queued, whoever the beneficiary is. While any withdrawal of
+ * the block is undecided or unreadable the cursor does not pass the block.
+ */
 async function collectPayoutEntriesForBlock(
 	contract: ethers.Contract,
 	proxyLower: string,
 	blockNumber: number,
 	block: RpcBlock,
-	scanLine: ScanLine
+	scanLine: ScanLine,
+	provider: ethers.JsonRpcProvider
 ): Promise<PayoutEntry[]> {
-	const withdrawals = block.withdrawals ?? []
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.contract && !flushTestHooks.attribution) return standInEntries(contract, proxyLower, blockNumber, block, scanLine)
+	// @send-stand-in-end
+	const { rules, reads } = attributionContext(provider, contract)
+	const cfg = rulesDigest(rules)
+	const judged = await judgeBlock(block, blockNumber, proxyLower, reads, rules)
 	const entries: PayoutEntry[] = []
+	const decided: SavedVerdict[] = []
 	const nowMs = Date.now()
-	for (const w of withdrawals) {
-		const addr = String(w.address ?? '').toLowerCase()
-		if (addr !== proxyLower) continue
-		const amountGwei = BigInt(String(w.amount ?? '0'))
-		if (amountGwei <= 0n) continue
-		const amountWei = amountGwei * 1_000_000_000n
-		const validatorIndex = Number(w.validatorIndex)
-		if (!Number.isFinite(validatorIndex) || validatorIndex < 0) continue
+	for (const { eventKey, validatorIndex, withdrawalIndex, amountWei, verdict: v } of judged.rows.values()) {
+		if (v.cls === 'unknown') continue
+		decided.push(savedVerdict(cfg, eventKey, blockNumber, withdrawalIndex, amountWei, validatorIndex, v))
+		if (v.cls === 'payable') {
+			entries.push({ guardianId: v.guardianId, amount: amountWei, eventKey, blockNumber, withdrawalIndex, scanLine, enqueuedAtMs: nowMs })
+		}
+	}
+	// On disk before the caller commits the rows or moves a cursor.
+	attributionStore().save(decided)
+	if (judged.undecided !== null) throw new AttributionUndecidedError(`block ${blockNumber} is undecided: ${judged.undecided}`, entries)
+	return entries
+}
+
+/** True only for a row judged payable, under the rules in force, for the guardian and amount it carries. */
+function claimCleared(row: PendingEntryJson): boolean {
+	if ((waitingOutsideWindow.get(row.eventKey.toLowerCase()) ?? 0) > judgingPass) return false
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.provider && !flushTestHooks.attribution) return true
+	// @send-stand-in-end
+	const saved = attributionStore().get(rulesDigest(currentRules()), row.eventKey)
+	return !!saved && saved.cls === 'payable' && saved.guardianId === String(row.guardianId) && saved.amountWei === String(row.amount) && saved.blockNumber === row.blockNumber
+}
+
+function currentRules(): AttributionRules | null {
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.attribution) return flushTestHooks.attribution.rules
+	// @send-stand-in-end
+	return attributionRules()
+}
+
+/**
+ * Rows held out of the window for some passes: the present beneficiary differs from the one found at the reward
+ * block, or the batch they were in could not be estimated. They stay in pending and are asked again later.
+ */
+const waitingOutsideWindow = new Map<string, number>()
+
+function leaveWindowForAWhile(entries: readonly PayoutEntry[]): void {
+	for (const e of entries) waitingOutsideWindow.set(e.eventKey.toLowerCase(), judgingPass + UNDECIDED_RETRY_PASSES)
+}
+
+/**
+ * The reward's own withdrawal, read again at its block (that one block, no range): the same index paying the proxy, the
+ * validator the judgement was made for and the same amount. The boundary check does not see a block replaced above it.
+ */
+function sourceWithdrawal(block: RpcBlock | null, proxyLower: string, entry: PayoutEntry, validatorIndex: number): 'same' | 'changed' | 'unreadable' {
+	if (!block || !Array.isArray(block.withdrawals) || !blockHashAtHeight(block, entry.blockNumber)) return 'unreadable'
+	const w = block.withdrawals.find((x) => Number(x.index) === entry.withdrawalIndex && String(x.address ?? '').toLowerCase() === proxyLower)
+	return w && Number(w.validatorIndex) === validatorIndex && BigInt(String(w.amount ?? '0')) * 1_000_000_000n === entry.amount ? 'same' : 'changed'
+}
+
+/**
+ * Asked right before a batch is offered (and before a repeat): settleNodeRewards pays whoever the contract holds now.
+ * A row whose beneficiary moved since its reward, or whose withdrawal is no longer in its block as it was judged, is
+ * held back and leaves the window; one that cannot be read waits. Nothing that was not read is signed.
+ */
+async function rowsWithCurrentPayee(entries: PayoutEntry[], provider: ethers.JsonRpcProvider, contract: ethers.Contract, proxy: string): Promise<PayoutEntry[]> {
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.provider && !flushTestHooks.attribution) {
+		const payee = flushTestHooks.clJob?.beneficiary
+		return payee ? entries.map((entry) => ({ ...entry, expectedBeneficiary: payee(entry) })) : entries
+	}
+	// @send-stand-in-end
+	const { rules, reads } = attributionContext(provider, contract)
+	const kept: PayoutEntry[] = []
+	const blocks = new Map<number, RpcBlock | null>()
+	for (const entry of entries) {
+		const key = entry.eventKey.toLowerCase()
+		const saved = attributionStore().get(rulesDigest(rules), key)
+		if (!saved?.beneficiary || !saved.guardianId || typeof saved.validatorIndex !== 'number') continue
+		if (!blocks.has(entry.blockNumber)) blocks.set(entry.blockNumber, await fetchBlockWithWithdrawals(provider, entry.blockNumber))
+		const source = sourceWithdrawal(blocks.get(entry.blockNumber)!, proxy.toLowerCase(), entry, saved.validatorIndex)
+		if (source === 'unreadable') {
+			logger(Colors.yellow(`[validatorClRewardPayout] source block ${entry.blockNumber} unreadable; its reward is not signed this round eventKey=${key}`))
+			continue
+		}
+		if (source === 'changed') {
+			leaveWindowForAWhile([entry])
+			logger(Colors.red(`[validatorClRewardPayout] ALERT source_withdrawal_changed block=${entry.blockNumber}: it is not in its block as it was judged; row held eventKey=${key}`))
+			continue
+		}
+		const state = await payeeStillCurrent(reads, BigInt(saved.guardianId), saved.beneficiary)
+		if (state === 'same') { kept.push({ ...entry, expectedBeneficiary: ethers.getAddress(saved.beneficiary) }); continue }
+		if (state === 'changed') {
+			leaveWindowForAWhile([entry])
+			logger(Colors.red(`[validatorClRewardPayout] ALERT beneficiary of guardian ${saved.guardianId} is no longer the one of its reward; row held eventKey=${key}`))
+		}
+	}
+	return kept
+}
+
+/** Undecided queued rows wait this many judging passes before they are asked about again. */
+const UNDECIDED_RETRY_PASSES = 20
+let judgingPass = 0
+const undecidedRows = new Map<string, { until: number; reason: string }>()
+
+function resolveJudgedPerRound(): number {
+	const n = Number(process.env.CONET_CL_ATTRIBUTION_ROWS_PER_ROUND || 200)
+	return Number.isInteger(n) && n >= 1 && n <= 5000 ? n : 200
+}
+
+/**
+ * Rows queued before this judgement existed (or under other rules) are judged before they can be selected, a bounded
+ * number per round in queue order. No row is deleted, moved or rewritten: only a payable judgement makes it selectable.
+ */
+async function judgeQueuedRows(provider: ethers.JsonRpcProvider, contract: ethers.Contract, contractAddr: string): Promise<void> {
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.provider && !flushTestHooks.attribution) return
+	// @send-stand-in-end
+	const state = peekLatestState()
+	const { rules, reads } = attributionContext(provider, contract)
+	const cfg = rulesDigest(rules)
+	const store = attributionStore()
+	judgingPass++
+	const taken = new Set(state.settleIntents.filter((i) => OPEN_INTENT_STATUSES.has(i.status)).flatMap((i) => i.eventKeys.map((k) => k.toLowerCase())))
+	for (const k of explicitHoldSets(state).all) taken.add(k)
+	const proxyLower = contractAddr.toLowerCase()
+	const blocks = new Map<number, RpcBlock | null>()
+	const decided = new Map<string, SavedVerdict>()
+	const reasons = new Map<string, number>()
+	const count = (reason: string): void => { reasons.set(reason, (reasons.get(reason) ?? 0) + 1) }
+	let asked = 0
+	for (const row of state.pending) {
+		if (asked >= resolveJudgedPerRound()) break
+		const key = row.eventKey.toLowerCase()
+		if (taken.has(key) || store.get(cfg, key) || decided.has(key)) continue
+		const waiting = undecidedRows.get(`${cfg}:${key}`)
+		if (waiting && waiting.until > judgingPass) continue
+		asked++
+		const hold = (reason: string): void => {
+			undecidedRows.set(`${cfg}:${key}`, { until: judgingPass + UNDECIDED_RETRY_PASSES, reason })
+			count(reason)
+		}
+		if (!blocks.has(row.blockNumber)) blocks.set(row.blockNumber, await fetchBlockWithWithdrawals(provider, row.blockNumber))
+		const block = blocks.get(row.blockNumber)
+		if (!block || !Array.isArray(block.withdrawals)) { blocks.delete(row.blockNumber); hold('block_unreadable'); continue }
+		const w = block.withdrawals.find((x) => Number(x.index) === row.withdrawalIndex && String(x.address ?? '').toLowerCase() === proxyLower)
+		if (!w || withdrawalEventKey(row.blockNumber, row.withdrawalIndex).toLowerCase() !== key) { hold('row_not_in_block'); continue }
+		const amountWei = BigInt(String(w.amount ?? '0')) * 1_000_000_000n
+		if (amountWei.toString() !== String(row.amount)) { hold('amount_mismatch'); continue }
+		const v = await judgeWithdrawal({ blockNumber: row.blockNumber, validatorIndex: Number(w.validatorIndex), amountWei }, reads, rules)
+		if (v.cls === 'unknown') { hold(v.reason); continue }
+		if (v.cls === 'payable' && v.guardianId.toString() !== String(row.guardianId)) { hold('guardian_mismatch'); continue }
+		undecidedRows.delete(`${cfg}:${key}`)
+		decided.set(key, savedVerdict(cfg, key, row.blockNumber, row.withdrawalIndex, amountWei, Number(w.validatorIndex), v))
+		count(v.cls === 'excluded' ? `excluded_${v.reason}` : v.cls)
+	}
+	store.save([...decided.values()])
+	if (asked) logger(Colors.cyan(`[validatorClRewardPayout] attribution judged=${asked} ${[...reasons].map(([r, n]) => `${r}=${n}`).join(' ')}`))
+}
+
+// @send-stand-in-begin (removed from the production build)
+/** Test builds only: the earlier resolution, for tests that are not about the judgement. */
+async function standInEntries(contract: ethers.Contract, proxyLower: string, blockNumber: number, block: RpcBlock, scanLine: ScanLine): Promise<PayoutEntry[]> {
+	const entries: PayoutEntry[] = []
+	for (const w of block.withdrawals ?? []) {
+		if (String(w.address ?? '').toLowerCase() !== proxyLower || BigInt(String(w.amount ?? '0')) <= 0n) continue
+		const res = await fetch(`${resolveBeaconRestUrl()}/eth/v1/beacon/states/head/validators/${Number(w.validatorIndex)}`, { signal: AbortSignal.timeout(20_000) })
+		const pk = res.ok ? ((await res.json()) as { data?: { validator?: { pubkey?: string } } })?.data?.validator?.pubkey : undefined
+		if (!pk) continue
+		const guardianId = BigInt(await contract.getNodeByValidatorPubkeyHash!(ethers.keccak256(pk)))
+		if (guardianId <= 0n || String(await contract.guardianIdBeneficiary!(guardianId)) === ethers.ZeroAddress) continue
 		const withdrawalIndex = Number(w.index)
-		if (!Number.isFinite(withdrawalIndex) || withdrawalIndex < 0) continue
-
-		const guardianId = await resolveGuardianIdForWithdrawal(contract, validatorIndex)
-		if (guardianId == null) continue
-
-		entries.push({
-			guardianId,
-			amount: amountWei,
-			eventKey: withdrawalEventKey(blockNumber, withdrawalIndex).toLowerCase(),
-			blockNumber,
-			withdrawalIndex,
-			scanLine,
-			enqueuedAtMs: nowMs,
-		})
+		entries.push({ guardianId, amount: BigInt(String(w.amount)) * 1_000_000_000n, eventKey: withdrawalEventKey(blockNumber, withdrawalIndex).toLowerCase(), blockNumber, withdrawalIndex, scanLine, enqueuedAtMs: Date.now() })
 	}
 	return entries
+}
+// @send-stand-in-end
+
+type StrictReceiptStatus = 0 | 1
+const BLOCK_HASH_RE = /^0x[0-9a-f]{64}$/i
+type FinalizedReceiptEvidence = { status: StrictReceiptStatus; blockNumber: number; blockHash: string }
+
+async function getFinalizedReceiptEvidence(
+	provider: ethers.JsonRpcProvider,
+	receipt: ethers.TransactionReceipt,
+	expectedHash: string,
+	expectedTo: string
+): Promise<FinalizedReceiptEvidence | null> {
+	if (receipt.status !== 0 && receipt.status !== 1) return null
+	if (!Number.isSafeInteger(receipt.blockNumber) || receipt.blockNumber < 0 || typeof receipt.blockHash !== 'string' || !BLOCK_HASH_RE.test(receipt.blockHash)) return null
+	if (typeof receipt.hash !== 'string' || !BLOCK_HASH_RE.test(receipt.hash) || receipt.hash.toLowerCase() !== expectedHash.toLowerCase()) return null
+	if (typeof receipt.to !== 'string' || receipt.to.toLowerCase() !== expectedTo.toLowerCase()) return null
+	try {
+		const [finalized, canonical] = await Promise.all([
+			provider.getBlock('finalized'),
+			provider.getBlock(receipt.blockNumber),
+		])
+		if (!finalized || !canonical || !Number.isSafeInteger(finalized.number) || !Number.isSafeInteger(canonical.number) || finalized.number < receipt.blockNumber || canonical.number !== receipt.blockNumber) return null
+		if (!canonical.hash || !BLOCK_HASH_RE.test(canonical.hash) || canonical.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return null
+		return { status: receipt.status, blockNumber: receipt.blockNumber, blockHash: receipt.blockHash.toLowerCase() }
+	} catch {
+		return null
+	}
+}
+
+async function intentConsumedAtFinalizedBlock(
+	provider: ethers.JsonRpcProvider,
+	to: string,
+	eventKeys: string[],
+	blockNumber: number,
+	blockHash: string
+): Promise<'consumed' | 'open' | 'partial' | 'unknown'> {
+	if (!eventKeys.length) return 'unknown'
+	try {
+		const [headBefore, canonicalBefore] = await Promise.all([
+			provider.getBlock('finalized'),
+			provider.getBlock(blockNumber),
+		])
+		if (!headBefore || !Number.isSafeInteger(headBefore.number) || headBefore.number < blockNumber || !canonicalBefore || !Number.isSafeInteger(canonicalBefore.number) || canonicalBefore.number !== blockNumber || !canonicalBefore.hash || !BLOCK_HASH_RE.test(canonicalBefore.hash) || canonicalBefore.hash.toLowerCase() !== blockHash.toLowerCase()) return 'unknown'
+		const contract = makeReadContract(to, provider)
+		let allConsumed = true
+		let anyConsumed = false
+		for (const key of eventKeys) {
+			const raw: unknown = await contract.consumedRewardEventKey!(key, { blockTag: blockNumber })
+			if (typeof raw !== 'boolean') return 'unknown'
+			if (raw) anyConsumed = true
+			else allConsumed = false
+		}
+		const [headAfter, canonicalAfter] = await Promise.all([
+			provider.getBlock('finalized'),
+			provider.getBlock(blockNumber),
+		])
+		if (!headAfter || !Number.isSafeInteger(headAfter.number) || headAfter.number < blockNumber || !canonicalAfter || !Number.isSafeInteger(canonicalAfter.number) || canonicalAfter.number !== blockNumber || !canonicalAfter.hash || !BLOCK_HASH_RE.test(canonicalAfter.hash) || canonicalAfter.hash.toLowerCase() !== blockHash.toLowerCase()) return 'unknown'
+		if (allConsumed) return 'consumed'
+		return anyConsumed ? 'partial' : 'open'
+	} catch {
+		return 'unknown'
+	}
+}
+
+async function intentConsumedOnChain(
+	provider: ethers.JsonRpcProvider,
+	to: string,
+	eventKeys: string[]
+): Promise<'consumed' | 'open' | 'partial' | 'unknown'> {
+	try {
+		const finalized = await provider.getBlock('finalized')
+		if (!finalized?.hash || !BLOCK_HASH_RE.test(finalized.hash) || !Number.isSafeInteger(finalized.number) || finalized.number < 0) return 'unknown'
+		return intentConsumedAtFinalizedBlock(provider, to, eventKeys, finalized.number, finalized.hash)
+	} catch {
+		return 'unknown'
+	}
+}
+
+class ReceiptQueryUnknownError extends Error {
+	constructor(cause: unknown) { super('receipt query failed', { cause }); this.name = 'ReceiptQueryUnknownError' }
 }
 
 async function waitForSignerReceipt(
@@ -1028,23 +3626,16 @@ async function waitForSignerReceipt(
 ): Promise<ethers.TransactionReceipt> {
 	const started = Date.now()
 	while (Date.now() - started < timeoutMs) {
-		const receipt = await provider.getTransactionReceipt(hash)
+		let receipt: ethers.TransactionReceipt | null
+		try {
+			receipt = await provider.getTransactionReceipt(hash)
+		} catch (error) {
+			throw new ReceiptQueryUnknownError(error)
+		}
 		if (receipt) return receipt
 		await new Promise((resolve) => setTimeout(resolve, 1_500))
 	}
 	throw new Error(`signer tx receipt timed out hash=${hash}`)
-}
-
-async function readGasPriceWei(provider: ethers.JsonRpcProvider): Promise<bigint> {
-	try {
-		const fee = await provider.getFeeData()
-		if (fee.gasPrice != null && fee.gasPrice > 0n) return fee.gasPrice
-		if (fee.maxFeePerGas != null && fee.maxFeePerGas > 0n) return fee.maxFeePerGas
-	} catch {
-		/* fall through */
-	}
-	const hex = (await provider.send('eth_gasPrice', [])) as string
-	return BigInt(hex)
 }
 
 /**
@@ -1079,54 +3670,187 @@ export async function checkBatchUnconsumed(
 	return { payable, consumed, unknown }
 }
 
+/**
+ * Flush gate: only a key proven consumed at one stable canonical finalized block may be removed.
+ * A latest=true/finalized=false disagreement is UNKNOWN and is never signed this tick.
+ */
+async function checkBatchUnconsumedFinalized(
+	provider: ethers.JsonRpcProvider,
+	readContract: ethers.Contract,
+	entries: PayoutEntry[]
+): Promise<{ payable: PayoutEntry[]; consumed: PayoutEntry[]; unknown: PayoutEntry[] }> {
+	const payable: PayoutEntry[] = []
+	const consumed: PayoutEntry[] = []
+	const unknown: PayoutEntry[] = []
+	if (!entries.length) return { payable, consumed, unknown }
+	let finalized: ethers.Block | null
+	let canonical: ethers.Block | null
+	try {
+	finalized = await provider.getBlock('finalized')
+	canonical = finalized && Number.isSafeInteger(finalized.number) ? await provider.getBlock(finalized.number) : null
+	} catch {
+		return { payable, consumed, unknown: [...entries] }
+	}
+	if (!finalized || !canonical || !Number.isSafeInteger(finalized.number) || finalized.number < 0 || canonical.number !== finalized.number || !finalized.hash || !canonical.hash || !BLOCK_HASH_RE.test(finalized.hash) || !BLOCK_HASH_RE.test(canonical.hash) || canonical.hash.toLowerCase() !== finalized.hash.toLowerCase()) {
+		return { payable, consumed, unknown: [...entries] }
+	}
+	const blockNumber = finalized.number
+	const blockHash = finalized.hash.toLowerCase()
+	for (const entry of entries) {
+		let latestRaw: unknown
+		let finalizedRaw: unknown
+		try {
+			latestRaw = await readContract.consumedRewardEventKey!(entry.eventKey)
+			finalizedRaw = await readContract.consumedRewardEventKey!(entry.eventKey, { blockTag: blockNumber })
+		} catch {
+			unknown.push(entry)
+			continue
+		}
+		if (typeof latestRaw !== 'boolean' || typeof finalizedRaw !== 'boolean') {
+			unknown.push(entry)
+			continue
+		}
+		if (latestRaw !== finalizedRaw) {
+			unknown.push(entry)
+			continue
+		}
+		if (finalizedRaw) {
+			consumed.push(entry)
+			continue
+		}
+		if (latestRaw) {
+			unknown.push(entry)
+			continue
+		}
+		payable.push(entry)
+	}
+	try {
+		const [headAfter, canonicalAfter] = await Promise.all([provider.getBlock('finalized'), provider.getBlock(blockNumber)])
+		if (!headAfter || !Number.isSafeInteger(headAfter.number) || headAfter.number < blockNumber || !canonicalAfter || canonicalAfter.number !== blockNumber || !canonicalAfter.hash || !BLOCK_HASH_RE.test(canonicalAfter.hash) || canonicalAfter.hash.toLowerCase() !== blockHash) {
+			return { payable: [], consumed: [], unknown: [...entries] }
+		}
+	} catch {
+		return { payable: [], consumed: [], unknown: [...entries] }
+	}
+	return { payable, consumed, unknown }
+}
+
 type SubmitOutcome =
 	| 'ok'
+	| 'accepted'
+	| 'dry_run_no_send'
 	| 'needs_split'
+	| 'gas_cap_held'
 	| 'failed'
 	| 'uncertain'
 	| 'amount_blocked'
 	| 'estimate_failed'
+	| 'signer_blocked'
+	| 'state_conflict'
+	| 'state_write_uncertain'
+	| 'receipt_unknown'
+	| 'reverted'
+	| 'signer_refused_retry'
+	| 'source_not_current'
 
 function intentCoversPending(intent: SettleIntent, pending: Map<string, PayoutEntry>): boolean {
 	return intent.eventKeys.every((k) => pending.has(k.toLowerCase()))
 }
 
-/** True when every intent eventKey is already consumed on-chain (ACK-lost / SIGKILL before local confirm). */
-async function intentConsumedOnChain(
-	provider: ethers.JsonRpcProvider,
-	to: string,
-	eventKeys: string[]
-): Promise<'consumed' | 'open' | 'partial' | 'unknown'> {
-	if (!eventKeys.length) return 'unknown'
-	const c = makeReadContract(to, provider)
-	let allConsumed = true
-	let anyConsumed = false
-	let sawUnknown = false
-	for (const k of eventKeys) {
-		let raw: unknown
-		try {
-			raw = await c.consumedRewardEventKey!(k)
-		} catch {
-			sawUnknown = true
-			continue
-		}
-		if (typeof raw !== 'boolean') {
-			sawUnknown = true
-			continue
-		}
-		if (!raw) allConsumed = false
-		else anyConsumed = true
-	}
-	// Any read failure or non-boolean result is UNKNOWN: never treated as unconsumed (R4 B2).
-	if (sawUnknown) return 'unknown'
-	if (allConsumed) return 'consumed'
-	// Some but not all keys consumed: a rebuild would re-include consumed keys, so hold (partial).
-	return anyConsumed ? 'partial' : 'open'
-}
-
 /** Pure: credit an intent confirmed with receipt status 1 once, and clear its pending keys. */
 function creditConfirmedIntent(state: DualCursorState, intent: SettleIntent): DualCursorState {
 	return removePendingKeys(markIntentConfirmed(state, intent.idempotencyKey, 1), intent.eventKeys)
+}
+
+function sameLiveIntent(live: SettleIntent | undefined, expected: SettleIntent, expectedTxHash = expected.txHash): live is SettleIntent {
+	const sameStatus = live?.status === expected.status ||
+		(expected.status === 'prepared' && live?.status === 'broadcast' && expectedTxHash !== undefined)
+	return Boolean(live && live.status !== 'review_hold' && sameStatus && live.txHash === expectedTxHash && live.requestFingerprint === expected.requestFingerprint && live.data === expected.data && live.eventKeys.length === expected.eventKeys.length && live.eventKeys.every((key, index) => key.toLowerCase() === expected.eventKeys[index]?.toLowerCase()))
+}
+
+function stillPreparedForDispatch(state: DualCursorState, expected: SettleIntent): boolean {
+	const live = state.settleIntents.find((item) => item.idempotencyKey === expected.idempotencyKey)
+	return sameLiveIntent(live, expected) && live.status === 'prepared' && live.intentId === expected.intentId &&
+		live.note === expected.note && live.updatedAt === expected.updatedAt
+}
+
+function readAutonomousPayment(config: VdrSignerConfig, intent: SettleIntent): Promise<ClJobObservation> {
+	const identity = { paymentKey: intent.idempotencyKey, requestFingerprint: intent.requestFingerprint }
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.clJob) return flushTestHooks.clJob.read(identity, intent.eventKeys)
+	// @send-stand-in-end
+	return readClJobPayment(config.socketPath, identity, intent.eventKeys)
+}
+
+function postAutonomousPayment(config: VdrSignerConfig, payment: ClJobPayment): Promise<void> {
+	// @send-stand-in-begin (removed from the production build)
+	if (flushTestHooks.clJob) return flushTestHooks.clJob.send(payment)
+	// @send-stand-in-end
+	if (!realTransportAllowed()) throw new SyntheticSignerDispatchBlocked('CLAIM_DISPATCH_ONLY_FROM_RELEASED_RESIDENT')
+	return sendClJobPayment(config, payment)
+}
+
+async function dispatchAutonomousPayment(
+	config: VdrSignerConfig, intent: SettleIntent, payment: ClJobPayment, previouslyObserved: boolean
+): Promise<SubmitOutcome> {
+	const state = peekLatestState()
+	if (stateWriteUncertain || !ownsPayment(state, intent) || !stillPreparedForDispatch(state, intent)) return 'state_conflict'
+	try {
+		if (!previouslyObserved) {
+			assertReporterStopProjectionOpen()
+			await postAutonomousPayment(config, payment)
+		}
+		await mutatePaymentState((latest) => markIntentBroadcast(latest, intent.idempotencyKey, undefined), intent, true)
+		return 'accepted'
+	} catch {
+		logger(Colors.yellow(`[validatorClRewardPayout] CL job acceptance unknown; retain original key for read-only recovery idem=${intent.idempotencyKey.slice(0, 24)}…`))
+		return 'uncertain'
+	}
+}
+
+async function recordSignerAcknowledgement(expected: SettleIntent, hash: string): Promise<boolean> {
+	let recorded = false
+	await mutateState((latest) => {
+		if (!paymentLaneOpen(latest)) return latest
+		const next = stillPreparedForDispatch(latest, expected)
+			? markIntentBroadcast(latest, expected.idempotencyKey, hash)
+			: retainP4OriginalSignerAck(latest, expected, hash)
+		recorded = next !== latest
+		return next
+	})
+	return recorded
+}
+
+function hasOtherOpenOwner(state: DualCursorState, expected: SettleIntent): boolean {
+	const keys = new Set(expected.eventKeys.map((key) => key.toLowerCase()))
+	return state.settleIntents.some((item) => item.idempotencyKey !== expected.idempotencyKey && OPEN_INTENT_STATUSES.has(item.status) && item.eventKeys.some((key) => keys.has(key.toLowerCase())))
+}
+
+function creditCurrentIntent(state: DualCursorState, expected: SettleIntent, applied?: { value: boolean }, expectedTxHash = expected.txHash): DualCursorState {
+	const live = state.settleIntents.find((item) => item.idempotencyKey === expected.idempotencyKey)
+	if (!sameLiveIntent(live, expected, expectedTxHash) || hasOtherOpenOwner(state, expected)) return state
+	if (!OPEN_INTENT_STATUSES.has(live.status) && live.status !== 'confirmed') return state
+	const wanted = new Map(expected.eventKeys.map((key, index) => [key.toLowerCase(), index]))
+	let found = 0
+	for (const raw of state.pending) {
+		const index = wanted.get(raw.eventKey.toLowerCase())
+		if (index === undefined) continue
+		const entry = entryFromJson(raw)
+		if (!entry || entry.guardianId !== BigInt(expected.guardianIds[index] ?? '-1') || entry.amount !== BigInt(expected.amounts[index] ?? '-1') || (entry.scanLine ?? 'historical') !== expected.scanLines[index]) return state
+		found += 1
+	}
+	if (found === 0 && live.status === 'confirmed') return state
+	if (found !== wanted.size) return state
+	if (applied) applied.value = true
+	return creditConfirmedIntent(state, live)
+}
+
+function markCurrentIntentReverted(state: DualCursorState, expected: SettleIntent, applied?: { value: boolean }, expectedTxHash = expected.txHash): DualCursorState {
+	const live = state.settleIntents.find((item) => item.idempotencyKey === expected.idempotencyKey)
+	if (!sameLiveIntent(live, expected, expectedTxHash) || hasOtherOpenOwner(state, expected) || !OPEN_INTENT_STATUSES.has(live.status)) return state
+	if (applied) applied.value = true
+	// Known unpaid, but its idempotency key stays taken; hold the rows so they cannot block the head of the queue.
+	return holdEventKeys(markIntentConfirmed(state, live.idempotencyKey, 0), live.eventKeys)
 }
 
 /**
@@ -1137,7 +3861,8 @@ function creditConfirmedIntent(state: DualCursorState, intent: SettleIntent): Du
 async function submitPayoutBatchOnchain(
 	contractAddr: string,
 	entries: PayoutEntry[],
-	gasPriceWei: bigint
+	provider: ethers.JsonRpcProvider,
+	readContract: ethers.Contract
 ): Promise<SubmitOutcome> {
 	if (!entries.length) return 'ok'
 	const guardianIds = entries.map((e) => e.guardianId)
@@ -1153,7 +3878,7 @@ async function submitPayoutBatchOnchain(
 				)} CNET`
 			)
 		)
-		return 'ok'
+		return 'dry_run_no_send'
 	}
 
 	const amountGate = assertAmountCapOrAbort(entries)
@@ -1166,7 +3891,7 @@ async function submitPayoutBatchOnchain(
 		return 'amount_blocked'
 	}
 
-	const config = flushTestHooks.signerConfig ?? readVdrSignerConfig()
+	const config = resolveSignerConfig()
 	if (!config) {
 		logger(
 			Colors.red(
@@ -1176,100 +3901,270 @@ async function submitPayoutBatchOnchain(
 		return 'failed'
 	}
 
-	const provider = createClaimRpcProvider()
-	const readContract = makeReadContract(contractAddr, provider)
-	const gasResolve = await resolveSubmitGasLimit(readContract, guardianIds, amounts, eventKeys)
-	if (!gasResolve.ok) {
-		if (gasResolve.reason === 'over_cap') {
-			logger(
-				Colors.yellow(
-					`[validatorClRewardPayout] estimateGas+20% exceeds gasLimit=${gasResolve.gasLimit} for n=${entries.length} est=${gasResolve.estimate.toString()} — will auto-split`
-				)
-			)
-			return 'needs_split'
+	// The standalone regression harness retains the old estimator; a resident only creates a business job.
+	let intent: SettleIntent
+	let payment: ClJobPayment | undefined
+	let previouslyObserved = false
+	if (usesAutonomousSigner()) {
+		payment = buildClJobPayment({
+			keyArray: config.keyArray, to: contractAddr, guardianIds, amounts, eventKeys,
+			clSourceRows: entries.map(({ blockNumber, withdrawalIndex, expectedBeneficiary }) => ({
+				blockNumber, withdrawalIndex, beneficiary: expectedBeneficiary ?? ethers.ZeroAddress,
+			})),
+		})
+		intent = prepareClJobIntent(payment, entries.map(entryToJson))
+		try {
+			// Positive protocol negotiation prevents an older signer from interpreting this as a legacy transaction.
+			const observed = await readAutonomousPayment(config, intent)
+			if (observed.settlementSelector !== GUARDED_SETTLE_SELECTOR) throw new Error('guarded CL settlement capability unavailable')
+			previouslyObserved = observed.status !== 'UNKNOWN' || observed.rows.length !== 0
+		} catch {
+			logger(Colors.yellow('[validatorClRewardPayout] autonomous CL signer unavailable; no payment offer'))
+			return 'signer_blocked'
 		}
-		if (gasResolve.reason === 'missing_from') {
+	} else {
+		const gasResolve = await resolveSubmitGasLimit(readContract, guardianIds, amounts, eventKeys)
+		if (!gasResolve.ok) {
+			if (gasResolve.reason === 'over_cap') {
+				logger(
+					Colors.yellow(
+						`[validatorClRewardPayout] estimateGas+20% exceeds gasLimit=${gasResolve.gasLimit} for n=${entries.length} est=${gasResolve.estimate.toString()} — will auto-split`
+					)
+				)
+				return 'needs_split'
+			}
+			if (gasResolve.reason === 'missing_from') {
+				logger(
+					Colors.red(
+						'[validatorClRewardPayout] estimateGas missing from — set CONET_VALIDATOR_CL_REWARD_PAYOUT_ESTIMATE_FROM; abort sign'
+					)
+				)
+				return 'estimate_failed'
+			}
 			logger(
 				Colors.red(
-					'[validatorClRewardPayout] estimateGas missing from — set CONET_VALIDATOR_CL_REWARD_PAYOUT_ESTIMATE_FROM; abort sign'
+					`[validatorClRewardPayout] estimateGas failed (fail-closed, no cap fallback) n=${entries.length}: ${gasResolve.message} — leave pending, do not sign`
 				)
 			)
 			return 'estimate_failed'
 		}
-		logger(
-			Colors.red(
-				`[validatorClRewardPayout] estimateGas failed (fail-closed, no cap fallback) n=${entries.length}: ${gasResolve.message} — leave pending, do not sign`
-			)
-		)
-		return 'estimate_failed'
+		intent = prepareSettleIntent({ to: contractAddr, guardianIds, amounts, eventKeys, gasLimit: gasResolve.gasLimit, keyArray: config.keyArray, scanLines })
 	}
-	const gasLimit = gasResolve.gasLimit
+	// Recheck chain state after estimateGas and immediately before the serialized durable guard.
+	const finalGate = await checkBatchUnconsumedFinalized(provider, readContract, entries)
+	if (finalGate.consumed.length) {
+		// This candidate never performs an unbound pre-intent ledger mutation. The explicit recovery lane
+		// may reconcile consumed rows only under the exact already-consumed intent permit.
+		return 'state_conflict'
+	}
+	if (finalGate.unknown.length || finalGate.payable.length !== entries.length) return 'receipt_unknown'
+	// Asked again here, next to the signature: since the round's reading, earlier batches may have waited for their
+	// receipts and this one for the lane. Unless every row still stands, nothing is written down or signed.
+	const checkedPayees = await rowsWithCurrentPayee(entries, provider, readContract, contractAddr)
+	if (checkedPayees.length !== entries.length || (payment && checkedPayees.some((entry, i) =>
+		entry.expectedBeneficiary?.toLowerCase() !== payment.clSourceRows[i]!.beneficiary.toLowerCase()))) return 'source_not_current'
+	// Persist against the latest state after every RPC/estimate await; signer is unreachable on a conflict or uncertain commit.
+	const persisted = await persistIntentBeforeSign(intent, entries)
+	if (persisted === 'blocked') return 'signer_blocked'
+	if (persisted === 'conflict') return 'state_conflict'
+	if (persisted === 'uncertain') return 'state_write_uncertain'
 
-	const intent = prepareSettleIntent({
-		to: contractAddr,
-		guardianIds,
-		amounts,
-		eventKeys,
-		gasLimit,
-		keyArray: config.keyArray,
-		scanLines,
-	})
-	// Durable before broadcast: merge the prepared intent into the latest state, then sign.
-	await mutateState((s) => attachIntentToState(s, intent))
+	return payment
+		? dispatchAutonomousPayment(config, intent, payment, previouslyObserved)
+		: dispatchPersistedIntent(contractAddr, intent, entries, provider, config, amountGate)
+}
 
-	const tx: VdrSignerTx = rebuildSignerTxFromIntent(intent, config.keyArray)
+/**
+ * Offer one durable open intent to the signer once and book the answer. The ticket and content are fixed by the
+ * intent, so offering it again can never produce a second signature.
+ */
+async function dispatchPersistedIntent(
+	contractAddr: string,
+	intent: SettleIntent,
+	entries: PayoutEntry[],
+	provider: ethers.JsonRpcProvider,
+	config: VdrSignerConfig,
+	amountGate: { batchSumWei: string; capWei: string },
+	repeat = false
+): Promise<SubmitOutcome> {
+	const eventKeys = entries.map((e) => e.eventKey)
+	// The source blocks come from the scanned rows of this batch, in calldata order (checked against the intent).
+	const tx: VdrSignerTx = {
+		...rebuildSignerTxFromIntent(intent, config.keyArray),
+		ticketRef: claimTicketRef(intent.intentId),
+		sourceBlocks: entries.map((e) => e.blockNumber),
+		clSourceRows: entries.map(({ blockNumber, withdrawalIndex }) => ({ blockNumber, withdrawalIndex })),
+	}
 
 	logger(
 		Colors.cyan(
-			`[validatorClRewardPayout] PRE_SIGN ACCEPT eventKeys=${eventKeys.join(',')} batchSumWei=${amountGate.batchSumWei} capWei=${amountGate.capWei} n=${entries.length}`
+			`[validatorClRewardPayout] PRE_SIGN ACCEPT eventKeys=${eventKeys.join(',')} batchSumWei=${amountGate.batchSumWei} capWei=${amountGate.capWei} n=${entries.length} sourceBlocks=${tx.sourceBlocks!.join(',')} ticket=${tx.ticketRef}`
 		)
 	)
 
 	try {
-		const { hash } = await sendSignerTx(tx, config.socketPath)
-		await mutateState((s) => markIntentBroadcast(s, intent.idempotencyKey, hash))
+		// @send-stand-in-begin (removed from the production build)
+		await flushTestHooks.beforeSignerDispatch?.()
+		// @send-stand-in-end
+		if (stateWriteUncertain || flushRoundStopped || !stillPreparedForDispatch(peekLatestState(), intent)) return 'state_conflict'
+		const { hash } = await sendSignerTx(tx)
+		clearSignerBackoff()
+		roundSigned = true
+		if (!await recordSignerAcknowledgement(intent, hash)) {
+			logger(Colors.yellow(`[validatorClRewardPayout] correlated signer ACK deferred by ledger gate tx=${hash} idem=${intent.idempotencyKey.slice(0, 24)}…`))
+			return 'state_conflict'
+		}
 		logger(
 			Colors.cyan(
-				`[validatorClRewardPayout] settleNodeRewards sent via signer tx=${hash} waiting≤${resolveClaimTxWaitTimeoutMs()}ms n=${entries.length} eventKeys=${eventKeys.join(',')} gasPrice=${ethers.formatUnits(gasPriceWei, 'gwei')}gwei idem=${intent.idempotencyKey.slice(0, 24)}…`
+				`[validatorClRewardPayout] settleNodeRewards sent via signer tx=${hash} waiting≤${resolveClaimTxWaitTimeoutMs()}ms n=${entries.length} eventKeys=${eventKeys.join(',')} idem=${intent.idempotencyKey.slice(0, 24)}…`
 			)
 		)
 		const receipt = await waitForSignerReceipt(provider, hash, resolveClaimTxWaitTimeoutMs())
-		await mutateState((s) => markIntentConfirmed(s, intent.idempotencyKey, receipt.status ?? 0))
-		if (receipt.status !== 1) {
-			throw new Error(`settleNodeRewards reverted status=${receipt.status} hash=${hash}`)
-		}
+		const receiptEvidence = await getFinalizedReceiptEvidence(provider, receipt, hash, contractAddr)
+		if (!receiptEvidence) return 'receipt_unknown'
+		const consumed = await intentConsumedAtFinalizedBlock(provider, intent.to, intent.eventKeys, receiptEvidence.blockNumber, receiptEvidence.blockHash)
+		if (receiptEvidence.status === 1 && consumed !== 'consumed') return 'receipt_unknown'
+		if (receiptEvidence.status === 0 && consumed !== 'open') return 'receipt_unknown'
+		const applied = { value: false }
+		const settled = await mutatePaymentState((s) => receiptEvidence.status === 1 ? creditCurrentIntent(s, intent, applied, hash) : markCurrentIntentReverted(s, intent, applied, hash), intent)
+		if (!settled.allowed || !applied.value) return 'state_conflict'
+		if (receiptEvidence.status === 0) return 'reverted'
 		logger(Colors.green(`[validatorClRewardPayout] settleNodeRewards ok tx=${hash} n=${entries.length}`))
 		return 'ok'
 	} catch (e: unknown) {
-		const msg = (e as Error)?.message ?? String(e)
-		const ackLost = /timed out|ECONNRESET|socket|ACK|no transaction hash/i.test(msg)
-		if (ackLost) {
-			await mutateState((s) =>
-				markIntentUncertain(s, intent.idempotencyKey, `ack_lost_after_broadcast:${msg.slice(0, 120)}`)
-			)
-			logger(
-				Colors.yellow(
-					`[validatorClRewardPayout] ACK uncertain after broadcast; preserving intent idem=${intent.idempotencyKey.slice(0, 24)}… fp=${intent.requestFingerprint.slice(0, 18)}…`
-				)
-			)
+		if (e instanceof SyntheticSignerDispatchBlocked) {
+			logger(Colors.yellow('[validatorClRewardPayout] dispatch blocked after durable commit; intent held'))
+			stopFlushRound('dispatch blocked')
+			return 'signer_blocked'
+		}
+		if (stateWriteUncertain || e instanceof StateWriteUncertainError) return 'state_write_uncertain'
+		if (e instanceof ReceiptQueryUnknownError) return 'receipt_unknown'
+		const reason = ((e as Error)?.message ?? String(e)).slice(0, 80)
+		const blocks = entries.map((x) => x.blockNumber).join(',')
+		if (realTransportAllowed() && e instanceof SignerOutcomeUnknownError && e.gasCapClosure?.paymentKey === intent.idempotencyKey &&
+			e.gasCapClosure.requestFingerprint === signerRequestFingerprint(tx)) {
+			if (!await closeGasRefusedIntent(intent, e.gasCapClosure.requestFingerprint)) return 'state_conflict'
+			logger(Colors.yellow(`[validatorClRewardPayout] signer closed over-gas request before admission n=${entries.length}`))
+			return entries.length > 1 ? 'needs_split' : 'gas_cap_held'
+		}
+		if (e instanceof SignerOutcomeUnknownError && e.admissionRejected &&
+			entries.every((entry) => e.admissionRejected!.includes(entry.blockNumber))) {
+			// Correlated refusal admits no new signer work. Keep the original intent and every old hold,
+			// and continue with independently authorized source blocks.
+			const note = 'signer_source_block_refused'
+			const noted = await mutatePaymentState((s) => markIntentUncertain(s, intent.idempotencyKey, note), intent, true)
+			if (!noted.allowed) return 'state_conflict'
+			logger(Colors.yellow(`[validatorClRewardPayout] source block refused before admission sourceBlocks=${blocks}`))
+			return 'source_not_current'
+		}
+		if (e instanceof SignerOutcomeUnknownError && e.sameRequestRetry) {
+			const noted = await mutatePaymentState((s) => noteOpenIntent(s, intent.idempotencyKey, SIGNER_ADMISSION_RETRY_NOTE), intent, true)
+			if (!noted.allowed) return 'state_conflict'
+			roundRepeatRefused = true
+			return 'signer_refused_retry'
+		}
+		const refusedCode = e instanceof SignerOutcomeUnknownError ? e.notSignedCode : null
+		if (refusedCode !== null && TRANSIENT_NOT_SIGNED_CODES.has(refusedCode)) {
+			// Nothing was signed and the reason passes: keep the intent open and offer the same ticket and content later.
+			const noted = await mutatePaymentState((s) => noteOpenIntent(s, intent.idempotencyKey, `${NOT_SIGNED_RETRY_NOTE_PREFIX}${refusedCode}`), intent, true)
+			if (!noted.allowed) return 'state_conflict'
+			if (repeat && !SHARED_REFUSAL_CODES.has(refusedCode)) {
+				// The refusal may concern this batch alone. It keeps its place and later batches get their turn; a new
+				// batch that is refused too ends the round as usual.
+				roundRepeatRefused = true
+				logger(Colors.yellow(`[validatorClRewardPayout] repeat refused before signing, code=${refusedCode}; batch keeps waiting, later batches are not blocked idem=${intent.idempotencyKey.slice(0, 24)}…`))
+			} else {
+				stopFlushRound(`signer refused before signing, code=${refusedCode}; same ticket will be offered again`)
+			}
+			return 'signer_refused_retry'
+		}
+		// A final refusal is not enough to prove every ticket/key attempt was unsigned. Keep
+		// that new batch open with its original idempotency key and reserve, but do not add
+		// irreversible event-key holds; a future ticket-scoped proof gate may classify it.
+		if (refusedCode !== null) {
+			const note = `${UNVERIFIED_FINAL_REFUSAL_NOTE_PREFIX}${refusedCode}`
+			const noted = await mutatePaymentState((s) => markIntentUncertain(s, intent.idempotencyKey, note), intent, true)
+			if (!noted.allowed) return 'state_conflict'
+			logger(Colors.yellow(`[validatorClRewardPayout] final refusal lacks ticket-scoped unsigned proof (${reason}); original batch remains open idem=${intent.idempotencyKey.slice(0, 24)}… sourceBlocks=${blocks}`))
+			stopFlushRound(note)
 			return 'uncertain'
 		}
-		await mutateState((s) => markIntentFailed(s, intent.idempotencyKey, `signer_failed:${msg.slice(0, 120)}`))
-		logger(Colors.red(`[validatorClRewardPayout] settleNodeRewards signer failed: ${msg}`))
-		return 'failed'
+		// A transport/response with no correlated clNotSigned proof keeps the established
+		// permanent hold behavior; its outcome may include an already-signed transaction.
+		const note = 'signer_outcome_unknown'
+		const candidateOffer = realTransportAllowed() && (intent.note === SIGNER_ADMISSION_OFFER_NOTE || intent.note === SIGNER_ADMISSION_RETRY_NOTE)
+		const noted = await mutatePaymentState((s) => candidateOffer
+			? noteOpenIntent(s, intent.idempotencyKey, SIGNER_ADMISSION_OFFER_NOTE)
+			: holdEventKeys(markIntentUncertain(s, intent.idempotencyKey, note), intent.eventKeys), intent, true)
+		if (!noted.allowed) return 'state_conflict'
+		logger(Colors.yellow(`[validatorClRewardPayout] signer outcome unknown after invocation (${reason}); batch held idem=${intent.idempotencyKey.slice(0, 24)}… sourceBlocks=${blocks}`))
+		stopFlushRound(note)
+		return 'uncertain'
 	}
+}
+
+/** Intents the signer refused as not signed and that no hold covers. */
+function waitingNotSigned(state: DualCursorState): SettleIntent[] {
+	const holds = explicitHoldSets(state).all
+	return state.settleIntents.filter((i) => isRetryableRefusal(i) && !i.eventKeys.some((k) => holds.has(k.toLowerCase())))
+}
+
+/**
+ * Offer one not-signed intent again, taking turns: same persisted ticket and content. Before the call its note is changed,
+ * so a process that dies during the call treats the outcome as unknown after restart.
+ */
+async function retryRefusedIntent(
+	contractAddr: string,
+	provider: ethers.JsonRpcProvider,
+	config: VdrSignerConfig,
+	issueAllowSet: Set<string> | null
+): Promise<void> {
+	const state = peekLatestState()
+	const turn = (i: SettleIntent): number => repeatTurns.get(i.idempotencyKey) ?? 0
+	// A stable sort keeps ledger order among intents that have had no turn.
+	const intent = waitingNotSigned(state)
+		.filter((i) => !issueAllowSet || i.eventKeys.every((k) => issueAllowSet.has(k.toLowerCase())))
+		.sort((a, b) => turn(a) - turn(b))[0]
+	if (!intent) return
+	// The turn is used even if a check below skips the call, so one intent cannot take every round.
+	repeatTurns.set(intent.idempotencyKey, ++repeatTurnCounter)
+	const pending = pendingMapFromState(state)
+	const entries = intent.eventKeys.map((k) => pending.get(k.toLowerCase())).filter((e): e is PayoutEntry => Boolean(e))
+	if (entries.length !== intent.eventKeys.length || !intentMatchesEntries(intent, entries)) return
+	// A repeat is a new offer: every row must still be cleared for Claim under the rules in force.
+	if (!intent.eventKeys.every((k) => { const row = state.pending.find((p) => p.eventKey.toLowerCase() === k.toLowerCase()); return !!row && claimCleared(row) })) return
+	const amountGate = assertAmountCapOrAbort(entries)
+	if (!amountGate.ok) return
+	const check = await checkBatchUnconsumedFinalized(provider, makeReadContract(intent.to, provider), entries)
+	if (check.payable.length !== entries.length || check.consumed.length || check.unknown.length) return
+	await enqueueOnchainTxWork(
+		CONET_VALIDATOR_NODE_ONCHAIN_LANE,
+		`settleNodeRewards retry n=${entries.length}`,
+		async () => {
+			// inside the lane job: a wait for the lane does not lie between this reading and the signature
+			if ((await rowsWithCurrentPayee(entries, provider, makeReadContract(intent.to, provider), intent.to)).length !== entries.length) return 'source_not_current' as const
+			const marked = await mutatePaymentState((s) => noteOpenIntent(s, intent.idempotencyKey, intent.note === SIGNER_ADMISSION_RETRY_NOTE ? SIGNER_ADMISSION_OFFER_NOTE : 'signer_retry_in_flight'), intent)
+			if (!marked.allowed) return 'state_conflict' as const
+			const live = peekLatestState().settleIntents.find((i) => i.idempotencyKey === intent.idempotencyKey)
+			if (!live || live.status !== 'prepared' || (live.note !== 'signer_retry_in_flight' && live.note !== SIGNER_ADMISSION_OFFER_NOTE)) return 'state_conflict' as const
+			return dispatchPersistedIntent(contractAddr, live, entries, provider, config, amountGate, true)
+		},
+		'[validatorClRewardPayout]'
+	)
 }
 
 async function submitPayoutBatch(
 	contractAddr: string,
 	entries: PayoutEntry[],
-	gasPriceWei: bigint
+	provider: ethers.JsonRpcProvider,
+	readContract: ethers.Contract
 ): Promise<SubmitOutcome> {
 	if (!entries.length) return 'ok'
+	if (usesAutonomousSigner()) return submitPayoutBatchOnchain(contractAddr, entries, provider, readContract)
 	const outcome = await enqueueOnchainTxWork(
 		CONET_VALIDATOR_NODE_ONCHAIN_LANE,
 		`settleNodeRewards n=${entries.length}`,
-		async () => submitPayoutBatchOnchain(contractAddr, entries, gasPriceWei),
+		async () => submitPayoutBatchOnchain(contractAddr, entries, provider, readContract),
 		'[validatorClRewardPayout]'
 	)
 	return outcome ?? 'failed'
@@ -1280,7 +4175,7 @@ async function submitPayoutBatch(
  * Does not split one row's amount.
  */
 function peelIndividuallyOverCap(entries: PayoutEntry[]): { payable: PayoutEntry[]; blocked: PayoutEntry[] } {
-	const capWei = resolveMaxAmountWei()
+	const capWei = CL_REWARD_MAX_WEI
 	const payable: PayoutEntry[] = []
 	const blocked: PayoutEntry[] = []
 	for (const e of entries) {
@@ -1291,23 +4186,23 @@ function peelIndividuallyOverCap(entries: PayoutEntry[]): { payable: PayoutEntry
 }
 
 /**
- * Pack already-under-cap rows so each broadcast sum ≤ CAP and count ≤ max entries
- * (default 29). Never splits a single amount.
+ * Limit each source block's contribution and the ABI entry count of a business offer.
  */
 function packEntriesUnderAmountCap(entries: PayoutEntry[]): PayoutEntry[][] {
-	const capWei = resolveMaxAmountWei()
+	const capWei = CL_SOURCE_BLOCK_CAP_WEI
 	const maxN = resolveMaxEntriesPerTx()
 	const packs: PayoutEntry[][] = []
 	let cur: PayoutEntry[] = []
-	let sum = 0n
+	const blockSums = new Map<number, bigint>()
 	for (const e of entries) {
-		if (cur.length > 0 && (cur.length >= maxN || sum + e.amount > capWei)) {
+		const prior = blockSums.get(e.blockNumber) ?? 0n
+		if (cur.length > 0 && (cur.length >= maxN || prior + e.amount > capWei)) {
 			packs.push(cur)
 			cur = []
-			sum = 0n
+			blockSums.clear()
 		}
 		cur.push(e)
-		sum += e.amount
+		blockSums.set(e.blockNumber, (blockSums.get(e.blockNumber) ?? 0n) + e.amount)
 	}
 	if (cur.length) packs.push(cur)
 	return packs
@@ -1316,7 +4211,8 @@ function packEntriesUnderAmountCap(entries: PayoutEntry[]): PayoutEntry[][] {
 async function submitPayableBatch(
 	contractAddr: string,
 	entries: PayoutEntry[],
-	gasPriceWei: bigint
+	provider: ethers.JsonRpcProvider,
+	readContract: ethers.Contract
 ): Promise<void> {
 	if (!entries.length) return
 
@@ -1332,11 +4228,10 @@ async function submitPayableBatch(
 		return
 	}
 
-	const outcome = await submitPayoutBatch(contractAddr, entries, gasPriceWei)
+	const outcome = await submitPayoutBatch(contractAddr, entries, provider, readContract)
+	if (outcome === 'accepted') return
 	if (outcome === 'ok') {
-		// Merge into the latest state; a key that is already gone is a no-op.
-		const settledKeys = entries.map((e) => e.eventKey)
-		await mutateState((s) => removePendingKeys(s, settledKeys))
+		// Status=1 receipt credit and pending removal were committed atomically with the live intent check.
 		// 1712Z Anvil mid-restart: optional abort after N successful settles.
 		if (engAbortAfterSuccessfulSettles != null) {
 			engSuccessfulSettles += 1
@@ -1346,6 +4241,10 @@ async function submitPayableBatch(
 				)
 			}
 		}
+		return
+	}
+	if (outcome === 'dry_run_no_send') {
+		logger(Colors.yellow(`[validatorClRewardPayout] dry-run accepted no transaction; leave pending unchanged n=${entries.length}`))
 		return
 	}
 
@@ -1368,15 +4267,25 @@ async function submitPayableBatch(
 	}
 
 	// 1712Z: estimate_failed must NOT auto-bisect (distinct from over_cap → needs_split).
+	if (outcome === 'signer_refused_retry') return
+
 	if (outcome === 'estimate_failed') {
+		// A payee that refuses the transfer reverts the whole batch. Its rows must not hold the window every round.
+		leaveWindowForAWhile(entries)
+		logger(Colors.red(`[validatorClRewardPayout] ALERT batch could not be estimated; its ${entries.length} rows wait outside the window eventKeys=${entries.map((e) => e.eventKey).join(',')}`))
+	}
+
+	if (outcome === 'gas_cap_held' || outcome === 'estimate_failed' || outcome === 'signer_blocked' || outcome === 'state_conflict' || outcome === 'state_write_uncertain' || outcome === 'receipt_unknown' || outcome === 'reverted' || outcome === 'source_not_current') {
 		logger(
 			Colors.red(
-				`[validatorClRewardPayout] leave batch in pending after estimate_failed; no auto-split n=${entries.length}`
+				`[validatorClRewardPayout] leave batch in pending after ${outcome}; no auto-split n=${entries.length}`
 			)
 		)
 		return
 	}
 
+	// Production hands the whole job to the signer and never reacts to fees or an unknown offer by creating child offers.
+	if (usesAutonomousSigner()) return
 	if (entries.length === 1) {
 		logger(
 			Colors.yellow(
@@ -1394,14 +4303,15 @@ async function submitPayableBatch(
 			`[validatorClRewardPayout] gas/calldata auto-split n=${entries.length} → ${left.length}+${right.length} (reason=${outcome})`
 		)
 	)
-	await submitPayoutBatchAutoSplit(contractAddr, left, gasPriceWei)
-	await submitPayoutBatchAutoSplit(contractAddr, right, gasPriceWei)
+	await submitPayoutBatchAutoSplit(contractAddr, left, provider, readContract)
+	await submitPayoutBatchAutoSplit(contractAddr, right, provider, readContract)
 }
 
 async function submitPayoutBatchAutoSplit(
 	contractAddr: string,
 	entries: PayoutEntry[],
-	gasPriceWei: bigint
+	provider: ethers.JsonRpcProvider,
+	readContract: ethers.Contract
 ): Promise<void> {
 	if (!entries.length) return
 
@@ -1409,7 +4319,7 @@ async function submitPayoutBatchAutoSplit(
 	for (const e of blocked) {
 		logger(
 			Colors.red(
-				`[validatorClRewardPayout] FORCE_BLOCK amount_cap_block (pre-sign) eventKey=${e.eventKey} amountWei=${e.amount} capWei=${resolveMaxAmountWei()} — leave this key pending, no sign, no broadcast`
+				`[validatorClRewardPayout] FORCE_BLOCK amount_cap_block (pre-sign) eventKey=${e.eventKey} amountWei=${e.amount} capWei=${CL_REWARD_MAX_WEI} — leave this key pending, no sign, no broadcast`
 			)
 		)
 	}
@@ -1437,7 +4347,8 @@ async function submitPayoutBatchAutoSplit(
 	}
 
 	for (const pack of packEntriesUnderAmountCap(toPack)) {
-		await submitPayableBatch(contractAddr, pack, gasPriceWei)
+		if (flushRoundStopped) return
+		await submitPayableBatch(contractAddr, pack, provider, readContract)
 	}
 }
 
@@ -1452,7 +4363,7 @@ async function scanBlocksIntoPending(
 	fromBlock: number,
 	toBlock: number,
 	scanLine: ScanLine
-): Promise<{ okThrough: number | null; okThroughHash?: string; scanned: PayoutEntry[]; fetchFailed: boolean }> {
+): Promise<{ okThrough: number | null; okThroughHash?: string; scanned: PayoutEntry[]; fetchFailed: boolean; undecidedBlockRows?: PayoutEntry[] }> {
 	const proxyLower = proxyAddr.toLowerCase()
 	let okThrough: number | null = null
 	let okThroughHash: string | undefined
@@ -1462,7 +4373,13 @@ async function scanBlocksIntoPending(
 		if (!block) {
 			return { okThrough, okThroughHash, scanned, fetchFailed: true }
 		}
-		const entries = await collectPayoutEntriesForBlock(readContract, proxyLower, bn, block, scanLine)
+		let entries: PayoutEntry[]
+		try {
+			entries = await collectPayoutEntriesForBlock(readContract, proxyLower, bn, block, scanLine, provider)
+		} catch (e) {
+			logger(Colors.yellow(`[validatorClRewardPayout] scan ${scanLine} stops before block ${bn}: ${(e as Error).message}`))
+			return { okThrough, okThroughHash, scanned, fetchFailed: true, undecidedBlockRows: e instanceof AttributionUndecidedError ? e.decided : [] }
+		}
 		scanned.push(...entries)
 		okThrough = bn
 		okThroughHash = typeof block.hash === 'string' ? block.hash.toLowerCase() : undefined
@@ -1476,26 +4393,26 @@ async function scanBlocksIntoPending(
  */
 /**
  * Replace/drop judgment for an intent whose txHash has no receipt (R4 B2 follow-up).
- * Provable only when the signer account's on-chain nonce has moved past the tx nonce while
+ * Provable only when the signer account's on-chain finalized nonce has moved past the tx nonce while
  * our hash still has no receipt: then another tx consumed that nonce (replacement) or ours was
  * dropped. A same-nonce tx mined elsewhere implies latest > nonce, so this single check covers both.
- * Any missing data or RPC error => 'wait'. Rebuild still requires intentConsumedOnChain === 'open'.
+ * Any missing data or RPC error => 'wait'. Rebuild still requires finalized nonce advancement and intentConsumedOnChain === 'open'.
  */
 export async function judgeTxReplacedOrDropped(
 	provider: ethers.JsonRpcProvider,
-	intent: Pick<SettleIntent, 'txHash'>
+	intent: Pick<SettleIntent, 'txHash' | 'to' | 'data'>
 ): Promise<'replaced_or_dropped' | 'wait'> {
 	if (!intent.txHash) return 'wait'
-	let tx: { from?: string | null; nonce?: number | null } | null
+	let tx: { hash?: string; from?: string | null; nonce?: number | null; to?: string | null; data?: string } | null
 	try {
-		tx = (await provider.getTransaction(intent.txHash)) as { from?: string | null; nonce?: number | null } | null
+		tx = (await provider.getTransaction(intent.txHash)) as { hash?: string; from?: string | null; nonce?: number | null; to?: string | null; data?: string } | null
 	} catch {
 		return 'wait'
 	}
-	if (!tx || !tx.from || typeof tx.nonce !== 'number' || !Number.isSafeInteger(tx.nonce)) return 'wait'
+	if (!tx || tx.hash?.toLowerCase() !== intent.txHash.toLowerCase() || !tx.from || typeof tx.nonce !== 'number' || !Number.isSafeInteger(tx.nonce) || tx.to?.toLowerCase() !== intent.to.toLowerCase() || tx.data?.toLowerCase() !== intent.data.toLowerCase()) return 'wait'
 	let latest: number
 	try {
-		latest = Number(await provider.getTransactionCount(tx.from, 'latest'))
+		latest = Number(await provider.getTransactionCount(tx.from, 'finalized'))
 	} catch {
 		return 'wait'
 	}
@@ -1525,118 +4442,233 @@ function noteIntentWaiting(intent: Pick<SettleIntent, 'idempotencyKey'>): void {
 
 const intentReplaceAlerted = new Set<string>()
 
-/** One ALERT per replaced intent (txHash without receipt, signer nonce consumed). It is never re-sent under the old key. */
+/** One ALERT per replaced intent (txHash without receipt, signer nonce consumed). It is never re-sent. */
 function alertReplacedOnce(intent: Pick<SettleIntent, 'idempotencyKey' | 'txHash'>): void {
 	if (intentReplaceAlerted.has(intent.idempotencyKey)) return
 	intentReplaceAlerted.add(intent.idempotencyKey)
 	logger(
 		Colors.red(
-			`[validatorClRewardPayout] ALERT intent replaced/dropped: txHash=${intent.txHash} has no receipt and its nonce was consumed; rebuilding under a new idempotencyKey idem=${intent.idempotencyKey.slice(0, 24)}…`
+			`[validatorClRewardPayout] ALERT intent replaced/dropped: txHash=${intent.txHash} has no receipt and its nonce was consumed; held for manual handling idem=${intent.idempotencyKey.slice(0, 24)}…`
 		)
 	)
 }
 
 /**
- * Rebuild a replaced batch under a NEW idempotencyKey. The old record stays as failed (audit, no budget reserve);
- * the new intent is persisted before it is signed. A failed send leaves the new intent uncertain.
+ * A replaced or dropped transaction (its nonce was consumed without our receipt) is held: no rebuild, no new
+ * idempotencyKey, no new signature. A second signature for the same rows could pay twice; manual handling only.
  */
-async function rebuildReplacedIntent(
-	provider: ethers.JsonRpcProvider,
-	prev: SettleIntent,
-	config: { socketPath: string; keyArray: string } | null
-): Promise<void> {
-	if (!config) {
-		logger(Colors.yellow(`[validatorClRewardPayout] replaced intent rebuild held: no signer configured idem=${prev.idempotencyKey.slice(0, 24)}…`))
-		return
-	}
-	const seq = nextRebuildSeq(prev.intentId)
-	const fresh = prepareRebuiltSettleIntent(prev, seq, config.keyArray)
-	await mutateState((s) =>
-		attachIntentToState(markIntentReplacedFailed(s, prev.idempotencyKey, `replaced_or_dropped:rebuilt_r${seq}`), fresh)
-	)
-	logger(
-		Colors.yellow(
-			`[validatorClRewardPayout] REBUILD replaced batch as r${seq} oldIdem=${prev.idempotencyKey.slice(0, 24)}… newIdem=${fresh.idempotencyKey.slice(0, 24)}…`
-		)
-	)
+function holdReplacedIntent(prev: SettleIntent): void {
+	noteIntentWaiting(prev)
+	logger(Colors.yellow(`[validatorClRewardPayout] replaced/dropped intent held: no rebuild, no new signature idem=${prev.idempotencyKey.slice(0, 24)}…`))
+}
+
+/** Test-only evidence lease path into the same serialized durable state writer. No production evidence provider exists. */
+async function applyInjectedP4Evidence(intent: SettleIntent): Promise<boolean> {
+	const source = flushTestHooks.p4EvidenceProvider
+	const gasLimit = intent.gasLimit
+	if (!source || gasLimit === undefined) return false
+	const before = peekLatestState()
+	const snapshot = captureP4CommitSnapshot(before, intent)
+	let lease: Awaited<ReturnType<NonNullable<FlushTestHooks['p4EvidenceProvider']>>> | null = null
 	try {
-		const tx = rebuildSignerTxFromIntent(fresh, config.keyArray)
-		const { hash } = await sendSignerTx(tx, config.socketPath)
-		await mutateState((s) => markIntentBroadcast(s, fresh.idempotencyKey, hash))
-		const receipt = await waitForSignerReceipt(provider, hash, resolveClaimTxWaitTimeoutMs())
-		await mutateState((s) =>
-			receipt.status === 1
-				? creditConfirmedIntent(s, fresh)
-				: markIntentConfirmed(s, fresh.idempotencyKey, receipt.status ?? 0)
-		)
-		logger(Colors.green(`[validatorClRewardPayout] rebuilt batch r${seq} settled tx=${hash}`))
-	} catch (e: unknown) {
-		const msg = (e as Error)?.message ?? String(e)
-		await mutateState((s) => markIntentUncertain(s, fresh.idempotencyKey, `rebuild_unconfirmed:${msg.slice(0, 120)}`))
-		logger(Colors.yellow(`[validatorClRewardPayout] rebuilt batch r${seq} deferred: ${msg}`))
+		lease = await source(intent, snapshot)
+		if (!lease) return false
+		const rows = snapshot.pending
+		const decision = classifyP4Rows(intent, rows, lease.evidence, lease.rows, lease.ledgerId)
+		if (!decision.ready) {
+			logger(Colors.yellow(`[validatorClRewardPayout] P-4 evidence remains unknown for target batch: ${decision.reason} idem=${intent.idempotencyKey.slice(0, 24)}…`))
+			return false
+		}
+		const signerConfig = readVdrSignerConfig() ?? flushTestHooks.signerConfig
+		if (!signerConfig) return false
+		let applied = false
+		await mutateState((latest) => {
+			if (!paymentLaneOpen(latest)) return latest
+			const next = applyP4DispositionAtomically(latest, intent, snapshot, decision, (row, reason) => {
+				const hold = prepareSettleIntent({
+					to: intent.to,
+					guardianIds: [BigInt(row.guardianId)],
+					amounts: [BigInt(row.amount)],
+					eventKeys: [row.eventKey],
+					gasLimit,
+					keyArray: signerConfig.keyArray,
+					scanLines: [row.scanLine ?? 'historical'],
+				})
+				hold.status = 'review_hold'
+				hold.note = `review_hold:${reason.replace(/[\r\n]+/g, ' ').slice(0, 240) || 'evidence_pending'}`
+				return hold
+			}, (reason) => logger(Colors.yellow(`[validatorClRewardPayout] P-4 target batch remains unchanged at commit: ${reason} idem=${intent.idempotencyKey.slice(0, 24)}…`)))
+			applied = next !== latest
+			return next
+		})
+		return applied
+	} finally {
+		await lease?.release()
 	}
 }
 
+function receiptProvesClJobRow(
+	receipt: ethers.TransactionReceipt, intent: SettleIntent, eventKey: string
+): boolean {
+	const index = intent.eventKeys.indexOf(eventKey)
+	if (index < 0 || !Array.isArray(receipt.logs)) return false
+	if (receipt.logs.some((log) => log.address.toLowerCase() === intent.to.toLowerCase() &&
+		log.topics[0] === MISMATCH_EVENT.getEvent('NodeRewardBeneficiaryMismatch')!.topicHash && log.topics[2] === eventKey)) return false
+	const matching = receipt.logs.filter((log) =>
+		typeof log.address === 'string' && log.address.toLowerCase() === intent.to.toLowerCase() &&
+		Array.isArray(log.topics) && log.topics[0] === SETTLED_EVENT.getEvent('NodeRewardSettled')!.topicHash && log.topics[3] === eventKey)
+	if (matching.length !== 1) return false
+	const log = matching[0]!
+	if (log.removed || typeof log.transactionHash !== 'string' || log.transactionHash.toLowerCase() !== receipt.hash.toLowerCase() ||
+		log.blockNumber !== receipt.blockNumber || typeof log.blockHash !== 'string' ||
+		log.blockHash.toLowerCase() !== receipt.blockHash.toLowerCase() || log.topics.length !== 4) return false
+	try {
+		const decoded = SETTLED_EVENT.parseLog(log)
+		return decoded !== null && decoded.args.guardianId === BigInt(intent.guardianIds[index]!) &&
+			decoded.args.amount === BigInt(intent.amounts[index]!) && decoded.args.eventKey.toLowerCase() === eventKey &&
+			ethers.getAddress(decoded.args.beneficiary) === ethers.getAddress(intent.clJob!.sourceRows[index]!.beneficiary)
+	} catch {
+		return false
+	}
+}
+
+const MISMATCH_EVENT = new ethers.Interface(['event NodeRewardBeneficiaryMismatch(uint256 indexed guardianId,bytes32 indexed eventKey,address expectedBeneficiary,address actualBeneficiary)'])
+
+function receiptProvesClJobSkip(receipt: ethers.TransactionReceipt, intent: SettleIntent, eventKey: string): boolean {
+	const index = intent.eventKeys.indexOf(eventKey)
+	if (index < 0 || !Array.isArray(receipt.logs)) return false
+	const target = (log: ethers.Log) => typeof log.address === 'string' && log.address.toLowerCase() === intent.to.toLowerCase()
+	const topic = MISMATCH_EVENT.getEvent('NodeRewardBeneficiaryMismatch')!.topicHash
+	if (receipt.logs.some((log) => target(log) && log.topics[0] === SETTLED_EVENT.getEvent('NodeRewardSettled')!.topicHash && log.topics[3] === eventKey)) return false
+	const valid = receipt.logs.filter((log) => target(log) && log.topics[0] === topic && log.topics[2] === eventKey)
+	if (valid.length !== 1) return false
+	const log = valid[0]!
+	if (log.removed || log.transactionHash?.toLowerCase() !== receipt.hash.toLowerCase() || log.blockNumber !== receipt.blockNumber ||
+		log.blockHash?.toLowerCase() !== receipt.blockHash.toLowerCase() || log.topics.length !== 3) return false
+	try {
+		const event = MISMATCH_EVENT.parseLog(log)
+		const expected = ethers.getAddress(intent.clJob!.sourceRows[index]!.beneficiary)
+		return event !== null && event.args.guardianId === BigInt(intent.guardianIds[index]!) &&
+			ethers.getAddress(event.args.expectedBeneficiary) === expected && ethers.getAddress(event.args.actualBeneficiary) !== expected
+	} catch { return false }
+}
+
+async function recoverAutonomousPayment(provider: ethers.JsonRpcProvider, intent: SettleIntent): Promise<void> {
+	const config = resolveSignerConfig()
+	const job = intent.clJob
+	if (!config || !job) return
+	let observation: ClJobObservation
+	try {
+		observation = await readAutonomousPayment(config, intent)
+	} catch {
+		noteIntentWaiting(intent)
+		return
+	}
+	const observedKeys = new Set([...job.paidRows,...(job.skippedRows ?? [])].map((row) => row.eventKey))
+	const receipts = new Map<string, { receipt: ethers.TransactionReceipt; blockNumber: number; blockHash: string } | null>()
+	const evidence: ClJobPaidRow[] = []
+	const skips: ClJobPaidRow[] = []
+	for (const row of observation.rows) {
+		const txHash = row.txHash
+		if ((row.status !== 'PAID' && row.status !== 'SKIPPED') || !txHash || observedKeys.has(row.eventKey)) continue
+		if (!receipts.has(txHash)) {
+			try {
+				const receipt = await provider.getTransactionReceipt(txHash)
+				const finalized = receipt && await getFinalizedReceiptEvidence(provider, receipt, txHash, intent.to)
+				receipts.set(txHash, receipt && finalized?.status === 1 ? { receipt, ...finalized } : null)
+			} catch {
+				receipts.set(txHash, null)
+			}
+		}
+		const confirmed = receipts.get(txHash)
+		if (!confirmed) continue
+		const proof = { eventKey: row.eventKey, txHash, blockNumber: confirmed.blockNumber, blockHash: confirmed.blockHash }
+		if (row.status === 'PAID' && receiptProvesClJobRow(confirmed.receipt,intent,row.eventKey)) evidence.push(proof)
+		if (row.status === 'SKIPPED' && receiptProvesClJobSkip(confirmed.receipt,intent,row.eventKey)) skips.push(proof)
+	}
+	if (!evidence.length && !skips.length) {
+		noteIntentWaiting(intent)
+		return
+	}
+	await mutatePaymentState((state) => {
+		const live = state.settleIntents.find((item) => item.idempotencyKey === intent.idempotencyKey)
+		if (!sameLiveIntent(live, intent) || !OPEN_INTENT_STATUSES.has(live.status)) return state
+		const otherOwners = new Set(state.settleIntents
+			.filter((item) => item !== live && OPEN_INTENT_STATUSES.has(item.status))
+			.flatMap((item) => item.eventKeys.map((key) => key.toLowerCase())))
+		return creditClJobRows(state,live,evidence.filter((row) => !otherOwners.has(row.eventKey)),skips.filter((row) => !otherOwners.has(row.eventKey)))
+	}, intent)
+}
+
 async function recoverOpenIntents(provider: ethers.JsonRpcProvider): Promise<void> {
-	const open = peekLatestState().settleIntents.filter(
-		(i) => i.status === 'broadcast' || i.status === 'uncertain' || i.status === 'prepared'
-	)
+	if (!paymentLaneOpen(peekLatestState())) return
+	const open = peekLatestState().settleIntents.filter((i) => OPEN_INTENT_STATUSES.has(i.status))
 	if (!open.length) return
 
-	const config = flushTestHooks.signerConfig ?? readVdrSignerConfig()
 	for (const snapshot of open) {
 		// Re-read this intent from the latest state: an earlier step may already have settled it.
-		const intent = peekLatestState().settleIntents.find((i) => i.idempotencyKey === snapshot.idempotencyKey)
+		const latestForGate = peekLatestState()
+		const intent = latestForGate.settleIntents.find((i) => i.idempotencyKey === snapshot.idempotencyKey)
 		if (!intent || !OPEN_INTENT_STATUSES.has(intent.status)) continue
+		if (!paymentLaneOpen(latestForGate)) return
+		// P-4 review holds await the dedicated per-row classifier. Generic ACK-lost,
+		// receipt, retry, and rebuild recovery must never consume or send them.
+		if (intent.status === 'review_hold') continue
+		// Frozen payments (unknown outcome from before this code) are not touched at all: no credit, no status change.
+		const frozen = explicitHoldSets(latestForGate).frozen
+		if (intent.eventKeys.some((key) => frozen.has(key.toLowerCase()))) continue
+		if (intent.clJob) {
+			await recoverAutonomousPayment(provider, intent)
+			continue
+		}
+		// Only the local harness currently has a complete test evidence lease.
+		if (isP4ObservationTarget(intent) && await applyInjectedP4Evidence(intent)) continue
 
 		if (!intentCoversPending(intent, pendingMapFromState(peekLatestState())) && intent.status === 'prepared') {
-			// Pending keys gone — credit if chain already consumed; else drop stale intent.
+			// A prepared write may have reached the signer before its status update; partial pending mismatch is never auto-dropped.
 			const onChainPrep = await intentConsumedOnChain(provider, intent.to, intent.eventKeys)
 			if (onChainPrep === 'unknown' || onChainPrep === 'partial') {
 				logger(Colors.yellow(`[validatorClRewardPayout] prepared intent on-chain status unknown; hold (no resend, no drop) idem=${intent.idempotencyKey.slice(0, 24)}…`))
 				continue
 			}
 			if (onChainPrep === 'consumed') {
-				await mutateState((s) => creditConfirmedIntent(s, intent))
-				logger(
-					Colors.green(
-						`[validatorClRewardPayout] prepared intent credited via on-chain consumed (pending cleared) idem=${intent.idempotencyKey.slice(0, 24)}…`
-					)
-				)
+				const applied = { value: false }
+				const credited = await mutatePaymentState((s) => creditCurrentIntent(s, intent, applied), intent)
+				logger(Colors[credited.allowed && applied.value ? 'green' : 'yellow'](`[validatorClRewardPayout] prepared intent ${credited.allowed && applied.value ? 'credited from finalized chain state' : 'credit held: live record changed or permit closed'} idem=${intent.idempotencyKey.slice(0, 24)}…`))
 				continue
 			}
-			// Drop only while the intent is still prepared in the latest state.
-			await mutateState((s) => ({
-				...s,
-				settleIntents: s.settleIntents.filter(
-					(i) => !(i.idempotencyKey === intent.idempotencyKey && i.status === 'prepared')
-				),
-				updatedAt: new Date().toISOString(),
-			}))
+			logger(Colors.yellow(`[validatorClRewardPayout] prepared intent missing pending keys but finalized state is open; hold, do not drop/re-sign idem=${intent.idempotencyKey.slice(0, 24)}…`))
 			continue
 		}
 
 		if (intent.txHash) {
+			let receipt: ethers.TransactionReceipt | null
 			try {
-				const receipt = await provider.getTransactionReceipt(intent.txHash)
-				if (receipt) {
-					// Status 1 credits once and clears pending; a reverted receipt keeps pending keys.
-					await mutateState((s) =>
-						receipt.status === 1
-							? creditConfirmedIntent(s, intent)
-							: markIntentConfirmed(s, intent.idempotencyKey, receipt.status ?? 0)
-					)
-					logger(
-						Colors.green(
-							`[validatorClRewardPayout] recovered intent via txHash receipt status=${receipt.status} idem=${intent.idempotencyKey.slice(0, 24)}…`
-						)
-					)
+				receipt = await provider.getTransactionReceipt(intent.txHash)
+			} catch {
+				noteIntentWaiting(intent)
+				logger(Colors.yellow(`[validatorClRewardPayout] receipt query failed; hold (no rebuild) idem=${intent.idempotencyKey.slice(0, 24)}…`))
+				continue
+			}
+			if (receipt) {
+				const receiptEvidence = await getFinalizedReceiptEvidence(provider, receipt, intent.txHash, intent.to)
+				if (!receiptEvidence) {
+					noteIntentWaiting(intent)
+					logger(Colors.yellow(`[validatorClRewardPayout] receipt status/finality unknown; hold (no rebuild) idem=${intent.idempotencyKey.slice(0, 24)}…`))
 					continue
 				}
-			} catch {
-				/* receipt query failed: unknown, hold below */
+				const consumed = await intentConsumedAtFinalizedBlock(provider, intent.to, intent.eventKeys, receiptEvidence.blockNumber, receiptEvidence.blockHash)
+				if ((receiptEvidence.status === 1 && consumed !== 'consumed') || (receiptEvidence.status === 0 && consumed !== 'open')) {
+					noteIntentWaiting(intent)
+					logger(Colors.yellow(`[validatorClRewardPayout] receipt/event state inconsistent or unknown; hold idem=${intent.idempotencyKey.slice(0, 24)}…`))
+					continue
+				}
+				const applied = { value: false }
+				const recovered = await mutatePaymentState((s) => receiptEvidence.status === 1 ? creditCurrentIntent(s, intent, applied) : markCurrentIntentReverted(s, intent, applied), intent)
+				logger(Colors[recovered.allowed && applied.value ? 'green' : 'yellow'](`[validatorClRewardPayout] ${recovered.allowed && applied.value ? 'recovered intent' : 'receipt credit held: live record changed or permit closed'} via finalized receipt status=${receiptEvidence.status} idem=${intent.idempotencyKey.slice(0, 24)}…`))
+				continue
 			}
-			// txHash present without a receipt: only a provable replace/drop may proceed to rebuild (checked below).
+			// No receipt was returned; replacement logic below additionally requires finalized nonce advancement.
 			const verdict = await judgeTxReplacedOrDropped(provider, intent)
 			if (verdict !== 'replaced_or_dropped') {
 				noteIntentWaiting(intent)
@@ -1650,12 +4682,12 @@ async function recoverOpenIntents(provider: ethers.JsonRpcProvider): Promise<voi
 				continue
 			}
 			if (onChainR === 'consumed') {
-				await mutateState((s) => creditConfirmedIntent(s, intent))
-				logger(Colors.green(`[validatorClRewardPayout] replaced intent credited via on-chain consumed; no rebuild idem=${intent.idempotencyKey.slice(0, 24)}…`))
+				const applied = { value: false }
+				const credited = await mutatePaymentState((s) => creditCurrentIntent(s, intent, applied), intent)
+				logger(Colors[credited.allowed && applied.value ? 'green' : 'yellow'](`[validatorClRewardPayout] replaced intent ${credited.allowed && applied.value ? 'credited from finalized chain state; no rebuild' : 'credit held: live record changed or permit closed'} idem=${intent.idempotencyKey.slice(0, 24)}…`))
 				continue
 			}
-			// Open: the dead tx can never mine (its nonce is taken). Rebuild the batch under a NEW idempotencyKey.
-			await rebuildReplacedIntent(provider, intent, config)
+			holdReplacedIntent(intent)
 			continue
 		}
 
@@ -1666,14 +4698,27 @@ async function recoverOpenIntents(provider: ethers.JsonRpcProvider): Promise<voi
 			continue
 		}
 		if (onChainAck === 'consumed') {
-			await mutateState((s) => creditConfirmedIntent(s, intent))
-			logger(
-				Colors.green(
-					`[validatorClRewardPayout] ACK-lost intent credited via on-chain consumed; skip resend idem=${intent.idempotencyKey.slice(0, 24)}…`
-				)
-			)
+			const applied = { value: false }
+			const credited = await mutatePaymentState((s) => creditCurrentIntent(s, intent, applied), intent)
+			logger(Colors[credited.allowed && applied.value ? 'green' : 'yellow'](`[validatorClRewardPayout] ACK-lost intent ${credited.allowed && applied.value ? 'credited from finalized chain state; skip resend' : 'credit held: live record changed or permit closed'} idem=${intent.idempotencyKey.slice(0, 24)}…`))
 			continue
 		}
+
+		if (realTransportAllowed() && intent.status === 'prepared' && intent.note === SIGNER_ADMISSION_OFFER_NOTE &&
+			!intent.eventKeys.some((key) => explicitHoldSets(latestForGate).all.has(key.toLowerCase()))) {
+			const config = readVdrSignerConfig()
+			if (config) {
+				const tx = rebuildSignerTxFromIntent(intent, config.keyArray)
+				const status = await readSignerP4Observation(config, tx, claimTicketRef(intent.intentId), 750)
+				if (status === 'GAS_CAP_CLOSED' && await closeGasRefusedIntent(intent, signerRequestFingerprint(tx))) continue
+				if (status === 'ADMITTED_WAITING' || status === 'PREFLIGHT_RETRY') {
+					await mutatePaymentState((s) => noteOpenIntent(s, intent.idempotencyKey, SIGNER_ADMISSION_RETRY_NOTE), intent)
+					continue
+				}
+			}
+		}
+		// A certified queue admission can repeat only as the original ticket and request.
+		if (isRetryableRefusal(intent)) continue
 
 		// ACK lost and no txHash in hand: the daemon cannot tell whether the signer already signed this batch, and it
 		// does not rely on the signer to dedupe a repeated idempotencyKey. Resending here could sign a second tx, so
@@ -1693,46 +4738,13 @@ async function flushPendingBatches(
 	readContract: ethers.Contract,
 	contractAddr: string
 ): Promise<void> {
+	// No payment-lane work (including bookkeeping writes) while the business STOP is closed.
+	if (!paymentLaneOpen(peekLatestState())) return
+	flushRoundStopped = false
+	roundRepeatRefused = false
+	roundSigned = false
+	if (Date.now() < signerBackoffUntil) return
 	if (!peekLatestState().pending.length) {
-		await mutateState((s) => withGasWaitCleared(s))
-		return
-	}
-
-	const maxGas = resolveMaxGasPriceWei()
-	const gasDustWei = 50_000_000n
-	const gasPrice = await readGasPriceWei(provider)
-	const forceMs = resolveGasWaitForceMs()
-	let forceFlush = false
-
-	if (gasPrice > maxGas + gasDustWei) {
-		const now = Date.now()
-		const waited = await mutateState((s) =>
-			s.gasWaitStartedAt ? s : { ...s, gasWaitStartedAt: new Date(now).toISOString() }
-		)
-		const startedMs = Date.parse(waited.gasWaitStartedAt!)
-		const elapsedMs = Number.isFinite(startedMs) ? Math.max(0, now - startedMs) : forceMs
-		if (elapsedMs < forceMs) {
-			logger(
-				Colors.yellow(
-					`[validatorClRewardPayout] skip flush: gasPrice=${ethers.formatUnits(gasPrice, 'gwei')} gwei > max=${ethers.formatUnits(maxGas, 'gwei')} gwei ` +
-						`wait ${formatWaitCountdown(elapsedMs, forceMs)} pending=${waited.pending.length}`
-				)
-			)
-			return
-		}
-		forceFlush = true
-		logger(
-			Colors.yellow(
-				`[validatorClRewardPayout] force flush: gas wait ${Math.floor(elapsedMs / 1000)}s ≥ ${Math.floor(forceMs / 1000)}s; ` +
-					`ignoring max=${ethers.formatUnits(maxGas, 'gwei')} gwei, using live gasPrice=${ethers.formatUnits(gasPrice, 'gwei')} gwei (pending=${waited.pending.length})`
-			)
-		)
-	} else {
-		await mutateState((s) => withGasWaitCleared(s))
-	}
-
-	if (!peekLatestState().pending.length) {
-		await mutateState((s) => withGasWaitCleared(s))
 		return
 	}
 
@@ -1763,12 +4775,21 @@ async function flushPendingBatches(
 		}
 	}
 
-	const flushPlan = planFlushOrder(peekLatestState(), {
-		maxEntriesPerTx: resolveMaxEntriesPerTx(),
+	await judgeQueuedRows(provider, readContract, contractAddr)
+
+	const autonomous = usesAutonomousSigner()
+	const maxEntries = resolveMaxEntriesPerTx()
+	const configured = Number(process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_SIGNER_CONCURRENCY ?? 2)
+	const concurrency = realTransportAllowed()
+		? (Number.isSafeInteger(configured) && configured >= 2 && configured <= 32 ? configured : 2)
+		: 1
+	const flushPlan = planFlushOrder(stateForFlushPlan(peekLatestState()), {
+		maxEntriesPerTx: autonomous ? Math.min(maxEntries, SETTLE_ENTRY_MAX) : maxEntries,
 		realtimeQuota: resolveRealtimeFlushQuota(),
 		historicalFloor: resolveHistoricalFlushFloor(),
+		minBatches: concurrency > 1 ? concurrency : undefined,
 	})
-	const recorded = await mutateState((s) => recordRealtimeLatency(s, flushPlan.realtimeLatencyMs))
+	const recorded = peekLatestState()
 
 	const latencyAvg =
 		flushPlan.realtimeLatencyMs.length > 0
@@ -1778,64 +4799,104 @@ async function flushPendingBatches(
 		Colors.cyan(
 			`[validatorClRewardPayout] flush plan rtBatches=${flushPlan.realtimeBatchCount} histBatches=${flushPlan.historicalBatchCount} ` +
 				`historyProgressing=${flushPlan.historyStillProgressing ? 1 : 0} rtLatencyAvgMs=${latencyAvg} ` +
-				`pending=${recorded.pending.length} histCursor=${recorded.historicalCursor} rtCursor=${recorded.realtimeCursor} ` +
-				`gasPrice=${ethers.formatUnits(gasPrice, 'gwei')}gwei${forceFlush ? ' force=1' : ''}`
+				`pending=${recorded.pending.length} histCursor=${recorded.historicalCursor} rtCursor=${recorded.realtimeCursor}`
 		)
 	)
 
-	for (const batchJson of flushPlan.batches) {
-		// Latest view before each batch: keys settled or owned by an open intent since the plan was made are skipped.
-		const live = signableKeySet(peekLatestState())
-		const batch: PayoutEntry[] = []
-		for (const j of batchJson) {
-			const e = entryFromJson(j)
-			if (!e || !live.has(e.eventKey)) continue
-			if (issueAllowSet && !issueAllowSet.has(e.eventKey.toLowerCase())) continue
-			batch.push(e)
+	const waitingCount = waitingNotSigned(peekLatestState()).length
+	if (waitingCount >= WAITING_NOT_SIGNED_ALERT) {
+		logger(Colors.red(`[validatorClRewardPayout] ALERT ${waitingCount} batches are waiting after being refused before signing; check the signer (balance, limits, upstream)`))
+	}
+	alertRowsAboveSingleLimit(recorded)
+	const retryable = !autonomous && peekLatestState().settleIntents.some(isRetryableRefusal)
+	if (!flushPlan.batches.length && !retryable) return
+	const signer = resolveSignerConfig()
+	if (signer && !payoutDryRun() && !autonomous) {
+		// Nothing is written down for a payment the signer could not take now.
+		const readiness = await readSignerReadiness(signer)
+		if (!readiness.ready) {
+			stopFlushRound(`signer not ready: ${readiness.reason}`)
+			return
 		}
-		if (!batch.length) continue
-		// Further split by gas/calldata heuristics; over_cap may auto-bisect; estimate_failed does not.
-		for (const sub of splitEntriesForOnchain(batch)) {
-			const chk = await checkBatchUnconsumed(readContract, sub)
-			if (chk.consumed.length) {
-				const ck = chk.consumed.map((e) => e.eventKey)
-				await mutateState((s) => removePendingKeys(s, ck))
-				logger(Colors.cyan(`[validatorClRewardPayout] batch pre-check: ${ck.length} already consumed; removed from pending`))
-			}
-			if (chk.unknown.length) {
-				logger(Colors.yellow(`[validatorClRewardPayout] batch pre-check: ${chk.unknown.length} unknown (RPC error); not signed this tick`))
-			}
-			if (chk.payable.length) {
-				// The RPC await above may have let a merge remove a key or own it: re-check against the latest state.
-				const liveNow = signableKeySet(peekLatestState())
-				const payable = chk.payable.filter((e) => liveNow.has(e.eventKey))
-				if (payable.length) await submitPayoutBatchAutoSplit(contractAddr, payable, gasPrice)
-			}
-		}
+		if (retryable) await retryRefusedIntent(contractAddr, provider, signer, issueAllowSet)
 	}
 
-	if (!peekLatestState().pending.length) {
-		await mutateState((s) => withGasWaitCleared(s))
+	const work = flushPlan.batches.flatMap((batchJson) => {
+		const live = signableKeySet(peekLatestState())
+		const batch = batchJson.flatMap((row) => {
+			const entry = entryFromJson(row)
+			return entry && live.has(entry.eventKey) && (!issueAllowSet || issueAllowSet.has(entry.eventKey.toLowerCase())) ? [entry] : []
+		})
+		return splitEntriesForOnchain(batch).flatMap(packEntriesUnderAmountCap)
+	})
+	const handle = async (sub: PayoutEntry[]): Promise<void> => {
+		const chk = await checkBatchUnconsumedFinalized(provider, readContract, sub)
+		for (const e of chk.consumed) seenUsedOnChain.set(seenUsedKey(e.eventKey.toLowerCase()), cursorRollbacks)
+		if (chk.consumed.length) logger(Colors.yellow(`[validatorClRewardPayout] batch pre-check: ${chk.consumed.length} finalized consumed; retained until exact intent recovery`))
+		if (chk.unknown.length) logger(Colors.yellow(`[validatorClRewardPayout] batch pre-check: ${chk.unknown.length} unknown (RPC error); not signed this tick`))
+		if (!chk.payable.length || flushRoundStopped) return
+		const live = signableKeySet(peekLatestState())
+		const payable = await rowsWithCurrentPayee(chk.payable.filter((e) => live.has(e.eventKey)), provider, readContract, contractAddr)
+		if (payable.length && !flushRoundStopped) await submitPayoutBatchAutoSplit(contractAddr, payable, provider, readContract)
 	}
+
+	await dispatchClWorkWindow(work, concurrency, handle, () => flushRoundStopped)
+
+	// A repeat was refused and nothing was signed in the whole round: wait longer, as after a stopped round.
+	if (!flushRoundStopped && roundRepeatRefused && !roundSigned) extendSignerBackoff('no batch was signed this round')
 }
 
-/** Merge one scanned range into the latest state (cursor advance plus new rows). Returns the count of rows newly added. */
+/**
+ * Queue the decided rewards of a block the cursor does not pass. The block is read again later, so a reward any
+ * payment intent already names, whatever its state, is never queued a second time. No cursor moves.
+ */
+async function commitUndecidedBlockRows(line: ScanLine, rows: PayoutEntry[], cursor: number, ticket: ScanTicket): Promise<number | null> {
+	if (!rows.length) return 0
+	let added = 0
+	await mutateState((s) => {
+		const refused = scanRefusal(s, line, cursor, ticket)
+		if (refused) {
+			ticket.refused = refused
+			return s
+		}
+		const named = new Set(s.settleIntents.flatMap((i) => i.eventKeys.map((k) => k.toLowerCase())))
+		const queued = new Set(s.pending.map((p) => p.eventKey.toLowerCase()))
+		const fresh = rows.filter((e) => e.scanLine === line && !named.has(e.eventKey) && !queued.has(e.eventKey)).map(entryToJson)
+		added = fresh.length
+		if (!added) return s
+		const pending = [...s.pending, ...fresh].sort((a, b) => a.blockNumber - b.blockNumber || a.withdrawalIndex - b.withdrawalIndex)
+		return { ...s, pending, updatedAt: new Date().toISOString() }
+	})
+	return ticket.refused ? null : added
+}
+
+/**
+ * Merge one scanned range into the latest state (cursor advance plus new rows). Returns the count of rows newly added, or
+ * null when the scan may not write: then nothing of it is written, and the range is read again.
+ */
 async function commitScanRange(
 	line: ScanLine,
 	from: number,
 	okThrough: number,
 	okThroughHash: string | undefined,
-	scanned: PayoutEntry[]
-): Promise<number> {
+	scanned: PayoutEntry[],
+	ticket: ScanTicket
+): Promise<number | null> {
 	const rows = scanned
 		.filter((e) => e.scanLine === line && e.blockNumber >= from && e.blockNumber <= okThrough)
 		.map(entryToJson)
 	let added = 0
 	await mutateState((s) => {
+		const refused = scanRefusal(s, line, from - 1, ticket)
+		if (refused) {
+			ticket.refused = refused
+			return s
+		}
 		const next = commitScanProgress(s, { line, okThrough, entries: rows, okThroughHash })
 		added = next.pending.length - s.pending.length
 		return next
 	})
+	if (ticket.refused) return null
 	flushTestHooks.onScanCommit?.({ line, from, okThrough })
 	return added
 }
@@ -1907,7 +4968,7 @@ export function flushWatchdogStatus(): { alerts: number; jobOpen: boolean; jobAg
 	}
 }
 
-/** H is fixed once per process start. A restart (or a test restart via __engHarnessResetStateCache) starts a new generation. */
+/** H is fixed once per process start. A new test generation mirrors a process restart. */
 let bootFixed = false
 let bootFixing: Promise<boolean> | null = null
 let bootGen = 0
@@ -2066,7 +5127,10 @@ async function scanLineStep(
 	const range = kind === 'historical' ? plan.historical : plan.realtime
 	if (!range) return
 	const { from, to } = range
-	const { okThrough, okThroughHash, scanned, fetchFailed } = await scanBlocksIntoPending(
+	// Noted in the same turn as the plan, before anything is read.
+	const ticket: ScanTicket = { rollbacks: cursorRollbacks }
+	let written = false
+	const { okThrough, okThroughHash, scanned, fetchFailed, undecidedBlockRows } = await scanBlocksIntoPending(
 		provider,
 		readContract,
 		proxyAddr,
@@ -2075,7 +5139,9 @@ async function scanLineStep(
 		kind
 	)
 	if (okThrough != null) {
-		const added = await commitScanRange(kind, from, okThrough, okThroughHash, scanned)
+		const added = await commitScanRange(kind, from, okThrough, okThroughHash, scanned, ticket)
+		if (added === null) return noteScanDiscarded(kind, from, to, ticket.refused!)
+		written = true
 		if (added > 0) {
 			logger(
 				Colors.cyan(
@@ -2084,6 +5150,13 @@ async function scanLineStep(
 			)
 		}
 	}
+	if (undecidedBlockRows?.length) {
+		const queued = await commitUndecidedBlockRows(kind, undecidedBlockRows, okThrough ?? from - 1, ticket)
+		if (queued === null) return noteScanDiscarded(kind, from, to, ticket.refused!)
+		written = true
+		if (queued) logger(Colors.cyan(`[validatorClRewardPayout] ${kind} +${queued} decided rewards of the undecided block; the cursor stays before it`))
+	}
+	if (written) noteScanWritten(kind)
 	if (fetchFailed || okThrough == null || okThrough < to) {
 		logger(
 			Colors.yellow(
@@ -2099,7 +5172,13 @@ async function scanLineStep(
  * A stale step that finishes later merges through the same serial queue, and cursors never move backward.
  */
 async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeout'> {
+	if (reporterStopping) return 'busy'
 	if (workerBusy[kind]) return 'busy'
+	if (kind === 'flush') {
+		const state = peekLatestState()
+		scheduleRetainedP4Observation(state)
+		if (!paymentLaneOpen(state)) return 'done'
+	}
 	workerBusy[kind] = true
 	const run = ++workerRun[kind]
 	// The flush job is watched from its start. The watchdog observes only (see armFlushJobWatch).
@@ -2116,6 +5195,7 @@ async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeo
 			return
 		}
 		const provider = createClaimRpcProvider()
+		await requireClaimChain(provider)
 		const readContract = makeReadContract(proxyAddr, provider)
 		if (kind === 'flush') {
 			await recoverOpenIntents(provider)
@@ -2126,6 +5206,8 @@ async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeo
 	})().catch((e: unknown) => {
 		logger(Colors.red(`[validatorClRewardPayout] ${kind} worker error: ${(e as Error)?.message ?? e}`))
 	})
+	activeReporterJobs.add(job)
+	void job.then(() => activeReporterJobs.delete(job), () => activeReporterJobs.delete(job))
 	if (watch) {
 		void job.then(() => {
 			watch.settled = true
@@ -2192,16 +5274,180 @@ function scheduleWorker(kind: WorkerKind): void {
 }
 
 /** Test/ops harness: run one step of a single worker (used to drive workers concurrently in tests). */
-export function __engHarnessRunWorkerOnce(kind: WorkerKind): Promise<'done' | 'busy' | 'timeout'> {
-	return runWorkerStep(kind)
+export async function __engHarnessRunWorkerOnce(kind: WorkerKind, opsServer?: StopControlServer): Promise<'done' | 'busy' | 'timeout'> {
+	refuseInResident('__engHarnessRunWorkerOnce')
+	if (!opsServer) return runWorkerStep(kind)
+	stopControlServer = opsServer
+	try {
+		return await runWorkerStep(kind)
+	} finally {
+		await Promise.all(activeReporterJobs)
+		nextP4ObservationAt = 0
+		stopControlServer = null
+	}
+}
+
+/** A permit left over from the earlier permit gate is removed: nothing may become payable through it later. */
+function retireAvailablePermit(control: SignerControlState): { control: SignerControlState; permit: { id: string; intentId: string; idempotencyKey: string } | null } {
+	const permit = control.permit
+	if (!permit || permit.status !== 'available') return { control, permit: null }
+	const rest: SignerControlState = { stop: control.stop }
+	return { control: rest, permit: { id: permit.id, intentId: permit.intentId, idempotencyKey: permit.idempotencyKey } }
+}
+
+function stopAuditFile(ledgerFile: string): string {
+	return `${ledgerFile}.stop-audit.jsonl`
+}
+
+function writerAuditIdentity(): Record<string, unknown> {
+	return { pid: process.pid, writerGeneration: residentStateWriterLease?.generation ?? null }
+}
+
+function stopControlSummary(state: DualCursorState): Record<string, unknown> {
+	const holds = explicitHoldSets(state)
+	const byStatus: Record<string, number> = {}
+	for (const intent of state.settleIntents) byStatus[intent.status] = (byStatus[intent.status] ?? 0) + 1
+	return {
+		stop: state.signerControl?.stop !== false,
+		pending: state.pending.length,
+		pendingHeld: state.pending.filter((row) => holds.all.has(row.eventKey.toLowerCase())).length,
+		intents: byStatus,
+		holds: { frozen: holds.frozen.size, held: holds.held.size, digest: explicitHoldsDigest(state) },
+		availablePermit: state.signerControl?.permit?.status === 'available',
+		waitingNotSigned: waitingNotSigned(state).length,
+	}
+}
+
+async function engageStop(): Promise<DualCursorState> {
+	return mutateState((latest) => latest.signerControl?.stop === true
+		? latest
+		: { ...latest, signerControl: { ...(latest.signerControl ?? {}), stop: true } })
+}
+
+/** Asked for the operator's information from the resident's ops entry; the read-only call carries no payment. */
+async function operatorSignerReadiness(): Promise<SignerReadiness> {
+	const config = readVdrSignerConfig()
+	return config ? signerReadiness(config) : { ready: false, reason: 'signer_not_configured' }
+}
+
+/** An owner-only observation is bound to a live retained Claim intent. It does not permit any ledger mutation. */
+function isP4ObservationTarget(intent: SettleIntent): boolean {
+	return intent.txHash === undefined && intent.receiptStatus === undefined &&
+		(intent.status === 'review_hold' || (intent.status === 'uncertain' && isUnverifiedFinalRefusalNote(intent.note ?? '')))
+}
+
+async function inspectRetainedP4Intent(paymentKey: string): Promise<SignerP4Observation> {
+	if (stateWriteUncertain) return 'UNAVAILABLE'
+	const before = peekLatestState()
+	const intent = before.settleIntents.find((item) => item.idempotencyKey === paymentKey)
+	if (!intent || !isP4ObservationTarget(intent)) return 'UNKNOWN'
+	const snapshot = captureP4CommitSnapshot(before, intent)
+	if (snapshot.frozen.length || snapshot.held.length || snapshot.owners.length !== 1 || snapshot.pending.length !== intent.eventKeys.length) return 'UNKNOWN'
+	const config = readVdrSignerConfig()
+	if (!config) return 'UNAVAILABLE'
+	let signerObservation: SignerP4Observation
+	try {
+		const tx = rebuildSignerTxFromIntent(intent, config.keyArray)
+		signerObservation = await readSignerP4Observation(config, tx, claimTicketRef(intent.intentId), 750)
+	} catch {
+		return 'UNAVAILABLE'
+	}
+	if (stateWriteUncertain) return 'UNAVAILABLE'
+	const latest = peekLatestState()
+	const current = latest.settleIntents.find((item) => item.idempotencyKey === paymentKey)
+	if (!current || JSON.stringify(captureP4CommitSnapshot(latest, current)) !== JSON.stringify(snapshot)) return 'UNKNOWN'
+	return signerObservation
+}
+
+let p4ObservationInFlight = false
+let nextP4ObservationAt = 0
+let p4ObservationCursor = 0
+const MAX_P4_OBSERVATION_SCAN = 64
+
+function scheduleRetainedP4Observation(state: DualCursorState): void {
+	// Observation has the same owner-only access prerequisite as targeted ops status, including during STOP.
+	if (!stopControlServer?.isReady() || stateWriteUncertain || p4ObservationInFlight || Date.now() < nextP4ObservationAt) return
+	nextP4ObservationAt = Date.now() + resolveTickMs()
+	const intents = state.settleIntents
+	let paymentKey: string | undefined
+	for (let count = 0; count < Math.min(MAX_P4_OBSERVATION_SCAN, intents.length); count++) {
+		p4ObservationCursor %= intents.length
+		const intent = intents[p4ObservationCursor++]!
+		if (isP4ObservationTarget(intent)) {
+			paymentKey = intent.idempotencyKey
+			break
+		}
+	}
+	if (!paymentKey) return
+	p4ObservationInFlight = true
+	const job = inspectRetainedP4Intent(paymentKey)
+		.catch(() => 'UNAVAILABLE' as const)
+		.then((status) => {
+			logger(Colors.yellow(`[validatorClRewardPayout] P-4 signer observation=${status}; no unsigned proof idem=${paymentKey.slice(0, 24)}…`))
+		})
+		.finally(() => { p4ObservationInFlight = false })
+	activeReporterJobs.add(job)
+	void job.then(() => activeReporterJobs.delete(job), () => activeReporterJobs.delete(job))
+}
+
+/** The ops entry: status, release of the business STOP, and engaging it again. */
+async function handleStopControl(command: StopControlCommand, ledgerFile: string): Promise<Record<string, unknown>> {
+	const audit = stopAuditFile(ledgerFile)
+	if (command.cmd === 'status') {
+		if (command.paymentKey) {
+			const p4SignerObservation = await inspectRetainedP4Intent(command.paymentKey)
+			return { lane: paymentLaneOpen(peekLatestState()) ? 'open' : 'stopped', p4SignerObservation }
+		}
+		return { lane: paymentLaneOpen(peekLatestState()) ? 'open' : 'stopped', writeUncertain: Boolean(stateWriteUncertain), signer: await operatorSignerReadiness(), ...stopControlSummary(peekLatestState()), scanDiscards: scanDiscardStatus() }
+	}
+	const who = { operator: command.operator, reason: command.reason, ...writerAuditIdentity() }
+	if (command.cmd === 'stop') {
+		const stopped = await engageStop()
+		appendStopAudit(audit, { event: 'stop.engaged', ...who, ...stopControlSummary(stopped) })
+		return { lane: 'stopped', ...stopControlSummary(stopped) }
+	}
+	if (!payoutStarted || reporterStopping || stateWriteUncertain || !residentClaimStopProjection || !claimChallengeServer) {
+		throw new Error('CLAIM_OPS_RELEASE_REFUSED_RESIDENT_NOT_READY')
+	}
+	assertStateWriterLeaseCurrent()
+	if (paymentLaneOpen(peekLatestState())) return { lane: 'open', alreadyReleased: true, ...stopControlSummary(peekLatestState()) }
+	// No release without a durable line saying who asked for it and why.
+	appendStopAudit(audit, { event: 'release.requested', ...who, ...stopControlSummary(peekLatestState()) })
+	let retired: ReturnType<typeof retireAvailablePermit>['permit'] = null
+	const released = await commitStateMutation((latest) => {
+		const cleared = retireAvailablePermit({ ...(latest.signerControl ?? {}), stop: false })
+		retired = cleared.permit
+		return { ...latest, signerControl: cleared.control }
+	}, true)
+	try {
+		if (!paymentLaneOpen(released) || readStopProjection(residentClaimStopProjection!) !== false) throw new Error('CLAIM_OPS_RELEASE_NOT_VISIBLE')
+		appendStopAudit(audit, { event: 'release.applied', ...who, retiredPermit: retired, ...stopControlSummary(released) })
+	} catch (e) {
+		await engageStop()
+		throw new Error(`CLAIM_OPS_RELEASE_ROLLED_BACK: ${(e as Error).message}`)
+	}
+	clearSignerBackoff()
+	logger(Colors.yellow(`[validatorClRewardPayout] business STOP released through the ops entry operator=${command.operator} reason=${command.reason}`))
+	// Reported to the operator. A signer that is not ready does not block the release: each round checks it again.
+	return { lane: 'open', signer: await operatorSignerReadiness(), ...stopControlSummary(released) }
 }
 
 export function startValidatorClRewardPayoutReporter(): void {
+	// A configured attribution file that does not load refuses the start before anything is touched.
+	attributionRules()
 	if (payoutStarted) return
+	if (reporterStopping || reporterStopPromise) throw new Error('STATE_WRITER_STOP_DRAIN_IN_PROGRESS')
+	if (residentStateWriterLease) throw new Error('STATE_WRITER_LEASE_RETAINED; manual review required before restart')
+	if (Object.keys(flushTestHooks).length) throw new Error('CLAIM_TEST_HOOKS_INSTALLED_BEFORE_RESIDENT_START')
 	if (!payoutEnabled()) {
 		logger(Colors.yellow('[validatorClRewardPayout] disabled (set CONET_VALIDATOR_CL_REWARD_PAYOUT=1)'))
 		return
 	}
+	const stateFile = resolveStateFile()
+	const projection = resolveClaimStopProjection(stateFile, true)
+	if (!projection) throw new Error('CLAIM_STOP_PROJECTION_REQUIRED')
+	// A previous unresolved transaction is a manual-review stop. Never reclaim or clear it at startup.
+	assertNoProjectionFence(projection)
 	// Fail closed at start when the RPC env is missing or not http(s); never fall back to master.json.
 	try {
 		requireClaimRpcUrlEnv()
@@ -2209,35 +5455,126 @@ export function startValidatorClRewardPayoutReporter(): void {
 		logger(Colors.red(`[validatorClRewardPayout] refusing to start: ${(e as Error).message}`))
 		return
 	}
+	assertKernelFlockHeld(projection.writerLeaseFile, process.pid, currentUid(), projection.gid)
+	// The writer identity is needed at the first release. A unit that cannot give it is refused now, before any state.
+	linuxProcessStartTicks(process.pid)
+	const opsSocket = resolveOpsSocketPath(process.env[OPS_SOCKET_ENV])
 	// Fail closed when the state file is missing (unless ALLOW_FRESH_STATE=1) or unreadable/corrupt.
 	// Throws so the resident entry exits non-zero; the state file is never written on this path.
+	const lease = acquireStateWriterLease(stateFile)
+	residentStateWriterLease = lease
+	residentClaimStopProjection = projection
+	residentStopReleased = false
+	let startupReport: Record<string, unknown> = {}
 	try {
-		loadState()
+		// Startup remains stopped until the durable ledger and the external projection agree.
+		installProjectionFence(projection)
+		writeStopProjection(projection, true)
+		const initialState = loadState()
+		const retired = retireAvailablePermit({ ...(initialState.signerControl ?? {}), stop: true })
+		const held = applyStartupHolds({ ...initialState, signerControl: retired.control }, OPEN_INTENT_STATUSES)
+		let stoppedState = initialState
+		if (initialState.signerControl?.stop !== true || retired.permit || held.metrics !== initialState.metrics) {
+			stoppedState = {
+				...held,
+				lastProcessedBlock: initialState.historicalCursor,
+				updatedAt: new Date().toISOString(),
+			}
+			atomicWriteState(lease.filePath, stoppedState)
+			lease.updateLedgerIdentity()
+		}
+		startupReport = { previousStop: initialState.signerControl?.stop ?? null, retiredPermit: retired.permit, ...stopControlSummary(stoppedState) }
+		stateCache = { file: lease.filePath, state: stoppedState }
+		reporterCacheVersion += 1
+		reporterCacheHasDurableWriteProof = false
+		invalidatePreaggregatedProjection('resident-start')
+		writeStopProjection(projection, true)
+		clearProjectionFence(projection)
 	} catch (e) {
-		logger(Colors.red(`[validatorClRewardPayout] refusing to start: ${(e as Error).message} (state untouched)`))
+		logger(Colors.red(`[validatorClRewardPayout] refusing to start: ${(e as Error).message} (writer remains stopped)`))
+		if (claimStopFenceOwned) {
+			stateWriteUncertain = new StateWriteUncertainError('startup STOP projection/ledger ordering uncertain; lease and fence retained', false, { cause: e })
+		} else {
+			try {
+				lease.release()
+				residentStateWriterLease = null
+				residentClaimStopProjection = null
+			} catch {
+				// Preserve the lease if its ownership or cleanup is uncertain.
+			}
+		}
 		throw e
 	}
-	payoutStarted = true
-	const proxy = resolveValidatorDepositRedeemAddress() || CONET_VALIDATOR_DEPOSIT_REDEEM
-	logger(
-		Colors.cyan(
-			`[validatorClRewardPayout] starting dual-cursor proxy=${proxy || 'unset'} floor=${resolveDeployBlockFloor()} tick=${resolveTickMs()}ms ` +
-				`maxEntries=${resolveMaxEntriesPerTx()} maxGasGwei=${ethers.formatUnits(resolveMaxGasPriceWei(), 'gwei')} ` +
-				`gasWaitForceMs=${resolveGasWaitForceMs()} rtQuota=${resolveRealtimeFlushQuota()} histFloor=${resolveHistoricalFlushFloor()} ` +
-				`confirmDepth=${resolveConfirmationDepth()} pendingPool=on`
-		)
-	)
-	for (const kind of WORKER_KINDS) {
-		void runWorkerStep(kind).finally(() => scheduleWorker(kind))
+	const beginWorkers = (): void => {
+		residentWriterAcceptingMutations = true
+		payoutStarted = true
+		try {
+			appendStopAudit(stopAuditFile(lease.filePath), { event: 'startup.stop', ...writerAuditIdentity(), ...startupReport })
+		} catch (e) {
+			// STOP is already durable. A release needs a working audit file, so nothing can open without it.
+			logger(Colors.red(`[validatorClRewardPayout] stop audit unavailable at startup: ${(e as Error).message}`))
+		}
+		logger(Colors.cyan(`[validatorClRewardPayout] STOP engaged at startup ${JSON.stringify(startupReport)}`))
+		if (opsSocket) {
+			try {
+				stopControlServer = startStopControlServer(opsSocket, (command) => handleStopControl(command, lease.filePath), (error) => {
+					logger(Colors.red(`[validatorClRewardPayout] ops entry unavailable; STOP stays: ${(error as Error)?.message ?? error}`))
+				})
+			} catch (e) {
+				logger(Colors.red(`[validatorClRewardPayout] ops entry unavailable; STOP stays: ${(e as Error).message}`))
+			}
+		} else logger(Colors.yellow('[validatorClRewardPayout] no ops entry configured; STOP cannot be released'))
+		const proxy = resolveValidatorDepositRedeemAddress() || CONET_VALIDATOR_DEPOSIT_REDEEM
+		logger(Colors.cyan(`[validatorClRewardPayout] starting dual-cursor proxy=${proxy || 'unset'} floor=${resolveDeployBlockFloor()} tick=${resolveTickMs()}ms ` +
+			`maxEntries=${resolveMaxEntriesPerTx()} rtQuota=${resolveRealtimeFlushQuota()} histFloor=${resolveHistoricalFlushFloor()} ` +
+			`confirmDepth=${resolveConfirmationDepth()} pendingPool=on`))
+		for (const kind of WORKER_KINDS) void runWorkerStep(kind).finally(() => scheduleWorker(kind))
+	}
+	try { startClaimChallengeServer(projection, beginWorkers) } catch (error) {
+		stateWriteUncertain = new StateWriteUncertainError('Claim challenge endpoint startup failed; retaining STOP and writer lease', false, { cause: error })
+		throw error
 	}
 }
 
-export function stopValidatorClRewardPayoutReporter(): void {
+export async function stopValidatorClRewardPayoutReporter(): Promise<void> {
+	if (reporterStopPromise) return reporterStopPromise
+	reporterStopping = true
 	payoutStarted = false
 	for (const kind of WORKER_KINDS) {
 		const t = workerTimers[kind]
 		if (t !== undefined) clearTimeout(t)
 		delete workerTimers[kind]
+	}
+	reporterStopPromise = (async () => {
+		const ops = stopControlServer
+		stopControlServer = null
+		if (ops) await ops.close()
+		const projection = residentClaimStopProjection
+		if (projection) {
+			// Fence signer-side background work before waiting for existing reporter jobs to drain.
+			await mutateState((latest) => latest.signerControl?.stop === true
+				? latest
+				: { ...latest, signerControl: { ...(latest.signerControl ?? {}), stop: true } })
+		}
+		while (activeReporterJobs.size > 0) await Promise.all([...activeReporterJobs])
+		residentWriterAcceptingMutations = false
+		await stateQueue
+		if (stateWriteUncertain) throw new Error('STATE_WRITE_UNCERTAIN; resident writer lease retained')
+		const lease = residentStateWriterLease
+		if (projection) await stopClaimChallengeServer(projection)
+		if (lease) {
+			lease.release()
+			residentStateWriterLease = null
+			residentClaimStopProjection = null
+		}
+	})()
+	try {
+		await reporterStopPromise
+	} finally {
+		if (!residentStateWriterLease && !stateWriteUncertain) {
+			reporterStopping = false
+			reporterStopPromise = null
+		}
 	}
 }
 
@@ -2251,6 +5588,7 @@ let engAbortAfterSuccessfulSettles: number | null = null
 let engSuccessfulSettles = 0
 
 export function __engHarnessSetAbortAfterSuccessfulSettles(n: number | null): void {
+	refuseInResident('__engHarnessSetAbortAfterSuccessfulSettles')
 	engAbortAfterSuccessfulSettles = n === null ? null : Math.max(0, Math.floor(n))
 	engSuccessfulSettles = 0
 }
@@ -2287,6 +5625,7 @@ export async function __engHarnessFlushPendingOnce(opts: {
 	aborted: boolean
 	firstBatchSettledWei: string
 }> {
+	refuseInResident('__engHarnessFlushPendingOnce')
 	let aborted = false
 	if (opts.resumeFromState) {
 		await refreshStateFromDisk()
@@ -2326,6 +5665,7 @@ export async function __engHarnessFlushPendingOnce(opts: {
 		}))
 	}
 	const provider = createClaimRpcProvider()
+	await requireClaimChain(provider)
 	if (opts.resumeFromState) {
 		// Mid-restart / ACK-loss path: rebuild original idempotencyKey batches before flush.
 		await recoverOpenIntents(provider)
@@ -2352,6 +5692,7 @@ export async function __engHarnessFlushPendingOnce(opts: {
 
 /** Test/ops harness: run one full tick (scan + flush) without the background timer. */
 export async function __engHarnessRunTickOnce(): Promise<void> {
+	refuseInResident('__engHarnessRunTickOnce')
 	await payoutTick()
 }
 
@@ -2359,8 +5700,26 @@ export async function __engHarnessRunTickOnce(): Promise<void> {
  * Test harness: simulate a process restart by dropping the committed-state cache; the next read reloads the ledger file.
  * A restart also starts a new generation, so the next scan step fixes H again (as a new process does).
  */
+/** Test only: the reply the ops entry gives to its status command. */
+export function __engHarnessOpsStatus(paymentKey?: string): Promise<Record<string, unknown>> {
+	refuseInResident('__engHarnessOpsStatus')
+	return handleStopControl({ cmd: 'status', paymentKey }, resolveStateFile())
+}
+
 export function __engHarnessResetStateCache(): void {
+	refuseInResident('__engHarnessResetStateCache')
+	clearSignerBackoff()
+	// as a new process: nothing discarded yet, nothing yet seen as used or held out of the window, no deposit history yet
+	scanDiscards = noDiscards()
+	seenUsedOnChain.clear()
+	waitingOutsideWindow.clear()
+	depositHistories.clear()
 	stateCache = null
+	reporterCacheHasDurableWriteProof = false
+	reporterCacheVersion += 1
+	preaggregateSyntheticMode = false
+	preaggregateBuildGateForTest = null
+	invalidatePreaggregatedProjection('cache-reset')
 	bootGen += 1
 	bootFixed = false
 	bootFixing = null

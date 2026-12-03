@@ -1,7 +1,12 @@
+import { normalizeClPaymentTls, type ClPaymentTls } from './clPaymentIngress'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { getAddress, isAddress } from 'ethers'
+import { CL_POOL_CHAIN_ID, normalizeClSignerPoolConfig, type ClSignerPoolConfig } from './clSignerPool'
+import { CL_SCOPE } from './clScopeStop'
+import type { ClaimStopObservation } from './claimStopObservation'
+import { CL_CHAIN_ID, normalizeClAdmission, type ClAdmissionConfig } from './clAdmission'
 import { normalizePmOneShot, type PmOneShotConfig } from './pmOneShotTopup'
 
 export type ChainConfig = {
@@ -90,11 +95,15 @@ export type Config = {
 	/** Unix group allowed to use admin.sock (chgrp is done by systemd / tmpfiles). */
 	policyFile: string
 	deniedAddressesFile: string
-	rpc: { tls?: TlsListen; unix?: UnixListen[]; proxied?: ProxiedListen }
+	rpc: { tls?: TlsListen; unix?: UnixListen[]; proxied?: ProxiedListen; clPaymentTls?: ClPaymentTls }
 	chains: Record<string, ChainConfig>
 	gasKeeper: { enabled: boolean; postSignEnabled?: boolean; intervalMs: number; chains: Record<string, GasKeeperChain>; refusedOwners: string[] }
 	/** PM-issued addAdmin for reviewed dedicated wallets. Off by default. */
 	pmGrantAdmin?: { enabled: boolean; targets: string[]; denyAddresses?: string[]; maxGasPriceWei?: string }
+	/** Optional dedicated signer pool. Only this route can automatically enrol payment wallets. */
+	clSignerPool?: ClSignerPoolConfig
+	clAdmission?: ClAdmissionConfig
+	claimStopObservation?: ClaimStopObservation
 	pmLabInitialGas: PmLabInitialGasConfig
 	/** Legacy VDR 0.1 CNET one-shot. Omitted means disabled; its admin commands remain available. */
 	pmOneShot?: PmOneShotConfig
@@ -118,7 +127,7 @@ export type Config = {
 /** Top-level keys this loader consumes. Any other key is refused at load time. */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
-	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
+	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
 ])
 
 export function loadConfig(path: string): Config {
@@ -136,6 +145,20 @@ export function loadConfig(path: string): Config {
 	if (!raw.policyFile) throw new Error('config: policyFile required')
 	if (!raw.chains || Object.keys(raw.chains).length === 0) throw new Error('config: chains required')
 	if (raw.rpc?.proxied) checkProxied(raw.rpc.proxied)
+	const clAdmission = normalizeClAdmission(raw.clAdmission)
+	if (clAdmission && !raw.chains[String(CL_CHAIN_ID)]) throw new Error('config: CL admission CoNET RPC is not configured')
+	const clSignerPool = normalizeClSignerPoolConfig(raw.clSignerPool)
+	const claimStopObservation = normalizeClaimStopObservation(raw.claimStopObservation, raw.chains)
+	if (clAdmission || clSignerPool || claimStopObservation) {
+		if (raw.clScopeStop !== true || !clAdmission?.checkpointSha256 || !clSignerPool || !claimStopObservation ||
+			clSignerPool.client !== CL_SCOPE.client || clSignerPool.keyArray !== CL_SCOPE.array ||
+			clSignerPool.contract.toLowerCase() !== '0xc71e246dd78b37c2fabc905d340932f28f503433' ||
+			claimStopObservation.client !== CL_SCOPE.client || claimStopObservation.array !== CL_SCOPE.array ||
+			claimStopObservation.chainId !== CL_SCOPE.chainId) {
+			throw new Error('config: CL guarded admission requires the complete VDR durable scope and reporter binding')
+		}
+	}
+	if (clSignerPool && !raw.chains[String(CL_POOL_CHAIN_ID)]) throw new Error('config: CL signer pool chain is not configured')
 	const legacyDenied = (raw as { compromisedFile?: unknown }).compromisedFile
 	const modernDenied = raw.deniedAddressesFile
 	if (typeof legacyDenied === 'string' && typeof modernDenied === 'string' && legacyDenied !== modernDenied) {
@@ -153,10 +176,13 @@ export function loadConfig(path: string): Config {
 		adminSocketMode: normalizeAdminMode(raw.adminSocketMode),
 		policyFile: raw.policyFile,
 		deniedAddressesFile,
-		rpc: raw.rpc ?? {},
+		rpc: { ...raw.rpc, clPaymentTls: normalizeClPaymentTls(raw.rpc?.clPaymentTls) },
 		chains: raw.chains,
 		gasKeeper: normalizeGasKeeper(raw.gasKeeper),
 		pmGrantAdmin: normalizePmGrant(raw.pmGrantAdmin),
+		clSignerPool,
+		clAdmission,
+		claimStopObservation,
 		pmLabInitialGas: normalizePmLabInitialGas(raw.pmLabInitialGas),
 		clScopeStop: raw.clScopeStop === true,
 		pmOneShot: normalizePmOneShot((raw as { pmOneShot?: unknown }).pmOneShot),
@@ -168,6 +194,22 @@ export function loadConfig(path: string): Config {
 		keyWaitMs: raw.keyWaitMs ?? 30_000,
 		allowUnsafeTestInit: raw.allowUnsafeTestInit === true,
 	}
+}
+
+function normalizeClaimStopObservation(raw: unknown, chains: Config['chains']): ClaimStopObservation | undefined {
+	if (raw === undefined) return undefined
+	if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('config: invalid Claim STOP observation')
+	const { client, array, chainId, projectionFile, writerLeaseFile, challengeSocket, expectedUid, expectedGid, ...unknown } = raw as Partial<ClaimStopObservation>
+	if (Object.keys(unknown).length !== 0 || typeof client !== 'string' || !client || client.trim() !== client ||
+		typeof array !== 'string' || !array || array.trim() !== array || typeof chainId !== 'number' || !Number.isSafeInteger(chainId) || chainId <= 0 ||
+		!Object.hasOwn(chains, String(chainId)) || typeof projectionFile !== 'string' || !isAbsolute(projectionFile) ||
+		typeof writerLeaseFile !== 'string' || !isAbsolute(writerLeaseFile) || typeof challengeSocket !== 'string' || !isAbsolute(challengeSocket) ||
+		typeof expectedUid !== 'number' || !Number.isSafeInteger(expectedUid) || expectedUid < 0 ||
+		typeof expectedGid !== 'number' || !Number.isSafeInteger(expectedGid) || expectedGid < 0) {
+		throw new Error('config: invalid Claim STOP observation')
+	}
+	return Object.freeze({ client, array, chainId, projectionFile: resolve(projectionFile), writerLeaseFile: resolve(writerLeaseFile),
+		challengeSocket: resolve(challengeSocket), expectedUid, expectedGid })
 }
 
 function normalizePmLabInitialGas(raw: unknown): PmLabInitialGasConfig {

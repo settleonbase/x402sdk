@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, type TransactionRequest } from 'ethers'
+import { JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, keccak256, toUtf8Bytes, type TransactionRequest } from 'ethers'
+import { randomBytes } from 'node:crypto'
 import { canonicalHash } from './canonical'
-import { scopeOf, type ClScopeStop, type ScopeCoverage, type ScopeWork } from './clScopeStop'
+import { CL_SCOPE, scopeOf, type ClScopeStop, type ScopeCoverage, type ScopeWork } from './clScopeStop'
 import type { Alerter } from './alerts'
 import type { AuditLog } from './audit'
 import { bigintReplacer } from './audit'
@@ -9,7 +10,9 @@ import type { ChainConfig } from './config'
 import { ErrorCode, SignerError } from './errors'
 import type { Keyring } from './keyring'
 import { errorMessage } from './redact'
-import { appendDurableJournalLine, parseJournal } from './txJournal'
+import { appendDurableJournalLine } from './txJournal'
+import type { ClaimStopObservationLease } from './claimStopObservation'
+import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation } from './clAdmission'
 
 import {
 	claimRewardLibOperation, makeRewardLibTransaction, persistRewardLibRaw, PM_REWARD_LIB_CHAIN, PM_REWARD_LIB_FROM,
@@ -52,6 +55,10 @@ type RewardLibResult = {
 
 export type SendRequest = {
 	client: string
+	clReservation?: ClReservation
+	clGasLimits?: ReadonlyMap<string, bigint>
+	/** Optional reporter ticket correlation; observation never grants signing permission. */
+	ticketRef?: string
 	array: string
 	chainId: number
 	/** Keys the service may pick from (the array's active addresses). */
@@ -84,6 +91,7 @@ export type TxStatus = 'sent' | 'mined' | 'reverted' | 'stuck' | 'rejected'
 
 export type TxRecord = {
 	id: string
+	clReservation?: ClReservation
 	idempotencyKey?: string
 	client: string
 	array: string
@@ -141,6 +149,32 @@ export type SendResult = Pick<TxRecord, 'hash' | 'from' | 'nonce' | 'chainId' | 
 
 type AddrState = { next: number | null; floor: number; inflight: Set<string>; lock: Promise<unknown> }
 type ChainCtx = { chainId: number; provider: JsonRpcProvider; cfg: Required<Omit<ChainConfig, 'rpcUrls'>> }
+type ClTicket = { client: string; trackingId: string; ticketRef: string; paymentKey: string; requestFingerprint: string; legacyHistory: boolean; attempts: Map<number, 'open' | 'no_signature' | 'signing' | 'signed'> }
+type ClTicketEvent = {
+	type: 'cl_ticket_observed' | 'cl_ticket_attempt_begin' | 'cl_ticket_attempt_no_signature' | 'cl_ticket_attempt_signing' | 'cl_ticket_attempt_signed'
+	client: string
+	trackingId?: string
+	legacyHistory?: boolean
+	ticketRef: string
+	paymentKey: string
+	requestFingerprint: string
+	attempt?: number
+}
+function clTxScope(route: Pick<TxRecord, 'client' | 'array' | 'chainId' | 'to' | 'method'>) {
+	return route.client === 'cl-pool-redeem-admin' && route.array === 'PM' && route.chainId === CL_SCOPE.chainId &&
+		route.method === 'clPool.addRedeemAdmin' && route.to.toLowerCase() === '0xc71e246dd78b37c2fabc905d340932f28f503433'
+		? CL_SCOPE : route
+}
+
+type ClAttempt = { signingStarted: boolean; beginSigning(): void; finish(status: 'signed' | 'no_signature'): void }
+
+/** The opted-in, policy-checked Claim request carries enough identity to observe a fresh base ticket. */
+export function claimFirstObservationTicket(req: Pick<SendRequest, 'array' | 'chainId' | 'to' | 'data' | 'value' | 'gasLimit' | 'from' | 'idempotencyKey'>): string | undefined {
+	if (req.chainId !== 224422 || req.value !== 0n || req.from !== undefined || req.gasLimit === undefined ||
+		req.data.slice(0, 10).toLowerCase() !== '0x21c7587a' || req.idempotencyKey !== `vdr-settle:${keccak256(req.data)}`) return undefined
+	const reporterIdentity = [String(req.chainId), req.to.toLowerCase(), req.data.toLowerCase(), req.value.toString(), req.gasLimit.toString(), req.array].join('|')
+	return `claim:intent:${keccak256(toUtf8Bytes(reporterIdentity)).slice(2, 18)}`
+}
 
 const BUMP_NUM = 1125n
 const BUMP_DEN = 1000n
@@ -151,6 +185,13 @@ export class TxManager {
 	private records = new Map<string, TxRecord>()
 	private byKey = new Map<string, string>()
 	private pending = new Map<string, { fingerprint: string; promise: Promise<SendResult> }>()
+	private clTickets = new Map<string, ClTicket>()
+	private keyLocks = new Map<string, Promise<void>>()
+	private clJournalTrusted = true
+	private clAdmission?: ClAdmission
+	private protectedClSettlements = false
+	private checkClBeneficiaries?: (request: SendRequest) => Promise<void>
+	private openClStop?: (request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method'>) => ClaimStopObservationLease
 	private spent = new Map<string, bigint>()
 	/** Today's pending rows whose gas price cannot be rebuilt. Key is chain:from. */
 	private unpriced = new Set<string>()
@@ -191,6 +232,13 @@ export class TxManager {
 			})
 		}
 		this.loadJournal()
+	}
+
+	setClAdmission(ledger: ClAdmission | undefined, openClStop: NonNullable<TxManager['openClStop']>, checkClBeneficiaries?: (request: SendRequest) => Promise<void>, protectedClSettlements = false): void {
+		this.clAdmission = ledger
+		this.protectedClSettlements = protectedClSettlements
+		this.openClStop = openClStop
+		this.checkClBeneficiaries = checkClBeneficiaries
 	}
 
 	setPostSignHook(hook: (client: string, address: string, internal: boolean) => Promise<void>): void {
@@ -254,6 +302,35 @@ export class TxManager {
 
 	recent(limit: number): TxRecord[] {
 		return [...this.records.values()].filter((r) => !r.rewardLib).sort((a, b) => b.lastSentAt - a.lastSentAt).slice(0, limit)
+	}
+
+	async estimateClGas(request: SendRequest, candidates: readonly string[]): Promise<{ limits: ReadonlyMap<string, bigint>; allOverCap: boolean }> {
+		const ceiling = request.gasLimit
+		if (ceiling === undefined || ceiling <= 0n) throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL gas ceiling is required')
+		const provider = this.chain(request.chainId).provider
+		const observations = await Promise.allSettled(candidates.map(async (from) => {
+			const estimate = await provider.estimateGas({ from, to: request.to, data: request.data, value: request.value, chainId: request.chainId })
+			if (estimate <= 0n) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet estimate is invalid')
+			return [getAddress(from), (estimate * 120n) / 100n + 50_000n] as const
+		}))
+		const eligible = new Map<string, bigint>()
+		for (const observation of observations) {
+			if (observation.status !== 'fulfilled') continue
+			const [from, limit] = observation.value
+			if (limit <= ceiling && (request.maxGas === undefined || limit <= request.maxGas)) eligible.set(from, limit)
+		}
+		return { limits: eligible, allOverCap: !eligible.size && observations.length > 0 && observations.every((observation) => observation.status === 'fulfilled') }
+	}
+
+	getTrustedTransaction(client: string, key: string): TxRecord | undefined {
+		if (!this.clJournalTrusted) throw new SignerError(ErrorCode.UPSTREAM, 'transaction journal is not trusted')
+		return this.get({ client, idempotencyKey: key })
+	}
+
+	canCloseClGas(reservation: ClReservation): boolean {
+		const key = reservation.childId ?? reservation.paymentKey
+		return this.clJournalTrusted && !this.get({ client: reservation.client, idempotencyKey: key }) &&
+			!this.clTicketForPayment(reservation.client, key)
 	}
 
 	stuck(): TxRecord[] {
@@ -476,10 +553,43 @@ export class TxManager {
 	}
 
 	async send(req: SendRequest): Promise<SendResult> {
-		return this.clStop?.withWork(req, (work) => this.sendWithin(req, work)) ?? this.sendWithin(req)
+		const dispatch = (work?: ScopeWork) => req.idempotencyKey
+			? this.withKeyLock(idempotencyScopeId(req.client, req.idempotencyKey), () => this.sendWithin(req, work))
+			: this.sendWithin(req, work)
+		return this.clStop?.withWork(clTxScope(req), dispatch) ?? dispatch()
+	}
+
+	/** Report signer-observed suffix state. This baseline has no authority to prove the prefix. */
+	async fenceClTicket(client: string, ticketRef: string, paymentKey: string, fingerprint: string, waitForKey = true): Promise<{ status: 'SIGNED_OR_IN_FLIGHT' | 'UNKNOWN'; ticketRef: string; paymentKey: string; requestFingerprint: string }> {
+		const scope = idempotencyScopeId(client, paymentKey)
+		if (!waitForKey && this.keyLocks.has(scope)) return { status: 'UNKNOWN', ticketRef, paymentKey, requestFingerprint: fingerprint }
+		return this.withKeyLock(scope, async () => {
+			if (!this.clJournalTrusted) return { status: 'UNKNOWN', ticketRef, paymentKey, requestFingerprint: fingerprint }
+			const ticket = this.clTickets.get(clTicketId(client, ticketRef))
+			if (!ticket || ticket.paymentKey !== paymentKey || ticket.requestFingerprint !== fingerprint) {
+				return { status: 'UNKNOWN', ticketRef, paymentKey, requestFingerprint: fingerprint }
+			}
+			const records = [...this.records.values()].filter((r) => r.client === client && r.idempotencyKey === paymentKey)
+			if (records.length) {
+				const status = records.some((record) => record.requestHash === fingerprint &&
+					['sent', 'mined', 'reverted', 'rejected', 'stuck'].includes(record.status) &&
+					/^0x[0-9a-f]{64}$/i.test(record.hash) && !/^0x0{64}$/i.test(record.hash)) ? 'SIGNED_OR_IN_FLIGHT' : 'UNKNOWN'
+				return { status, ticketRef, paymentKey, requestFingerprint: fingerprint }
+			}
+			if ([...ticket.attempts.values()].some((s) => s === 'signed' || s === 'signing')) return { status: 'SIGNED_OR_IN_FLIGHT', ticketRef, paymentKey, requestFingerprint: fingerprint }
+			if (ticket.attempts.size === 0 || [...ticket.attempts.values()].some((s) => s !== 'no_signature')) {
+				return { status: 'UNKNOWN', ticketRef, paymentKey, requestFingerprint: fingerprint }
+			}
+			// This signer baseline has no trusted reporter issuance/all-attempts proof. A
+			// first-seen window is only an observed suffix, never a complete negative proof.
+			return { status: 'UNKNOWN', ticketRef, paymentKey, requestFingerprint: fingerprint }
+		})
 	}
 
 	private async sendWithin(req: SendRequest, work?: ScopeWork): Promise<SendResult> {
+		if (req.ticketRef !== undefined && !req.idempotencyKey) {
+			throw new SignerError(ErrorCode.INVALID_PARAMS, 'ticketRef requires an idempotency key')
+		}
 		if (req.fixedEip1559Fees) {
 			const fee = req.fixedEip1559Fees
 			const fixedLabRoute = req.client === 'pm-lab-initial-gas' && req.method === 'pm.labInitialGas' && req.chainId === 224422 && req.array === 'PM' && req.to.toLowerCase() === '0xcfaf85e6c1765da01a4dc58c81b28cd572067135' && req.data === '0x'
@@ -491,18 +601,66 @@ export class TxManager {
 		if (!key) return this.doSend(req, work)
 		const scope = idempotencyScopeId(req.client, key)
 		const fingerprint = requestFingerprint(req)
+		const ticketForKey = this.clTicketForPayment(req.client, key)
+		let ticket = req.ticketRef === undefined ? ticketForKey : this.clTickets.get(clTicketId(req.client, req.ticketRef))
+		if (req.ticketRef !== undefined && ticketForKey && ticketForKey.ticketRef !== req.ticketRef) {
+			throw new SignerError(ErrorCode.POLICY_DENIED, 'paymentKey is already bound to a different ticketRef')
+		}
+		if (ticket && (!req.ticketRef || ticket.ticketRef !== req.ticketRef || ticket.paymentKey !== key)) {
+			throw new SignerError(ErrorCode.POLICY_DENIED, 'ticketRef/paymentKey binding mismatch')
+		}
+		if (ticket && ticket.requestFingerprint !== fingerprint) throw new SignerError(ErrorCode.POLICY_DENIED, 'ticket request fingerprint mismatch')
+		if (req.ticketRef !== undefined && !validClTicketPart(req.ticketRef)) throw new SignerError(ErrorCode.INVALID_PARAMS, 'invalid ticketRef')
 		const existing = this.get({ idempotencyKey: key, client: req.client })
-		// Reverted and explicitly rejected attempts had no effect, so the same key may try again.
-		// stuck means another transaction occupies the nonce: keep the key and the reservation.
-		if (existing && existing.status !== 'reverted' && existing.status !== 'rejected') {
+		if (req.clReservation && existing && (existing.clReservation?.fingerprint !== req.clReservation.fingerprint ||
+			existing.status === 'reverted' || existing.status === 'rejected')) {
+			throw new SignerError(ErrorCode.UPSTREAM, 'CL request has unresolved or terminal previously signed history')
+		}
+		const existingCanReply = existing && existing.status !== 'reverted' && existing.status !== 'rejected'
+		if (existing && (existingCanReply || (req.ticketRef !== undefined && existing.requestHash !== undefined))) {
 			assertSameIdempotentRequest(existing, req, fingerprint)
-			return { ...summary(existing), duplicate: true }
+		}
+		if (req.ticketRef !== undefined && !ticket && !this.clJournalTrusted) {
+			// Cannot persist an observation; refuse this opted-in request before signing.
+			throw new SignerError(ErrorCode.UPSTREAM, 'UNKNOWN: signer journal state is not trusted')
+		}
+		if (req.ticketRef !== undefined && !ticket && (!existing || existing.requestHash === fingerprint)) {
+			const legacyHistory = [...this.records.values()].some((r) => r.client === req.client && r.idempotencyKey === key)
+			const observed: ClTicket = {
+				client: req.client, trackingId: randomBytes(24).toString('hex'), ticketRef: req.ticketRef, paymentKey: key,
+				requestFingerprint: fingerprint, legacyHistory, attempts: new Map(),
+			}
+			this.appendClTicketEvent({ type: 'cl_ticket_observed', client: req.client, trackingId: observed.trackingId, legacyHistory, ticketRef: req.ticketRef, paymentKey: key, requestFingerprint: fingerprint })
+			this.clTickets.set(clTicketId(req.client, req.ticketRef), observed)
+			ticket = observed
+		}
+		if (existingCanReply) return { ...summary(existing), duplicate: true }
+		if (ticket && req.clReservation && !existing && this.clJournalTrusted && !ticket.legacyHistory &&
+			this.clAdmission?.isQueued(req.clReservation) && !this.pending.has(scope) &&
+			[...ticket.attempts.values()].every((state) => state === 'open' || state === 'no_signature')) {
+			// The signing transition is persisted before either the keyring or the journal
+			// signing marker. A matching queued row proves these open attempts stopped
+			// while waiting for a wallet; a claim, even with no raw transaction, never does.
+			for (const [attempt, state] of ticket.attempts) {
+				if (state !== 'open') continue
+				this.appendClTicketEvent({
+					type: 'cl_ticket_attempt_no_signature', client: ticket.client, trackingId: ticket.trackingId,
+					ticketRef: ticket.ticketRef, paymentKey: key, requestFingerprint: fingerprint, attempt,
+				})
+				ticket.attempts.set(attempt, 'no_signature')
+			}
+		}
+		if (ticket && [...ticket.attempts.values()].some((state) =>
+			state === 'open' || state === 'signing' || (state === 'signed' && existing?.requestHash !== fingerprint))) {
+			throw new SignerError(ErrorCode.UPSTREAM, 'UNKNOWN: a prior CL attempt is signed or could have signed')
 		}
 		const inFlight = this.pending.get(scope)
 		if (inFlight) {
 			if (inFlight.fingerprint !== fingerprint) throw differentRequest()
 			return { ...(await inFlight.promise), duplicate: true }
 		}
+		// A known reverted or rejected record with the exact request digest can follow the existing retry path.
+		const attempt = ticket ? this.openClAttempt(ticket) : undefined
 		let resolveInflight!: (value: SendResult) => void
 		let rejectInflight!: (reason: unknown) => void
 		const promise = new Promise<SendResult>((resolve, reject) => {
@@ -511,16 +669,28 @@ export class TxManager {
 		})
 		void promise.catch(() => undefined)
 		this.pending.set(scope, { fingerprint, promise })
-		const run = this.doSend(req, work)
+		const run = this.doSend(req, work, attempt)
 		void run.then(resolveInflight, rejectInflight)
 		try {
-			return await run
+			const result = await run
+			attempt?.finish('signed')
+			return result
+		} catch (err) {
+			if (attempt) {
+				// A thrown signing call or a failed signed-row append can still follow actual signing.
+				if (!attempt.signingStarted) {
+					try {
+						attempt.finish('no_signature')
+					} catch { /* leave durable open event; a later fence returns UNKNOWN */ }
+				}
+			}
+			throw err
 		} finally {
 			if (this.pending.get(scope)?.promise === promise) this.pending.delete(scope)
 		}
 	}
 
-	private async doSend(req: SendRequest, work?: ScopeWork): Promise<SendResult> {
+	private async doSend(req: SendRequest, work?: ScopeWork, attempt?: ClAttempt): Promise<SendResult> {
 		const ctx = this.chain(req.chainId)
 		const reservation = `reserve:${Math.random().toString(36).slice(2)}`
 		const from = await this.reserveKey(req, reservation)
@@ -528,8 +698,16 @@ export class TxManager {
 		let reserved = true
 		try {
 			const base: TransactionRequest = { from, to: req.to, data: req.data, value: req.value, chainId: req.chainId }
-			if (!req.skipSimulation) await this.simulate(ctx, { ...base, gasLimit: req.gasLimit })
-			let gasLimit = req.gasLimit
+			let gasLimit = req.clReservation ? req.clGasLimits?.get(from) : req.gasLimit
+			if (req.clReservation && gasLimit === undefined) {
+				throw new SignerError(ErrorCode.UPSTREAM, 'selected CL wallet lacks an accepted gas estimate', { preSignWallet: from })
+			}
+			try {
+				if (!req.skipSimulation) await this.simulate(ctx, { ...base, gasLimit })
+			} catch (error) {
+				if (req.clReservation && error instanceof SignerError) throw new SignerError(error.code, error.message, { preSignWallet: from })
+				throw error
+			}
 			if (gasLimit === undefined) {
 				try {
 					gasLimit = ((await ctx.provider.estimateGas(base)) * 120n) / 100n
@@ -567,14 +745,14 @@ export class TxManager {
 					value: req.value.toString(),
 				})
 				this.alerter.send('warn', `gas-skip:${from}`, reason)
-				throw new SignerError(ErrorCode.RATE_LIMITED, reason)
+				throw new SignerError(ErrorCode.RATE_LIMITED, reason, { preSignWallet: from })
 			}
 			let budgetHeld = 0n
 			if (req.dailyBudgetWei !== undefined) {
 				const block = this.reserveOrExplain(req.chainId, from, budgetCost, req.dailyBudgetWei)
 				if (block) {
 					this.alerter.send('warn', `budget:${req.chainId}:${from}`, `${block} for ${req.array} ${from}`)
-					throw new SignerError(ErrorCode.RATE_LIMITED, block)
+					throw new SignerError(ErrorCode.RATE_LIMITED, block, { preSignWallet: from })
 				}
 				budgetHeld = budgetCost
 			}
@@ -611,7 +789,20 @@ export class TxManager {
 							? { maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas }
 							: { gasPrice: fees.gasPrice }),
 					})
+					await this.checkClStop(req)
+					if (req.clReservation?.childId) {
+						if (!this.checkClBeneficiaries) throw new SignerError(ErrorCode.POLICY_DENIED, 'CL child beneficiary check is unavailable')
+						await this.checkClBeneficiaries(req)
+						await this.checkClStop(req)
+					}
 					const persistSigned = (): TxRecord => {
+						if (req.clReservation) {
+							if (!work || !this.clAdmission || !this.clJournalTrusted) {
+								throw new SignerError(ErrorCode.UPSTREAM, 'CL signing journal or scope is unavailable')
+							}
+							this.clAdmission.beginSigning(req.clReservation, from, nonce)
+						}
+						attempt?.beginSigning()
 						st.next = nonce + 1
 						const raw = this.keyring.signTransaction(from, tx)
 						const hash = Transaction.from(raw).hash!
@@ -619,6 +810,7 @@ export class TxManager {
 						const signed: TxRecord = {
 							id: `${req.chainId}:${from.toLowerCase()}:${nonce}`,
 							idempotencyKey: req.idempotencyKey,
+							clReservation: req.clReservation,
 							client: req.client,
 							array: req.array,
 							chainId: req.chainId,
@@ -654,10 +846,11 @@ export class TxManager {
 							this.save(signed)
 						} catch (err) {
 							st.inflight.delete(signed.id)
-							st.next = nonce
+							if (!req.clReservation && !attempt) st.next = nonce
 							throw err
 						}
 						budgetHeld = 0n
+						if (req.clReservation) this.clAdmission!.recordSigned(req.clReservation, from, nonce, hash)
 						return signed
 					}
 					const signed = work ? await work.effect(`tx:${req.chainId}:${from.toLowerCase()}:${nonce}`, persistSigned) : persistSigned()
@@ -699,6 +892,7 @@ export class TxManager {
 			await this.broadcastOnce(ctx, rec)
 		if (first === 'accepted') return
 		if (first === 'absent-reject') {
+			if (rec.clReservation) throw new SignerError(ErrorCode.UPSTREAM, 'CL signed transaction remains reserved after broadcast rejection')
 			this.abandonRejected(st, rec)
 			throw new SignerError(ErrorCode.UPSTREAM, 'broadcast rejected')
 		}
@@ -710,7 +904,16 @@ export class TxManager {
 		throw new SignerError(ErrorCode.UPSTREAM, 'broadcast uncertain')
 	}
 
+	private async checkClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method' | 'clReservation'>): Promise<void> {
+		if (!request.clReservation && request.method !== 'clPool.addRedeemAdmin') return
+		if (!this.openClStop) throw new SignerError(ErrorCode.POLICY_DENIED, 'CL STOP observation unavailable')
+		const lease = this.openClStop(request)
+		try { await lease.recheck() }
+		finally { lease.close() }
+	}
+
 	private async broadcastOnce(ctx: ChainCtx, rec: TxRecord): Promise<'accepted' | 'absent-reject' | 'keep'> {
+		await this.checkClStop(rec)
 		try {
 			await ctx.provider.broadcastTransaction(rec.raw)
 			return 'accepted'
@@ -797,6 +1000,7 @@ export class TxManager {
 			let best: string | undefined
 			let bestN = Infinity
 			for (const a of pool) {
+				if (req.clReservation && this.clAdmission?.walletHasUncertainClaim(a)) continue
 				const n = this.state(req.chainId, a).inflight.size
 				if (n < max && n < bestN) {
 					best = a
@@ -858,7 +1062,12 @@ export class TxManager {
 		try {
 			for (const rec of [...this.records.values()]) {
 				if (rec.status !== 'sent') continue
-				await this.track(rec).catch((e: unknown) => {
+				const ticket = rec.idempotencyKey ? this.clTicketForPayment(rec.client, rec.idempotencyKey) : undefined
+				const tracked = ticket ? this.withKeyLock(idempotencyScopeId(ticket.client, ticket.paymentKey), async () => {
+					const current = this.records.get(rec.id)
+					if (current?.status === 'sent') await this.track(current, ticket)
+				}) : this.track(rec)
+				await tracked.catch((e: unknown) => {
 					process.stderr.write(`[tx] track ${rec.id}: ${errorMessage(e)}\n`)
 				})
 			}
@@ -867,12 +1076,34 @@ export class TxManager {
 		}
 	}
 
-	private async track(rec: TxRecord): Promise<void> {
+	private async track(rec: TxRecord, ticket?: ClTicket): Promise<void> {
 		const ctx = this.chains.get(rec.chainId)
 		if (!ctx) return
 		for (const h of rec.hashes) {
 			const r = await ctx.provider.getTransactionReceipt(h)
 			if (!r) continue
+			if (r.status !== 0 && r.status !== 1) continue
+			if (rec.clReservation && (r.hash.toLowerCase() !== h.toLowerCase() || r.from.toLowerCase() !== rec.from.toLowerCase() ||
+				r.to?.toLowerCase() !== rec.to.toLowerCase() || !Number.isSafeInteger(r.blockNumber))) continue
+			if (rec.clReservation && (r.status === 1 || rec.clReservation.childId)) {
+				// Keep the reservation until this exact canonical receipt is finalized.
+				const finalized = await ctx.provider.getBlock('finalized')
+				if (!finalized || r.blockNumber > finalized.number) return
+				const canonical = await ctx.provider.getBlock(r.blockNumber)
+				if (!canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash || !this.clAdmission || !this.clJournalTrusted) return
+				if (r.status === 0) this.clAdmission.recordChildReverted(rec.clReservation,rec.from,rec.nonce,h)
+				else if (rec.clReservation.childId) {
+					const payees = this.clAdmission.childPayees(rec.clReservation)
+					const logs = isGuardedClSettlement(rec.data) ? r.logs.filter((log) =>
+						!log.removed && log.transactionHash === h && log.blockNumber === r.blockNumber && log.blockHash === r.blockHash) : r.logs
+					const proven = clReceiptPaymentKeys(rec.to,rec.data,logs,new Map(payees.map((row) => [row.eventKey,row.beneficiary])))
+					const skipped = clReceiptSkippedKeys(rec.to,rec.data,logs)
+					this.clAdmission.recordChildPayments(rec.clReservation,rec.from,rec.nonce,h,proven ?? [],skipped,rec.data)
+					if (!proven?.length && !skipped.length) this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: h })
+				}
+				else if (clReceiptMatches(rec.to, rec.data, r.logs)) this.clAdmission.recordPaid(rec.clReservation, rec.from, rec.nonce, h)
+				else this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: h })
+			}
 			const fee = r.gasUsed * (r.gasPrice ?? 0n)
 			this.releaseCounted(rec)
 			this.addSpend(rec.chainId, rec.from, fee)
@@ -892,11 +1123,11 @@ export class TxManager {
 			this.audit.write({ event: `tx.${updated.status}`, client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, hash: h, nonce: rec.nonce, gasUsed: updated.gasUsed, blockNumber: r.blockNumber })
 			return
 		}
-		if (this.clStop) await this.clStop.withWork(rec, (work) => this.trackAfterReceipt(ctx, rec, work))
-		else await this.trackAfterReceipt(ctx, rec)
+		if (this.clStop) await this.clStop.withWork(clTxScope(rec), (work) => this.trackAfterReceipt(ctx, rec, work, ticket))
+		else await this.trackAfterReceipt(ctx, rec, undefined, ticket)
 	}
 
-	private async trackAfterReceipt(ctx: ChainCtx, rec: TxRecord, work?: ScopeWork): Promise<void> {
+	private async trackAfterReceipt(ctx: ChainCtx, rec: TxRecord, work?: ScopeWork, ticket?: ClTicket): Promise<void> {
 		if (work && this.records.get(rec.id) !== rec) return
 		const rebroadcast = async (raw: string) => {
 			if (work) await work.effect('tx:' + rec.id, async () => {
@@ -907,6 +1138,22 @@ export class TxManager {
 		}
 		const age = Date.now() - rec.lastSentAt
 		if (age < ctx.cfg.resendAfterMs) return
+		if (this.protectedClSettlements && isUnifiedClTarget(rec.chainId, rec.to, rec.data)) {
+			if (!isGuardedClSettlement(rec.data) || !rec.clReservation || !this.clAdmission || !this.clJournalTrusted || !this.keyring.unlocked || !work) return
+			// Only rebroadcast the durable original. A retry never signs a new nonce or reprices this payment.
+			this.clAdmission.recordSigned(rec.clReservation, rec.from, rec.nonce, rec.hash)
+			await this.checkClStop(rec)
+			if (!work) return
+			await rebroadcast(rec.raw)
+			return
+		}
+		if (rec.method === 'clPool.addRedeemAdmin') {
+			if (!this.keyring.unlocked || !this.clJournalTrusted) return
+			await this.checkClStop(rec)
+			if (!work) return
+			await rebroadcast(rec.raw)
+			return
+		}
 		const latest = await ctx.provider.getTransactionCount(rec.from, 'latest')
 		if (latest > rec.nonce) {
 			const who = await this.identifyNonce(ctx, rec)
@@ -941,6 +1188,7 @@ export class TxManager {
 			await rebroadcast(rec.raw)
 			return
 		}
+		if (ticket && [...ticket.attempts.values()].some((state) => state === 'open' || state === 'signing')) return
 		const gasLimit = BigInt(rec.gasLimit)
 		const delta = gasLimit * (nextPrice - oldPrice)
 		let deltaHeld = 0n
@@ -969,10 +1217,13 @@ export class TxManager {
 			let signed: TxRecord
 			try {
 				signed = await work.effect('tx:' + rec.id, () => {
+					const attempt = ticket ? this.openClAttempt(ticket) : undefined
+					attempt?.beginSigning()
 					const raw = this.keyring.signTransaction(rec.from, tx)
 					const hash = Transaction.from(raw).hash!
 					const updated = this.replacementRecord(rec, tx, raw, hash, deltaHeld)
 					this.save(updated)
+					attempt?.finish('signed')
 					return updated
 				})
 			} catch (error) {
@@ -984,7 +1235,10 @@ export class TxManager {
 			this.audit.write({ event: 'tx.resent', client: rec.client, array: rec.array, from: rec.from, nonce: rec.nonce, hash: signed.hash, resends: signed.resends })
 			return
 		}
+		const attempt = ticket ? this.openClAttempt(ticket) : undefined
+		attempt?.beginSigning()
 		const raw = this.keyring.signTransaction(rec.from, tx)
+		attempt?.finish('signed')
 		const hash = Transaction.from(raw).hash!
 		await this.notifyPostSign(rec.client, rec.from, rec.skipPostSignCheck === true)
 		try {
@@ -1019,6 +1273,65 @@ export class TxManager {
 		const c = this.chains.get(chainId)
 		if (!c) throw new SignerError(ErrorCode.POLICY_DENIED, `chain ${chainId} not configured`)
 		return c
+	}
+
+	private async withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+		const previous = this.keyLocks.get(key) ?? Promise.resolve()
+		let release!: () => void
+		const current = new Promise<void>((resolve) => { release = resolve })
+		this.keyLocks.set(key, current)
+		await previous
+		try {
+			return await fn()
+		} finally {
+			release()
+			if (this.keyLocks.get(key) === current) this.keyLocks.delete(key)
+		}
+	}
+
+	private appendClTicketEvent(event: ClTicketEvent): void {
+		if (!this.clJournalTrusted) throw new SignerError(ErrorCode.UPSTREAM, 'UNKNOWN: CL journal coverage is unavailable')
+		try {
+			appendDurableJournalLine(this.journalPath, `${JSON.stringify(event)}\n`)
+		} catch (err) {
+			this.markClJournalUnknown()
+			throw new SignerError(ErrorCode.UPSTREAM, `CL journal persist failed; result UNKNOWN: ${errorMessage(err)}`)
+		}
+	}
+
+	private openClAttempt(ticket: ClTicket): ClAttempt {
+		const sequence = ticket.attempts.size + 1
+		const event = { client: ticket.client, trackingId: ticket.trackingId, ticketRef: ticket.ticketRef,
+			paymentKey: ticket.paymentKey, requestFingerprint: ticket.requestFingerprint, attempt: sequence }
+		this.appendClTicketEvent({ ...event, type: 'cl_ticket_attempt_begin' })
+		ticket.attempts.set(sequence, 'open')
+		const attempt: ClAttempt = {
+			signingStarted: false,
+			beginSigning: () => {
+				attempt.signingStarted = true
+				this.appendClTicketEvent({ ...event, type: 'cl_ticket_attempt_signing' })
+				ticket.attempts.set(sequence, 'signing')
+			},
+			finish: (status) => {
+				this.appendClTicketEvent({ ...event, type: status === 'signed' ? 'cl_ticket_attempt_signed' : 'cl_ticket_attempt_no_signature' })
+				ticket.attempts.set(sequence, status)
+			},
+		}
+		return attempt
+	}
+
+	private clTicketForPayment(client: string, paymentKey: string): ClTicket | undefined {
+		return [...this.clTickets.values()].find((ticket) => ticket.client === client && ticket.paymentKey === paymentKey)
+	}
+
+	private markClJournalUnknown(): void {
+		this.clJournalTrusted = false
+		// Keep an unknown tail/append failure from being forgotten if ordinary journal
+		// recovery later truncates that tail. This marker only disables the new CL fence
+		// protocol; legacy sends retain their existing journal path.
+		try {
+			appendDurableJournalLine(`${this.journalPath}.cl-fence-unknown`, '{"type":"cl_fence_unknown"}\n')
+		} catch { /* remain fail-closed in this process; the original journal error is retained */ }
 	}
 
 	private state(chainId: number, address: string): AddrState {
@@ -1096,20 +1409,32 @@ export class TxManager {
 	}
 
 	async clScopeCoverage(): Promise<ScopeCoverage> {
+		const sqliteUnknown = () => {
+			try {
+				return this.clAdmission?.unresolvedSigningClaims((wallet, nonce, hash, childId) => {
+					const record = this.records.get(`224422:${wallet}:${nonce}`)
+					return record?.clReservation?.childId === childId && record.hash === hash
+				}) ?? 0
+			} catch { return 1 }
+		}
 		let text: string
 		try { text = readFileSync(this.journalPath, 'utf8') }
 		catch (error) {
 			const pendingHere = [...this.records.values()].some((record) =>
 				scopeOf(record) !== 'other' && (record.status === 'sent' || record.status === 'stuck'))
-			return { pending: 0, unknown: (error as NodeJS.ErrnoException).code === 'ENOENT' && !pendingHere ? 0 : 1 }
+			const unknown = (error as NodeJS.ErrnoException).code === 'ENOENT' && !pendingHere ? 0 : 1
+			return { pending: 0, unknown: unknown + sqliteUnknown() }
+
 		}
 		if (text && !text.endsWith('\n')) return { pending: 0, unknown: 1 }
 		const current = new Map<string, TxRecord>()
-		let unknown = 0
+		let unknown = (this.clJournalTrusted ? 0 : 1) + sqliteUnknown()
 		for (const line of text.split('\n')) {
 			if (!line.trim()) continue
 			try {
-				const row = JSON.parse(line) as TxRecord
+				const parsed = JSON.parse(line) as unknown
+				if (isClTicketEvent(parsed)) continue
+				const row = parsed as TxRecord
 				if (typeof row.id !== 'string' || !['sent', 'stuck', 'mined', 'reverted', 'rejected'].includes(row.status)) {
 					unknown++
 					continue
@@ -1120,7 +1445,7 @@ export class TxManager {
 		let pending = 0
 		for (const record of current.values()) {
 			if (record.status !== 'sent' && record.status !== 'stuck') continue
-			const scope = scopeOf(record)
+			const scope = scopeOf(clTxScope(record))
 			if (scope === 'other') continue
 			if (scope !== 'target' || !await this.hasOriginalChainEvidence(record)) unknown++
 			else pending++
@@ -1148,11 +1473,24 @@ export class TxManager {
 	}
 
 	private loadJournal(): void {
+		if (existsSync(`${this.journalPath}.cl-fence-unknown`)) this.clJournalTrusted = false
 		if (!existsSync(this.journalPath)) return
 		const today = new Date().toISOString().slice(0, 10)
-		for (const rec of parseJournal(readFileSync(this.journalPath, 'utf8')) as TxRecord[]) {
-			this.records.set(rec.id, rec)
-			if (rec.idempotencyKey && rec.client) this.byKey.set(idempotencyScopeId(rec.client, rec.idempotencyKey), rec.id)
+		const text = readFileSync(this.journalPath, 'utf8')
+		if (text && !text.endsWith('\n')) this.markClJournalUnknown()
+		const completeText = text.endsWith('\n') ? text : text.slice(0, text.lastIndexOf('\n') + 1)
+		for (const line of completeText.split('\n')) {
+			if (!line.trim()) continue
+			let row: unknown
+			try { row = JSON.parse(line) as unknown } catch { this.markClJournalUnknown(); continue }
+			if (isTxRecord(row)) {
+				const rec = row
+				this.records.set(rec.id, rec)
+				if (rec.idempotencyKey && rec.client) this.byKey.set(idempotencyScopeId(rec.client, rec.idempotencyKey), rec.id)
+				continue
+			}
+			if (isClTicketEvent(row)) this.loadClTicketEvent(row)
+			else this.markClJournalUnknown()
 		}
 		for (const rec of this.records.values()) {
 			if (rec.status === 'sent' || rec.status === 'stuck') {
@@ -1170,7 +1508,55 @@ export class TxManager {
 			if (hold > 0n) this.addSpend(rec.chainId, rec.from, hold)
 		}
 	}
+
+	private loadClTicketEvent(event: ClTicketEvent): void {
+		const id = clTicketId(event.client, event.ticketRef)
+		if (event.type === 'cl_ticket_observed') {
+			if (this.clTickets.has(id) || !event.trackingId || typeof event.legacyHistory !== 'boolean') { this.markClJournalUnknown(); return }
+			this.clTickets.set(id, { client: event.client, trackingId: event.trackingId, ticketRef: event.ticketRef, paymentKey: event.paymentKey, requestFingerprint: event.requestFingerprint, legacyHistory: event.legacyHistory, attempts: new Map() })
+			return
+		}
+		const ticket = this.clTickets.get(id)
+		if (!ticket || ticket.trackingId !== event.trackingId || ticket.paymentKey !== event.paymentKey || ticket.requestFingerprint !== event.requestFingerprint) { this.markClJournalUnknown(); return }
+		if (!Number.isSafeInteger(event.attempt) || event.attempt! < 1) { this.markClJournalUnknown(); return }
+		const expected = ticket.attempts.size + 1
+		if (event.type === 'cl_ticket_attempt_begin') {
+			if (event.attempt !== expected) { this.markClJournalUnknown(); return }
+			ticket.attempts.set(event.attempt, 'open')
+			return
+		}
+		const prior = ticket.attempts.get(event.attempt!)
+		if (event.type === 'cl_ticket_attempt_signing' && prior === 'open') {
+			ticket.attempts.set(event.attempt!, 'signing')
+		} else if (event.type === 'cl_ticket_attempt_signed' && (prior === 'open' || prior === 'signing')) {
+			// Earlier journal versions could move straight from open to signed.
+			ticket.attempts.set(event.attempt!, 'signed')
+		} else if (event.type === 'cl_ticket_attempt_no_signature' && prior === 'open') {
+			ticket.attempts.set(event.attempt!, 'no_signature')
+		} else {
+			this.markClJournalUnknown()
+		}
+	}
 }
+
+function isTxRecord(value: unknown): value is TxRecord {
+	if (!value || typeof value !== 'object') return false
+	const r = value as Partial<TxRecord>
+	return typeof r.id === 'string' && typeof r.client === 'string' && typeof r.status === 'string' && typeof r.hash === 'string'
+}
+
+function isClTicketEvent(value: unknown): value is ClTicketEvent {
+	if (!value || typeof value !== 'object') return false
+	const e = value as Partial<ClTicketEvent>
+	if (typeof e.type !== 'string' || !['cl_ticket_observed', 'cl_ticket_attempt_begin', 'cl_ticket_attempt_no_signature', 'cl_ticket_attempt_signing', 'cl_ticket_attempt_signed'].includes(e.type)) return false
+	if (typeof e.client !== 'string' || typeof e.ticketRef !== 'string' || typeof e.paymentKey !== 'string' || typeof e.requestFingerprint !== 'string') return false
+	if (e.type === 'cl_ticket_observed') return typeof e.trackingId === 'string' && typeof e.legacyHistory === 'boolean'
+	return typeof e.trackingId === 'string'
+}
+
+function clTicketId(client: string, ticketRef: string): string { return `${client}\n${ticketRef}` }
+function validClTicketPart(value: string): boolean { return typeof value === 'string' && value.length > 0 && value.length <= 200 && /^[A-Za-z0-9._:-]+$/.test(value) }
+function validFingerprint(value: string): boolean { return /^0x[0-9a-f]{64}$/i.test(value) }
 
 /**
  * Conservative wei to count for a journal row.

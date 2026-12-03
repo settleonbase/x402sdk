@@ -59,7 +59,7 @@ export type ArrayGrant = {
 	allowPersonalSign?: boolean
 }
 
-export type ClientPolicy = { disabled?: boolean; tokenSha256?: string; arrays: Record<string, ArrayGrant> }
+export type ClientPolicy = { disabled?: boolean; tokenSha256?: string; /** Explicit opt-in for the narrow CL ticket-fence RPC. */ allowClTicketFence?: boolean; arrays: Record<string, ArrayGrant> }
 export type PolicyFile = { version: 1; clients: Record<string, ClientPolicy> }
 
 type CompiledRule = CallRule & { toLc: string; fragments: Map<string, FunctionFragment> }
@@ -86,7 +86,7 @@ export class Policy {
 		assertKnown('policy', file, ['version', 'clients'])
 		for (const [client, cp] of Object.entries(file.clients)) {
 			const m = new Map<string, CompiledGrant>()
-			assertKnown(`clients.${client}`, cp, ['disabled', 'tokenSha256', 'arrays'])
+			assertKnown(`clients.${client}`, cp, ['disabled', 'tokenSha256', 'allowClTicketFence', 'arrays'])
 			for (const [array, g] of Object.entries(cp.arrays ?? {})) {
 				assertGrant(client, array, g)
 				const compiled = (g.allow ?? []).map((r) => compileRule(client, array, r))
