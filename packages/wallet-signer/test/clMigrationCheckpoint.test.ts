@@ -81,13 +81,16 @@ test('pending import refuses to recreate a missing accounting table and remains 
 		const source=legacyV1Document(legacy)
 		const pinned={...legacy,checkpointSha256:createHash('sha256').update(source).digest('hex')}
 		const importer=new ClAdmission(dir,{ledgerId,ledgerInstanceId:instanceId},'import')
-		try { assert.throws(()=>importer.importCheckpoint(pinned,source),/schema|table|accounting/i) }
+		try { assert.throws(()=>importer.importCheckpoint(pinned,source),/^SignerError: CL admission ledger unavailable; retry status is unknown$/) }
 		finally { importer.close() }
-		assert.equal(readClAdmissionSetup(dir,ledgerId).provisioningState,'pending-import')
 		const read=new DatabaseSync(join(dir,'cl-admission.sqlite'),{readOnly:true})
 		try {
+			assert.equal((read.prepare('SELECT provisioning_state FROM identity').get() as {provisioning_state:string}).provisioning_state,'pending-import')
 			assert.equal(read.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='migrated_holds'").get(),undefined)
-			assert.equal(read.prepare('SELECT count(*) AS n FROM events').get()?.n,0)
+			for (const table of ['requests','preflights','events','jobs','children','paid_events','request_nonces','blocked_sources','skipped_events']) {
+				assert.equal(read.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n,0,`${table} has no partial import rows`)
+			}
+			assert.equal(read.prepare('SELECT count(*) AS n FROM migration_checkpoint').get()?.n,0,'failed import has no committed marker')
 		} finally { read.close() }
 	} finally { rmSync(dir,{recursive:true,force:true}) }
 })
@@ -117,7 +120,7 @@ test('offline legacy binding preserves paid, held, unknown, signed, nonce/hash, 
 			],
 		}))
 		const pinned = { ...legacyConfig,checkpointSha256:createHash('sha256').update(source).digest('hex') }
-		assert.throws(() => new ClAdmission(dir,legacyConfig),/migration|checkpoint|binding/i)
+		assert.throws(() => new ClAdmission(dir,legacyConfig),/migration|checkpoint|binding|accounting schema is incomplete/i)
 		const importer = new ClAdmission(dir,legacyConfig,'import')
 		assert.throws(() => importer.importCheckpoint(pinned,Buffer.concat([source,Buffer.from(' ')])),/digest/)
 		importer.importCheckpoint(pinned,source)
@@ -188,7 +191,7 @@ test('offline legacy binding preserves paid, held, unknown, signed, nonce/hash, 
 		ledger.close()
 		const mutated=new DatabaseSync(join(dir,'cl-admission.sqlite'))
 		try { mutated.exec('UPDATE identity SET legacy_floor=NULL') } finally { mutated.close() }
-		assert.throws(() => new ClAdmission(dir,runtimeConfig),/legacy.*floor|identity|binding/i,
+		assert.throws(() => new ClAdmission(dir,runtimeConfig),/legacy.*floor|legacy source boundary|identity|binding/i,
 			'a ready-bound identity cannot lose its recorded legacy floor')
 	} finally { rmSync(dir,{recursive:true,force:true}) }
 })
