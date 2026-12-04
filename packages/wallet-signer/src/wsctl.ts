@@ -7,9 +7,11 @@
 import './noWebSocket'
 import { openSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { connect } from 'node:net'
+import { isAbsolute, join } from 'node:path'
 import { ReadStream, WriteStream } from 'node:tty'
 import { randomInt } from 'node:crypto'
 import { assertDataMount, loadConfig, paths } from './config'
+import { bindClAdmissionInstance, ClAdmission, initializeClAdmission, readClAdmissionSetup } from './clAdmission'
 import { isValidMnemonic, mnemonicToEntropyBytes, newMnemonic } from './hd'
 import { createVaultJson, openVault } from './vault'
 
@@ -164,6 +166,99 @@ async function cmdVerifyVault(): Promise<void> {
 	print({ ok: true, pm: v.pmAddress })
 }
 
+function requireOfflineClConfirmation(): void {
+	if (!flag('--confirm-signer-stopped')) throw new Error('CL ledger setup requires --confirm-signer-stopped')
+}
+
+function printClIdentityHandoff(status: string, cfg: ReturnType<typeof loadConfig>, ledgerInstanceId: string): void {
+	const ledgerId = cfg.clAdmission?.ledgerId
+	print({
+		status,
+		ledgerId,
+		ledgerInstanceId,
+		configPath,
+		configUpdate: { clAdmission: { ledgerId, ledgerInstanceId } },
+		removeLegacyFields: ['clAdmission.firstSourceBlock','clAdmission.checkpointSha256'],
+		next: 'replace clAdmission with this exact object in the protected config, read it back, then run cl-verify-instance before starting the signer',
+	})
+}
+
+async function cmdClInit(): Promise<void> {
+	const cfg = loadConfig(configPath)
+	assertDataMount(cfg)
+	const admission = cfg.clAdmission
+	if (!admission) throw new Error('cl-init requires clAdmission.ledgerId in the protected config')
+	if (admission.ledgerInstanceId || admission.firstSourceBlock !== undefined || admission.checkpointSha256 !== undefined) {
+		throw new Error('cl-init is only for a new ledger config with ledgerId and no legacy binding')
+	}
+	if (!flag('--confirm-no-prior-cl-obligations')) throw new Error('cl-init requires explicit confirmation that no prior CL payment or inflight exists')
+	requireOfflineClConfirmation()
+	let instanceId: string
+	try {
+		instanceId = initializeClAdmission(cfg.dataDir, { ledgerId: admission.ledgerId })
+		printClIdentityHandoff('initialized-new-ledger', cfg, instanceId)
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error
+		const existing = readClAdmissionSetup(cfg.dataDir, admission.ledgerId)
+		if (existing.provisioningState !== 'ready-new') throw new Error('CL database exists in a different or incomplete initialization state; use its matching offline recovery command')
+		printClIdentityHandoff('existing-init-config-handoff-pending', cfg, existing.ledgerInstanceId)
+	}
+}
+
+async function cmdClBindInstance(): Promise<void> {
+	const cfg = loadConfig(configPath)
+	assertDataMount(cfg)
+	const admission = cfg.clAdmission
+	if (!admission || admission.ledgerInstanceId || admission.firstSourceBlock === undefined) {
+		throw new Error('cl-bind-instance requires an unbound legacy config with ledgerId and firstSourceBlock')
+	}
+	requireOfflineClConfirmation()
+	const instanceId = bindClAdmissionInstance(cfg.dataDir, admission)
+	printClIdentityHandoff('bound-existing-ledger', cfg, instanceId)
+}
+
+async function cmdClImportCheckpoint(): Promise<void> {
+	const cfg = loadConfig(configPath)
+	assertDataMount(cfg)
+	const admission = cfg.clAdmission
+	const checkpointPath = opt('--checkpoint')
+	if (!admission || admission.ledgerInstanceId || admission.firstSourceBlock === undefined || !admission.checkpointSha256 ||
+		!checkpointPath || !isAbsolute(checkpointPath)) {
+		throw new Error('cl-import-checkpoint requires a protected legacy ledgerId/floor/checkpoint SHA and absolute --checkpoint path')
+	}
+	requireOfflineClConfirmation()
+	const document = readFileSync(checkpointPath)
+	let setup: { ledgerInstanceId: string; provisioningState: string }
+	const dbPath = join(cfg.dataDir, 'cl-admission.sqlite')
+	if (!existsSync(dbPath)) {
+		const ledgerInstanceId = initializeClAdmission(cfg.dataDir, { ledgerId: admission.ledgerId }, 'import-pending')
+		setup = { ledgerInstanceId, provisioningState: 'pending-import' }
+	} else {
+		setup = readClAdmissionSetup(cfg.dataDir, admission.ledgerId)
+	}
+	if (setup.provisioningState !== 'pending-import' && setup.provisioningState !== 'ready-imported') {
+		throw new Error('CL store is not in the explicit checkpoint-import state; refusing to overwrite it')
+	}
+	const importer = new ClAdmission(cfg.dataDir, { ledgerId: admission.ledgerId, ledgerInstanceId: setup.ledgerInstanceId }, 'import')
+	try { importer.importCheckpoint(admission, document) } finally { importer.close() }
+	const committed = readClAdmissionSetup(cfg.dataDir, admission.ledgerId)
+	if (committed.provisioningState !== 'ready-imported') throw new Error('CL checkpoint import did not reach a committed state')
+	print({ status: 'checkpoint-imported', checkpointSha256: admission.checkpointSha256, provisioningState: committed.provisioningState })
+	printClIdentityHandoff('imported-legacy-ledger', cfg, committed.ledgerInstanceId)
+}
+
+async function cmdClVerifyInstance(): Promise<void> {
+	const cfg = loadConfig(configPath)
+	assertDataMount(cfg)
+	const admission = cfg.clAdmission
+	if (!admission?.ledgerInstanceId) throw new Error('cl-verify-instance requires the protected config instance binding')
+	const state = readClAdmissionSetup(cfg.dataDir, admission.ledgerId)
+	if (!['ready-new','ready-imported','ready-bound'].includes(state.provisioningState)) throw new Error('CL ledger initialization or migration is incomplete')
+	const observed = state.ledgerInstanceId
+	if (observed !== admission.ledgerInstanceId) throw new Error('CL configured and on-disk instance bindings do not match')
+	print({ status: 'instance-binding-match', ledgerId: admission.ledgerId, ledgerInstanceId: observed, database: join(cfg.dataDir, 'cl-admission.sqlite') })
+}
+
 async function main(): Promise<void> {
 	const socketOverride = opt('--socket')
 	const sock = () => socketOverride ?? loadConfig(configPath).adminSocket
@@ -181,6 +276,14 @@ async function main(): Promise<void> {
 	switch (cmd) {
 		case 'init':
 			return cmdInit()
+		case 'cl-init':
+			return cmdClInit()
+		case 'cl-bind-instance':
+			return cmdClBindInstance()
+		case 'cl-import-checkpoint':
+			return cmdClImportCheckpoint()
+		case 'cl-verify-instance':
+			return cmdClVerifyInstance()
 		case 'verify-vault':
 			return cmdVerifyVault()
 		case 'status':
@@ -236,6 +339,10 @@ async function main(): Promise<void> {
 				[
 					'usage: wsctl [--config path] <command>',
 					'  init [--restore]              create the vault (shows 24 words once)',
+					'  cl-init --confirm-no-prior-cl-obligations --confirm-signer-stopped',
+					'  cl-bind-instance --confirm-signer-stopped (legacy ledger only)',
+					'  cl-import-checkpoint --checkpoint <absolute path> --confirm-signer-stopped',
+					'  cl-verify-instance (read-only protected-config/database binding check)',
 					'  verify-vault                  offline: decrypt vault, print PM address',
 					'  status | unlock | lock',
 					'  array list | add <name> --count N --chains 224422 | grow <name> --count N | rotate <name>',

@@ -154,7 +154,7 @@ export function loadConfig(path: string): Config {
 	const clSignerPool = normalizeClSignerPoolConfig(raw.clSignerPool)
 	const claimStopObservation = normalizeClaimStopObservation(raw.claimStopObservation, raw.chains)
 	if (clAdmission || clSignerPool || claimStopObservation) {
-		if (raw.clScopeStop !== true || !clAdmission?.checkpointSha256 || !clSignerPool || !claimStopObservation ||
+		if (raw.clScopeStop !== true || !clAdmission || !clSignerPool || !claimStopObservation ||
 			clSignerPool.client !== CL_SCOPE.client || clSignerPool.keyArray !== CL_SCOPE.array ||
 			clSignerPool.contract.toLowerCase() !== '0xc71e246dd78b37c2fabc905d340932f28f503433' ||
 			claimStopObservation.client !== CL_SCOPE.client || claimStopObservation.array !== CL_SCOPE.array ||

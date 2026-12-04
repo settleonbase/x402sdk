@@ -26,7 +26,10 @@
   - signer_getClPayment 可在锁定时查精确原键。PENDING 和 UNKNOWN 保留原归属；仅 PAID 配合对应终局付款事件才计入 reporter 已付。SKIPPED 表示原交易中代理发出精确匹配的受益人不符事件，原事件和额度继续占用。
   - 旧选择器已经持久签名的交易仅查原哈希，禁止首播、重播或重签；未签的旧子任务只有可校验原完整意图和历史状态时，才能转成受保护的子 calldata。
   - signer 的 claimStopObservation 须指向该 writer 的投影、锁与挑战 socket。范围连同 client、array、224422、writer UID/GID 固定；缺失时 CL 拒办。已授权恢复后由 signer 自行处理已受理任务。
-  - Claim/Lab 跨钱包共用每源块 4 CNET 持久额度。wsctl --config <隔离配置> cl-init 仅供确认无旧付款或在途的新账本；firstSourceBlock 以下保持 UNKNOWN。生产边界须有权威存量证据，不可空建或重制旧账本。
+  - Claim/Lab 跨钱包共用每源块 4 CNET 持久额度。合法新请求不要求配置全域 checkpoint 或 firstSourceBlock；已知 `blocked_sources`、同事件重放及每块额度仍原子扣留。旧 v1 库由身份中的 `first_block`/导入边界保留未覆盖前缀 UNKNOWN，不能仅因新库允许早块而放开旧库此前缀。
+  - 新账本只能经 signer 停止时的显式离线 `wsctl --config <受保护配置> cl-init --confirm-no-prior-cl-obligations --confirm-signer-stopped` 初始化。该命令用 O_EXCL 原子建库并生成一次性 `ledgerInstanceId`；把回显 ID 写入受保护配置 `clAdmission.ledgerInstanceId`，重读配置后执行 `wsctl --config <受保护配置> cl-verify-instance`，匹配后才可启动。两个确认参数是操作者断言，不是项目方对 .77 无旧义务的证据；既有 .77 配置若带 `firstSourceBlock`、`checkpointSha256` 或 `ledgerInstanceId`，`cl-init` 必须拒绝。只在已由独立权威依据确认无旧义务的新线路使用。普通服务启动不会自动创建、覆盖或补齐缺失数据库；公共 instance ID 只用于库与配置的错配检测，不证明同一实例未被历史快照回滚。生产 init 仍须有权威存量证据，不可空建或重制旧账本。
+  - 已存在 v1 连续账本只可在 signer 停止时执行 `wsctl --config <旧受保护配置> cl-bind-instance --confirm-signer-stopped`。命令先比对原 `ledgerId`、旧 `firstSourceBlock`/checkpoint pin 与已知账表，再事务性绑定新 instance ID；有 checkpoint 却缺少旧扣留表、非空无 checkpoint、或身份不符即拒绝。将回显 ID 写入受保护配置并用 `cl-verify-instance`读回。事务中断可同 ID 重试；服务启动不自动绑定或迁移。
+  - 需要导入已核定的一次性旧账快照时，使用 `wsctl --config <旧受保护配置> cl-import-checkpoint --checkpoint <绝对路径> --confirm-signer-stopped`。配置内旧 `checkpointSha256` 必须与原始文件字节一致；新数据库先以 `pending-import` 创建，事务同时导入 paid/held/blocked 与 legacy floor、写 marker 并转 `ready-imported`。中断保持 pending，可用同文件、同 SHA 继续；不能启动 pending 库，不能覆盖既有新账本。完成后按上项用输出的完整 `clAdmission:{ledgerId,ledgerInstanceId}` 替换旧配置并读回验证。
 
 八、认证传输
   - 配置 CONET_VALIDATOR_CL_PAYMENT_TLS_PORT、SERVER_NAME、SERVER_CERT_SHA256、CA、CERT、KEY（共同前缀 CONET_VALIDATOR_CL_PAYMENT_TLS_）及独立的 CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY。路径均为本机绝对路径，两把私钥必须为服务用户私有文件，不写日志。

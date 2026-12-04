@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto'
-import { closeSync, existsSync, openSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, existsSync, fsyncSync, linkSync, openSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { AbiCoder, Interface, getAddress, id, keccak256, toUtf8Bytes } from 'ethers'
@@ -99,7 +99,10 @@ export function clReceiptMatches(to: string, data: string, logs: readonly { addr
 	return proven !== undefined && proven.length === decodePayment(data)[2].length
 }
 
-export type ClAdmissionConfig = { ledgerId: string; firstSourceBlock: number; checkpointSha256?: string }
+export type ClAdmissionConfig = { ledgerId: string; ledgerInstanceId?: string; firstSourceBlock?: number; checkpointSha256?: string }
+export type ClAdmissionInitConfig = { ledgerId: string }
+type ClAdmissionOpenMode = 'runtime' | 'import'
+type ClAdmissionInitMode = 'new' | 'import-pending'
 type ImportedClRow = Row & { client: string; paymentKey: string; fingerprint: string; status: 'paid' | 'held'; txHash?: string }
 type SourceRow = { blockNumber: number; withdrawalIndex: number }
 type JobSourceRow = SourceRow & { beneficiary: string }
@@ -155,13 +158,17 @@ export function normalizeClAdmission(raw: unknown): ClAdmissionConfig | undefine
 	if (raw === undefined) return undefined
 	const c = raw as Partial<ClAdmissionConfig> | null
 	const fields = c ? Object.keys(c).sort().join(',') : ''
-	if (!c || (fields !== 'firstSourceBlock,ledgerId' && fields !== 'checkpointSha256,firstSourceBlock,ledgerId') ||
+	if (!c || !['ledgerId','firstSourceBlock,ledgerId','ledgerId,ledgerInstanceId','checkpointSha256,firstSourceBlock,ledgerId'].includes(fields) ||
 		(c.checkpointSha256 !== undefined && !/^[0-9a-f]{64}$/.test(c.checkpointSha256)) ||
 		typeof c.ledgerId !== 'string' || !/^[0-9a-f]{32,64}$/.test(c.ledgerId) ||
-		!Number.isSafeInteger(c.firstSourceBlock) || c.firstSourceBlock! < 0) {
-		throw new Error('config: clAdmission requires ledgerId and firstSourceBlock')
+		(c.firstSourceBlock !== undefined && (!Number.isSafeInteger(c.firstSourceBlock) || c.firstSourceBlock < 0)) ||
+		(c.ledgerInstanceId !== undefined && !CL_INSTANCE_ID.test(c.ledgerInstanceId)) ||
+		(c.checkpointSha256 !== undefined && c.firstSourceBlock === undefined)) {
+		throw new Error('config: clAdmission ledger identity or legacy checkpoint fields are invalid')
 	}
-	return { ledgerId: c.ledgerId, firstSourceBlock: c.firstSourceBlock!, checkpointSha256: c.checkpointSha256 }
+	return { ledgerId: c.ledgerId, ...(c.ledgerInstanceId !== undefined ? { ledgerInstanceId: c.ledgerInstanceId } : {}),
+		...(c.firstSourceBlock !== undefined ? { firstSourceBlock: c.firstSourceBlock } : {}),
+		...(c.checkpointSha256 !== undefined ? { checkpointSha256: c.checkpointSha256 } : {}) }
 }
 
 function refusal(reason: string, blocks: readonly number[] = []): SignerError {
@@ -202,15 +209,20 @@ export function clSourceRows(data: string, source: unknown): Row[] {
 }
 
 const location = (dataDir: string): string => join(dataDir, 'cl-admission.sqlite')
+const CL_INSTANCE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
-export function initializeClAdmission(dataDir: string, config: ClAdmissionConfig): void {
+export function initializeClAdmission(dataDir: string, config: ClAdmissionInitConfig, mode: ClAdmissionInitMode = 'new'): string {
+	if (!/^[0-9a-f]{32,64}$/.test(config.ledgerId)) throw new Error('CL new ledger ID is invalid')
 	const file = location(dataDir)
-	closeSync(openSync(file, 'wx', 0o600))
-	const db = new DatabaseSync(file)
+	const staging = `${file}.init-${randomUUID()}`
+	closeSync(openSync(staging, 'wx', 0o600))
+	const instanceId = randomUUID()
+	let db: DatabaseSync | undefined
 	try {
+		db = new DatabaseSync(staging)
 		db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;
 			BEGIN IMMEDIATE;
-			CREATE TABLE identity (ledger_id TEXT NOT NULL, reward_wei TEXT NOT NULL, first_block INTEGER NOT NULL);
+			CREATE TABLE identity (ledger_id TEXT NOT NULL, reward_wei TEXT NOT NULL, first_block INTEGER, instance_id TEXT NOT NULL, legacy_floor INTEGER, provisioning_state TEXT NOT NULL);
 			CREATE TABLE requests (client TEXT NOT NULL, payment_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
 				state TEXT NOT NULL CHECK(state IN ('queued','signing','signed','paid')),
 				wallet TEXT, nonce INTEGER, hash TEXT, PRIMARY KEY(client, payment_key), UNIQUE(wallet, nonce));
@@ -228,9 +240,141 @@ export function initializeClAdmission(dataDir: string, config: ClAdmissionConfig
 				FOREIGN KEY(client,payment_key) REFERENCES jobs(client,payment_key));
 			CREATE INDEX child_dispatch ON children(state);
 			CREATE TABLE paid_events (event_key TEXT PRIMARY KEY, tx_hash TEXT NOT NULL,
-				FOREIGN KEY(event_key) REFERENCES events(event_key));`)
-		db.prepare('INSERT INTO identity VALUES (?,?,?)').run(config.ledgerId, CL_REWARD_WEI.toString(), config.firstSourceBlock)
+				FOREIGN KEY(event_key) REFERENCES events(event_key));
+			CREATE TABLE migration_checkpoint (digest TEXT PRIMARY KEY);
+			CREATE TABLE blocked_sources (block_number INTEGER PRIMARY KEY);
+			CREATE TABLE migrated_holds (event_key TEXT PRIMARY KEY, tx_hash TEXT, FOREIGN KEY(event_key) REFERENCES events(event_key));
+			CREATE TABLE request_nonces (nonce TEXT PRIMARY KEY, signed_at INTEGER NOT NULL);
+			CREATE TABLE skipped_events (event_key TEXT PRIMARY KEY, tx_hash TEXT NOT NULL, FOREIGN KEY(event_key) REFERENCES events(event_key));`)
+		db.prepare('INSERT INTO identity VALUES (?,?,?,?,?,?)').run(config.ledgerId, CL_REWARD_WEI.toString(), null, instanceId, null,
+			mode === 'new' ? 'ready-new' : 'pending-import')
 		db.exec('COMMIT')
+	} catch (error) {
+		db?.close()
+		db = undefined
+		for (const path of [staging, `${staging}-wal`, `${staging}-shm`]) {
+			try { unlinkSync(path) } catch { /* Preserve the initialization failure. */ }
+		}
+		throw error
+	} finally {
+		db?.close()
+	}
+	try {
+		const fd = openSync(staging, 'r')
+		try { fsyncSync(fd) } finally { closeSync(fd) }
+		linkSync(staging, file)
+		unlinkSync(staging)
+		const dirFd = openSync(dataDir, 'r')
+		try { fsyncSync(dirFd) } finally { closeSync(dirFd) }
+	} catch (error) {
+		try { unlinkSync(staging) } catch { /* Keep the original initialization error. */ }
+		throw error
+	}
+	return instanceId
+}
+
+export function readClAdmissionSetup(dataDir: string, ledgerId: string): { ledgerInstanceId: string; provisioningState: string } {
+	const file = location(dataDir)
+	if (!existsSync(file)) throw new Error('CL admission ledger has not been initialized')
+	const db = new DatabaseSync(file, { readOnly: true })
+	try {
+		const columns = new Set((db.prepare('PRAGMA table_info(identity)').all() as { name: string }[]).map((row) => row.name))
+		if (!columns.has('instance_id') || !columns.has('provisioning_state')) throw new Error('CL ledger setup binding is incomplete')
+		const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((row) => row.name))
+		if (!['identity','requests','preflights','events','jobs','children','paid_events','migration_checkpoint','blocked_sources','migrated_holds','request_nonces','skipped_events']
+			.every((name) => tables.has(name))) throw new Error('CL ledger setup schema is incomplete')
+		const rows = db.prepare('SELECT ledger_id,reward_wei,first_block,instance_id,legacy_floor,provisioning_state FROM identity').all()
+		const row = rows[0]
+		if (rows.length !== 1 || row!.ledger_id !== ledgerId || row!.reward_wei !== CL_REWARD_WEI.toString() ||
+			typeof row!.instance_id !== 'string' || !CL_INSTANCE_ID.test(row!.instance_id) || typeof row!.provisioning_state !== 'string') {
+			throw new Error('CL ledger setup identity does not match the configured ID')
+		}
+		const state = String(row!.provisioning_state)
+		if (!['ready-new','pending-import','ready-imported','ready-bound'].includes(state)) {
+			throw new Error('CL ledger setup state is unknown')
+		}
+		const markers = db.prepare('SELECT digest FROM migration_checkpoint').all()
+		const markerValid = markers.length === 1 && typeof markers[0]?.digest === 'string' && /^[0-9a-f]{64}$/.test(markers[0].digest)
+		if (((state === 'ready-imported' || (state === 'ready-bound' && markers.length > 0)) && !markerValid) ||
+			((state === 'ready-new' || state === 'pending-import' || state === 'ready-bound') && markers.length > 0 && !markerValid) ||
+			((state === 'ready-new' || state === 'pending-import') && markers.length !== 0)) {
+			throw new Error('CL ledger setup marker does not match its committed state')
+		}
+		const floor = row!.legacy_floor
+		if (((state === 'ready-new' || state === 'pending-import') && floor !== null) ||
+			(state === 'ready-bound' && (typeof floor !== 'number' || !Number.isSafeInteger(floor) || floor !== row!.first_block)) ||
+			(state === 'ready-imported' && (typeof floor !== 'number' || !Number.isSafeInteger(floor) || floor < 0))) {
+			throw new Error('CL ledger setup legacy source boundary does not match its committed state')
+		}
+		return { ledgerInstanceId: row!.instance_id, provisioningState: state }
+	} finally { db.close() }
+}
+
+/** Offline, one-writer identity binding for a known legacy ledger; never called by service startup. */
+export function bindClAdmissionInstance(dataDir: string, legacy: ClAdmissionConfig): string {
+	if (!/^[0-9a-f]{32,64}$/.test(legacy.ledgerId) || legacy.firstSourceBlock === undefined) {
+		throw new Error('CL legacy identity binding requires the recorded legacy identity and source floor')
+	}
+	const file = location(dataDir)
+	if (!existsSync(file)) throw new Error('CL legacy admission ledger is missing')
+	const db = new DatabaseSync(file)
+	try {
+		db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; BEGIN IMMEDIATE;')
+		try {
+			const columns = new Set((db.prepare('PRAGMA table_info(identity)').all() as { name: string }[]).map((row) => row.name))
+			if (!['ledger_id','reward_wei','first_block'].every((name) => columns.has(name))) throw new Error('CL legacy identity schema is unknown')
+			const rows = db.prepare(`SELECT ledger_id,reward_wei,first_block${columns.has('instance_id') ? ',instance_id' : ''}${columns.has('legacy_floor') ? ',legacy_floor' : ''}${columns.has('provisioning_state') ? ',provisioning_state' : ''} FROM identity`).all()
+			const row = rows[0]
+			if (rows.length !== 1 || row!.ledger_id !== legacy.ledgerId || row!.reward_wei !== CL_REWARD_WEI.toString() ||
+				row!.first_block !== legacy.firstSourceBlock) throw new Error('CL legacy identity does not match the protected config')
+			const tableNames = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((x) => x.name))
+			const core = ['identity','requests','preflights','events','jobs','children','paid_events']
+			if (!core.every((name) => tableNames.has(name))) throw new Error('CL legacy accounting schema is incomplete')
+			const hasCheckpoint = tableNames.has('migration_checkpoint')
+			if (hasCheckpoint) {
+				const markers = db.prepare('SELECT digest FROM migration_checkpoint').all()
+				if (markers.length !== 1 || typeof markers[0]?.digest !== 'string' || !/^[0-9a-f]{64}$/.test(markers[0].digest) ||
+					legacy.checkpointSha256 === undefined || markers[0].digest !== legacy.checkpointSha256) {
+					throw new Error('CL legacy checkpoint binding does not match the protected config')
+				}
+				if (!['blocked_sources','migrated_holds','request_nonces','skipped_events'].every((name) => tableNames.has(name))) {
+					throw new Error('CL legacy checkpoint accounting schema is incomplete')
+				}
+			} else {
+				if (legacy.checkpointSha256 !== undefined) throw new Error('CL configured checkpoint is missing from the legacy ledger')
+				for (const table of ['requests','preflights','events','jobs','children','paid_events','request_nonces','skipped_events','blocked_sources','migrated_holds']) {
+					if (!tableNames.has(table)) continue
+					if (db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) throw new Error('CL nonempty legacy ledger requires verified checkpoint continuity')
+				}
+			}
+			if (columns.has('instance_id')) {
+				const existing = row!.instance_id
+				if (typeof existing !== 'string' || !CL_INSTANCE_ID.test(existing)) throw new Error('CL legacy instance binding is malformed')
+				if (!columns.has('legacy_floor') || row!.legacy_floor !== legacy.firstSourceBlock ||
+					!columns.has('provisioning_state') || row!.provisioning_state !== 'ready-bound') {
+					throw new Error('CL legacy identity binding was not completed')
+				}
+				if (!['migration_checkpoint','blocked_sources','migrated_holds','request_nonces','skipped_events'].every((name) => tableNames.has(name))) {
+					throw new Error('CL existing instance accounting schema is incomplete')
+				}
+				db.exec('COMMIT')
+				return existing
+			}
+			if (legacy.checkpointSha256 !== undefined && !hasCheckpoint) throw new Error('CL legacy checkpoint is unavailable')
+			if (!columns.has('instance_id')) db.exec('ALTER TABLE identity ADD COLUMN instance_id TEXT')
+			if (!columns.has('legacy_floor')) db.exec('ALTER TABLE identity ADD COLUMN legacy_floor INTEGER')
+			if (!columns.has('provisioning_state')) db.exec('ALTER TABLE identity ADD COLUMN provisioning_state TEXT')
+			db.exec('CREATE TABLE IF NOT EXISTS migration_checkpoint (digest TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS blocked_sources (block_number INTEGER PRIMARY KEY); CREATE TABLE IF NOT EXISTS migrated_holds (event_key TEXT PRIMARY KEY, tx_hash TEXT, FOREIGN KEY(event_key) REFERENCES events(event_key)); CREATE TABLE IF NOT EXISTS request_nonces (nonce TEXT PRIMARY KEY, signed_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS skipped_events (event_key TEXT PRIMARY KEY, tx_hash TEXT NOT NULL, FOREIGN KEY(event_key) REFERENCES events(event_key));')
+			const instanceId = randomUUID()
+			const changed = db.prepare("UPDATE identity SET instance_id=?,legacy_floor=first_block,provisioning_state='ready-bound' WHERE ledger_id=? AND reward_wei=? AND first_block=? AND instance_id IS NULL")
+				.run(instanceId, legacy.ledgerId, CL_REWARD_WEI.toString(), legacy.firstSourceBlock)
+			if (changed.changes !== 1) throw new Error('CL legacy instance binding did not update exactly one identity')
+			db.exec('COMMIT')
+			return instanceId
+		} catch (error) {
+			db.exec('ROLLBACK')
+			throw error
+		}
 	} finally {
 		db.close()
 	}
@@ -238,23 +382,65 @@ export function initializeClAdmission(dataDir: string, config: ClAdmissionConfig
 
 export class ClAdmission {
 	private readonly db: DatabaseSync
-	constructor(dataDir: string, private readonly config: ClAdmissionConfig) {
+	private migrationWrite = false
+	private readonly importMode: boolean
+	private readonly legacyFloor?: number
+	constructor(dataDir: string, private readonly config: ClAdmissionConfig, mode: ClAdmissionOpenMode = 'runtime') {
+		this.importMode = mode === 'import'
 		const file = location(dataDir)
 		if (!existsSync(file)) throw new Error('CL admission ledger has not been provisioned')
 		this.db = new DatabaseSync(file)
 		try {
 			this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;')
-			const records = this.db.prepare('SELECT ledger_id,reward_wei,first_block FROM identity').all()
+			const identityColumns = new Set((this.db.prepare('PRAGMA table_info(identity)').all() as { name: string }[]).map((row) => row.name))
+			const records = this.db.prepare(`SELECT ledger_id,reward_wei,first_block${identityColumns.has('instance_id') ? ',instance_id' : ''}${identityColumns.has('legacy_floor') ? ',legacy_floor' : ''}${identityColumns.has('provisioning_state') ? ',provisioning_state' : ''} FROM identity`).all()
 			const record = records[0]
 			if (records.length !== 1 || record!.ledger_id !== config.ledgerId ||
-				record!.reward_wei !== CL_REWARD_WEI.toString() || record!.first_block !== config.firstSourceBlock) {
-				throw new Error('CL admission ledger identity or denomination does not match configured baseline')
+				record!.reward_wei !== CL_REWARD_WEI.toString() ||
+				(identityColumns.has('instance_id') && (!config.ledgerInstanceId || !CL_INSTANCE_ID.test(config.ledgerInstanceId) || record!.instance_id !== config.ledgerInstanceId)) ||
+				(!identityColumns.has('instance_id') && (config.ledgerInstanceId !== undefined || config.firstSourceBlock === undefined ||
+					record!.first_block !== config.firstSourceBlock))) {
+				throw new Error('CL admission ledger identity or denomination does not match configured identity')
 			}
-			if (config.checkpointSha256) {
+			if (identityColumns.has('instance_id')) {
+				const state = String(record!.provisioning_state)
+				const permittedStates = this.importMode ? ['ready-new','ready-imported','ready-bound','pending-import'] : ['ready-new','ready-imported','ready-bound']
+				if (!identityColumns.has('provisioning_state') || !permittedStates.includes(state)) {
+					throw new Error('CL admission initialization or migration is incomplete')
+				}
 				const marker = this.db.prepare('SELECT digest FROM migration_checkpoint').all()
-				if (marker.length !== 1 || marker[0]?.digest !== config.checkpointSha256) throw new Error('CL checkpoint is not imported')
+				const markerValid = marker.length === 1 && typeof marker[0]?.digest === 'string' && /^[0-9a-f]{64}$/.test(marker[0].digest)
+				if ((state === 'ready-new' && marker.length !== 0) ||
+					(state === 'pending-import' && marker.length !== 0) ||
+					(state === 'ready-imported' && !markerValid) ||
+					(state === 'ready-bound' && marker.length !== 0 && !markerValid)) {
+					throw new Error('CL admission initialization marker does not match its committed state')
+				}
+				const inherited = identityColumns.has('legacy_floor') ? record!.legacy_floor : undefined
+				if (((state === 'ready-new' || state === 'pending-import') && inherited !== null) ||
+					(state === 'ready-bound' && (typeof inherited !== 'number' || !Number.isSafeInteger(inherited) || inherited < 0 || inherited !== record!.first_block)) ||
+					(state === 'ready-imported' && (typeof inherited !== 'number' || !Number.isSafeInteger(inherited) || inherited < 0))) {
+					throw new Error('CL admission legacy source boundary does not match its committed state')
+				}
 			}
-			this.db.exec('CREATE TABLE IF NOT EXISTS request_nonces (nonce TEXT PRIMARY KEY, signed_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS skipped_events (event_key TEXT PRIMARY KEY, tx_hash TEXT NOT NULL, FOREIGN KEY(event_key) REFERENCES events(event_key));')
+			const inheritedFloor = identityColumns.has('legacy_floor') ? record!.legacy_floor : record!.first_block
+			if (inheritedFloor !== null && inheritedFloor !== undefined &&
+				(typeof inheritedFloor !== 'number' || !Number.isSafeInteger(inheritedFloor) || inheritedFloor < 0)) {
+				throw new Error('CL admission legacy source boundary is malformed')
+			}
+			if (typeof inheritedFloor === 'number') this.legacyFloor = inheritedFloor
+			const migrationTables = new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[])
+				.map((row) => row.name))
+			if (!this.importMode && !['migration_checkpoint','blocked_sources','migrated_holds','request_nonces','skipped_events'].every((name) => migrationTables.has(name))) {
+				throw new Error('CL admission accounting schema is incomplete')
+			}
+			if (!identityColumns.has('instance_id') && !this.importMode) {
+				const marker = this.db.prepare('SELECT digest FROM migration_checkpoint').all()
+				if (!config.checkpointSha256 || marker.length !== 1 || typeof marker[0]?.digest !== 'string' ||
+					!/^[0-9a-f]{64}$/.test(marker[0].digest) || marker[0].digest !== config.checkpointSha256) {
+					throw new Error('CL admission legacy identity binding is not complete')
+				}
+			}
 		} catch (error) {
 			this.db.close()
 			throw error
@@ -263,17 +449,20 @@ export class ClAdmission {
 
 	close(): void { this.db.close() }
 
-	/** Offline one-writer handoff only. Runtime construction with a pinned digest requires a completed marker. */
+	/** Offline one-writer import only. Empty new ledgers use the separate explicit O_EXCL initializer. */
 	importCheckpoint(config: ClAdmissionConfig, document: Uint8Array): void {
 		const digest = createHash('sha256').update(document).digest('hex')
-		if (config.checkpointSha256 !== digest || this.config.ledgerId !== config.ledgerId ||
-			this.config.firstSourceBlock !== config.firstSourceBlock) throw new Error('CL checkpoint digest or identity mismatch')
+		const floor = config.firstSourceBlock
+		if (!this.importMode || floor === undefined || config.checkpointSha256 !== digest || this.config.ledgerId !== config.ledgerId ||
+			(this.config.firstSourceBlock !== undefined && this.config.firstSourceBlock !== config.firstSourceBlock)) throw new Error('CL checkpoint digest or identity mismatch')
 		const root = JSON.parse(Buffer.from(document).toString('utf8'))
 		if (!root || typeof root !== 'object' || Object.keys(root).sort().join(',') !== 'blockedBlocks,firstSourceBlock,ledgerId,rows,v' ||
 			root.v !== 1 || root.ledgerId !== config.ledgerId || root.firstSourceBlock !== config.firstSourceBlock ||
 			!Array.isArray(root.rows) || !Array.isArray(root.blockedBlocks) ||
-			root.blockedBlocks.some((n: unknown) => typeof n !== 'number' || !Number.isSafeInteger(n) || n < config.firstSourceBlock) ||
-			new Set(root.blockedBlocks).size !== root.blockedBlocks.length) throw new Error('CL checkpoint format or scope is invalid')
+			root.blockedBlocks.some((n: unknown) => typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0) ||
+			new Set(root.blockedBlocks).size !== root.blockedBlocks.length || (root.rows.length === 0 && root.blockedBlocks.length === 0)) {
+			throw new Error('CL checkpoint format, scope, or accounting evidence is invalid')
+		}
 		const seen = new Set<string>()
 		const rows: ImportedClRow[] = root.rows.map((raw: Record<string, unknown>) => {
 			if (!raw || typeof raw !== 'object' ||
@@ -282,7 +471,7 @@ export class ClAdmission {
 				typeof raw.client !== 'string' || !/^[a-z0-9-]{1,64}$/.test(raw.client) ||
 				typeof raw.paymentKey !== 'string' || !/^[a-zA-Z0-9:_-]{1,200}$/.test(raw.paymentKey) ||
 				typeof raw.fingerprint !== 'string' || !/^0x[0-9a-f]{64}$/.test(raw.fingerprint) ||
-				typeof raw.blockNumber !== 'number' || !Number.isSafeInteger(raw.blockNumber) || raw.blockNumber < config.firstSourceBlock ||
+				typeof raw.blockNumber !== 'number' || !Number.isSafeInteger(raw.blockNumber) || raw.blockNumber < floor ||
 				typeof raw.withdrawalIndex !== 'number' || !Number.isSafeInteger(raw.withdrawalIndex) || raw.withdrawalIndex < 0 ||
 				typeof raw.amount !== 'string' || !/^[1-9][0-9]{0,77}$/.test(raw.amount) ||
 				(raw.status !== 'paid' && raw.status !== 'held') ||
@@ -296,12 +485,34 @@ export class ClAdmission {
 			return { client: raw.client, paymentKey: raw.paymentKey, fingerprint: raw.fingerprint, blockNumber: raw.blockNumber,
 				eventKey: expectedKey, amount: BigInt(raw.amount), status: raw.status, txHash: raw.txHash }
 		})
-		this.write(() => {
-			this.db.exec('CREATE TABLE IF NOT EXISTS migration_checkpoint (digest TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS blocked_sources (block_number INTEGER PRIMARY KEY); CREATE TABLE IF NOT EXISTS migrated_holds (event_key TEXT PRIMARY KEY, tx_hash TEXT, FOREIGN KEY(event_key) REFERENCES events(event_key));')
+		this.migrationWrite = true
+		try { this.write(() => {
+			const tables = new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((row) => row.name))
+			const identityColumns = new Set((this.db.prepare('PRAGMA table_info(identity)').all() as { name: string }[]).map((row) => row.name))
+			const coreTables = ['identity','requests','preflights','events','jobs','children','paid_events']
+			if (!coreTables.every((name) => tables.has(name))) throw new Error('CL checkpoint import found an incomplete legacy accounting schema')
+			const migrationTables = ['migration_checkpoint','blocked_sources','migrated_holds','request_nonces','skipped_events']
+			const migrationPresent = migrationTables.filter((name) => tables.has(name)).length
+			if (identityColumns.has('instance_id') && migrationPresent !== migrationTables.length) {
+				throw new Error('CL pending import schema is incomplete; refusing to recreate missing accounting tables')
+			}
+			if (!identityColumns.has('instance_id') && migrationPresent !== 0 && migrationPresent !== migrationTables.length) {
+				throw new Error('CL legacy checkpoint schema is partially upgraded; refusing to fill missing accounting tables')
+			}
+			if (!identityColumns.has('instance_id') && migrationPresent === 0) {
+				this.db.exec('CREATE TABLE migration_checkpoint (digest TEXT PRIMARY KEY); CREATE TABLE blocked_sources (block_number INTEGER PRIMARY KEY); CREATE TABLE migrated_holds (event_key TEXT PRIMARY KEY, tx_hash TEXT, FOREIGN KEY(event_key) REFERENCES events(event_key)); CREATE TABLE request_nonces (nonce TEXT PRIMARY KEY, signed_at INTEGER NOT NULL); CREATE TABLE skipped_events (event_key TEXT PRIMARY KEY, tx_hash TEXT NOT NULL, FOREIGN KEY(event_key) REFERENCES events(event_key));')
+			}
 			const prior = this.db.prepare('SELECT digest FROM migration_checkpoint').all()
-			if (prior.length === 1 && prior[0]?.digest === digest) return
-			if (prior.length || this.db.prepare('SELECT 1 FROM requests LIMIT 1').get() ||
-				this.db.prepare('SELECT 1 FROM events LIMIT 1').get() || this.db.prepare('SELECT 1 FROM preflights LIMIT 1').get()) {
+			const state = identityColumns.has('provisioning_state')
+				? (this.db.prepare('SELECT provisioning_state FROM identity').get() as { provisioning_state: string } | undefined)?.provisioning_state
+				: undefined
+			if (prior.length === 1 && prior[0]?.digest === digest) {
+				if (state === 'ready-imported' || state === undefined) return
+				throw new Error('CL checkpoint marker exists but initialization did not commit')
+			}
+			if (state !== undefined && state !== 'pending-import') throw new Error('CL checkpoint import is not in its explicit pending state')
+			if (prior.length || ['requests','preflights','events','jobs','children','paid_events','request_nonces','skipped_events','blocked_sources','migrated_holds']
+				.some((table) => this.db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get())) {
 				throw new Error('CL checkpoint requires an unused admission store')
 			}
 			const addRequest = this.db.prepare("INSERT OR IGNORE INTO requests (client,payment_key,fingerprint,state) VALUES (?,?,?,'queued')")
@@ -318,7 +529,18 @@ export class ClAdmission {
 			const addBlock = this.db.prepare('INSERT INTO blocked_sources VALUES (?)')
 			for (const block of root.blockedBlocks) addBlock.run(block)
 			this.db.prepare('INSERT INTO migration_checkpoint VALUES (?)').run(digest)
-		})
+			if (identityColumns.has('legacy_floor')) {
+				const identity = this.db.prepare('SELECT legacy_floor FROM identity').get() as { legacy_floor: number | null } | undefined
+				if (!identity || (identity.legacy_floor !== null && identity.legacy_floor !== floor)) {
+					throw new Error('CL checkpoint legacy source boundary conflicts with the initialized ledger')
+				}
+				this.db.prepare('UPDATE identity SET legacy_floor=? WHERE ledger_id=?').run(floor, config.ledgerId)
+			}
+			if (identityColumns.has('instance_id') && identityColumns.has('provisioning_state')) {
+				const changed = this.db.prepare("UPDATE identity SET provisioning_state='ready-imported' WHERE ledger_id=? AND provisioning_state='pending-import'").run(config.ledgerId)
+				if (changed.changes !== 1) throw new Error('CL checkpoint initialization state did not commit exactly once')
+			}
+		}) } finally { this.migrationWrite = false }
 	}
 
 	private prior(reservation: ClReservation): Prior | undefined {
@@ -329,6 +551,7 @@ export class ClAdmission {
 	}
 
 	private write<T>(action: () => T): T {
+		if (this.importMode && !this.migrationWrite) throw new Error('CL migration-only handle cannot perform runtime admission')
 		try {
 			this.db.exec('BEGIN IMMEDIATE')
 			try {
@@ -482,7 +705,6 @@ export class ClAdmission {
 		if (!this.prior(reservation)) return empty
 		const job = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)
 		if (!job) {
-			if (!this.config.checkpointSha256) return empty
 			const migrated = this.db.prepare(`SELECT e.event_key,p.tx_hash AS paid_hash,h.event_key AS hold_key,h.tx_hash AS held_hash
 				FROM events e LEFT JOIN paid_events p USING(event_key) LEFT JOIN migrated_holds h USING(event_key)
 				WHERE e.client=? AND e.payment_key=? ORDER BY e.event_key`).all(reservation.client,reservation.paymentKey)
@@ -527,15 +749,15 @@ export class ClAdmission {
 	}
 
 	private checkRows(rows: readonly Row[]): void {
-		if (this.config.checkpointSha256) {
-			const blocked = this.db.prepare('SELECT 1 FROM blocked_sources WHERE block_number=?')
-			const unavailable = [...new Set(rows.map((row) => row.blockNumber))].filter((block) => blocked.get(block))
-			if (unavailable.length) throw refusal('CL source blocks have unresolved baseline reservations', unavailable)
-		}
+		const blocked = this.db.prepare('SELECT 1 FROM blocked_sources WHERE block_number=?')
+		const unavailable = [...new Set(rows.map((row) => row.blockNumber))].filter((block) => blocked.get(block))
+		if (unavailable.length) throw refusal('CL source blocks have unresolved baseline reservations', unavailable)
 		const sums = new Map<number, bigint>()
 		const duplicate = this.db.prepare('SELECT 1 FROM events WHERE event_key=?')
 		for (const row of rows) {
-			if (row.blockNumber < this.config.firstSourceBlock) throw refusal('CL source block baseline is unknown', [row.blockNumber])
+			if (this.legacyFloor !== undefined && row.blockNumber < this.legacyFloor) {
+				throw refusal('CL legacy source prefix remains unaccounted', [row.blockNumber])
+			}
 			if (duplicate.get(row.eventKey)) throw refusal('CL source event already reserved or paid', [row.blockNumber])
 			sums.set(row.blockNumber, (sums.get(row.blockNumber) ?? 0n) + row.amount)
 		}
@@ -588,7 +810,9 @@ export class ClAdmission {
 
 	waiting(reservation: ClReservation): 'ADMITTED_WAITING' | 'PREFLIGHT_RETRY' | 'GAS_CAP_CLOSED' | undefined {
 		const prior = this.prior(reservation)
-		if (prior) return prior.state === 'queued' ? 'ADMITTED_WAITING' : undefined
+		// Imported legacy rows can be represented as queued for fingerprint continuity without
+		// owning a signer job. Never report those historical rows as live admitted work.
+		if (prior) return prior.state === 'queued' && this.jobOwned(reservation.client,reservation.paymentKey) ? 'ADMITTED_WAITING' : undefined
 		const marker = this.preflightState(reservation)
 		return marker === 'closed' ? 'GAS_CAP_CLOSED' : marker === 'open' ? 'PREFLIGHT_RETRY' : undefined
 	}

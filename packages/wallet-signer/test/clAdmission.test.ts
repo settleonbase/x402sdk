@@ -15,7 +15,18 @@ const iface = new Interface([
 const contract = '0x' + '12'.repeat(20)
 const wallet = '0x' + '13'.repeat(20)
 const cnet = 10n ** 18n
-const ledgerConfig = { ledgerId: 'a'.repeat(32), firstSourceBlock: 100 }
+const ledgerConfig = { ledgerId: 'a'.repeat(32) }
+const ledgerInstanceIds = new Map<string, string>()
+function initializeLedger(dir: string, config: { ledgerId: string }) {
+	const ledgerInstanceId = initializeClAdmission(dir, config)
+	ledgerInstanceIds.set(dir, ledgerInstanceId)
+	return { ...config, ledgerInstanceId }
+}
+function openLedger(dir: string, config: { ledgerId: string }) {
+	const ledgerInstanceId = ledgerInstanceIds.get(dir)
+	assert.ok(ledgerInstanceId, 'test ledger initialization must return an identity binding')
+	return new ClAdmission(dir, { ...config, ledgerInstanceId })
+}
 
 function request(client: string, blockRows: readonly [number, number, bigint][]) {
 	const sources = blockRows.map(([blockNumber, withdrawalIndex]) => ({ blockNumber, withdrawalIndex }))
@@ -30,19 +41,19 @@ function request(client: string, blockRows: readonly [number, number, bigint][])
 test('mixed-block admission is atomic and cross-client retries preserve the ledger after restart', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-admission-'))
 	try {
-		initializeClAdmission(dir, ledgerConfig)
-		assert.throws(() => initializeClAdmission(dir, ledgerConfig), /EEXIST/)
-		let ledger = new ClAdmission(dir, ledgerConfig)
+		initializeLedger(dir, ledgerConfig)
+		assert.throws(() => initializeLedger(dir, ledgerConfig), /EEXIST/)
+		let ledger = openLedger(dir, ledgerConfig)
 		const put = (r: ReturnType<typeof request>) => ledger.admit(r.reservation, clSourceRows(r.data, r.sources))
 		const first = request('claim', [[100, 1, 3n * cnet], [101, 2, 4n * cnet]])
 		assert.equal(put(first), 'queued')
 		assert.throws(() => put(request('lab', [[102, 3, cnet], [100, 4, cnet + 1n]])), /cap exceeded/)
 		assert.equal(put(request('lab', [[102, 3, cnet]])), 'queued')
 		assert.throws(() => put(request('lab', [[100, 1, cnet]])), /already reserved or paid/)
-		assert.throws(() => put(request('claim', [[99, 1, 1n]])), /baseline is unknown/)
+		assert.equal(put(request('claim', [[99, 1, cnet]])), 'queued', 'a valid unblocked source below the legacy floor is independent of the global baseline')
 		ledger.beginSigning(first.reservation, wallet, 0)
 		ledger.close()
-		ledger = new ClAdmission(dir, ledgerConfig)
+		ledger = openLedger(dir, ledgerConfig)
 		assert.equal(put(first), 'signing')
 		assert.equal(ledger.walletHasUncertainClaim(wallet), true)
 		assert.throws(() => ledger.beginSigning(first.reservation, wallet, 1), /already claimed/)
@@ -52,6 +63,70 @@ test('mixed-block admission is atomic and cross-client retries preserve the ledg
 	} finally {
 		rmSync(dir, { recursive: true, force: true })
 	}
+})
+
+test('an explicitly initialized empty ledger admits a valid request below the legacy source floor without a global checkpoint', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-independent-source-'))
+	try {
+		const config = { ledgerId: 'b'.repeat(32) }
+		initializeLedger(dir, config)
+		const ledger = openLedger(dir, config)
+		try {
+			const earlier = request('claim', [[99, 180, cnet]])
+			const rows = clSourceRows(earlier.data, earlier.sources)
+			assert.equal(rows[0]?.eventKey, earlier.events[0])
+			assert.equal(ledger.admit(earlier.reservation, rows), 'queued')
+			assert.equal(ledger.state(earlier.reservation), 'queued')
+		} finally { ledger.close() }
+	} finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('runtime opening never creates a missing ledger or accepts a same-ledger replacement instance', () => {
+	const originalDir = mkdtempSync(join(tmpdir(), 'cl-instance-original-'))
+	const replacementDir = mkdtempSync(join(tmpdir(), 'cl-instance-replacement-'))
+	try {
+		const config = { ledgerId: 'c'.repeat(32) }
+		assert.throws(() => new ClAdmission(originalDir, config), /not been provisioned/)
+		const originalId = initializeClAdmission(originalDir, config)
+		const replacementId = initializeClAdmission(replacementDir, config)
+		assert.notEqual(originalId, replacementId)
+		assert.throws(() => new ClAdmission(originalDir, { ...config, ledgerInstanceId: replacementId }), /identity/)
+		const original = new ClAdmission(originalDir, { ...config, ledgerInstanceId: originalId })
+		original.close()
+	} finally {
+		rmSync(originalDir, { recursive: true, force: true })
+		rmSync(replacementDir, { recursive: true, force: true })
+	}
+})
+
+test('independent requests share the source-block cap, accept exactly four CNET, and reject one wei over', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-shared-source-cap-'))
+	try {
+		initializeLedger(dir, ledgerConfig)
+		const ledger = openLedger(dir, ledgerConfig)
+		try {
+			const firstRequest = request('claim', [[100, 181, 3n * cnet]])
+			const secondRequest = request('claim', [[100, 182, 2n * cnet]])
+			assert.equal(ledger.admit(firstRequest.reservation, clSourceRows(firstRequest.data, firstRequest.sources)), 'queued')
+			assert.throws(() => ledger.admit(secondRequest.reservation, clSourceRows(secondRequest.data, secondRequest.sources)), /cap exceeded/)
+			assert.equal(ledger.state(secondRequest.reservation), undefined)
+		} finally { ledger.close() }
+	} finally { rmSync(dir, { recursive: true, force: true }) }
+
+	const exactDir = mkdtempSync(join(tmpdir(), 'cl-shared-source-exact-cap-'))
+	try {
+		initializeLedger(exactDir, ledgerConfig)
+		const ledger = openLedger(exactDir, ledgerConfig)
+		try {
+			const firstRequest = request('claim', [[100, 183, 3n * cnet]])
+			const secondRequest = request('claim', [[100, 184, cnet]])
+			assert.equal(ledger.admit(firstRequest.reservation, clSourceRows(firstRequest.data, firstRequest.sources)), 'queued')
+			assert.equal(ledger.admit(secondRequest.reservation, clSourceRows(secondRequest.data, secondRequest.sources)), 'queued')
+			const over = request('claim', [[100, 185, 1n]])
+			assert.throws(() => ledger.admit(over.reservation, clSourceRows(over.data, over.sources)), /cap exceeded/)
+			assert.equal(ledger.state(over.reservation), undefined)
+		} finally { ledger.close() }
+	} finally { rmSync(exactDir, { recursive: true, force: true }) }
 })
 
 test('source rows and settlement logs must match exact calldata, including every event', () => {
@@ -105,8 +180,8 @@ test('estimation isolates one failed wallet and enforces the caller and policy c
 test('a failed or interrupted preflight survives restart without reserving any events or quota', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-preflight-'))
 	try {
-		initializeClAdmission(dir, ledgerConfig)
-		let ledger = new ClAdmission(dir, ledgerConfig)
+		initializeLedger(dir, ledgerConfig)
+		let ledger = openLedger(dir, ledgerConfig)
 		const r = request('claim', [[100, 11, 4n * cnet]])
 		const next = request('lab', [[100, 12, 1n], [101, 13, cnet]])
 		const retry = request('claim', [[102, 14, 2n * cnet]])
@@ -118,7 +193,7 @@ test('a failed or interrupted preflight survives restart without reserving any e
 		assert.throws(() => ledger.beginSigning(r.reservation, wallet, 0), /could be unknown|may be unknown/)
 		ledger.close()
 
-		ledger = new ClAdmission(dir, ledgerConfig)
+		ledger = openLedger(dir, ledgerConfig)
 		assert.equal(ledger.waiting(r.reservation), 'PREFLIGHT_RETRY')
 		assert.throws(() => ledger.waiting({ ...r.reservation, fingerprint: next.reservation.fingerprint }), /different preflight/)
 		assert.equal(ledger.admit(next.reservation, rows(next)), 'queued', 'preflight does not consume another request’s remaining quota')
@@ -127,7 +202,8 @@ test('a failed or interrupted preflight survives restart without reserving any e
 		assert.equal(ledger.waiting(r.reservation), undefined)
 		assert.equal(ledger.waiting(retry.reservation), 'PREFLIGHT_RETRY')
 		assert.equal(ledger.admit(retry.reservation, rows(retry)), 'queued')
-		assert.equal(ledger.waiting(retry.reservation), 'ADMITTED_WAITING')
+		assert.equal(ledger.waiting(retry.reservation), undefined,
+			'an admitted request without a durable signer job is not reported as live waiting work')
 		ledger.beginSigning(retry.reservation, wallet, 0)
 		assert.equal(ledger.waiting(retry.reservation), undefined)
 		ledger.close()
@@ -142,8 +218,8 @@ test('a restarted waiting-wallet ticket resumes only with matching durable queue
 	const { AuditLog } = await import('../src/audit')
 	const dir = mkdtempSync(join(tmpdir(), 'cl-waiting-ticket-'))
 	try {
-		initializeClAdmission(dir, ledgerConfig)
-		const ledger = new ClAdmission(dir, ledgerConfig)
+		initializeLedger(dir, ledgerConfig)
+		const ledger = openLedger(dir, ledgerConfig)
 		const r = request('claim', [[100, 15, 1n]])
 		const base = { client: r.reservation.client, array: 'cl', chainId: 224422, candidates: [], to: contract,
 			data: r.data, value: 0n, gasLimit: 800_000n, maxInflightPerKey: 1,
@@ -175,8 +251,8 @@ test('a restarted waiting-wallet ticket resumes only with matching durable queue
 test('gas cap closure fences only the same unsent key across restart and preserves quota for its children', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-gas-cap-'))
 	try {
-		initializeClAdmission(dir, ledgerConfig)
-		let ledger = new ClAdmission(dir, ledgerConfig)
+		initializeLedger(dir, ledgerConfig)
+		let ledger = openLedger(dir, ledgerConfig)
 		const batch = request('claim', [[100, 20, 2n * cnet], [100, 21, 2n * cnet]])
 		const left = request('claim', [[100, 20, 2n * cnet]])
 		const right = request('claim', [[100, 21, 2n * cnet]])
@@ -186,7 +262,7 @@ test('gas cap closure fences only the same unsent key across restart and preserv
 		assert.equal(ledger.closeGasCap(batch.reservation), true)
 		ledger.close()
 
-		ledger = new ClAdmission(dir, ledgerConfig)
+		ledger = openLedger(dir, ledgerConfig)
 		assert.equal(ledger.waiting(batch.reservation), 'GAS_CAP_CLOSED')
 		ledger.discardPreflight(batch.reservation)
 		assert.throws(() => ledger.startPreflight(batch.reservation, rows(batch)), /permanently closed/)
@@ -207,8 +283,8 @@ test('gas cap closure fences only the same unsent key across restart and preserv
 test('one durable autonomous parent survives restart and owns every internal child without another admission', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-job-parent-'))
 	try {
-		initializeClAdmission(dir, ledgerConfig)
-		let ledger = new ClAdmission(dir,ledgerConfig)
+		initializeLedger(dir, ledgerConfig)
+		let ledger = openLedger(dir,ledgerConfig)
 		const r = request('claim', [[100, 30, 2n * cnet], [100, 31, 2n * cnet]])
 		const call = { array: 'cl', to: contract, data: r.data, sources: r.sources.map((row) => ({ ...row, beneficiary: wallet })) }
 		const parent = { ...r.reservation, fingerprint: clJobFingerprint(call) }
@@ -219,7 +295,7 @@ test('one durable autonomous parent survives restart and owns every internal chi
 		assert.equal(admissions,1)
 		ledger.close()
 
-		ledger = new ClAdmission(dir,ledgerConfig)
+		ledger = openLedger(dir,ledgerConfig)
 		assert.deepEqual(ledger.jobStatus(parent).rows.map(({ status }) => status), ['PENDING','PENDING'])
 		const original = ledger.nextJobs(2)[0]!.job
 		assert.deepEqual(original.indexes,[0,1])
@@ -257,8 +333,8 @@ test('one durable autonomous parent survives restart and owns every internal chi
 test('a finalized child credits its exact paid event, keeps a different or missing beneficiary row reserved, and never signs it again', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-partial-child-'))
 	try {
-		initializeClAdmission(dir,ledgerConfig)
-		let ledger = new ClAdmission(dir,ledgerConfig)
+		initializeLedger(dir,ledgerConfig)
+		let ledger = openLedger(dir,ledgerConfig)
 		const r = request('claim',[[100,33,2n*cnet],[100,34,2n*cnet]])
 		const call = { array:'cl',to:contract,data:r.data,sources:r.sources.map((source) => ({ ...source, beneficiary:wallet })) }
 		const parent = { ...r.reservation,fingerprint:clJobFingerprint(call) }
@@ -277,7 +353,7 @@ test('a finalized child credits its exact paid event, keeps a different or missi
 		ledger.recordChildPayments(child,wallet,0,hash,clReceiptPaymentKeys(contract,r.data,logs,expected)!)
 		ledger.close()
 
-		ledger = new ClAdmission(dir,ledgerConfig)
+		ledger = openLedger(dir,ledgerConfig)
 		assert.deepEqual(ledger.jobStatus(parent),{status:'UNKNOWN',rows:[
 			{eventKey:r.events[0],status:'PAID',txHash:hash},
 			{eventKey:r.events[1],status:'UNKNOWN',txHash:hash},
@@ -296,8 +372,8 @@ test('a finalized child credits its exact paid event, keeps a different or missi
 test('guarded ABI binds authenticated recipients and keeps a finalized skipped event reserved across restart', () => {
 	const dir = mkdtempSync(join(tmpdir(),'cl-guarded-receipt-'))
 	try {
-		initializeClAdmission(dir,ledgerConfig)
-		let ledger = new ClAdmission(dir,ledgerConfig)
+		initializeLedger(dir,ledgerConfig)
+		let ledger = openLedger(dir,ledgerConfig)
 		const r = request('claim',[[100,35,2n*cnet],[100,36,2n*cnet]])
 		const changed = '0x' + '23'.repeat(20)
 		const oldPayees = [wallet,wallet]
@@ -327,7 +403,7 @@ test('guarded ABI binds authenticated recipients and keeps a finalized skipped e
 			clReceiptSkippedKeys(contract,data,[paid,skipped]),data)
 		ledger.close()
 
-		ledger = new ClAdmission(dir,ledgerConfig)
+		ledger = openLedger(dir,ledgerConfig)
 		assert.deepEqual(ledger.jobStatus(parent),{ status: 'HELD',rows: [
 			{ eventKey: r.events[0],status: 'PAID',txHash: hash },
 			{ eventKey: r.events[1],status: 'SKIPPED',txHash: hash },
