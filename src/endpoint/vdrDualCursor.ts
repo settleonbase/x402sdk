@@ -106,6 +106,20 @@ export type RetiredBoundary = {
 	retiredAt: string
 }
 
+/**
+ * A reward row whose validator could not be resolved to a guardian yet (CL-1204D R6). It is not paid and its event
+ * key is not consumed. It sits here, persisted with the cursor, and moves to pending once the store binds it.
+ */
+export type UnresolvedRowJson = {
+	eventKey: string
+	blockNumber: number
+	withdrawalIndex: number
+	validatorIndex: number
+	amount: string
+	scanLine: 'historical' | 'realtime'
+	reason: string
+}
+
 export type DualCursorMetrics = {
 	/** Last measured realtime enqueue→flush-ready delay samples (ms). */
 	realtimeLatencyMsSamples: number[]
@@ -126,6 +140,8 @@ export type DualCursorMetrics = {
 	retiredBoundaries?: RetiredBoundary[]
 	/** Reward event keys that are never selected for payment again by this daemon. See applyStartupHolds. */
 	explicitHolds?: ExplicitHolds
+	/** Blocks whose withdrawal indexes could not be read (the cursor does not pass them). Last one, count since start. */
+	unusableIndexRows?: { count: number; lastBlock: number; lastAt: string }
 }
 
 /**

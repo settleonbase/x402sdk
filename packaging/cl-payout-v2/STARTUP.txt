@@ -34,3 +34,12 @@
 八、认证传输
   - 配置 CONET_VALIDATOR_CL_PAYMENT_TLS_PORT、SERVER_NAME、SERVER_CERT_SHA256、CA、CERT、KEY（共同前缀 CONET_VALIDATOR_CL_PAYMENT_TLS_）及独立的 CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY。路径均为本机绝对路径，两把私钥必须为服务用户私有文件，不写日志。
   - 只连接 IPv4 回环。验证服务端 CA、指定 SAN 和钉定证书，客户端使用登记证书。GET 返回当前 OPEN generation。STOP 或没有可验证的 generation 时不发付款。POST 使用单次 nonce、短时效和原始正文的 Ed25519 签名；没有 TLS 配置时不会回退到 Unix 发款。
+
+九、守护库与项目清单（CL-1204D）
+  - CONET_CL_GUARDIAN_DB_FILE=<专用目录>/guardian.jsonl：守护库文件，服务用户私有（0600）。未设置时守护库步骤不运行，
+    启动输出 ALERT guardian_store_not_ready reason=guardian_db_not_configured，所有行保持未解析、不付款。
+  - CONET_CL_PROJECT_PUBKEYS_FILE：可选，项目清单路径。缺省为包内 deployments/conet-lab-mining-pool-pubkeys.json。
+    清单的 SHA256 与条数由代码固定校验，环境变量只选择路径，不能关闭校验。
+  - 守护库以本地节点的 finalized 块为尾（getBlock('finalized')）；finalized 不可用时不推进、ALERT、不付款，不退回到 head。
+  - 以下为建议值，待 V 与 CoNET L1 finality 滞后核实后复审：每窗口 2000 块，每 20 个窗口巡检一次，
+    游标落后 5000 块告警 guardian_unsynced；validUnbound 阈值 50000 行或 16 MiB。

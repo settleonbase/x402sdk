@@ -20,6 +20,7 @@ import {
 const PROXY = ethers.getAddress('0x' + '5a'.repeat(20))
 const AMT = 16_000_000_000n
 const H_HASH = '0x' + 'ab'.repeat(32)
+const SETTLE_IFACE = new ethers.Interface(['function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys)'])
 
 function keyOf(label: string): string {
 	return ethers.id(`flush-it:${label}`).toLowerCase()
@@ -46,6 +47,7 @@ function writeLedger(file: string, pending: PendingEntryJson[], settleIntents: S
 		file,
 		JSON.stringify({
 			version: 2,
+			signerControl: { stop: false },
 			boundaryH: { blockNumber: 150, blockHash: H_HASH },
 			historicalCursor: 100,
 			realtimeCursor: 150,
@@ -77,24 +79,32 @@ function install(file: string, consumed: (key: string) => unknown, chain: ChainI
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_MAX_ENTRIES = '2'
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_HISTORICAL_FLUSH_FLOOR = '8'
 	delete process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_PACK_HASH
-	const receipts = new Map<string, { status: number }>()
+	const receipts = new Map<string, { status: number; hash: string; blockNumber: number; blockHash: string }>()
 	const sent: Env['sent'] = []
+	const settledKeys = new Set<string>()
 	const provider = {
+		async getNetwork() {
+			return { chainId: 224422n }
+		},
+		async getBlock(tag: string | number) {
+			const n = tag === 'finalized' ? 150 : Number(tag)
+			return { number: n, hash: n === 150 ? H_HASH : '0x' + n.toString(16).padStart(64, '0') }
+		},
 		async getFeeData() {
 			return { gasPrice: 1_000_000_000n, maxFeePerGas: null }
 		},
 		async getTransactionReceipt(hash: string) {
 			return receipts.get(hash) ?? null
 		},
-		async getTransaction(_hash: string) {
-			return chain.tx ?? null
+		async getTransaction(hash: string) {
+			return chain.tx ? { hash, from: chain.tx.from, nonce: chain.tx.nonce, to: PROXY, data: inflightIntentData } : null
 		},
 		async getTransactionCount(_addr: string, _tag: string) {
 			return chain.latest ?? 0
 		},
 	}
 	const contract = {
-		consumedRewardEventKey: async (k: string) => consumed(k),
+		consumedRewardEventKey: async (k: string) => (settledKeys.has(k.toLowerCase()) ? true : consumed(k)),
 		settleNodeRewards: { estimateGas: async (g: unknown[]) => (chain.estimate ?? (() => 100000n))(g.length) },
 	}
 	__setFlushTestHooks({
@@ -105,7 +115,8 @@ function install(file: string, consumed: (key: string) => unknown, chain: ChainI
 			const hash = ethers.id(`flush-it-tx:${sent.length + 1}`)
 			sent.push({ idem: tx.idempotencyKey })
 			if (chain.signerFail) throw new Error(chain.signerFail)
-			receipts.set(hash, { status: 1 })
+			receipts.set(hash, { status: 1, hash, to: PROXY, blockNumber: 150, blockHash: H_HASH } as { status: number; hash: string; blockNumber: number; blockHash: string })
+			for (const k of SETTLE_IFACE.decodeFunctionData('settleNodeRewards', tx.data)[2]) settledKeys.add(String(k).toLowerCase())
 			return { hash }
 		},
 	})
@@ -116,30 +127,35 @@ function freshDir(): string {
 	return mkdtempSync(path.join(process.env.VDR_TEST_TMP || tmpdir(), 'flush-it-'))
 }
 
-test('B1: second sub-batch consumed removal keeps the first sub-batch intent, settled total and cursors', async () => {
+test('B1: second sub-batch consumed removal keeps the first sub-batch intent, settled total and cursors; C is retained, not signed', async () => {
 	const file = path.join(freshDir(), 'state.json')
 	const A = seed('A', 1)
 	const B = seed('B', 1)
 	const C = seed('C', 2)
-	writeLedger(file, [pendingJson(A), pendingJson(B), pendingJson(C)])
+	const E = seed('E', 3)
+	writeLedger(file, [pendingJson(A), pendingJson(B), pendingJson(C), pendingJson(E)])
 	const env = install(file, (k) => k === keyOf('C'))
 	try {
 		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
 	} finally {
 		__setFlushTestHooks(null)
 	}
-	assert.equal(env.sent.length, 1, 'exactly one settle tx for [A,B]; C is consumed and not signed')
+	// C is consumed on chain and has no local intent. It is never signed. E, which comes after C, is signed in the same tick:
+	// a retained row does not block the rows behind it.
+	assert.equal(env.sent.length, 2, 'two settle txs, [A,B] and [E]; C is not signed')
 	const s = peekValidatorClRewardPayoutState()
-	assert.equal(s.settleIntents.length, 1, 'first sub-batch intent survives the later consumed removal')
-	assert.equal(s.settleIntents[0]!.status, 'confirmed')
-	assert.deepEqual([...s.settleIntents[0]!.eventKeys].sort(), [keyOf('A'), keyOf('B')].sort())
-	assert.equal(s.firstBatchSettledWei, (AMT * 2n).toString(), 'settled total of the first sub-batch is kept')
-	assert.equal(s.pending.length, 0, 'A and B removed on confirm, C removed as consumed')
+	assert.equal(s.settleIntents.length, 2, 'the first sub-batch intent survives the later consumed removal')
+	const ab = s.settleIntents.find((i) => i.eventKeys.map((k) => k.toLowerCase()).includes(keyOf('A')))
+	assert.equal(ab?.status, 'confirmed')
+	assert.deepEqual([...(ab?.eventKeys ?? [])].sort(), [keyOf('A'), keyOf('B')].sort())
+	assert.deepEqual(s.settleIntents.map((i) => i.eventKeys).flat().filter((k) => k.toLowerCase() === keyOf('C')), [], 'C never enters an intent')
+	// The settled total is A + B + E. C adds nothing to the first batch total, so the block allowance is unchanged by it.
+	assert.equal(s.firstBatchSettledWei, (AMT * 3n).toString(), 'the settled total is A + B + E; C is not counted')
+	assert.deepEqual(s.pending.map((p) => p.eventKey.toLowerCase()), [keyOf('C')], 'C is retained as consumed with no local intent: not signed, not removed')
 	assert.equal(s.historicalCursor, 100)
 	assert.equal(s.realtimeCursor, 150)
 	assert.equal(s.boundaryH?.blockNumber, 150)
 })
-
 test('B2/B3: a consumed-read error is UNKNOWN: not signed, pending kept', async () => {
 	const file = path.join(freshDir(), 'state.json')
 	const A = seed('A', 1)
@@ -259,6 +275,7 @@ test('B2: prepared intent whose consumed status is UNKNOWN is held, not resent',
 
 const SIGNER_ADDR = ethers.getAddress('0x' + '22'.repeat(20))
 
+let inflightIntentData = '0x'
 function inflightBroadcast(file: string, label: string): void {
 	const intent = prepareSettleIntent({
 		to: PROXY,
@@ -269,6 +286,7 @@ function inflightBroadcast(file: string, label: string): void {
 		keyArray: 'test-key-array',
 		scanLines: ['historical'],
 	})
+	inflightIntentData = intent.data
 	writeLedger(file, [pendingJson(seed(label, 1))], [{ ...intent, status: 'broadcast', txHash: ethers.id('old-tx') }])
 }
 
@@ -282,16 +300,29 @@ async function runRecover(file: string, consumed: (key: string) => unknown, chai
 	return env
 }
 
-test('B2 replace: nonce consumed without receipt and key still open => rebuild once, then confirmed', async () => {
+test('B2 replace: nonce consumed without receipt and key still open => held, not rebuilt (product policy, 08b8b29)', async () => {
 	const file = path.join(freshDir(), 'state.json')
 	inflightBroadcast(file, 'A')
-	const env = await runRecover(file, () => false, { tx: { from: SIGNER_ADDR, nonce: 5 }, latest: 6 })
-	assert.equal(env.sent.length, 1, 'one rebuilt settle after provable replace/drop')
+	const lines: string[] = []
+	const original = console.log
+	console.log = (...args: unknown[]) => {
+		lines.push(args.map((a) => String(a)).join(' '))
+	}
+	let env: Env
+	try {
+		env = await runRecover(file, () => false, { tx: { from: SIGNER_ADDR, nonce: 5 }, latest: 6 })
+	} finally {
+		console.log = original
+	}
+	// A replaced transaction is held: no rebuild, no new idempotencyKey, no new signature (a second signature could pay twice).
+	assert.equal(env.sent.length, 0, 'no new signature for the replaced batch')
 	const s = peekValidatorClRewardPayoutState()
-	assert.equal(s.pending.length, 0)
-	assert.equal(s.settleIntents.find((i) => i.status === 'confirmed')?.eventKeys[0], keyOf('A'))
+	assert.equal(s.settleIntents.length, 1, 'no new intent: the replaced record is the only one')
+	assert.equal(s.settleIntents[0]!.status, 'broadcast', 'the replaced record stays open and keeps its keys owned')
+	assert.equal(s.settleIntents.some((i) => i.status === 'confirmed'), false, 'nothing is confirmed')
+	assert.deepEqual(s.pending.map((p) => p.eventKey.toLowerCase()), [keyOf('A')], 'A stays in the ledger')
+	assert.ok(lines.some((l) => l.includes('replaced/dropped intent held: no rebuild')), 'the hold is logged')
 })
-
 test('B2 wait: nonce not yet consumed => no rebuild, no resend', async () => {
 	const file = path.join(freshDir(), 'state.json')
 	inflightBroadcast(file, 'A')

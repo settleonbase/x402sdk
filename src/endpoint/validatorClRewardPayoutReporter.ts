@@ -143,22 +143,22 @@ import {
 	type StopControlCommand,
 	type StopControlServer,
 } from './claimStopControl'
+import { CL_SOURCE_BLOCK_CAP_WEI } from './clLimits'
+import { getGuardianStoreInstance, type GuardianStatus, type GuardianStore, type Resolution } from './guardianDb'
+import { UnresolvedSidecar, unresolvedSidecarPath } from './unresolvedSidecar'
 import {
-	CL_REWARD_MAX_WEI,
-	ATTRIBUTION_CONFIG_ENV,
-	DepositHistory,
-	VerdictStore,
-	blockTable,
-	judgeWithdrawal,
-	loadAttributionRules,
-	payeeStillCurrent,
-	type JudgedWithdrawal,
-	type AttributionRules,
-	type ChainReads,
-	type DepositLog,
-	type SavedVerdict,
-	type ValidatorRecord,
-} from './clAttribution'
+	activeGuardianLibraryFile,
+	defaultProjectPubkeysFile,
+	ethersFinalizedTip,
+	ethersGuardianRpc,
+	guardianLibraryStep,
+	guardianLibraryStepWithKeysForTest,
+	refreshGuardianForPayee,
+	resetGuardianLibraryDriverForTest,
+	type GuardianLibraryConfig,
+} from './clGuardianDriver'
+import { HttpBeaconIndexSource, type ProjectPubkeySource } from './guardianSync'
+import type { UnresolvedRowJson } from './vdrDualCursor'
 
 const PAYOUT_ABI = [
 	'function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys) external',
@@ -210,7 +210,9 @@ export type FlushTestHooks = {
 	/** Flush job watchdog cap in ms (test only; production reads CONET_VALIDATOR_CL_FLUSH_JOB_WATCHDOG_MS). */
 	flushJobWatchdogMs?: number
 	/** The judgement's rules and chain reads (test only). Without it a test build treats queued rows as cleared. */
-	attribution?: { rules: AttributionRules | null; reads?: ChainReads }
+	guardianStore?: GuardianStore
+	/** Test-only: the guardian library step with explicit config and project keys (the pinned list cannot be a test fixture). */
+	guardianLibrary?: { cfg: GuardianLibraryConfig; keys: ProjectPubkeySource }
 	/** Observe every committed scan window (test only). */
 	onScanCommit?: (rec: { line: ScanLine; from: number; okThrough: number }) => void
 	/** Observe a history skip over a realtime span (test only). */
@@ -1268,9 +1270,6 @@ const VDR_PAYOUT_GAS_LIMIT_DEFAULT = 800_000
 /** Maximum ceiling for an explicit tier; signer policy maxGas must be set to the same value. */
 const VDR_PAYOUT_GAS_LIMIT_TIER_MAX = 2_000_000
 
-/** CAP_B — first-batch executable amount hard gate (wei). */
-const CL_SOURCE_BLOCK_CAP_WEI = 4_000_000_000_000_000_000n
-
 function resolveGasLimit(): number {
 	const raw = process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_GAS_LIMIT?.trim()
 	if (!raw) return VDR_PAYOUT_GAS_LIMIT_DEFAULT
@@ -1873,6 +1872,9 @@ export function assertLoadableState(raw: unknown, cursorMin = -1): void {
 	if (raw.signerControl !== undefined) checkSignerControl(raw.signerControl)
 	checkSignerControlBinding(raw.signerControl, raw.settleIntents as unknown[])
 	checkSpanMetrics(raw, raw.boundaryH === null ? null : (raw.boundaryH as { blockNumber: number }).blockNumber)
+	if (isPlainRecord(raw.metrics) && raw.metrics.unresolved !== undefined && !(Array.isArray(raw.metrics.unresolved) && raw.metrics.unresolved.length === 0)) {
+		stateRefuse('STATE_UNRESOLVED_IN_LEDGER', 'metrics.unresolved is retired; parked rows live in the unresolved sidecar beside the ledger')
+	}
 	if (raw.firstBatchSettledWei !== undefined && !(typeof raw.firstBatchSettledWei === 'string' && STATE_DEC_RE.test(raw.firstBatchSettledWei))) {
 		stateRefuse('STATE_SCHEMA_INVALID', 'firstBatchSettledWei invalid')
 	}
@@ -2061,7 +2063,6 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			// Every ledger write passes here. Counted before the write: a failed write only costs one more reading of a range.
 			if (next.historicalCursor < base.historicalCursor || next.realtimeCursor < base.realtimeCursor) {
 				cursorRollbacks++
-				withdrawDepositHistories(Math.min(...[next.historicalCursor < base.historicalCursor ? next.historicalCursor : Infinity, next.realtimeCursor < base.realtimeCursor ? next.realtimeCursor : Infinity]))
 			}
 			// In the resident only the ops entry opens the business STOP; no other writer can, directly or by
 			// first editing the cached object.
@@ -2976,15 +2977,15 @@ const seenUsedOnChain = new Map<string, number>()
 
 /** Neither can ever be paid as things are, so neither may take a place at the head of the window. */
 function takesNoPlaceInWindow(p: PendingEntryJson, key: string): boolean {
-	return seenUsedOnChain.get(seenUsedKey(key)) === cursorRollbacks || BigInt(p.amount) > CL_REWARD_MAX_WEI
+	return seenUsedOnChain.get(seenUsedKey(key)) === cursorRollbacks || BigInt(p.amount) > CL_SOURCE_BLOCK_CAP_WEI
 }
 const seenUsedKey = (eventKey: string): string => `${stateCache?.file ?? ''}\n${eventKey}`
 
-/** A row above the limit of one payment is never signed under this configuration: it is said so, apart from the rest. */
+/** A row alone above the per-block cap can never be signed (the signer refuses any block past the cap): it is said so, apart from the rest. */
 function alertRowsAboveSingleLimit(state: DualCursorState): void {
-	const capWei = CL_REWARD_MAX_WEI
+	const capWei = CL_SOURCE_BLOCK_CAP_WEI
 	const above = state.pending.filter((p) => BigInt(p.amount) > capWei)
-	if (above.length) logger(Colors.red(`[validatorClRewardPayout] ALERT rows_above_the_single_payment_limit=${above.length} wei=${above.reduce((a, p) => a + BigInt(p.amount), 0n)} capWei=${capWei}; they stay in the queue, are not signed and take no place in the payment window`))
+	if (above.length) logger(Colors.red(`[validatorClRewardPayout] ALERT reason=exceeds_block_cap rows_above_the_source_block_cap=${above.length} wei=${above.reduce((a, p) => a + BigInt(p.amount), 0n)} capWei=${capWei}; they stay pending, are not signed and take no place in the payment window`))
 }
 
 function signableKeySet(state: DualCursorState): Set<string> {
@@ -2994,7 +2995,7 @@ function signableKeySet(state: DualCursorState): Set<string> {
 			.flatMap((i) => i.eventKeys.map((k) => k.toLowerCase()))
 	)
 	const holds = explicitHoldSets(state).all
-	return new Set(state.pending.filter((p) => { const k = p.eventKey.toLowerCase(); return !inflight.has(k) && !holds.has(k) && claimCleared(p) && !takesNoPlaceInWindow(p, k) }).map((p) => p.eventKey.toLowerCase()))
+	return new Set(state.pending.filter((p) => { const k = p.eventKey.toLowerCase(); return !inflight.has(k) && !holds.has(k) && (waitingOutsideWindow.get(k) ?? 0) <= judgingPass && !takesNoPlaceInWindow(p, k) }).map((p) => p.eventKey.toLowerCase()))
 }
 
 function stateForFlushPlan(state: DualCursorState): DualCursorState {
@@ -3172,187 +3173,31 @@ async function fetchBlockWithWithdrawals(
 	}
 }
 
-// ---------- reward / exit / attribution judgement (clAttribution.ts) ----------
-
-let attributionRulesCache: { value: AttributionRules | null } | null = null
-/** Loaded once per process. A configured file that does not load refuses; no configuration means all unknown. */
-function attributionRules(): AttributionRules | null {
-	if (!attributionRulesCache) {
-		const file = process.env[ATTRIBUTION_CONFIG_ENV]?.trim() ?? ''
-		attributionRulesCache = { value: file ? loadAttributionRules(file) : null }
-	}
-	return attributionRulesCache.value
-}
-
-let verdictStore: VerdictStore | null = null
-function attributionStore(): VerdictStore {
-	const file = `${resolveStateFile()}.attribution.jsonl`
-	if (verdictStore?.file !== file) {
-		verdictStore?.close()
-		verdictStore = new VerdictStore(file)
-	}
-	return verdictStore
-}
-const rulesDigest = (rules: AttributionRules | null): string => rules?.digest ?? 'unconfigured'
-
-async function beaconJson(route: string): Promise<any> {
-	const res = await fetch(`${resolveBeaconRestUrl()}${route}`, { signal: AbortSignal.timeout(20_000) })
-	if (!res.ok) throw new Error(`beacon http ${res.status}`)
-	return res.json()
-}
-
-const decimal = (value: unknown): bigint => {
-	if (typeof value !== 'string' || !/^[0-9]+$/.test(value)) throw new Error('beacon number is malformed')
-	return BigInt(value)
-}
-
-const DEPOSIT_IFACE = new ethers.Interface(['event DepositEvent(bytes pubkey, bytes withdrawal_credentials, bytes amount, bytes signature, bytes index)'])
-
-async function readDepositLogs(provider: ethers.JsonRpcProvider, depositContract: string, fromBlock: number, toBlock: number): Promise<DepositLog[]> {
-	const logs = await provider.getLogs({ address: depositContract, topics: [DEPOSIT_IFACE.getEvent('DepositEvent')!.topicHash], fromBlock, toBlock })
-	return logs.map((log) => {
-		const parsed = DEPOSIT_IFACE.parseLog({ topics: [...log.topics], data: log.data })
-		const amount = ethers.getBytes(parsed!.args.amount as string)
-		if (amount.length !== 8) throw new Error('deposit amount is not 8 bytes')
-		// little-endian gwei
-		const gwei = amount.reduceRight((sum, byte) => (sum << 8n) | BigInt(byte), 0n)
-		return { blockNumber: Number(log.blockNumber), logIndex: Number(log.index), pubkey: String(parsed!.args.pubkey).toLowerCase(), amountGwei: gwei }
-	})
-}
-
-/** One history per rule set for the life of the process: it only ever moves forward over ranges read completely. */
-const depositHistories = new Map<string, DepositHistory>()
-function withdrawDepositHistories(safeBlock: number): void {
-	for (const history of depositHistories.values()) {
-		if (history.withdrawAbove(safeBlock)) logger(Colors.red(`[validatorClRewardPayout] ALERT deposit_history_withdrawn: a cursor went back to block ${safeBlock}, below what the deposit history had read; rewards that need it stay undecided until this process is restarted`))
-	}
-}
-function depositHistory(provider: ethers.JsonRpcProvider, rules: AttributionRules): DepositHistory {
-	let history = depositHistories.get(rules.digest)
-	if (!history) {
-		if (!rules.deposits) throw new Error('deposit history is not configured')
-		const { contract: depositContract, snapshot } = rules.deposits
-		const chunk = Number(process.env.CONET_CL_DEPOSIT_LOG_CHUNK_BLOCKS || 5000)
-		history = new DepositHistory(snapshot, (from, to) => readDepositLogs(provider, depositContract, from, to), Number.isInteger(chunk) && chunk >= 1 && chunk <= 100_000 ? chunk : 5000)
-		depositHistories.set(rules.digest, history)
-	}
-	return history
-}
-
-/** Chain reads for one pass. Nothing is cached across passes and a failure is never cached: it is asked again. */
-function makeChainReads(provider: ethers.JsonRpcProvider, contract: ethers.Contract, rules: AttributionRules | null): ChainReads {
-	const records = new Map<number, Promise<ValidatorRecord>>()
-	let clock: Promise<{ genesis: bigint; secondsPerSlot: bigint; slotsPerEpoch: bigint }> | null = null
-	const keep = <K, V>(map: Map<K, Promise<V>>, key: K, read: () => Promise<V>): Promise<V> => {
-		let hit = map.get(key)
-		if (!hit) {
-			hit = read()
-			map.set(key, hit)
-			void hit.catch(() => map.delete(key))
-		}
-		return hit
-	}
-	return {
-		validatorRecord: (index) => keep(records, index, async () => {
-			const v = (await beaconJson(`/eth/v1/beacon/states/head/validators/${index}`))?.data?.validator
-			const credentials = String(v?.withdrawal_credentials ?? '').toLowerCase()
-			if (!v || typeof v.slashed !== 'boolean' || !/^0x[0-9a-f]{64}$/.test(credentials)) throw new Error('beacon validator record is malformed')
-			return { pubkey: String(v.pubkey).toLowerCase(), withdrawableEpoch: decimal(v.withdrawable_epoch), slashed: v.slashed, credentialPrefix: credentials.slice(0, 4) }
-		}),
-		epochOfBlock: async (blockNumber) => {
-			if (!clock) {
-				clock = (async () => {
-					const [g, spec] = await Promise.all([beaconJson('/eth/v1/beacon/genesis'), beaconJson('/eth/v1/config/spec')])
-					return { genesis: decimal(g?.data?.genesis_time), secondsPerSlot: decimal(spec?.data?.SECONDS_PER_SLOT), slotsPerEpoch: decimal(spec?.data?.SLOTS_PER_EPOCH) }
-				})()
-				void clock.catch(() => { clock = null })
-			}
-			const c = await clock
-			const block = await fetchBlockWithWithdrawals(provider, blockNumber)
-			if (!block?.timestamp || c.secondsPerSlot <= 0n || c.slotsPerEpoch <= 0n) throw new Error('block time is unreadable')
-			const at = BigInt(block.timestamp)
-			if (at < c.genesis) throw new Error('block time is before consensus genesis')
-			return (at - c.genesis) / c.secondsPerSlot / c.slotsPerEpoch
-		},
-		claimBindingAt: async (pubkey, blockNumber) => {
-			// As of the reward block: an old reward is never answered from the current holder.
-			const at = { blockTag: blockNumber }
-			const guardianId = BigInt(await contract.getNodeByValidatorPubkeyHash!(ethers.keccak256(pubkey), at))
-			if (guardianId === 0n) return { guardianId, beneficiary: ethers.ZeroAddress, forwardPubkey: '0x' }
-			const [beneficiary, node] = await Promise.all([contract.guardianIdBeneficiary!(guardianId, at), contract.getNodeValidator!(guardianId, at)])
-			return { guardianId, beneficiary: String(beneficiary), forwardPubkey: String(node[0]).toLowerCase() }
-		},
-		currentBeneficiary: async (guardianId) => String(await contract.guardianIdBeneficiary!(guardianId)),
-		depositOf: async (pubkey, throughBlock) => depositHistory(provider, rules!).entry(pubkey, throughBlock),
-	}
-}
-
-function attributionContext(provider: ethers.JsonRpcProvider, contract: ethers.Contract): { rules: AttributionRules | null; reads: ChainReads } {
-	// @send-stand-in-begin (removed from the production build)
-	if (flushTestHooks.attribution) {
-		const { rules, reads } = flushTestHooks.attribution
-		// Without reads of its own a test runs the reporter's real chain reads over its stand-in provider and contract.
-		return { rules, reads: reads ?? makeChainReads(provider, contract, rules) }
-	}
-	// @send-stand-in-end
-	const rules = attributionRules()
-	return { rules, reads: makeChainReads(provider, contract, rules) }
-}
+// ---------- reward payee resolution (CL-1204D): block withdrawal -> validatorIndex -> unified GuardianStore ----------
 
 /**
- * A block with a withdrawal that cannot be judged: the cursor does not pass it, so it is read again. Its other
- * rewards are judged on their own and may be queued meanwhile; `decided` carries them.
+ * The guardian store of this process. A test hook wins; otherwise the file named by CONET_CL_GUARDIAN_DB_FILE.
+ * Neither means the store is unavailable: every row is unknown and nothing is paid.
  */
-class AttributionUndecidedError extends Error {
-	readonly decided: PayoutEntry[]
-	constructor(message: string, decided: PayoutEntry[] = []) {
-		super(message)
-		this.decided = decided
-	}
+function guardianStoreForResolution(): GuardianStore | null {
+	if (flushTestHooks.guardianStore) return flushTestHooks.guardianStore
+	const file = activeGuardianLibraryFile() ?? process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? ''
+	if (!file) return null
+	return getGuardianStoreInstance(file)
 }
 
-const savedVerdict = (
-	cfg: string,
-	eventKey: string,
-	blockNumber: number,
-	withdrawalIndex: number,
-	amountWei: bigint,
-	validatorIndex: number,
-	v: Exclude<Awaited<ReturnType<typeof judgeWithdrawal>>, { cls: 'unknown' }>
-): SavedVerdict => ({
-	k: eventKey, cfg, cls: v.cls, blockNumber, withdrawalIndex, amountWei: amountWei.toString(), validatorIndex,
-	...(v.cls === 'excluded' ? { reason: v.reason, ...('evidence' in v ? { evidence: v.evidence } : {}) } : { guardianId: v.guardianId.toString(), beneficiary: v.beneficiary }),
-})
-
-type JudgedBlock = { rows: Map<string, JudgedWithdrawal & { withdrawalIndex: number }>; undecided: string | null }
-
-/** Judge every withdrawal a block paid to the proxy. A block that cannot be read, or one undecided withdrawal, leaves it undecided. */
-async function judgeBlock(block: RpcBlock | null, blockNumber: number, proxyLower: string, reads: ChainReads, rules: AttributionRules | null): Promise<JudgedBlock> {
-	const rows: JudgedBlock['rows'] = new Map()
-	if (!block || !Array.isArray(block.withdrawals)) return { rows, undecided: 'block_unreadable' }
-	let undecided: string | null = null
-	for (const w of block.withdrawals) {
-		if (String(w.address ?? '').toLowerCase() !== proxyLower) continue
-		const validatorIndex = Number(w.validatorIndex)
-		const withdrawalIndex = Number(w.index)
-		if (!Number.isSafeInteger(validatorIndex) || validatorIndex < 0 || !Number.isSafeInteger(withdrawalIndex) || withdrawalIndex < 0) return { rows, undecided: 'withdrawal_without_usable_indexes' }
-		const amountWei = BigInt(String(w.amount ?? '0')) * 1_000_000_000n
-		const eventKey = withdrawalEventKey(blockNumber, withdrawalIndex).toLowerCase()
-		const verdict = await judgeWithdrawal({ blockNumber, validatorIndex, amountWei }, reads, rules)
-		rows.set(eventKey, { eventKey, validatorIndex, withdrawalIndex, amountWei, verdict })
-		if (verdict.cls === 'unknown') undecided ??= `block_undecided:${verdict.reason}`
-	}
-	if (rows.size) {
-		const t = blockTable([...rows.values()])
-		logger(Colors.cyan(`[validatorClRewardPayout] block ${blockNumber} participants=${t.participants} payable miners=${t.payable.miners} events=${t.payable.events} wei=${t.payable.amountWei} payees=${t.payable.payees} excluded=${JSON.stringify(t.excluded)} unknown=${JSON.stringify(t.unknown)}`))
-	}
-	return { rows, undecided }
+/** One validator, resolved at the block that paid it. Without a store the answer is unknown(db_unavailable). */
+async function resolveGuardianRow(validatorIndex: number, blockNumber: number): Promise<Resolution> {
+	const store = guardianStoreForResolution()
+	if (!store) return { kind: 'unknown', reason: 'db_unavailable' }
+	return store.resolve(validatorIndex, blockNumber)
 }
 
 /**
- * Rows of one block for the pending queue. Every withdrawal to the proxy is judged on its own. Exits and amounts above
- * the limit are recorded and left out; payable rewards are queued, whoever the beneficiary is. While any withdrawal of
- * the block is undecided or unreadable the cursor does not pass the block.
+ * Rewards of one block for the pending queue. Every withdrawal to the proxy is resolved on its own.
+ * A zero amount is skipped (R5). A bound validator is queued for its guardian. Anything else is parked in
+ * `unresolvedOut` (R6): it is not paid, its event key is not consumed, and it does not stop the cursor.
+ * validUnbound is parked as suspended (R1′): with no default guardian configured it is never paid.
  */
 async function collectPayoutEntriesForBlock(
 	contract: ethers.Contract,
@@ -3360,45 +3205,44 @@ async function collectPayoutEntriesForBlock(
 	blockNumber: number,
 	block: RpcBlock,
 	scanLine: ScanLine,
-	provider: ethers.JsonRpcProvider
+	unresolvedOut: UnresolvedRowJson[]
 ): Promise<PayoutEntry[]> {
 	// @send-stand-in-begin (removed from the production build)
-	if (flushTestHooks.contract && !flushTestHooks.attribution) return standInEntries(contract, proxyLower, blockNumber, block, scanLine)
+	if (flushTestHooks.contract && !flushTestHooks.guardianStore) return standInEntries(contract, proxyLower, blockNumber, block, scanLine)
 	// @send-stand-in-end
-	const { rules, reads } = attributionContext(provider, contract)
-	const cfg = rulesDigest(rules)
-	const judged = await judgeBlock(block, blockNumber, proxyLower, reads, rules)
 	const entries: PayoutEntry[] = []
-	const decided: SavedVerdict[] = []
 	const nowMs = Date.now()
-	for (const { eventKey, validatorIndex, withdrawalIndex, amountWei, verdict: v } of judged.rows.values()) {
-		if (v.cls === 'unknown') continue
-		decided.push(savedVerdict(cfg, eventKey, blockNumber, withdrawalIndex, amountWei, validatorIndex, v))
-		if (v.cls === 'payable') {
-			entries.push({ guardianId: v.guardianId, amount: amountWei, eventKey, blockNumber, withdrawalIndex, scanLine, enqueuedAtMs: nowMs })
+	for (const w of block.withdrawals ?? []) {
+		if (String(w.address ?? '').toLowerCase() !== proxyLower) continue
+		const amountWei = BigInt(String(w.amount ?? '0')) * 1_000_000_000n
+		if (amountWei === 0n) continue
+		const withdrawalIndex = Number(w.index)
+		const validatorIndex = Number(w.validatorIndex)
+		// Without usable indexes the event key cannot be formed: the cursor must not pass this block. The refusal is loud:
+		// a red ALERT names the block, and the count is kept in metrics.
+		if (!Number.isSafeInteger(withdrawalIndex) || withdrawalIndex < 0 || !Number.isSafeInteger(validatorIndex) || validatorIndex < 0) {
+			logger(
+				Colors.red(
+					`[validatorClRewardPayout] ALERT withdrawal_without_usable_indexes block=${blockNumber} withdrawalIndex=${String(w.index)} validatorIndex=${String(w.validatorIndex)}: the history cursor does not pass this block until its indexes are readable`
+				)
+			)
+			const lastAt = new Date().toISOString()
+			await mutateState((s) => ({
+				...s,
+				metrics: { ...s.metrics, unusableIndexRows: { count: (s.metrics.unusableIndexRows?.count ?? 0) + 1, lastBlock: blockNumber, lastAt } },
+			}))
+			throw new Error('withdrawal_without_usable_indexes')
 		}
+		const eventKey = withdrawalEventKey(blockNumber, withdrawalIndex).toLowerCase()
+		const resolution = await resolveGuardianRow(validatorIndex, blockNumber)
+		if (resolution.kind === 'bound') {
+			entries.push({ guardianId: resolution.guardianId, amount: amountWei, eventKey, blockNumber, withdrawalIndex, scanLine, enqueuedAtMs: nowMs })
+			continue
+		}
+		const reason = resolution.kind === 'validUnbound' ? `validUnbound:${resolution.reason}` : resolution.reason
+		unresolvedOut.push({ eventKey, blockNumber, withdrawalIndex, validatorIndex, amount: amountWei.toString(), scanLine, reason })
 	}
-	// On disk before the caller commits the rows or moves a cursor.
-	attributionStore().save(decided)
-	if (judged.undecided !== null) throw new AttributionUndecidedError(`block ${blockNumber} is undecided: ${judged.undecided}`, entries)
 	return entries
-}
-
-/** True only for a row judged payable, under the rules in force, for the guardian and amount it carries. */
-function claimCleared(row: PendingEntryJson): boolean {
-	if ((waitingOutsideWindow.get(row.eventKey.toLowerCase()) ?? 0) > judgingPass) return false
-	// @send-stand-in-begin (removed from the production build)
-	if (flushTestHooks.provider && !flushTestHooks.attribution) return true
-	// @send-stand-in-end
-	const saved = attributionStore().get(rulesDigest(currentRules()), row.eventKey)
-	return !!saved && saved.cls === 'payable' && saved.guardianId === String(row.guardianId) && saved.amountWei === String(row.amount) && saved.blockNumber === row.blockNumber
-}
-
-function currentRules(): AttributionRules | null {
-	// @send-stand-in-begin (removed from the production build)
-	if (flushTestHooks.attribution) return flushTestHooks.attribution.rules
-	// @send-stand-in-end
-	return attributionRules()
 }
 
 /**
@@ -3412,113 +3256,261 @@ function leaveWindowForAWhile(entries: readonly PayoutEntry[]): void {
 }
 
 /**
- * The reward's own withdrawal, read again at its block (that one block, no range): the same index paying the proxy, the
- * validator the judgement was made for and the same amount. The boundary check does not see a block replaced above it.
+ * The reward's own withdrawal, read again at its block (that one block, no range): the same index paying the proxy and the
+ * same amount. The validator is not compared here: the guardian check at the same block (resolveGuardianRow) must give the
+ * queued guardian, and a guardian has one validator (binding_conflict), so the validator follows from that check. The
+ * boundary check does not see a block replaced above it.
  */
-function sourceWithdrawal(block: RpcBlock | null, proxyLower: string, entry: PayoutEntry, validatorIndex: number): 'same' | 'changed' | 'unreadable' {
+function sourceWithdrawal(block: RpcBlock | null, proxyLower: string, entry: PayoutEntry): 'same' | 'changed' | 'unreadable' {
 	if (!block || !Array.isArray(block.withdrawals) || !blockHashAtHeight(block, entry.blockNumber)) return 'unreadable'
 	const w = block.withdrawals.find((x) => Number(x.index) === entry.withdrawalIndex && String(x.address ?? '').toLowerCase() === proxyLower)
-	return w && Number(w.validatorIndex) === validatorIndex && BigInt(String(w.amount ?? '0')) * 1_000_000_000n === entry.amount ? 'same' : 'changed'
+	return w && BigInt(String(w.amount ?? '0')) * 1_000_000_000n === entry.amount ? 'same' : 'changed'
 }
 
 /**
  * Asked right before a batch is offered (and before a repeat): settleNodeRewards pays whoever the contract holds now.
- * A row whose beneficiary moved since its reward, or whose withdrawal is no longer in its block as it was judged, is
- * held back and leaves the window; one that cannot be read waits. Nothing that was not read is signed.
+ * Each row is checked against its own block (the same withdrawal, validator and amount) and against the guardian store
+ * (the same guardian, bound at the block). The chain's current beneficiary must equal the store's. A row that fails a
+ * check leaves the window for a while. A row that cannot be read waits. Nothing that was not read is signed.
  */
 async function rowsWithCurrentPayee(entries: PayoutEntry[], provider: ethers.JsonRpcProvider, contract: ethers.Contract, proxy: string): Promise<PayoutEntry[]> {
 	// @send-stand-in-begin (removed from the production build)
-	if (flushTestHooks.provider && !flushTestHooks.attribution) {
+	if (flushTestHooks.provider && !flushTestHooks.guardianStore && !flushTestHooks.guardianLibrary) {
 		const payee = flushTestHooks.clJob?.beneficiary
 		return payee ? entries.map((entry) => ({ ...entry, expectedBeneficiary: payee(entry) })) : entries
 	}
 	// @send-stand-in-end
-	const { rules, reads } = attributionContext(provider, contract)
+	const proxyLower = proxy.toLowerCase()
 	const kept: PayoutEntry[] = []
 	const blocks = new Map<number, RpcBlock | null>()
 	for (const entry of entries) {
 		const key = entry.eventKey.toLowerCase()
-		const saved = attributionStore().get(rulesDigest(rules), key)
-		if (!saved?.beneficiary || !saved.guardianId || typeof saved.validatorIndex !== 'number') continue
 		if (!blocks.has(entry.blockNumber)) blocks.set(entry.blockNumber, await fetchBlockWithWithdrawals(provider, entry.blockNumber))
-		const source = sourceWithdrawal(blocks.get(entry.blockNumber)!, proxy.toLowerCase(), entry, saved.validatorIndex)
+		const block = blocks.get(entry.blockNumber) ?? null
+		if (!block || !Array.isArray(block.withdrawals)) {
+			logger(Colors.yellow(`[validatorClRewardPayout] source block ${entry.blockNumber} unreadable; its reward is not signed this round eventKey=${key}`))
+			continue
+		}
+		const w = block.withdrawals.find((x) => Number(x.index) === entry.withdrawalIndex && String(x.address ?? '').toLowerCase() === proxyLower)
+		if (!w) {
+			leaveWindowForAWhile([entry])
+			logger(Colors.red(`[validatorClRewardPayout] ALERT source_withdrawal_changed block=${entry.blockNumber}: it is not in its block as it was queued; row held eventKey=${key}`))
+			continue
+		}
+		const validatorIndex = Number(w.validatorIndex)
+		const source = sourceWithdrawal(block, proxyLower, entry)
 		if (source === 'unreadable') {
 			logger(Colors.yellow(`[validatorClRewardPayout] source block ${entry.blockNumber} unreadable; its reward is not signed this round eventKey=${key}`))
 			continue
 		}
 		if (source === 'changed') {
 			leaveWindowForAWhile([entry])
-			logger(Colors.red(`[validatorClRewardPayout] ALERT source_withdrawal_changed block=${entry.blockNumber}: it is not in its block as it was judged; row held eventKey=${key}`))
+			logger(Colors.red(`[validatorClRewardPayout] ALERT source_withdrawal_changed block=${entry.blockNumber}: it is not in its block as it was queued; row held eventKey=${key}`))
 			continue
 		}
-		const state = await payeeStillCurrent(reads, BigInt(saved.guardianId), saved.beneficiary)
-		if (state === 'same') { kept.push({ ...entry, expectedBeneficiary: ethers.getAddress(saved.beneficiary) }); continue }
-		if (state === 'changed') {
-			leaveWindowForAWhile([entry])
-			logger(Colors.red(`[validatorClRewardPayout] ALERT beneficiary of guardian ${saved.guardianId} is no longer the one of its reward; row held eventKey=${key}`))
+		const resolution = await resolveGuardianRow(validatorIndex, entry.blockNumber)
+		if (resolution.kind === 'unknown') {
+			logger(Colors.yellow(`[validatorClRewardPayout] guardian store unknown (${resolution.reason}); not signed this round eventKey=${key}`))
+			continue
 		}
+		if (resolution.kind !== 'bound' || resolution.guardianId !== entry.guardianId) {
+			leaveWindowForAWhile([entry])
+			logger(Colors.red(`[validatorClRewardPayout] ALERT guardian_binding_changed validator=${validatorIndex}: the store no longer binds this row to its guardian; row held eventKey=${key}`))
+			continue
+		}
+		let current: string
+		try {
+			current = String(await contract.guardianIdBeneficiary!(entry.guardianId))
+		} catch {
+			logger(Colors.yellow(`[validatorClRewardPayout] chain beneficiary read failed; not signed this round eventKey=${key}`))
+			continue
+		}
+		let beneficiary = resolution.beneficiary
+		if (current.toLowerCase() !== beneficiary.toLowerCase()) {
+			// The store can lag a beneficiary change that emitted no event. Refresh this guardian (targeted, atomic) and judge again.
+			// No library to refresh from: the row is held as before. A refresh read failure: wait, sign nothing this round.
+			const refreshed = await refreshGuardianForPayee(entry.guardianId)
+			if (!refreshed.ok && refreshed.reason !== 'guardian_library_not_ready') {
+				logger(Colors.yellow(`[validatorClRewardPayout] guardian refresh failed (${refreshed.reason}); waiting, not signed this round eventKey=${key}`))
+				continue
+			}
+			const again = refreshed.ok ? await resolveGuardianRow(validatorIndex, entry.blockNumber) : resolution
+			if (again.kind !== 'bound' || again.guardianId !== entry.guardianId || again.beneficiary.toLowerCase() !== current.toLowerCase()) {
+				leaveWindowForAWhile([entry])
+				logger(Colors.red(`[validatorClRewardPayout] ALERT beneficiary_mismatch guardian=${entry.guardianId}: the chain and the store disagree; row held eventKey=${key}`))
+				continue
+			}
+			beneficiary = again.beneficiary
+		}
+		kept.push({ ...entry, expectedBeneficiary: ethers.getAddress(beneficiary) })
 	}
 	return kept
 }
 
-/** Undecided queued rows wait this many judging passes before they are asked about again. */
-const UNDECIDED_RETRY_PASSES = 20
+/** Judging passes so far (one per flush tick). A held row is asked again once the pass counter reaches its mark. */
 let judgingPass = 0
-const undecidedRows = new Map<string, { until: number; reason: string }>()
+const UNDECIDED_RETRY_PASSES = 20
+/** Unknown-class parked rows at or above this count raise an ALERT on every tick (data problem). Rows are never dropped. */
+const UNRESOLVED_ALERT_ROWS = 1000
+/** validUnbound-class rows (no default guardian configured, the expected backlog) alert only past these bounds (R33, suggested). */
+const UNRESOLVED_VALID_UNBOUND_ALERT_ROWS = 50_000
+const UNRESOLVED_VALID_UNBOUND_ALERT_BYTES = 16 * 1024 * 1024
+let unresolvedSummary: { total: number; unknown: number; validUnbound: number; bytes: number; reasons: Record<string, number> } = {
+	total: 0,
+	unknown: 0,
+	validUnbound: 0,
+	bytes: 0,
+	reasons: {},
+}
 
-function resolveJudgedPerRound(): number {
-	const n = Number(process.env.CONET_CL_ATTRIBUTION_ROWS_PER_ROUND || 200)
-	return Number.isInteger(n) && n >= 1 && n <= 5000 ? n : 200
+/** Keys that already have a home in the ledger: pending, any settle intent, and explicit holds. A parked row with a home is never parked. */
+function homeKeySet(state: DualCursorState): Set<string> {
+	const homes = new Set<string>()
+	for (const p of state.pending) homes.add(p.eventKey.toLowerCase())
+	for (const i of state.settleIntents) for (const k of i.eventKeys) homes.add(k.toLowerCase())
+	for (const k of explicitHoldSets(state).all) homes.add(k)
+	return homes
+}
+
+let unresolvedSidecarCache: { file: string; sidecar: UnresolvedSidecar } | null = null
+
+/** The sidecar beside the current ledger file, opened once per file. Its load drops rows that already have a home. */
+function sidecarForState(): UnresolvedSidecar {
+	const file = unresolvedSidecarPath(resolveStateFile())
+	if (unresolvedSidecarCache?.file === file) return unresolvedSidecarCache.sidecar
+	const homes = homeKeySet(peekLatestState())
+	const { sidecar, report } = UnresolvedSidecar.open(file, (k) => homes.has(k))
+	unresolvedSidecarCache = { file, sidecar }
+	if (report.tornBytes || report.duplicates || report.deduped || report.staleTemps.length) {
+		logger(
+			Colors.yellow(
+				`[validatorClRewardPayout] unresolved sidecar loaded file=${file} tornBytes=${report.tornBytes} duplicates=${report.duplicates} deduped=${report.deduped} staleTemps=${report.staleTemps.length}`
+			)
+		)
+	}
+	return sidecar
+}
+
+/** Parked rows are durable in the sidecar before the cursor that depends on them is written (fsync inside park). */
+function parkRows(rows: readonly UnresolvedRowJson[]): void {
+	if (!rows.length) return
+	const homes = homeKeySet(peekLatestState())
+	sidecarForState().park(rows, (k) => homes.has(k))
+}
+
+/** Parked rows, read from the sidecar, for ops status and tests. */
+export function peekUnresolvedRows(): UnresolvedRowJson[] {
+	const sidecar = sidecarForState()
+	return sidecar.keys().map((k) => sidecar.readRow(k) as UnresolvedRowJson)
+}
+
+/** Operator wording for a parked reason. The stored token is unchanged; only the log and status text read differently. */
+function parkedReasonWording(reason: string): string {
+	if (reason === 'validUnbound:unregistered_gid0') return 'validUnbound: awaiting default Guardian G_d (not configured)'
+	return reason
+}
+
+/** Count and reason breakdown of the parked rows, logged on every tick, with the two threshold classes. */
+function reportUnresolvedMetrics(sidecar: UnresolvedSidecar): void {
+	const c = sidecar.counts()
+	const reasons: Record<string, number> = {}
+	for (const [reason, n] of Object.entries(c.byReason)) reasons[parkedReasonWording(reason)] = n
+	unresolvedSummary = { total: c.total, unknown: c.unknown, validUnbound: c.validUnbound, bytes: c.bytes, reasons }
+	logger(
+		Colors.cyan(
+			`[validatorClRewardPayout] unresolved total=${c.total} unknown=${c.unknown} validUnbound=${c.validUnbound} bytes=${c.bytes} reasons=${JSON.stringify(reasons)}`
+		)
+	)
+	if (c.unknown >= UNRESOLVED_ALERT_ROWS) {
+		logger(
+			Colors.red(
+				`[validatorClRewardPayout] ALERT unresolved_rows_over_threshold total=${c.unknown} threshold=${UNRESOLVED_ALERT_ROWS} class=unknown reasons=${JSON.stringify(reasons)}: data problem (library gap, read failure or missing index); parked rows are kept, none is paid`
+			)
+		)
+	}
+	if (c.validUnbound >= UNRESOLVED_VALID_UNBOUND_ALERT_ROWS || c.bytes >= UNRESOLVED_VALID_UNBOUND_ALERT_BYTES) {
+		logger(
+			Colors.red(
+				`[validatorClRewardPayout] ALERT unresolved_validunbound_over_threshold rows=${c.validUnbound} bytes=${c.bytes} thresholdRows=${UNRESOLVED_VALID_UNBOUND_ALERT_ROWS} thresholdBytes=${UNRESOLVED_VALID_UNBOUND_ALERT_BYTES}: waiting for the default Guardian G_d (not configured); parked, not paid`
+			)
+		)
+	}
+}
+
+/** Process-level view of the parked rows for ops status. */
+export function unresolvedMetricsStatus(): {
+	total: number
+	unknown: number
+	validUnbound: number
+	bytes: number
+	reasons: Record<string, number>
+	alertThreshold: number
+	validUnboundAlertRows: number
+	validUnboundAlertBytes: number
+} {
+	return {
+		total: unresolvedSummary.total,
+		unknown: unresolvedSummary.unknown,
+		validUnbound: unresolvedSummary.validUnbound,
+		bytes: unresolvedSummary.bytes,
+		reasons: { ...unresolvedSummary.reasons },
+		alertThreshold: UNRESOLVED_ALERT_ROWS,
+		validUnboundAlertRows: UNRESOLVED_VALID_UNBOUND_ALERT_ROWS,
+		validUnboundAlertBytes: UNRESOLVED_VALID_UNBOUND_ALERT_BYTES,
+	}
 }
 
 /**
- * Rows queued before this judgement existed (or under other rules) are judged before they can be selected, a bounded
- * number per round in queue order. No row is deleted, moved or rewritten: only a payable judgement makes it selectable.
+ * Every parked row is asked on every tick, so no row waits behind others. The index is in memory; a pass costs one
+ * resolution per parked row and reads only the rows that bound. A row the store now binds moves into pending: the ledger
+ * is written first, then the done records (plan A order). A row the chain has already consumed is never queued; its done
+ * record is written. A row still unresolved stays in the sidecar. Nothing is deleted except by a done record.
  */
-async function judgeQueuedRows(provider: ethers.JsonRpcProvider, contract: ethers.Contract, contractAddr: string): Promise<void> {
-	// @send-stand-in-begin (removed from the production build)
-	if (flushTestHooks.provider && !flushTestHooks.attribution) return
-	// @send-stand-in-end
-	const state = peekLatestState()
-	const { rules, reads } = attributionContext(provider, contract)
-	const cfg = rulesDigest(rules)
-	const store = attributionStore()
+async function promoteUnresolved(readContract: ethers.Contract): Promise<void> {
 	judgingPass++
-	const taken = new Set(state.settleIntents.filter((i) => OPEN_INTENT_STATUSES.has(i.status)).flatMap((i) => i.eventKeys.map((k) => k.toLowerCase())))
-	for (const k of explicitHoldSets(state).all) taken.add(k)
-	const proxyLower = contractAddr.toLowerCase()
-	const blocks = new Map<number, RpcBlock | null>()
-	const decided = new Map<string, SavedVerdict>()
-	const reasons = new Map<string, number>()
-	const count = (reason: string): void => { reasons.set(reason, (reasons.get(reason) ?? 0) + 1) }
-	let asked = 0
-	for (const row of state.pending) {
-		if (asked >= resolveJudgedPerRound()) break
-		const key = row.eventKey.toLowerCase()
-		if (taken.has(key) || store.get(cfg, key) || decided.has(key)) continue
-		const waiting = undecidedRows.get(`${cfg}:${key}`)
-		if (waiting && waiting.until > judgingPass) continue
-		asked++
-		const hold = (reason: string): void => {
-			undecidedRows.set(`${cfg}:${key}`, { until: judgingPass + UNDECIDED_RETRY_PASSES, reason })
-			count(reason)
-		}
-		if (!blocks.has(row.blockNumber)) blocks.set(row.blockNumber, await fetchBlockWithWithdrawals(provider, row.blockNumber))
-		const block = blocks.get(row.blockNumber)
-		if (!block || !Array.isArray(block.withdrawals)) { blocks.delete(row.blockNumber); hold('block_unreadable'); continue }
-		const w = block.withdrawals.find((x) => Number(x.index) === row.withdrawalIndex && String(x.address ?? '').toLowerCase() === proxyLower)
-		if (!w || withdrawalEventKey(row.blockNumber, row.withdrawalIndex).toLowerCase() !== key) { hold('row_not_in_block'); continue }
-		const amountWei = BigInt(String(w.amount ?? '0')) * 1_000_000_000n
-		if (amountWei.toString() !== String(row.amount)) { hold('amount_mismatch'); continue }
-		const v = await judgeWithdrawal({ blockNumber: row.blockNumber, validatorIndex: Number(w.validatorIndex), amountWei }, reads, rules)
-		if (v.cls === 'unknown') { hold(v.reason); continue }
-		if (v.cls === 'payable' && v.guardianId.toString() !== String(row.guardianId)) { hold('guardian_mismatch'); continue }
-		undecidedRows.delete(`${cfg}:${key}`)
-		decided.set(key, savedVerdict(cfg, key, row.blockNumber, row.withdrawalIndex, amountWei, Number(w.validatorIndex), v))
-		count(v.cls === 'excluded' ? `excluded_${v.reason}` : v.cls)
+	const sidecar = sidecarForState()
+	reportUnresolvedMetrics(sidecar)
+	if (sidecar.counts().total === 0) return
+	const store = guardianStoreForResolution()
+	if (!store) return
+	const bound = new Map<string, bigint>()
+	for (const key of sidecar.keys()) {
+		const loc = sidecar.locator(key)
+		if (!loc || !Number.isSafeInteger(loc.validatorIndex) || loc.validatorIndex < 0) continue
+		const resolution = await store.resolve(loc.validatorIndex, loc.blockNumber)
+		if (resolution.kind === 'bound') bound.set(key, resolution.guardianId)
 	}
-	store.save([...decided.values()])
-	if (asked) logger(Colors.cyan(`[validatorClRewardPayout] attribution judged=${asked} ${[...reasons].map(([r, n]) => `${r}=${n}`).join(' ')}`))
+	if (!bound.size) return
+	const moved: PendingEntryJson[] = []
+	const consumed: string[] = []
+	for (const [key, guardianId] of bound) {
+		const r = sidecar.readRow(key)
+		let used: unknown
+		try {
+			used = await readContract.consumedRewardEventKey!(key)
+		} catch {
+			continue // unknown: the row stays parked this pass
+		}
+		if (typeof used !== 'boolean') continue
+		if (used) {
+			consumed.push(key)
+			continue
+		}
+		moved.push({ guardianId: String(guardianId), amount: r.amount, eventKey: key, blockNumber: r.blockNumber, withdrawalIndex: r.withdrawalIndex, scanLine: r.scanLine })
+	}
+	if (moved.length) {
+		await mutateState((s) => {
+			const present = new Set(s.pending.map((p) => p.eventKey.toLowerCase()))
+			return { ...s, pending: [...s.pending, ...moved.filter((p) => !present.has(p.eventKey))] }
+		})
+		logger(Colors.cyan(`[validatorClRewardPayout] unresolved rows bound and queued=${moved.length}`))
+	}
+	if (moved.length) sidecar.tombstone(moved.map((m) => m.eventKey), 'promoted')
+	if (consumed.length) {
+		sidecar.tombstone(consumed, 'consumed_on_chain')
+		logger(Colors.yellow(`[validatorClRewardPayout] unresolved rows already consumed on chain, not queued: ${consumed.length}`))
+	}
+	sidecar.compactIfWorthwhile()
 }
 
 // @send-stand-in-begin (removed from the production build)
@@ -4132,7 +4124,7 @@ async function retryRefusedIntent(
 	const entries = intent.eventKeys.map((k) => pending.get(k.toLowerCase())).filter((e): e is PayoutEntry => Boolean(e))
 	if (entries.length !== intent.eventKeys.length || !intentMatchesEntries(intent, entries)) return
 	// A repeat is a new offer: every row must still be cleared for Claim under the rules in force.
-	if (!intent.eventKeys.every((k) => { const row = state.pending.find((p) => p.eventKey.toLowerCase() === k.toLowerCase()); return !!row && claimCleared(row) })) return
+	if (!intent.eventKeys.every((k) => { const row = state.pending.find((p) => p.eventKey.toLowerCase() === k.toLowerCase()); return !!row })) return
 	const amountGate = assertAmountCapOrAbort(entries)
 	if (!amountGate.ok) return
 	const check = await checkBatchUnconsumedFinalized(provider, makeReadContract(intent.to, provider), entries)
@@ -4171,11 +4163,11 @@ async function submitPayoutBatch(
 }
 
 /**
- * Drop individually over-cap rows out of the signer path. They stay in `pending`.
+ * Drop rows that alone exceed the per-block cap (reason exceeds_block_cap) out of the signer path. They stay in `pending`.
  * Does not split one row's amount.
  */
 function peelIndividuallyOverCap(entries: PayoutEntry[]): { payable: PayoutEntry[]; blocked: PayoutEntry[] } {
-	const capWei = CL_REWARD_MAX_WEI
+	const capWei = CL_SOURCE_BLOCK_CAP_WEI
 	const payable: PayoutEntry[] = []
 	const blocked: PayoutEntry[] = []
 	for (const e of entries) {
@@ -4315,14 +4307,8 @@ async function submitPayoutBatchAutoSplit(
 ): Promise<void> {
 	if (!entries.length) return
 
-	const { payable, blocked } = peelIndividuallyOverCap(entries)
-	for (const e of blocked) {
-		logger(
-			Colors.red(
-				`[validatorClRewardPayout] FORCE_BLOCK amount_cap_block (pre-sign) eventKey=${e.eventKey} amountWei=${e.amount} capWei=${CL_REWARD_MAX_WEI} — leave this key pending, no sign, no broadcast`
-			)
-		)
-	}
+	// Rows alone above the block cap stay pending; the per-tick alert (alertRowsAboveSingleLimit) reports them.
+	const { payable } = peelIndividuallyOverCap(entries)
 	if (!payable.length) return
 
 	const budgetWei = resolveFirstBatchBudgetWei()
@@ -4363,28 +4349,29 @@ async function scanBlocksIntoPending(
 	fromBlock: number,
 	toBlock: number,
 	scanLine: ScanLine
-): Promise<{ okThrough: number | null; okThroughHash?: string; scanned: PayoutEntry[]; fetchFailed: boolean; undecidedBlockRows?: PayoutEntry[] }> {
+): Promise<{ okThrough: number | null; okThroughHash?: string; scanned: PayoutEntry[]; fetchFailed: boolean; unresolved: UnresolvedRowJson[] }> {
 	const proxyLower = proxyAddr.toLowerCase()
 	let okThrough: number | null = null
 	let okThroughHash: string | undefined
 	const scanned: PayoutEntry[] = []
+	const unresolved: UnresolvedRowJson[] = []
 	for (let bn = fromBlock; bn <= toBlock; bn++) {
 		const block = await fetchBlockWithWithdrawals(provider, bn)
 		if (!block) {
-			return { okThrough, okThroughHash, scanned, fetchFailed: true }
+			return { okThrough, okThroughHash, scanned, fetchFailed: true, unresolved }
 		}
 		let entries: PayoutEntry[]
 		try {
-			entries = await collectPayoutEntriesForBlock(readContract, proxyLower, bn, block, scanLine, provider)
+			entries = await collectPayoutEntriesForBlock(readContract, proxyLower, bn, block, scanLine, unresolved)
 		} catch (e) {
 			logger(Colors.yellow(`[validatorClRewardPayout] scan ${scanLine} stops before block ${bn}: ${(e as Error).message}`))
-			return { okThrough, okThroughHash, scanned, fetchFailed: true, undecidedBlockRows: e instanceof AttributionUndecidedError ? e.decided : [] }
+			return { okThrough, okThroughHash, scanned, fetchFailed: true, unresolved }
 		}
 		scanned.push(...entries)
 		okThrough = bn
 		okThroughHash = typeof block.hash === 'string' ? block.hash.toLowerCase() : undefined
 	}
-	return { okThrough, okThroughHash, scanned, fetchFailed: false }
+	return { okThrough, okThroughHash, scanned, fetchFailed: false, unresolved }
 }
 
 /**
@@ -4733,6 +4720,37 @@ async function recoverOpenIntents(provider: ethers.JsonRpcProvider): Promise<voi
 	}
 }
 
+/**
+ * One guardian library step per flush pass. Not configured (no CONET_CL_GUARDIAN_DB_FILE) means no step: rows stay unresolved.
+ * A failed step is logged and pays nothing; its rows are judged against whatever the store holds (db_not_synced at worst).
+ */
+async function guardianStepForFlush(provider: ethers.JsonRpcProvider, vdr: string): Promise<void> {
+	const file = process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? ''
+	if (!file) return
+	try {
+		// @send-stand-in-begin (removed from the production build)
+		if (flushTestHooks.guardianStore) return
+		if (flushTestHooks.guardianLibrary) {
+			await guardianLibraryStepWithKeysForTest(flushTestHooks.guardianLibrary.cfg, file, flushTestHooks.guardianLibrary.keys, logger)
+			return
+		}
+		// @send-stand-in-end
+		await guardianLibraryStep(
+			{
+				rpc: ethersGuardianRpc(provider),
+				beacon: new HttpBeaconIndexSource(),
+				vdr,
+				projectPubkeysFile: defaultProjectPubkeysFile(),
+				readTip: ethersFinalizedTip(provider),
+			},
+			file,
+			logger
+		)
+	} catch (e) {
+		logger(Colors.red(`[validatorClRewardPayout] ALERT guardian_library_step_failed: ${(e as Error).message}; nothing is paid on this pass`))
+	}
+}
+
 async function flushPendingBatches(
 	provider: ethers.JsonRpcProvider,
 	readContract: ethers.Contract,
@@ -4740,6 +4758,10 @@ async function flushPendingBatches(
 ): Promise<void> {
 	// No payment-lane work (including bookkeeping writes) while the business STOP is closed.
 	if (!paymentLaneOpen(peekLatestState())) return
+	// The guardian library step comes first, so promotion and judging read a library that is as current as this pass can make it.
+	await guardianStepForFlush(provider, contractAddr)
+	// Promotion is bookkeeping only and pays nothing. It runs before the idle and backoff returns, so parked rows are never stuck.
+	await promoteUnresolved(readContract)
 	flushRoundStopped = false
 	roundRepeatRefused = false
 	roundSigned = false
@@ -4774,8 +4796,6 @@ async function flushPendingBatches(
 			}
 		}
 	}
-
-	await judgeQueuedRows(provider, readContract, contractAddr)
 
 	const autonomous = usesAutonomousSigner()
 	const maxEntries = resolveMaxEntriesPerTx()
@@ -4847,30 +4867,6 @@ async function flushPendingBatches(
 }
 
 /**
- * Queue the decided rewards of a block the cursor does not pass. The block is read again later, so a reward any
- * payment intent already names, whatever its state, is never queued a second time. No cursor moves.
- */
-async function commitUndecidedBlockRows(line: ScanLine, rows: PayoutEntry[], cursor: number, ticket: ScanTicket): Promise<number | null> {
-	if (!rows.length) return 0
-	let added = 0
-	await mutateState((s) => {
-		const refused = scanRefusal(s, line, cursor, ticket)
-		if (refused) {
-			ticket.refused = refused
-			return s
-		}
-		const named = new Set(s.settleIntents.flatMap((i) => i.eventKeys.map((k) => k.toLowerCase())))
-		const queued = new Set(s.pending.map((p) => p.eventKey.toLowerCase()))
-		const fresh = rows.filter((e) => e.scanLine === line && !named.has(e.eventKey) && !queued.has(e.eventKey)).map(entryToJson)
-		added = fresh.length
-		if (!added) return s
-		const pending = [...s.pending, ...fresh].sort((a, b) => a.blockNumber - b.blockNumber || a.withdrawalIndex - b.withdrawalIndex)
-		return { ...s, pending, updatedAt: new Date().toISOString() }
-	})
-	return ticket.refused ? null : added
-}
-
-/**
  * Merge one scanned range into the latest state (cursor advance plus new rows). Returns the count of rows newly added, or
  * null when the scan may not write: then nothing of it is written, and the range is read again.
  */
@@ -4880,11 +4876,15 @@ async function commitScanRange(
 	okThrough: number,
 	okThroughHash: string | undefined,
 	scanned: PayoutEntry[],
-	ticket: ScanTicket
+	ticket: ScanTicket,
+	unresolved: readonly UnresolvedRowJson[] = []
 ): Promise<number | null> {
 	const rows = scanned
 		.filter((e) => e.scanLine === line && e.blockNumber >= from && e.blockNumber <= okThrough)
 		.map(entryToJson)
+	const parked = unresolved.filter((r) => r.scanLine === line && r.blockNumber >= from && r.blockNumber <= okThrough)
+	// Parked rows are written to the sidecar first, then the cursor (plan A order). A rescan of the same block parks nothing twice.
+	parkRows(parked)
 	let added = 0
 	await mutateState((s) => {
 		const refused = scanRefusal(s, line, from - 1, ticket)
@@ -5130,7 +5130,7 @@ async function scanLineStep(
 	// Noted in the same turn as the plan, before anything is read.
 	const ticket: ScanTicket = { rollbacks: cursorRollbacks }
 	let written = false
-	const { okThrough, okThroughHash, scanned, fetchFailed, undecidedBlockRows } = await scanBlocksIntoPending(
+	const { okThrough, okThroughHash, scanned, fetchFailed, unresolved } = await scanBlocksIntoPending(
 		provider,
 		readContract,
 		proxyAddr,
@@ -5139,7 +5139,7 @@ async function scanLineStep(
 		kind
 	)
 	if (okThrough != null) {
-		const added = await commitScanRange(kind, from, okThrough, okThroughHash, scanned, ticket)
+		const added = await commitScanRange(kind, from, okThrough, okThroughHash, scanned, ticket, unresolved)
 		if (added === null) return noteScanDiscarded(kind, from, to, ticket.refused!)
 		written = true
 		if (added > 0) {
@@ -5149,12 +5149,6 @@ async function scanLineStep(
 				)
 			)
 		}
-	}
-	if (undecidedBlockRows?.length) {
-		const queued = await commitUndecidedBlockRows(kind, undecidedBlockRows, okThrough ?? from - 1, ticket)
-		if (queued === null) return noteScanDiscarded(kind, from, to, ticket.refused!)
-		written = true
-		if (queued) logger(Colors.cyan(`[validatorClRewardPayout] ${kind} +${queued} decided rewards of the undecided block; the cursor stays before it`))
 	}
 	if (written) noteScanWritten(kind)
 	if (fetchFailed || okThrough == null || okThrough < to) {
@@ -5432,9 +5426,49 @@ async function handleStopControl(command: StopControlCommand, ledgerFile: string
 	return { lane: 'open', signer: await operatorSignerReadiness(), ...stopControlSummary(released) }
 }
 
+export type GuardianStartAssessment =
+	| { ok: true; guardianCursor: number }
+	| { ok: false; reason: 'guardian_db_not_configured' | 'guardian_db_missing' | 'db_unavailable' | 'db_not_synced'; detail: string }
+
+let guardianStartAssessment: GuardianStartAssessment | null = null
+
+/** The result of the once-per-start check, or null before the resident start. */
+export function guardianStartStatus(): GuardianStartAssessment | null {
+	return guardianStartAssessment
+}
+
+function assessGuardianStatusAt(status: GuardianStatus, scanStart: number): GuardianStartAssessment {
+	if (status.H === null || !status.snapshotComplete) return { ok: false, reason: 'db_not_synced', detail: 'snapshot is not complete' }
+	if (status.guardianCursor < scanStart) {
+		return { ok: false, reason: 'db_not_synced', detail: `guardianCursor ${status.guardianCursor} is below the scan start ${scanStart}` }
+	}
+	return { ok: true, guardianCursor: status.guardianCursor }
+}
+
+/**
+ * Checked once at start, before any tick: a missing, unreadable or unsynced guardian store is reported at once. The check does not
+ * stop the daemon. Until the store is ready every row stays unresolved and none is paid.
+ */
+export function assessGuardianStoreForStart(scanStart: number): GuardianStartAssessment {
+	if (flushTestHooks.guardianStore) return assessGuardianStatusAt(flushTestHooks.guardianStore.status(), scanStart)
+	const file = process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? ''
+	if (!file) return { ok: false, reason: 'guardian_db_not_configured', detail: 'CONET_CL_GUARDIAN_DB_FILE is unset' }
+	if (!fs.existsSync(file)) return { ok: false, reason: 'guardian_db_missing', detail: `no guardian store file at ${file}` }
+	const store = getGuardianStoreInstance(file)
+	if (store.unavailable !== null) return { ok: false, reason: 'db_unavailable', detail: store.unavailable }
+	return assessGuardianStatusAt(store.status(), scanStart)
+}
+
+/**
+ * The startup ALERT for a guardian store that is not ready: pure, so the text is tested without starting the resident writer.
+ * The caller logs it. Null when the store is ready.
+ */
+export function guardianStoreNotReadyAlert(a: GuardianStartAssessment): string | null {
+	if (a.ok) return null
+	return `[validatorClRewardPayout] ALERT guardian_store_not_ready reason=${a.reason} ${a.detail}; rows stay unresolved and none is paid until it is ready`
+}
+
 export function startValidatorClRewardPayoutReporter(): void {
-	// A configured attribution file that does not load refuses the start before anything is touched.
-	attributionRules()
 	if (payoutStarted) return
 	if (reporterStopping || reporterStopPromise) throw new Error('STATE_WRITER_STOP_DRAIN_IN_PROGRESS')
 	if (residentStateWriterLease) throw new Error('STATE_WRITER_LEASE_RETAINED; manual review required before restart')
@@ -5485,6 +5519,9 @@ export function startValidatorClRewardPayoutReporter(): void {
 		}
 		startupReport = { previousStop: initialState.signerControl?.stop ?? null, retiredPermit: retired.permit, ...stopControlSummary(stoppedState) }
 		stateCache = { file: lease.filePath, state: stoppedState }
+		guardianStartAssessment = assessGuardianStoreForStart(stoppedState.historicalCursor)
+		const notReadyAlert = guardianStoreNotReadyAlert(guardianStartAssessment)
+		if (notReadyAlert) logger(Colors.red(notReadyAlert))
 		reporterCacheVersion += 1
 		reporterCacheHasDurableWriteProof = false
 		invalidatePreaggregatedProjection('resident-start')
@@ -5709,11 +5746,13 @@ export function __engHarnessOpsStatus(paymentKey?: string): Promise<Record<strin
 export function __engHarnessResetStateCache(): void {
 	refuseInResident('__engHarnessResetStateCache')
 	clearSignerBackoff()
+	resetGuardianLibraryDriverForTest()
+	unresolvedSidecarCache?.sidecar.close()
+	unresolvedSidecarCache = null
 	// as a new process: nothing discarded yet, nothing yet seen as used or held out of the window, no deposit history yet
 	scanDiscards = noDiscards()
 	seenUsedOnChain.clear()
 	waitingOutsideWindow.clear()
-	depositHistories.clear()
 	stateCache = null
 	reporterCacheHasDurableWriteProof = false
 	reporterCacheVersion += 1

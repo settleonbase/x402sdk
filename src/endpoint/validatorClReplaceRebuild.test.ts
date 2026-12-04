@@ -59,6 +59,7 @@ function writeLedger(file: string, pending: PendingEntryJson[], intents: SettleI
 		file,
 		JSON.stringify({
 			version: 2,
+			signerControl: { stop: false },
 			boundaryH: { blockNumber: 150, blockHash: '0x' + 'ab'.repeat(32) },
 			historicalCursor: 100,
 			realtimeCursor: 150,
@@ -94,7 +95,7 @@ function dedupeSigner(chain: Chain) {
 		const hash = ethers.id(`replace-tx:${stats.sent.length + 1}`)
 		seen.set(tx.idempotencyKey, hash)
 		stats.sent.push(tx.idempotencyKey)
-		chain.receipts.set(hash, { status: 1 })
+		chain.receipts.set(hash, { status: 1, hash, to: PROXY, blockNumber: 150, blockHash: '0x' + 'ab'.repeat(32) } as { status: number })
 		return { hash }
 	}
 	return { send, stats }
@@ -108,6 +109,13 @@ function install(file: string, chain: Chain, send: (tx: { idempotencyKey: string
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_ESTIMATE_FROM = '0x' + '11'.repeat(20)
 	delete process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_PACK_HASH
 	const provider = {
+		async getNetwork() {
+			return { chainId: 224422n }
+		},
+		async getBlock(tag: string | number) {
+			const n = tag === 'finalized' ? 150 : Number(tag)
+			return { number: n, hash: n === 150 ? '0x' + 'ab'.repeat(32) : '0x' + n.toString(16).padStart(64, '0') }
+		},
 		async getFeeData() {
 			return { gasPrice: 1_000_000_000n, maxFeePerGas: null }
 		},
@@ -143,12 +151,12 @@ function captureLog() {
 	return { lines, restore: () => (console.log = original) }
 }
 
-test('replaced batch is rebuilt under a new key: no stall with a dedupe signer, consumed keys not re-paid', async () => {
+test('replaced batch is held, not rebuilt: no new signature, no new idempotencyKey, keys not consumed, rows kept (product policy, 08b8b29)', async () => {
 	const file = freshFile()
 	const dead = batchIntent(['A', 'B'], DEAD_TX)
 	writeLedger(file, [row('A', 1), row('B', 1)], [dead])
 	const chain = newChain()
-	chain.txs.set(DEAD_TX, { from: SIGNER, nonce: 5 })
+	chain.txs.set(DEAD_TX, { hash: DEAD_TX, from: SIGNER, nonce: 5, to: PROXY, data: dead.data } as { from: string; nonce: number })
 	chain.latest = 6 // nonce 5 is taken by another transaction: the dead one can never mine
 	const signer = dedupeSigner(chain)
 	install(file, chain, signer.send)
@@ -159,21 +167,18 @@ test('replaced batch is rebuilt under a new key: no stall with a dedupe signer, 
 		__setFlushTestHooks(null)
 		log.restore()
 	}
-	assert.equal(signer.stats.sent.length, 1, 'exactly one new settlement')
-	assert.equal(signer.stats.duplicates, 0, 'the signer never answered with a stale duplicate (no stall)')
-	assert.notEqual(signer.stats.sent[0], dead.idempotencyKey, 'the rebuild carries a new idempotencyKey')
-
+	// A replaced or dropped batch is held. A second signature for the same rows could pay twice; manual handling only.
+	assert.equal(signer.stats.sent.length, 0, 'no new signature for the replaced batch')
+	assert.equal(signer.stats.duplicates, 0)
 	const s = peekValidatorClRewardPayoutState()
-	assert.equal(s.pending.length, 0, 'A and B settled once')
-	assert.equal(s.firstBatchSettledWei, (AMT * 2n).toString(), 'the batch total is credited once')
-	const fresh = s.settleIntents.find((i) => i.status === 'confirmed')
-	assert.equal(fresh?.idempotencyKey, signer.stats.sent[0])
-	assert.deepEqual([...(fresh?.eventKeys ?? [])].sort(), [keyOf('A'), keyOf('B')].sort())
-	const kept = s.settleIntents.find((i) => i.idempotencyKey === dead.idempotencyKey)
-	assert.equal(kept?.status, 'failed', 'the replaced record stays as failed (audit, no budget reserve)')
-	assert.match(kept?.note ?? '', /rebuilt_r1/)
-	const alerts = log.lines.filter((l) => l.includes('ALERT intent replaced/dropped'))
-	assert.equal(alerts.length, 1, 'one ALERT for the replaced intent')
+	assert.equal(s.settleIntents.length, 1, 'no new intent: the replaced record is the only one')
+	assert.equal(s.settleIntents[0]!.idempotencyKey, dead.idempotencyKey, 'and it keeps its original idempotencyKey')
+	assert.equal(s.settleIntents[0]!.status, 'broadcast', 'the replaced record stays open and keeps its keys owned')
+	assert.deepEqual([...s.pending.map((p) => p.eventKey.toLowerCase())].sort(), [keyOf('A'), keyOf('B')].sort(), 'A and B stay in the ledger')
+	assert.equal(chain.consumed.has(keyOf('A')) || chain.consumed.has(keyOf('B')), false, 'neither key is consumed on chain')
+	assert.equal(s.firstBatchSettledWei ?? '0', '0', 'nothing is credited')
+	assert.ok(log.lines.some((l) => l.includes('replaced/dropped intent held: no rebuild')), 'the hold is logged')
+	assert.equal(log.lines.filter((l) => l.includes('ALERT intent replaced/dropped')).length, 1, 'one ALERT for the replaced intent')
 })
 
 test('partially consumed replaced batch is held: no rebuild, no re-issue of a consumed key', async () => {
@@ -181,7 +186,7 @@ test('partially consumed replaced batch is held: no rebuild, no re-issue of a co
 	const dead = batchIntent(['C', 'D'], DEAD_TX)
 	writeLedger(file, [row('C', 1), row('D', 1)], [dead])
 	const chain = newChain()
-	chain.txs.set(DEAD_TX, { from: SIGNER, nonce: 5 })
+	chain.txs.set(DEAD_TX, { hash: DEAD_TX, from: SIGNER, nonce: 5, to: PROXY, data: dead.data } as { from: string; nonce: number })
 	chain.latest = 6
 	chain.consumed.add(keyOf('C'))
 	const signer = dedupeSigner(chain)

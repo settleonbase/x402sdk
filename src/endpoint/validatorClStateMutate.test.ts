@@ -22,6 +22,7 @@ import {
 const PROXY = ethers.getAddress('0x' + '5a'.repeat(20))
 const AMT = 16_000_000_000n
 const H_HASH = '0x' + 'ab'.repeat(32)
+const SETTLE_IFACE = new ethers.Interface(['function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys)'])
 const KEY_ARRAY = 'test-key-array'
 
 function keyOf(label: string): string {
@@ -44,6 +45,7 @@ function writeLedger(file: string, pending: PendingEntryJson[]): void {
 		file,
 		JSON.stringify({
 			version: 2,
+			signerControl: { stop: false },
 			boundaryH: { blockNumber: 150, blockHash: H_HASH },
 			historicalCursor: 100,
 			realtimeCursor: 150,
@@ -83,8 +85,16 @@ function setEnv(file: string): void {
 /** Stub chain: no key consumed, every settle receipt status 1. `beforeSend` runs inside the signer await. */
 function installStub(beforeSend: () => Promise<void>): { sent: number } {
 	const receipts = new Map<string, { status: number }>()
+	const settled = new Set<string>()
 	const env = { sent: 0 }
 	const provider = {
+		async getNetwork() {
+			return { chainId: 224422n }
+		},
+		async getBlock(tag: string | number) {
+			const n = tag === 'finalized' ? 150 : Number(tag)
+			return { number: n, hash: n === 150 ? H_HASH : '0x' + n.toString(16).padStart(64, '0') }
+		},
 		async getFeeData() {
 			return { gasPrice: 1_000_000_000n, maxFeePerGas: null }
 		},
@@ -99,18 +109,19 @@ function installStub(beforeSend: () => Promise<void>): { sent: number } {
 		},
 	}
 	const contract = {
-		consumedRewardEventKey: async (_k: string) => false,
+		consumedRewardEventKey: async (k: string) => settled.has(k.toLowerCase()),
 		settleNodeRewards: { estimateGas: async () => 100000n },
 	}
 	__setFlushTestHooks({
 		provider,
 		contract: () => contract,
 		signerConfig: { socketPath: '/nonexistent-test-socket', keyArray: KEY_ARRAY },
-		signerSend: async () => {
+		signerSend: async (tx) => {
 			await beforeSend()
 			const hash = ethers.id(`state-mut-tx:${env.sent + 1}`)
 			env.sent += 1
-			receipts.set(hash, { status: 1 })
+			receipts.set(hash, { status: 1, hash, to: PROXY, blockNumber: 150, blockHash: H_HASH } as { status: number })
+			for (const k of SETTLE_IFACE.decodeFunctionData('settleNodeRewards', tx.data)[2]) settled.add(String(k).toLowerCase())
 			return { hash }
 		},
 	})

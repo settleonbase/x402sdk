@@ -33,6 +33,7 @@ import {
 const PROXY = ethers.getAddress('0x' + '5a'.repeat(20))
 const PUBKEY = '0x' + '11'.repeat(48)
 const BENEFICIARY = ethers.getAddress('0x' + '33'.repeat(20))
+const SETTLE_IFACE = new ethers.Interface(['function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys)'])
 
 type Chain = {
 	head: number
@@ -63,12 +64,19 @@ function hashOf(n: number): string {
 
 function makeProvider(chain: Chain) {
 	return {
+		async getNetwork() {
+			return { chainId: 224422n }
+		},
+		async getBlock(tag: string | number) {
+			const n = tag === 'finalized' ? chain.head : Number(tag)
+			return { number: n, hash: chain.hashAt.get(n) ?? hashOf(n) }
+		},
 		async getBlockNumber() {
 			return chain.head
 		},
 		async send(method: string, params: unknown[]) {
 			if (method !== 'eth_getBlockByNumber') throw new Error(`unexpected rpc ${method}`)
-			const n = Number(BigInt(params[0] as string))
+			const n = params[0] === 'finalized' ? chain.head : Number(BigInt(params[0] as string))
 			chain.fetched.push(n)
 			if (n <= chain.hangAtOrBelow) return await new Promise<never>(() => {})
 			if (chain.missing.has(n)) return null
@@ -109,6 +117,7 @@ function writeLedger(
 		file,
 		JSON.stringify({
 			version: 2,
+			signerControl: { stop: false },
 			boundaryH:
 				boundaryH === null
 					? null
@@ -385,10 +394,11 @@ test('c: a hung historical RPC does not block realtime scanning, queueing or pay
 	let signed = 0
 	install(file, chain, {
 		workerTimeoutMs: 300,
-		signer: async () => {
+		signer: async (tx) => {
 			signed += 1
 			const hash = ethers.id(`c-tx:${signed}`)
-			chain.receipts.set(hash, { status: 1 })
+			chain.receipts.set(hash, { status: 1, hash, to: PROXY, blockNumber: chain.head, blockHash: hashOf(chain.head) } as { status: number })
+			for (const k of SETTLE_IFACE.decodeFunctionData('settleNodeRewards', tx.data)[2]) chain.consumed.add(String(k).toLowerCase())
 			return { hash }
 		},
 	})
@@ -432,6 +442,7 @@ test('d: the first batch reads only its own keys and signing is serial through o
 		file,
 		JSON.stringify({
 			version: 2,
+			signerControl: { stop: false },
 			boundaryH: { blockNumber: 98, blockHash: hashOf(98) },
 			historicalCursor: 98,
 			realtimeCursor: 98,
@@ -451,7 +462,7 @@ test('d: the first batch reads only its own keys and signing is serial through o
 		onConsumedRead: () => {
 			reads += 1
 		},
-		signer: async () => {
+		signer: async (tx) => {
 			if (signs === 0) readsAtFirstSign = reads
 			inflight += 1
 			maxInflight = Math.max(maxInflight, inflight)
@@ -459,7 +470,8 @@ test('d: the first batch reads only its own keys and signing is serial through o
 			inflight -= 1
 			signs += 1
 			const hash = ethers.id(`d-tx:${signs}`)
-			chain.receipts.set(hash, { status: 1 })
+			chain.receipts.set(hash, { status: 1, hash, to: PROXY, blockNumber: chain.head, blockHash: hashOf(chain.head) } as { status: number })
+			for (const k of SETTLE_IFACE.decodeFunctionData('settleNodeRewards', tx.data)[2]) chain.consumed.add(String(k).toLowerCase())
 			return { hash }
 		},
 	})
@@ -470,8 +482,16 @@ test('d: the first batch reads only its own keys and signing is serial through o
 	} finally {
 		__setFlushTestHooks(null)
 	}
-	assert.equal(readsAtFirstSign, 2, 'before the first signature only the batch keys (2) were read, not the 300-row queue')
-	assert.equal(reads, 2, 'the step read consumed status only for the keys of the batch it signed')
+	// Read budget (R24 item 5). The batch has BATCH_KEYS keys. Before the first signature two gates run, the batch
+	// pre-check in handle() and the finalGate before the durable guard; each reads every key at TAGS tags (latest and
+	// finalized), so BATCH_KEYS x TAGS x GATES. After the signature, dispatchPersistedIntent reads each signed key once at
+	// the finalized tag: BATCH_KEYS x 1. A product that read the whole queue would exceed this by orders of magnitude.
+	const BATCH_KEYS = 2
+	const TAGS = 2
+	const GATES = 2
+	assert.equal(readsAtFirstSign, BATCH_KEYS * TAGS * GATES, 'before the first signature: 2 keys x 2 tags x 2 gates = 8 reads')
+	assert.ok(readsAtFirstSign < rows.length, 'and far fewer reads than the 300-row queue: no whole-queue scan')
+	assert.equal(reads, BATCH_KEYS * TAGS * GATES + BATCH_KEYS * 1, 'in total: 8 before signing + 2 keys x 1 finalized tag after = 10 reads')
 	assert.equal(signs, 1)
 	assert.equal(maxInflight, 1, 'signing is serial through one lane')
 	assert.equal(st().pending.length, 298, 'the rest of the queue is untouched')
@@ -483,10 +503,11 @@ test('e: the same key arriving from both lines is paid once', async () => {
 	const chain = newChain(110)
 	let signed = 0
 	install(file, chain, {
-		signer: async () => {
+		signer: async (tx) => {
 			signed += 1
 			const hash = ethers.id(`e-tx:${signed}`)
-			chain.receipts.set(hash, { status: 1 })
+			chain.receipts.set(hash, { status: 1, hash, to: PROXY, blockNumber: chain.head, blockHash: hashOf(chain.head) } as { status: number })
+			for (const k of SETTLE_IFACE.decodeFunctionData('settleNodeRewards', tx.data)[2]) chain.consumed.add(String(k).toLowerCase())
 			return { hash }
 		},
 	})
@@ -588,6 +609,7 @@ test('lane: a flush step that exceeds its timeout keeps the signing lane busy; a
 		file,
 		JSON.stringify({
 			version: 2,
+			signerControl: { stop: false },
 			boundaryH: { blockNumber: 98, blockHash: hashOf(98) },
 			historicalCursor: 98,
 			realtimeCursor: 98,
@@ -603,14 +625,15 @@ test('lane: a flush step that exceeds its timeout keeps the signing lane busy; a
 	let signed = 0
 	install(file, chain, {
 		workerTimeoutMs: 100, // the flush step is released by its timeout while the batch is still in the signer
-		signer: async () => {
+		signer: async (tx) => {
 			inflight += 1
 			maxInflight = Math.max(maxInflight, inflight)
 			await sleepMs(400)
 			inflight -= 1
 			signed += 1
 			const hash = ethers.id(`lane-tx:${signed}`)
-			chain.receipts.set(hash, { status: 1 })
+			chain.receipts.set(hash, { status: 1, hash, to: PROXY, blockNumber: chain.head, blockHash: hashOf(chain.head) } as { status: number })
+			for (const k of SETTLE_IFACE.decodeFunctionData('settleNodeRewards', tx.data)[2]) chain.consumed.add(String(k).toLowerCase())
 			return { hash }
 		},
 	})
@@ -662,6 +685,7 @@ test('reorg: a reorg of a fixed H rolls back to a safe point; the ledger reloads
 		file,
 		JSON.stringify({
 			version: 2,
+			signerControl: { stop: false },
 			boundaryH: { blockNumber: 98, blockHash: hashOf(98) },
 			historicalCursor: 40,
 			realtimeCursor: 105,
@@ -687,7 +711,7 @@ test('reorg: a reorg of a fixed H rolls back to a safe point; the ledger reloads
 			signedKeys.push(...keys)
 			signed += 1
 			const hash = ethers.id(`reorg-tx:${signed}`)
-			chain.receipts.set(hash, { status: 1 })
+			chain.receipts.set(hash, { status: 1, hash, to: PROXY, blockNumber: chain.head, blockHash: hashOf(chain.head) } as { status: number })
 			for (const k of keys) chain.consumed.add(k)
 			return { hash }
 		},
@@ -738,6 +762,7 @@ test('h: a flush job that never settles is ALERTed by the watchdog; the lane sta
 		file,
 		JSON.stringify({
 			version: 2,
+			signerControl: { stop: false },
 			boundaryH: { blockNumber: 98, blockHash: hashOf(98) },
 			historicalCursor: 98,
 			realtimeCursor: 98,
@@ -767,7 +792,8 @@ test('h: a flush job that never settles is ALERTed by the watchdog; the lane sta
 			await gate
 			inflight -= 1
 			const hash = ethers.id(`watchdog-tx:${sent.length}`)
-			chain.receipts.set(hash, { status: 1 })
+			chain.receipts.set(hash, { status: 1, hash, to: PROXY, blockNumber: chain.head, blockHash: hashOf(chain.head) } as { status: number })
+			for (const k of SETTLE_IFACE.decodeFunctionData('settleNodeRewards', tx.data)[2]) chain.consumed.add(String(k).toLowerCase())
 			return { hash }
 		},
 	})

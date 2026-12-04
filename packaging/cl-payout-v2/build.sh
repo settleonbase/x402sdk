@@ -54,8 +54,15 @@ if grep -Eq "__engHarness|__setFlushTestHooks|peekValidatorClRewardPayoutState|f
   echo "FATAL: Claim production reporter retains a test-only export or stand-in"; exit 5
 fi
 PKG="$OUT/cl-payout-v2"; mkdir -p "$PKG/dist/endpoint" "$PKG/signer/dist/src"
-for f in endpoint/validatorClRewardPayoutReporter.js endpoint/clAttribution.js endpoint/p4ReviewDisposition.js endpoint/vdrDualCursor.js endpoint/vdrPayoutSigner.js endpoint/claimStopControl.js endpoint/clPaymentHttps.js chainAddresses.js logger.js onchainTxSerialQueue.js; do cp "$OUT/build/$f" "$PKG/dist/$f"; done
+for f in endpoint/validatorClRewardPayoutReporter.js endpoint/clGuardianDriver.js endpoint/clLimits.js endpoint/clPaymentHttps.js endpoint/claimStopControl.js endpoint/guardianDb.js endpoint/guardianEvents.js endpoint/guardianSync.js endpoint/p4ReviewDisposition.js endpoint/unresolvedSidecar.js endpoint/vdrDualCursor.js endpoint/vdrPayoutSigner.js chainAddresses.js logger.js onchainTxSerialQueue.js; do cp "$OUT/build/$f" "$PKG/dist/$f"; done
 cp "$HERE/resident-entry.mjs" "$HERE/STARTUP.txt" "$HERE/package.json" "$PKG/"
+# Project pubkey list (CL-1204D): shipped inside the package; the code pins its SHA256 and count, and the runtime checks both.
+PUBKEYS_SRC="$ROOT/deployments/conet-lab-mining-pool-pubkeys.json"
+PUBKEYS_PINNED_SHA256="5aee231a3d9337cb6b65d6d4d0b39293fcdc475c89737d5ea147bace4cb2584d"
+[ -f "$PUBKEYS_SRC" ] || { echo "FATAL: project pubkey list missing: $PUBKEYS_SRC"; exit 6; }
+[ "$($SHA "$PUBKEYS_SRC" | cut -d' ' -f1)" = "$PUBKEYS_PINNED_SHA256" ] || { echo "FATAL: project pubkey list does not match the pinned SHA256"; exit 6; }
+mkdir -p "$PKG/deployments"
+cp "$PUBKEYS_SRC" "$PKG/deployments/conet-lab-mining-pool-pubkeys.json"
 if [ "${VERIFY_NWS:-0}" = "1" ]; then
   rm -rf "$OUT/nws-verify"
   node "$NM/typescript/bin/tsc" -p "$HERE/noWebSocket-src/tsconfig.json" --outDir "$OUT/nws-verify"
