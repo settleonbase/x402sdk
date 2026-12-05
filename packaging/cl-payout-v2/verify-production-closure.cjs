@@ -34,6 +34,11 @@ assert.equal(/labMiningPool|local.?wallet|withSettleWallet/i.test(entrySource), 
 // CL v3 closure: the ledger seeds and the interval model ship with the reporter; the test-only v3 seed must not.
 for (const mod of ['endpoint/clIntervalModel.js', 'endpoint/clLedgerMigrateV3.js']) assert.ok(fs.existsSync(path.join(packageRoot, 'dist', mod)), `production closure must ship ${mod}`)
 assert.equal(fs.existsSync(path.join(packageRoot, 'dist/endpoint/clV3TestSeed.js')), false, 'the test-only v3 seed must not ship')
+// Legacy open-intent drop: the shipped migration carries its count and digest guards, and the CLI names the explicit switch (no default).
+const migrateSource = fs.readFileSync(path.join(packageRoot, 'dist/endpoint/clLedgerMigrateV3.js'), 'utf8')
+const migrateCliSource = fs.readFileSync(path.join(packageRoot, 'dist/endpoint/clLedgerMigrateV3Cli.js'), 'utf8')
+for (const token of ['LEGACY_DROP_SWITCH_INVALID', 'LEGACY_DROP_COUNT_MISMATCH', 'LEGACY_DROP_LIST_MISMATCH']) assert.ok(migrateSource.includes(token), `migration module must carry the drop guard ${token}`)
+assert.ok(migrateCliSource.includes('CL_MIGRATE_DROP_LEGACY_OPEN_INTENTS'), 'migration CLI must name the explicit drop switch')
 const expectedPaths = fs.readFileSync(manifestPath, 'utf8').trim().split(/\r?\n/).map((line) => line.trim().split(/\s+/, 2)[1]).sort()
 const actualPaths = []
 function listFiles(directory, prefix = '') {

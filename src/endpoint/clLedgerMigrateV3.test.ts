@@ -5,6 +5,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { parseIntervals } from './clIntervalModel.js'
 import { canonicalJson, ClLedgerMigrationRefused, migrateV2ToV3, sha256Hex, type MigrateOptions } from './clLedgerMigrateV3.js'
+import { buildClJobPayment } from './vdrPayoutSigner.js'
+import { fromDiskV3, prepareClJobIntent, withdrawalEventKey, type SettleIntent } from './vdrDualCursor.js'
 
 const SEED = 2_009_199
 const KEY_A = `0x${'a1'.repeat(32)}`
@@ -172,4 +174,112 @@ test('an empty metrics.unresolved list is retired: it is dropped and the migrati
 	const base = v2().metrics as Record<string, unknown>
 	const { ledger } = migrateV2ToV3(v2({ metrics: { ...base, unresolved: [] } }), OPTS)
 	assert.equal('unresolved' in (ledger.metrics as Record<string, unknown>), false)
+})
+
+// ---- Explicit, count-checked drop of legacy open intents (CL_MIGRATE_DROP_LEGACY_OPEN_INTENTS) ----
+
+const LEGACY_A = 'leg-1'
+const LEGACY_B = 'leg-2'
+
+/** A v2 intent in an open status that carries no clJob: the shape the drop is for. */
+function legacyOpen(intentId: string, status: string): Record<string, unknown> {
+	return {
+		intentId,
+		status,
+		createdAt: '2026-12-02T00:00:00.000Z',
+		updatedAt: '2026-12-02T00:00:00.000Z',
+		to: `0x${'11'.repeat(20)}`,
+		guardianIds: ['1'],
+		amounts: ['1'],
+		eventKeys: [KEY_A],
+		idempotencyKey: `vdr-settle:${HASH}`,
+		requestFingerprint: HASH,
+		data: '0x',
+		scanLines: ['historical'],
+	}
+}
+
+/** A real prepared clJob intent over withdrawals (block, index), built by the same builders the v3 loader's own tests use. */
+function validOpenIntent(rows: Array<{ block: number; index: number }>): SettleIntent {
+	const keys = rows.map((r) => withdrawalEventKey(r.block, r.index))
+	const payment = buildClJobPayment({
+		keyArray: 'test-key-array',
+		to: `0x${'5a'.repeat(20)}`,
+		guardianIds: rows.map(() => 1n),
+		amounts: rows.map(() => 1_000_000n),
+		eventKeys: keys,
+		clSourceRows: rows.map((r) => ({ blockNumber: r.block, withdrawalIndex: r.index, beneficiary: `0x${'33'.repeat(20)}` })),
+	})
+	return prepareClJobIntent(payment, rows.map((r, i) => ({
+		guardianId: '1', amount: '1000000', eventKey: keys[i]!, blockNumber: r.block, withdrawalIndex: r.index, scanLine: 'historical' as const,
+	})))
+}
+
+/** The list digest the optional check expects: SHA256 of the sorted intentId digests joined with LF. */
+function listDigest(intentIds: string[]): string {
+	return sha256Hex(intentIds.map((id) => sha256Hex(id)).sort().join('\n'))
+}
+
+function dropWith(expectedCount: number, expectedListSha256?: string): MigrateOptions {
+	return { ...OPTS, dropLegacyOpenIntents: expectedListSha256 === undefined ? { expectedCount } : { expectedCount, expectedListSha256 } }
+}
+
+test('a legacy open intent is refused when the drop option is absent (the switch is never implied)', () => {
+	const raw = v2({ settleIntents: [legacyOpen(LEGACY_A, 'uncertain')] })
+	assert.throws(() => migrateV2ToV3(raw, OPTS), (e: unknown) => e instanceof ClLedgerMigrationRefused && e.code === 'LEGACY_OPEN_INTENT')
+})
+
+test('the drop refuses an invalid expected count: zero, negative, fractional, NaN and unsafe values', () => {
+	const raw = v2({ settleIntents: [legacyOpen(LEGACY_A, 'uncertain')] })
+	for (const expectedCount of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 2]) {
+		assert.throws(() => migrateV2ToV3(raw, dropWith(expectedCount)), (e: unknown) => e instanceof ClLedgerMigrationRefused && e.code === 'LEGACY_DROP_SWITCH_INVALID')
+	}
+})
+
+test('the drop refuses a count that does not match: too few, too many, or no legacy open intent at all', () => {
+	const raw = v2({ settleIntents: [legacyOpen(LEGACY_A, 'uncertain')] })
+	assert.throws(() => migrateV2ToV3(raw, dropWith(2)), (e: unknown) => e instanceof ClLedgerMigrationRefused && e.code === 'LEGACY_DROP_COUNT_MISMATCH' && (e.detail as { found: number }).found === 1)
+	assert.throws(() => migrateV2ToV3(v2(), dropWith(1)), (e: unknown) => e instanceof ClLedgerMigrationRefused && e.code === 'LEGACY_DROP_COUNT_MISMATCH' && (e.detail as { found: number }).found === 0)
+})
+
+test('the drop refuses a digest list that does not match the dropped intentIds', () => {
+	const raw = v2({ settleIntents: [legacyOpen(LEGACY_A, 'uncertain'), legacyOpen(LEGACY_B, 'uncertain')] })
+	assert.throws(() => migrateV2ToV3(raw, dropWith(2, listDigest([LEGACY_A, 'leg-other']))), (e: unknown) => e instanceof ClLedgerMigrationRefused && e.code === 'LEGACY_DROP_LIST_MISMATCH')
+	assert.doesNotThrow(() => migrateV2ToV3(raw, dropWith(2, listDigest([LEGACY_A, LEGACY_B]))))
+})
+
+test('with the exact count the legacy open intents are dropped; confirmed, terminal and source-row intents are not affected; the receipt records the count and digests', () => {
+	const kept = validOpenIntent([{ block: SEED + 300, index: 0 }])
+	const raw = v2({
+		settleIntents: [
+			legacyOpen(LEGACY_A, 'uncertain'),
+			legacyOpen(LEGACY_B, 'uncertain'),
+			legacyOpen('done-legacy', 'confirmed'),
+			legacyOpen('dead-legacy', 'failed'),
+			kept,
+		],
+	})
+	const { ledger, receipt } = migrateV2ToV3(raw, dropWith(2, listDigest([LEGACY_A, LEGACY_B])))
+	assert.deepEqual((ledger.settleIntents as Array<{ intentId: string }>).map((i) => i.intentId), [kept.intentId])
+	assert.equal(receipt.droppedLegacyOpenIntentCount, 2)
+	assert.deepEqual(receipt.droppedLegacyOpenIntentIdSha256, [sha256Hex(LEGACY_A), sha256Hex(LEGACY_B)].sort())
+	assert.equal(receipt.droppedLegacyOpenListSha256, listDigest([LEGACY_A, LEGACY_B]))
+	assert.equal(receipt.droppedConfirmedCount, 1)
+	assert.equal(receipt.droppedTerminalCount, 1)
+	assert.equal(receipt.keptOpenRowCount, 1)
+	assert.equal((ledger.legacy as Record<string, unknown>).droppedLegacyOpenIntentCount, 2)
+	// The migrated image must load under the runtime's own entry-by-entry checks.
+	assert.doesNotThrow(() => fromDiskV3(ledger, 0))
+})
+
+test('a row at or below the seed still refuses when the drop switch is present', () => {
+	const raw = v2({ settleIntents: [legacyOpen(LEGACY_A, 'uncertain'), clJobIntent('open-2', 'broadcast', [SEED - 4])] })
+	assert.throws(() => migrateV2ToV3(raw, dropWith(1)), (e: unknown) => e instanceof ClLedgerMigrationRefused && e.code === 'OPEN_ROW_BELOW_SEED')
+})
+
+test('without a drop the receipt records zero dropped legacy intents and no list digest', () => {
+	const { receipt } = migrateV2ToV3(v2(), OPTS)
+	assert.equal(receipt.droppedLegacyOpenIntentCount, 0)
+	assert.deepEqual(receipt.droppedLegacyOpenIntentIdSha256, [])
+	assert.equal(receipt.droppedLegacyOpenListSha256, null)
 })

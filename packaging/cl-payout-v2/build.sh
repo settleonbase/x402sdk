@@ -53,6 +53,12 @@ fi
 if grep -Eq "__engHarness|__setFlushTestHooks|peekValidatorClRewardPayoutState|flushTestHooks|signerSend|test stand-in|CLAIM_TEST_ENTRY_REFUSED_IN_RESIDENT|ENG_ABORT_AFTER_SUCCESSFUL_SETTLES" "$REPORTER_BUILD"; then
   echo "FATAL: Claim production reporter retains a test-only export or stand-in"; exit 5
 fi
+# Legacy open-intent drop: the migration module must carry its count and digest guards; the CLI must name the explicit switch.
+MIGRATE_BUILD="$OUT/build/endpoint/clLedgerMigrateV3.js"
+MIGRATE_CLI_BUILD="$OUT/build/endpoint/clLedgerMigrateV3Cli.js"
+grep -Fq "LEGACY_DROP_COUNT_MISMATCH" "$MIGRATE_BUILD" || { echo "FATAL: legacy drop count guard missing"; exit 5; }
+grep -Fq "LEGACY_DROP_LIST_MISMATCH" "$MIGRATE_BUILD" || { echo "FATAL: legacy drop digest guard missing"; exit 5; }
+grep -Fq "CL_MIGRATE_DROP_LEGACY_OPEN_INTENTS" "$MIGRATE_CLI_BUILD" || { echo "FATAL: legacy drop switch missing from the migration CLI"; exit 5; }
 PKG="$OUT/cl-payout-v2"; mkdir -p "$PKG/dist/endpoint" "$PKG/signer/dist/src"
 for f in endpoint/validatorClRewardPayoutReporter.js endpoint/clGuardianDriver.js endpoint/clLimits.js endpoint/clPaymentHttps.js endpoint/claimStopControl.js endpoint/guardianDb.js endpoint/guardianEvents.js endpoint/guardianSync.js endpoint/p4ReviewDisposition.js endpoint/unresolvedSidecar.js endpoint/clIntervalModel.js endpoint/clLedgerMigrateV3.js endpoint/clLedgerMigrateV3Cli.js endpoint/vdrDualCursor.js endpoint/vdrPayoutSigner.js chainAddresses.js logger.js onchainTxSerialQueue.js; do cp "$OUT/build/$f" "$PKG/dist/$f"; done
 cp "$HERE/resident-entry.mjs" "$HERE/STARTUP.txt" "$HERE/package.json" "$PKG/"

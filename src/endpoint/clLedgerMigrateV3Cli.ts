@@ -7,21 +7,27 @@
  * 可选：
  *   CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE   台账路径（缺省同 reporter 的默认路径）
  *   CL_LEDGER_MIGRATE_RECEIPT                     回执输出路径（缺省仅输出到标准输出）
+ *   CL_MIGRATE_DROP_LEGACY_OPEN_INTENTS=<正整数>  丢弃旧开放 intent 的精确条数（无默认值；未设置则照旧拒绝）
+ *   CL_MIGRATE_DROP_LEGACY_OPEN_INTENTS_LIST_SHA256=<64 位小写十六进制>
+ *                                                 可选：intentId SHA256 列表摘要（仅在上一项存在时有效）
+ *   丢弃范围仅限「开放状态且缺 clJob.sourceRows」的旧 intent；依据见 clLedgerMigrateV3.ts 文件头。
  *
  * 步骤：核对写者锁不存在 → 解析并转换（拒绝即退出 3，不备份、不写盘）→ 独占备份并回读核 SHA256 → 原子写 v3 → 回读校验。
- *   退出码：2 参数或路径拒绝；3 转换拒绝；4 备份核对失败；5 回读失败；6 写者锁存在（不清除）。
- * 回执不含私钥、助记词、令牌或 calldata 原文。
+ *   退出码：2 参数或路径拒绝；3 转换拒绝（含丢弃开关缺失、格式不对或条数不符）；4 备份核对失败；5 回读失败；6 写者锁存在（不清除）。
+ * 回执不含私钥、助记词、令牌、地址、金额或 calldata 原文；丢弃物只以条数与 intentId SHA256 记入。
  */
 import fs from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { parseIntervals } from './clIntervalModel'
 import { fromDiskV3 } from './vdrDualCursor'
-import { canonicalJson, ClLedgerMigrationRefused, migrateV2ToV3, sha256Hex } from './clLedgerMigrateV3'
+import { canonicalJson, ClLedgerMigrationRefused, migrateV2ToV3, sha256Hex, type LegacyOpenDrop } from './clLedgerMigrateV3'
 
 const DEFAULT_STATE_FILE = path.join(homedir(), '.conet-validator-cl-reward-payout-state.json')
 /** Lowest block the v3 ledger may hold as B: the deploy floor is not known here, so only non-negativity is enforced. */
 const MIN_SEED = 0
+const ENV_DROP_COUNT = 'CL_MIGRATE_DROP_LEGACY_OPEN_INTENTS'
+const ENV_DROP_LIST_SHA256 = 'CL_MIGRATE_DROP_LEGACY_OPEN_INTENTS_LIST_SHA256'
 
 function fail(code: number, message: string, detail?: unknown): never {
 	process.stderr.write(`${message}\n`)
@@ -68,6 +74,24 @@ function writerLockPresent(lockDir: string): boolean {
 	}
 }
 
+/**
+ * Reads the explicit drop switch. Unset means no drop. A switch that is set but malformed refuses (exit 3); it is never guessed.
+ */
+function readDropSwitch(): LegacyOpenDrop | undefined {
+	const countRaw = process.env[ENV_DROP_COUNT]
+	const listRaw = process.env[ENV_DROP_LIST_SHA256]
+	if (countRaw === undefined) {
+		if (listRaw !== undefined) fail(3, `refused: ${ENV_DROP_LIST_SHA256} is set without ${ENV_DROP_COUNT}`)
+		return undefined
+	}
+	if (!/^[1-9][0-9]{0,5}$/.test(countRaw.trim())) fail(3, `refused: ${ENV_DROP_COUNT} must be a positive integer count (no default)`)
+	const expectedListSha256 = listRaw === undefined ? undefined : listRaw.trim()
+	if (expectedListSha256 !== undefined && !/^[0-9a-f]{64}$/.test(expectedListSha256)) {
+		fail(3, `refused: ${ENV_DROP_LIST_SHA256} must be 64 lowercase hex characters`)
+	}
+	return { expectedCount: Number(countRaw.trim()), expectedListSha256 }
+}
+
 export function runClLedgerMigrateV3(): void {
 	if (process.env.CL_LEDGER_MIGRATE_CONFIRM_OFFLINE !== '1') {
 		fail(2, 'refused: set CL_LEDGER_MIGRATE_CONFIRM_OFFLINE=1 after the daemon is stopped')
@@ -76,6 +100,7 @@ export function runClLedgerMigrateV3(): void {
 	if (!seedRaw || !/^[0-9]+$/.test(seedRaw)) fail(2, 'refused: CATCHUP_SEED_BLOCK must be set to a non-negative integer (no default)')
 	const seed = Number(seedRaw)
 	if (!Number.isSafeInteger(seed) || seed < MIN_SEED) fail(2, 'refused: CATCHUP_SEED_BLOCK out of range')
+	const dropSwitch = readDropSwitch()
 
 	const file = path.resolve(process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE?.trim() || DEFAULT_STATE_FILE)
 	let st: fs.Stats
@@ -105,7 +130,7 @@ export function runClLedgerMigrateV3(): void {
 	}
 	let result: ReturnType<typeof migrateV2ToV3>
 	try {
-		result = migrateV2ToV3(raw, { seedBlock: seed, sourceSha256, backupPath, migratedAt })
+		result = migrateV2ToV3(raw, { seedBlock: seed, sourceSha256, backupPath, migratedAt, dropLegacyOpenIntents: dropSwitch })
 	} catch (error) {
 		if (error instanceof ClLedgerMigrationRefused) fail(3, `refused: ${error.message}`, { code: error.code, detail: error.detail })
 		throw error
