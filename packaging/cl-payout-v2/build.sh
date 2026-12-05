@@ -54,7 +54,7 @@ if grep -Eq "__engHarness|__setFlushTestHooks|peekValidatorClRewardPayoutState|f
   echo "FATAL: Claim production reporter retains a test-only export or stand-in"; exit 5
 fi
 PKG="$OUT/cl-payout-v2"; mkdir -p "$PKG/dist/endpoint" "$PKG/signer/dist/src"
-for f in endpoint/validatorClRewardPayoutReporter.js endpoint/clGuardianDriver.js endpoint/clLimits.js endpoint/clPaymentHttps.js endpoint/claimStopControl.js endpoint/guardianDb.js endpoint/guardianEvents.js endpoint/guardianSync.js endpoint/p4ReviewDisposition.js endpoint/unresolvedSidecar.js endpoint/clIntervalModel.js endpoint/clLedgerMigrateV3.js endpoint/vdrDualCursor.js endpoint/vdrPayoutSigner.js chainAddresses.js logger.js onchainTxSerialQueue.js; do cp "$OUT/build/$f" "$PKG/dist/$f"; done
+for f in endpoint/validatorClRewardPayoutReporter.js endpoint/clGuardianDriver.js endpoint/clLimits.js endpoint/clPaymentHttps.js endpoint/claimStopControl.js endpoint/guardianDb.js endpoint/guardianEvents.js endpoint/guardianSync.js endpoint/p4ReviewDisposition.js endpoint/unresolvedSidecar.js endpoint/clIntervalModel.js endpoint/clLedgerMigrateV3.js endpoint/clLedgerMigrateV3Cli.js endpoint/vdrDualCursor.js endpoint/vdrPayoutSigner.js chainAddresses.js logger.js onchainTxSerialQueue.js; do cp "$OUT/build/$f" "$PKG/dist/$f"; done
 cp "$HERE/resident-entry.mjs" "$HERE/STARTUP.txt" "$HERE/package.json" "$PKG/"
 # Project pubkey list (CL-1204D): shipped inside the package; the code pins its SHA256 and count, and the runtime checks both.
 PUBKEYS_SRC="$ROOT/deployments/conet-lab-mining-pool-pubkeys.json"

@@ -13,13 +13,14 @@
  * (h)  A flush job that never settles is ALERTed by the watchdog; the lane stays busy and nothing is re-signed.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { ethers } from 'ethers'
 import { commitScanProgress, commitScanProgressV3, prepareSettleIntent, withdrawalEventKey, type DualCursorState, type PendingEntryJson } from './vdrDualCursor.js'
 import { paidThroughFor, v3Disk } from './clV3TestSeed.js'
+import type { VdrSignerTx } from './vdrPayoutSigner.js'
 import {
 	__engHarnessEnterResidentSession,
 	__engHarnessResetStateCache,
@@ -820,4 +821,79 @@ test('h: a flush job that never settles is ALERTed by the watchdog; the lane sta
 		console.log = realLog
 		__setFlushTestHooks(null)
 	}
+})
+
+// ---- CL 追链 v2 review r5: consumed_final (M-1), disk readback after receipt (M4), open intent holds W (M1), no second open intent (M11), final consumed gate (M12) ----
+
+/** Signer stand-in for the dual-flow chain: records the keys of each settle and marks them consumed with a receipt. */
+function recordingSigner(chain: Chain, signedKeys: string[]) {
+	return async (tx: VdrSignerTx) => {
+		const keys = SETTLE_IFACE.decodeFunctionData('settleNodeRewards', tx.data)[2].map((k: string) => String(k).toLowerCase())
+		signedKeys.push(...keys)
+		const hash = ethers.id(`r5-tx:${signedKeys.length}`)
+		chain.receipts.set(hash, { status: 1, hash, to: PROXY, blockNumber: chain.head, blockHash: hashOf(chain.head) } as { status: number })
+		for (const k of keys) chain.consumed.add(k)
+		return { hash }
+	}
+}
+
+/** Run n flush-and-scan ticks with the pubkey lookup stubbed; the hooks are cleared afterwards (as in the probes). */
+async function runTicks(n: number): Promise<void> {
+	const realFetch = globalThis.fetch
+	globalThis.fetch = (async () => ({ ok: true, json: async () => ({ data: { validator: { pubkey: PUBKEY } } }) })) as unknown as typeof fetch
+	try {
+		for (let i = 0; i < n; i++) await __engHarnessRunTickOnce()
+	} finally {
+		__setFlushTestHooks(null)
+		globalThis.fetch = realFetch
+	}
+}
+
+test('r5 PROBE-C1 (M-1): a row consumed on chain with no open intent, above the paid prefix, is retired and does not block B', async () => {
+	const file = freshFile()
+	writeLedger(file, null, 0, 0)
+	const chain = newChain(60)
+	const kOld = withdrawalEventKey(10, 1).toLowerCase()
+	chain.consumed.add(kOld) // paid earlier by the old daemon; its confirmed intent was dropped by the migration
+	chain.withdrawals.set(10, [{ index: '1', validatorIndex: '5', address: PROXY, amount: '1000000' }])
+	chain.withdrawals.set(20, [{ index: '2', validatorIndex: '5', address: PROXY, amount: '1000000' }])
+	const signedKeys: string[] = []
+	await install(file, chain, { signer: recordingSigner(chain, signedKeys) })
+	await runTicks(12)
+	const s = st()
+	assert.equal(signedKeys.includes(kOld), false, 'the consumed row is not paid twice')
+	assert.ok((s.catchupPaidThrough?.block ?? 0) >= 58, `B must reach A: B=${s.catchupPaidThrough?.block}`)
+	assert.equal(s.pending.some((p) => p.eventKey.toLowerCase() === kOld), false, 'the consumed row is retired from pending')
+})
+
+test('r5 PROBE-C2 (M4): after the signer receipt the disk file carries the same B as memory', async () => {
+	const file = freshFile()
+	writeLedger(file, null, 0, 0)
+	const chain = newChain(60)
+	for (const [b, i] of [[10, 1], [20, 2], [30, 3]] as const) chain.withdrawals.set(b, [{ index: String(i), validatorIndex: '5', address: PROXY, amount: '1000000' }])
+	const signedKeys: string[] = []
+	await install(file, chain, { signer: recordingSigner(chain, signedKeys) })
+	await runTicks(12)
+	const disk = JSON.parse(readFileSync(file, 'utf8'))
+	const s = st()
+	assert.equal(signedKeys.length, 3)
+	assert.ok((s.catchupPaidThrough?.block ?? 0) >= 58, 'memory B passed the signed blocks')
+	assert.equal(disk.catchupPaidThrough.block, s.catchupPaidThrough?.block, 'the disk B equals memory B after the receipt is written')
+	assert.ok(disk.settleIntents.every((i: { status: string }) => i.status === 'confirmed'), 'every intent still on disk is confirmed')
+})
+
+test('r5 M1: an open prepared intent holds the watermark below its block; B does not pass the row it owns', async () => {
+	const file = freshFile()
+	const K = withdrawalEventKey(10, 1).toLowerCase()
+	const chain = newChain(60)
+	chain.withdrawals.set(10, [{ index: '1', validatorIndex: '5', address: PROXY, amount: '1000000' }])
+	const intent = prepareSettleIntent({ to: PROXY, guardianIds: [1n], amounts: [1000000n], eventKeys: [K], gasLimit: 100000, keyArray: 'test-key-array', scanLines: ['historical'] })
+	writeV3Seed(file, { boundaryH: null, historicalCursor: 0, realtimeCursor: 0, pending: [], settleIntents: [intent] })
+	const signedKeys: string[] = []
+	await install(file, chain, { signer: recordingSigner(chain, signedKeys) })
+	await runTicks(6)
+	const s = st()
+	assert.equal(signedKeys.includes(K), false, 'the intent-owned key is not signed a second time')
+	assert.ok((s.catchupPaidThrough?.block ?? 0) < 10, `B must stay below the open intent block 10: B=${s.catchupPaidThrough?.block}`)
+	assert.equal(s.settleIntents.filter((i) => i.eventKeys.map((k) => k.toLowerCase()).includes(K)).length, 1, 'one open intent per key')
 })

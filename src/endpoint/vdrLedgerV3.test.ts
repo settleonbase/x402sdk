@@ -3,15 +3,22 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { buildClJobPayment } from './vdrPayoutSigner.js'
 import {
 	commitScanProgressV3,
 	diskViewV3,
 	foldStateV3,
 	fromDiskV3,
+	ledgerSizeStatus,
+	markIntentUncertain,
 	planScanRangesV3,
+	prepareClJobIntent,
+	pruneSettledIntents,
 	reorgRollbackV3,
+	retireConsumedFinal,
 	startRunV3,
 	toDiskV3,
+	withdrawalEventKey,
 	type DualCursorState,
 	type PendingEntryJson,
 	type SettleIntent,
@@ -43,6 +50,7 @@ function row(eventKey: number, blockNumber: number, withdrawalIndex = 0): Pendin
 	return { guardianId: '1', amount: '1', eventKey: KEY(eventKey), blockNumber, withdrawalIndex }
 }
 
+/** Synthetic intents are injected into memory: a disk load now refuses malformed intents (see clLedgerV3Load.test.ts). */
 function clJobIntent(status: string, rows: Array<{ block: number; key: number }>, paidKeys: number[] = []): SettleIntent {
 	return {
 		intentId: `i-${status}-${rows[0]?.block}`,
@@ -102,13 +110,13 @@ test('an unsettled pending row holds B just below it; its arrival and payment le
 
 test('an open clJob intent holds its unpaid rows only; rows already paid in the intent do not block', () => {
 	const intent = clJobIntent('broadcast', [{ block: SEED + 10, key: 10 }, { block: SEED + 30, key: 30 }], [10])
-	const s = foldStateV3(scannedTo(runAt(load({ settleIntents: [intent] }), SEED + 50), SEED + 50))
+	const s = foldStateV3(scannedTo(runAt({ ...load(), settleIntents: [intent] }, SEED + 50), SEED + 50))
 	assert.equal(s.catchupPaidThrough?.block, SEED + 29)
 })
 
 test('a legacy open intent without clJob holds the watermark at B', () => {
 	const legacy = { ...clJobIntent('prepared', [{ block: SEED + 3, key: 3 }]), clJob: undefined } as unknown as SettleIntent
-	const s = foldStateV3(runAt(load({ settleIntents: [legacy] }), SEED + 50))
+	const s = foldStateV3(runAt({ ...load(), settleIntents: [legacy] }, SEED + 50))
 	assert.equal(s.catchupPaidThrough?.block, SEED)
 })
 
@@ -175,4 +183,115 @@ test('reorgRollbackV3 trims pending and follow ranges above the cut and steps B 
 	assert.equal(rolled.realtimeCursor, SEED + 56)
 	assert.equal(rolled.catchupPaidThrough?.block, SEED + 56)
 	assert.deepEqual(rolled.followPaidRanges, [], 'range 51..60 crosses the cut at 56 and is trimmed')
+})
+
+// ---- CL 追链 v2 review r5: intent pruning (M-2), consumed_final retirement (M-1), load-time refusal (M-3) ----
+
+const BENEFICIARY_R5 = `0x${'33'.repeat(20)}`
+
+/** A real autonomous CL job intent over withdrawals (block, index); the keys are the chain's own withdrawal event keys. */
+function realClJobIntent(rows: Array<{ block: number; index: number }>, status: 'prepared' | 'confirmed' = 'prepared'): SettleIntent {
+	const keys = rows.map((r) => withdrawalEventKey(r.block, r.index))
+	const payment = buildClJobPayment({
+		keyArray: 'test-key-array',
+		to: `0x${'5a'.repeat(20)}`,
+		guardianIds: rows.map(() => 1n),
+		amounts: rows.map(() => 1_000_000n),
+		eventKeys: keys,
+		clSourceRows: rows.map((r) => ({ blockNumber: r.block, withdrawalIndex: r.index, beneficiary: BENEFICIARY_R5 })),
+	})
+	const intent = prepareClJobIntent(payment, rows.map((r, i) => ({
+		guardianId: '1', amount: '1000000', eventKey: keys[i]!, blockNumber: r.block, withdrawalIndex: r.index, scanLine: 'historical' as const,
+	})))
+	if (status === 'prepared') return intent
+	return { ...intent, status: 'confirmed', clJob: { ...intent.clJob!, paidRows: rows.map((r, i) => ({ eventKey: keys[i]!, txHash: H(7), blockNumber: r.block, blockHash: H(r.block) })) } }
+}
+
+test('M-2: a confirmed intent whose every block is at or below B is pruned by the fold; an intent with a block above B is kept', () => {
+	const settled = realClJobIntent([{ block: SEED - 5, index: 0 }], 'confirmed')
+	const live = realClJobIntent([{ block: SEED + 40, index: 0 }], 'confirmed')
+	const s = foldStateV3(runAt(load({ settleIntents: [settled, live] }), SEED + 50))
+	assert.deepEqual(s.settleIntents.map((i) => i.intentId), [live.intentId], 'only the settled intent leaves the ledger')
+	assert.equal(s.catchupPaidThrough?.block, SEED, 'the scan has not reached the rows, so B stays put')
+})
+
+test('M-2: a confirmed intent inside a paid follow range is pruned; a signer permit still names its intent, so it is kept', () => {
+	const inRange = realClJobIntent([{ block: SEED + 10, index: 0 }], 'confirmed')
+	const permitted = realClJobIntent([{ block: SEED + 12, index: 0 }], 'confirmed')
+	const control = { stop: false, permit: { id: 'p1', status: 'consumed' as const, intentId: permitted.intentId, idempotencyKey: permitted.idempotencyKey, requestFingerprint: permitted.requestFingerprint } }
+	const kept = pruneSettledIntents([inRange, permitted], SEED, [{ from: SEED + 1, to: SEED + 20 }], control)
+	assert.deepEqual(kept.map((i) => i.intentId), [permitted.intentId], 'the range prunes; the permit keeps its own intent')
+})
+
+test('M-2: a prune survives a restart: the disk image loads again and folds to the same state, with no pending row from the pruned intent', () => {
+	const settled = realClJobIntent([{ block: SEED - 1, index: 0 }], 'confirmed')
+	const folded = foldStateV3(runAt(load({ settleIntents: [settled] }), SEED + 50))
+	assert.equal(folded.settleIntents.length, 0)
+	const again = fromDiskV3(JSON.parse(JSON.stringify(toDiskV3(folded))) as Record<string, unknown>, SEED)
+	assert.equal(foldStateV3(again), again, 'a reloaded pruned ledger is already folded')
+	assert.equal(again.pending.length, 0)
+})
+
+test('M-1: retireConsumedFinal removes the consumed row, but keeps a key an open intent holds', () => {
+	const owned = realClJobIntent([{ block: SEED + 3, index: 0 }], 'prepared')
+	const ownedKey = owned.eventKeys[0]!
+	const free = withdrawalEventKey(SEED + 4, 0)
+	let s = load({ settleIntents: [owned] })
+	s = { ...s, pending: [row(1, SEED + 4), { guardianId: '1', amount: '1', eventKey: ownedKey, blockNumber: SEED + 3, withdrawalIndex: 0 }, { guardianId: '1', amount: '1', eventKey: free, blockNumber: SEED + 4, withdrawalIndex: 0 }] }
+	const next = retireConsumedFinal(s, [ownedKey, free, KEY(1)])
+	assert.deepEqual(next.pending.map((p) => p.eventKey), [ownedKey], 'the owned row stays; the free rows leave')
+	assert.equal(retireConsumedFinal(next, [ownedKey]), next, 'a repeat with nothing to remove returns the same object')
+})
+
+test('M-1: a consumed row above B does not block B once it is retired (consumed_final)', () => {
+	let s = runAt(load(), SEED + 50)
+	s = commitScanProgressV3(s, { line: 'historical', okThrough: SEED + 50, entries: [row(9, SEED + 20)], okThroughHash: H(SEED + 50) })
+	s = retireConsumedFinal(s, [KEY(9)])
+	const folded = foldStateV3(s)
+	assert.equal(folded.catchupPaidThrough?.block, SEED + 50)
+})
+
+test('M-2 size: ledgers warn above 4 MB and refuse new scans above 64 MB', () => {
+	assert.equal(ledgerSizeStatus(1024), 'ok')
+	assert.equal(ledgerSizeStatus(4 * 1024 * 1024 + 1), 'warn')
+	assert.equal(ledgerSizeStatus(64 * 1024 * 1024 + 1), 'refuse_scan')
+})
+
+test('M-3: a skeletal open intent in a v3 ledger is refused at load (not a fold input)', () => {
+	assert.throws(() => load({ settleIntents: [{ status: 'prepared' }] }), /STATE_INTENT_INVALID/)
+})
+
+test('M-3: a number in settleIntents is refused at load', () => {
+	assert.throws(() => load({ settleIntents: [{ status: 'prepared' }, 7] }), /STATE_INTENT_INVALID/)
+})
+
+test('M-3: a clJob intent whose source row does not match its key is refused at load', () => {
+	const bad = realClJobIntent([{ block: SEED + 2, index: 0 }], 'prepared')
+	const tampered = { ...bad, eventKeys: [withdrawalEventKey(SEED + 9, 0)] }
+	assert.throws(() => load({ settleIntents: [tampered] }), /STATE_INTENT_INVALID/)
+})
+
+test('M-3: an exception row with an unknown reason, or a negative block, is refused at load', () => {
+	assert.throws(() => load({ exceptions: [{ eventKey: KEY(7), blockNumber: SEED + 2, withdrawalIndex: 0, reason: 'lost' }] }), /STATE_EXCEPTION_INVALID/)
+	assert.throws(() => load({ exceptions: [{ eventKey: KEY(7), blockNumber: -1, withdrawalIndex: 0, reason: 'held' }] }), /STATE_EXCEPTION_INVALID/)
+})
+
+test('M-3: a signer control whose consumed permit has no matching durable intent is refused at load', () => {
+	const control = { stop: false, permit: { id: 'p1', status: 'consumed', intentId: 'intent:0000000000000000', idempotencyKey: `vdr-settle:0x${'ab'.repeat(32)}`, requestFingerprint: H(9) } }
+	assert.throws(() => load({ signerControl: control }), /STATE_SIGNER_CONTROL_INVALID/)
+	assert.throws(() => load({ signerControl: { stop: 'yes' } }), /STATE_SIGNER_CONTROL_INVALID/)
+})
+
+test('M-3 positive control: a valid real clJob intent and a valid exception row load', () => {
+	const ok = realClJobIntent([{ block: SEED + 2, index: 0 }], 'prepared')
+	const s = load({ settleIntents: [ok], exceptions: [{ eventKey: KEY(7), blockNumber: SEED + 2, withdrawalIndex: 0, reason: 'parked' }] })
+	assert.equal(s.settleIntents.length, 1)
+	assert.equal(s.exceptions?.length, 1)
+})
+
+test('M-3 positive control: a clJob intent that ACK-lost reconciliation marked uncertain reloads from disk', () => {
+	const intent = realClJobIntent([{ block: SEED + 2, index: 0 }], 'prepared')
+	const uncertain = markIntentUncertain({ ...load({ settleIntents: [intent] }) }, intent.idempotencyKey, 'receipt_unknown_ack_lost')
+	const again = fromDiskV3(JSON.parse(JSON.stringify(toDiskV3(uncertain))) as Record<string, unknown>, SEED)
+	assert.equal(again.settleIntents[0]?.status, 'uncertain')
 })

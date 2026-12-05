@@ -136,6 +136,29 @@ import {
 	commitScanProgressV3,
 	recordExceptionsV3,
 } from './vdrDualCursor'
+import {
+	checkExceptionRows,
+	checkIntentRows,
+	checkPendingRows,
+	checkSignerControl,
+	checkSignerControlBinding,
+	checkSpanMetrics,
+	checkUnknownKeys,
+	CL_LEDGER_REFUSE_SCAN_BYTES,
+	CL_LEDGER_WARN_BYTES,
+	isDecPositive,
+	isHex32NonZero,
+	isIntAtLeast,
+	isPlainRecord,
+	ledgerSizeStatus,
+	retireConsumedFinal,
+	STATE_ADDR_RE,
+	STATE_DEC_RE,
+	STATE_HEX32_RE,
+	STATE_HEX_RE,
+	STATE_SETTLE_SELECTOR,
+	stateRefuse,
+} from './vdrDualCursor'
 import type { ClExceptionRow } from './clIntervalModel'
 import {
 	applyP4DispositionAtomically,
@@ -359,6 +382,11 @@ function postSignerClRequest(tx: VdrSignerTx, socketPath: string, timeoutMs = 60
 
 /** Transport check for test builds only; the production package is built without it. */
 /** Test builds only: one scan of a block range, as a scan worker reads it (no ledger write). */
+/** Test seam (stripped from the production closure): the persist step before a signature, run on its own. */
+export function __engHarnessPersistIntentBeforeSign(intent: SettleIntent, entries: Array<{ guardianId: bigint; amount: bigint; eventKey: string; blockNumber: number; withdrawalIndex: number; scanLine?: ScanLine }>): Promise<'persisted' | 'conflict' | 'uncertain' | 'blocked'> {
+	return persistIntentBeforeSign(intent, entries)
+}
+
 export function __engHarnessScanBlocks(provider: unknown, contract: unknown, proxy: string, from: number, to: number, line: ScanLine = 'historical') {
 	refuseInResident('__engHarnessScanBlocks')
 	return scanBlocksIntoPending(provider as ethers.JsonRpcProvider, contract as ethers.Contract, proxy, from, to, line)
@@ -1524,335 +1552,6 @@ function entryFromJson(raw: PendingEntryJson): PayoutEntry | null {
 	}
 }
 
-const STATE_V2_KEYS = new Set([
-	'version',
-	'boundaryH',
-	'historicalCursor',
-	'realtimeCursor',
-	'pending',
-	'settleIntents',
-	'signerControl',
-	'gasWaitStartedAt',
-	'firstBatchSettledWei',
-	'metrics',
-	'updatedAt',
-	'lastProcessedBlock',
-	'scanTargetBlock',
-])
-const STATE_LEGACY_KEYS = new Set([
-	'lastProcessedBlock',
-	'scanTargetBlock',
-	'pending',
-	'gasWaitStartedAt',
-	'firstBatchSettledWei',
-	'updatedAt',
-])
-const STATE_PENDING_KEYS = new Set([
-	'guardianId',
-	'amount',
-	'eventKey',
-	'blockNumber',
-	'withdrawalIndex',
-	'scanLine',
-	'enqueuedAtMs',
-])
-const STATE_INTENT_KEYS = new Set([
-	'intentId',
-	'status',
-	'createdAt',
-	'updatedAt',
-	'to',
-	'guardianIds',
-	'amounts',
-	'eventKeys',
-	'gasLimit',
-	'idempotencyKey',
-	'requestFingerprint',
-	'data',
-	'scanLines',
-	'txHash',
-	'receiptStatus',
-	'note',
-	'p4Closure',
-	'clJob',
-])
-const STATE_BOUNDARY_KEYS = new Set(['blockNumber', 'blockHash'])
-const STATE_SIGNER_CONTROL_KEYS = new Set(['stop', 'permit'])
-// Accept historical deadline metadata without using it to decide payment eligibility.
-const STATE_SIGNER_PERMIT_KEYS = new Set(['id', 'status', 'intentId', 'idempotencyKey', 'requestFingerprint', 'replaces', 'expiresAtMs'])
-const STATE_SIGNER_REPLACEMENT_KEYS = new Set(['idempotencyKey', 'txHash', 'requestFingerprint'])
-const STATE_INTENT_STATUSES = new Set(['prepared', 'broadcast', 'confirmed', 'uncertain', 'review_hold', 'reconciled', 'gas_refused', 'failed'])
-const STATE_HEX32_RE = /^0x[0-9a-fA-F]{64}$/
-const STATE_ADDR_RE = /^0x[0-9a-fA-F]{40}$/
-const STATE_HEX_RE = /^0x(?:[0-9a-fA-F]{2})*$/
-const STATE_DEC_RE = /^(?:0|[1-9][0-9]*)$/
-const STATE_SETTLE_SELECTOR = '0x21c7587a'
-const STATE_CL_JOB_KEYS = new Set(['sourceRows', 'paidRows', 'skippedRows'])
-const STATE_CL_SOURCE_ROW_KEYS = new Set(['blockNumber', 'withdrawalIndex', 'beneficiary'])
-const STATE_CL_PAID_ROW_KEYS = new Set(['eventKey', 'txHash', 'blockNumber', 'blockHash'])
-
-function stateRefuse(code: string, msg: string): never {
-	throw new Error(`[reason=${code}] ${msg}`)
-}
-function isPlainRecord(v: unknown): v is Record<string, unknown> {
-	return typeof v === 'object' && v !== null && !Array.isArray(v)
-}
-function isIntAtLeast(v: unknown, min: number): v is number {
-	return typeof v === 'number' && Number.isSafeInteger(v) && v >= min
-}
-function isDecPositive(v: unknown): boolean {
-	return typeof v === 'string' && STATE_DEC_RE.test(v) && v !== '0'
-}
-function isHex32NonZero(v: unknown): boolean {
-	return typeof v === 'string' && STATE_HEX32_RE.test(v) && v.toLowerCase() !== ethers.ZeroHash
-}
-function checkUnknownKeys(obj: Record<string, unknown>, allowed: Set<string>, code: string, where: string): void {
-	for (const k of Object.keys(obj)) {
-		if (!allowed.has(k)) stateRefuse(code, `${where} has unknown field "${k}"`)
-	}
-}
-function checkPendingRows(rows: unknown[]): void {
-	const seen = new Set<string>()
-	rows.forEach((row, i) => {
-		const at = `pending[${i}]`
-		if (!isPlainRecord(row)) stateRefuse('STATE_PENDING_INVALID', `${at} is not an object`)
-		checkUnknownKeys(row, STATE_PENDING_KEYS, 'STATE_PENDING_INVALID', at)
-		if (!isHex32NonZero(row.eventKey)) stateRefuse('STATE_PENDING_INVALID', `${at}.eventKey invalid`)
-		const key = (row.eventKey as string).toLowerCase()
-		if (seen.has(key)) stateRefuse('STATE_PENDING_INVALID', `${at}.eventKey duplicated`)
-		seen.add(key)
-		if (!isDecPositive(row.guardianId)) stateRefuse('STATE_PENDING_INVALID', `${at}.guardianId invalid`)
-		if (!isDecPositive(row.amount)) stateRefuse('STATE_PENDING_INVALID', `${at}.amount invalid`)
-		if (!isIntAtLeast(row.blockNumber, 0)) stateRefuse('STATE_PENDING_INVALID', `${at}.blockNumber invalid`)
-		if (!isIntAtLeast(row.withdrawalIndex, 0)) stateRefuse('STATE_PENDING_INVALID', `${at}.withdrawalIndex invalid`)
-		if (row.scanLine !== undefined && row.scanLine !== 'historical' && row.scanLine !== 'realtime') {
-			stateRefuse('STATE_PENDING_INVALID', `${at}.scanLine invalid`)
-		}
-		if (row.enqueuedAtMs !== undefined && (typeof row.enqueuedAtMs !== 'number' || !Number.isFinite(row.enqueuedAtMs))) {
-			stateRefuse('STATE_PENDING_INVALID', `${at}.enqueuedAtMs invalid`)
-		}
-	})
-}
-function checkIntentRows(rows: unknown[]): void {
-	const ids = new Set<string>()
-	rows.forEach((row, i) => {
-		const at = `settleIntents[${i}]`
-		if (!isPlainRecord(row)) stateRefuse('STATE_INTENT_INVALID', `${at} is not an object`)
-		checkUnknownKeys(row, STATE_INTENT_KEYS, 'STATE_INTENT_INVALID', at)
-		const idem = row.idempotencyKey
-		if (typeof idem !== 'string' || !/^vdr-settle:0x[0-9a-fA-F]{64}$/.test(idem)) {
-			stateRefuse('STATE_INTENT_INVALID', `${at}.idempotencyKey invalid`)
-		}
-		if (ids.has(idem)) stateRefuse('STATE_INTENT_INVALID', `${at}.idempotencyKey duplicated`)
-		ids.add(idem)
-		if (typeof row.intentId !== 'string' || typeof row.createdAt !== 'string' || typeof row.updatedAt !== 'string') {
-			stateRefuse('STATE_INTENT_INVALID', `${at} intentId/createdAt/updatedAt must be strings`)
-		}
-		if (typeof row.status !== 'string' || !STATE_INTENT_STATUSES.has(row.status)) {
-			stateRefuse('STATE_INTENT_INVALID', `${at}.status invalid`)
-		}
-		if (typeof row.to !== 'string' || !STATE_ADDR_RE.test(row.to)) stateRefuse('STATE_INTENT_INVALID', `${at}.to invalid`)
-		if (typeof row.data !== 'string' || !STATE_HEX_RE.test(row.data) || !(row.data.toLowerCase().startsWith(STATE_SETTLE_SELECTOR) || (row.clJob !== undefined && isGuardedSettlement(row.data)))) {
-			stateRefuse('STATE_INTENT_INVALID', `${at}.data is not settleNodeRewards calldata`)
-		}
-		if (!isHex32NonZero(row.requestFingerprint)) stateRefuse('STATE_INTENT_INVALID', `${at}.requestFingerprint invalid`)
-		if (row.clJob === undefined && !isIntAtLeast(row.gasLimit, 1)) stateRefuse('STATE_INTENT_INVALID', `${at}.gasLimit invalid`)
-		const gids = row.guardianIds
-		const amts = row.amounts
-		const keys = row.eventKeys
-		const lines = row.scanLines
-		if (!Array.isArray(gids) || !Array.isArray(amts) || !Array.isArray(keys) || !Array.isArray(lines)) {
-			stateRefuse('STATE_INTENT_INVALID', `${at} guardianIds/amounts/eventKeys/scanLines must be arrays`)
-		}
-		if (gids.length === 0 || gids.length !== amts.length || gids.length !== keys.length || lines.length !== keys.length) {
-			stateRefuse('STATE_INTENT_INVALID', `${at} array lengths differ or are empty`)
-		}
-		for (const g of gids) if (!isDecPositive(g)) stateRefuse('STATE_INTENT_INVALID', `${at}.guardianIds entry invalid`)
-		for (const a of amts) if (!isDecPositive(a)) stateRefuse('STATE_INTENT_INVALID', `${at}.amounts entry invalid`)
-		for (const k of keys) if (!isHex32NonZero(k)) stateRefuse('STATE_INTENT_INVALID', `${at}.eventKeys entry invalid`)
-		for (const l of lines) {
-			if (l !== 'historical' && l !== 'realtime') stateRefuse('STATE_INTENT_INVALID', `${at}.scanLines entry invalid`)
-		}
-		if (row.clJob !== undefined) checkClJobIntent(row, keys as string[], at)
-		if (row.txHash !== undefined && !(typeof row.txHash === 'string' && STATE_HEX32_RE.test(row.txHash))) {
-			stateRefuse('STATE_INTENT_INVALID', `${at}.txHash invalid`)
-		}
-		if (row.receiptStatus !== undefined && row.receiptStatus !== 0 && row.receiptStatus !== 1) {
-			stateRefuse('STATE_INTENT_INVALID', `${at}.receiptStatus invalid`)
-		}
-		if (row.status === 'review_hold' && (keys.length !== 1 || typeof row.note !== 'string' || row.note.length <= 'review_hold:'.length || !row.note.startsWith('review_hold:') || row.txHash !== undefined || row.receiptStatus !== undefined)) {
-			stateRefuse('STATE_INTENT_INVALID', `${at} review_hold must be a single unsent row with a review_hold note`)
-		}
-		if (row.status === 'gas_refused' && (row.txHash !== undefined || row.receiptStatus !== undefined ||
-			typeof row.note !== 'string' || !/^signer_gas_cap_closed:0x[0-9a-f]{64}$/.test(row.note))) {
-			stateRefuse('STATE_INTENT_INVALID', `${at} gas refusal must record the exact signer digest and no transaction`)
-		}
-		if (row.clJob === undefined && row.status === 'confirmed' && row.receiptStatus !== 1) stateRefuse('STATE_INTENT_INVALID', `${at} confirmed without receiptStatus 1`)
-		if (row.status === 'failed' && row.receiptStatus === 1) stateRefuse('STATE_INTENT_INVALID', `${at} failed with receiptStatus 1`)
-		if (row.status === 'reconciled') {
-			if (!isPlainRecord(row.p4Closure)) stateRefuse('STATE_INTENT_INVALID', `${at}.p4Closure invalid`)
-			checkUnknownKeys(row.p4Closure, new Set(['version', 'requestFingerprint', 'eventKeys', 'outcomes', 'closedAt']), 'STATE_INTENT_INVALID', `${at}.p4Closure`)
-			if (Array.isArray(row.p4Closure.outcomes)) for (const [outcomeIndex, outcome] of row.p4Closure.outcomes.entries()) {
-				if (!isPlainRecord(outcome)) stateRefuse('STATE_INTENT_INVALID', `${at}.p4Closure.outcomes[${outcomeIndex}] invalid`)
-				checkUnknownKeys(outcome, new Set(['eventKey', 'disposition', 'reason']), 'STATE_INTENT_INVALID', `${at}.p4Closure.outcomes[${outcomeIndex}]`)
-			}
-			if (!isP4ReconciledIntent(row as unknown as SettleIntent)) stateRefuse('STATE_INTENT_INVALID', `${at} has invalid P-4 closure record`)
-		}
-		if (row.status !== 'reconciled' && row.p4Closure !== undefined) stateRefuse('STATE_INTENT_INVALID', `${at}.p4Closure is only valid for reconciled status`)
-		if (row.note !== undefined && typeof row.note !== 'string') stateRefuse('STATE_INTENT_INVALID', `${at}.note invalid`)
-		if (typeof row.note === 'string' && row.note.startsWith(UNVERIFIED_FINAL_REFUSAL_NOTE_PREFIX) &&
-			(row.status !== 'uncertain' || !isUnverifiedFinalRefusalNote(row.note))) {
-			stateRefuse('STATE_INTENT_INVALID', `${at}.note invalid unverified final refusal marker`)
-		}
-		if (typeof row.note === 'string' && row.note.startsWith('p4_reconciled:')) stateRefuse('STATE_INTENT_INVALID', `${at}.note cannot replace the structured P-4 closure record`)
-	})
-}
-
-function checkClJobIntent(row: Record<string, unknown>, keys: string[], at: string): void {
-	const job = row.clJob
-	if (!isPlainRecord(job) || row.gasLimit !== undefined || row.txHash !== undefined || row.receiptStatus !== undefined ||
-		(row.status !== 'prepared' && row.status !== 'broadcast' && row.status !== 'confirmed') ||
-		!Array.isArray(job.sourceRows) || job.sourceRows.length !== keys.length || keys.length > SETTLE_ENTRY_MAX ||
-		!Array.isArray(job.paidRows) || row.idempotencyKey !== `vdr-settle:${ethers.keccak256(row.data as string)}` ||
-		new Set(keys).size !== keys.length) stateRefuse('STATE_INTENT_INVALID', `${at} invalid autonomous CL job`)
-	const guardianIds = (row.guardianIds as string[]).map(BigInt)
-	const amounts = (row.amounts as string[]).map(BigInt)
-	if (job.skippedRows !== undefined && !Array.isArray(job.skippedRows)) stateRefuse('STATE_INTENT_INVALID',`${at}.clJob.skippedRows invalid`)
-	checkUnknownKeys(job, STATE_CL_JOB_KEYS, 'STATE_INTENT_INVALID', `${at}.clJob`)
-	for (const [index, source] of job.sourceRows.entries()) {
-		if (!isPlainRecord(source) || !isIntAtLeast(source.blockNumber, 0) || !isIntAtLeast(source.withdrawalIndex, 0) ||
-			typeof source.beneficiary !== 'string' || !ethers.isAddress(source.beneficiary) ||
-			ethers.getAddress(source.beneficiary) === ethers.ZeroAddress ||
-			withdrawalEventKey(source.blockNumber, source.withdrawalIndex) !== keys[index]) stateRefuse('STATE_INTENT_INVALID', `${at} invalid CL source event`)
-		checkUnknownKeys(source, STATE_CL_SOURCE_ROW_KEYS, 'STATE_INTENT_INVALID', `${at}.clJob.sourceRows[${index}]`)
-	}
-	const guarded = isGuardedSettlement(row.data as string)
-	const rebuilt = guarded
-		? encodeGuardedSettlement(guardianIds,amounts,keys,job.sourceRows.map((source) => source.beneficiary as string))
-		: encodeSettleNodeRewards(guardianIds,amounts,keys)
-	if (row.data !== rebuilt) stateRefuse('STATE_INTENT_INVALID', `${at} CL job calldata differs from ledger rows`)
-	const openKeys = new Set(keys)
-	for (const [index, paid] of job.paidRows.entries()) {
-		if (!isPlainRecord(paid) || typeof paid.eventKey !== 'string' || !openKeys.delete(paid.eventKey) ||
-			!isHex32NonZero(paid.txHash) || !isIntAtLeast(paid.blockNumber, 0) || !isHex32NonZero(paid.blockHash)) {
-			stateRefuse('STATE_INTENT_INVALID', `${at} invalid finalized CL payment evidence`)
-		}
-		checkUnknownKeys(paid, STATE_CL_PAID_ROW_KEYS, 'STATE_INTENT_INVALID', `${at}.clJob.paidRows[${index}]`)
-	}
-	const skippedKeys = new Set<string>()
-	for (const [index, skipped] of (job.skippedRows ?? []).entries()) {
-		if (!isPlainRecord(skipped) || typeof skipped.eventKey !== 'string' || !openKeys.has(skipped.eventKey) ||
-			skippedKeys.has(skipped.eventKey) || !isHex32NonZero(skipped.txHash) ||
-			!isIntAtLeast(skipped.blockNumber,0) || !isHex32NonZero(skipped.blockHash)) {
-			stateRefuse('STATE_INTENT_INVALID',`${at} invalid finalized CL skip evidence`)
-		}
-		skippedKeys.add(skipped.eventKey)
-		checkUnknownKeys(skipped,STATE_CL_PAID_ROW_KEYS,'STATE_INTENT_INVALID',`${at}.clJob.skippedRows[${index}]`)
-	}
-	if ((row.status === 'confirmed') !== (openKeys.size === 0) ||
-		(row.status === 'prepared' && (job.paidRows.length > 0 || skippedKeys.size > 0))) {
-		stateRefuse('STATE_INTENT_INVALID', `${at} CL job status disagrees with its finalized rows`)
-	}
-}
-
-function checkSignerControl(raw: unknown): void {
-	if (!isPlainRecord(raw)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'signerControl must be an object')
-	checkUnknownKeys(raw, STATE_SIGNER_CONTROL_KEYS, 'STATE_SIGNER_CONTROL_INVALID', 'signerControl')
-	if (typeof raw.stop !== 'boolean') stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'signerControl.stop must be boolean')
-	if (raw.permit === undefined) return
-	const permit = raw.permit
-	if (!isPlainRecord(permit)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'signerControl.permit must be an object')
-	checkUnknownKeys(permit, STATE_SIGNER_PERMIT_KEYS, 'STATE_SIGNER_CONTROL_INVALID', 'signerControl.permit')
-	if (typeof permit.id !== 'string' || !/^[A-Za-z0-9._:-]{1,96}$/.test(permit.id)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.id invalid')
-	if (permit.status !== 'available' && permit.status !== 'consumed') stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.status invalid')
-	if (typeof permit.intentId !== 'string' || !/^intent:[A-Za-z0-9._:-]{1,96}$/.test(permit.intentId)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.intentId invalid')
-	if (typeof permit.idempotencyKey !== 'string' || !/^vdr-settle:0x[0-9a-fA-F]{64}$/.test(permit.idempotencyKey)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.idempotencyKey invalid')
-	if (!isHex32NonZero(permit.requestFingerprint)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.requestFingerprint invalid')
-	if (permit.replaces !== undefined) {
-		const replaces = permit.replaces
-		if (!isPlainRecord(replaces)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.replaces must be an object')
-		checkUnknownKeys(replaces, STATE_SIGNER_REPLACEMENT_KEYS, 'STATE_SIGNER_CONTROL_INVALID', 'signerControl.permit.replaces')
-		if (typeof replaces.idempotencyKey !== 'string' || !/^vdr-settle:0x[0-9a-fA-F]{64}$/.test(replaces.idempotencyKey)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.replaces.idempotencyKey invalid')
-		if (typeof replaces.txHash !== 'string' || !STATE_HEX32_RE.test(replaces.txHash)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.replaces.txHash invalid')
-		if (!isHex32NonZero(replaces.requestFingerprint)) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'permit.replaces.requestFingerprint invalid')
-	}
-}
-
-function checkSignerControlBinding(controlRaw: unknown, intentsRaw: unknown[]): void {
-	if (controlRaw === undefined) return
-	const control = controlRaw as SignerControlState
-	const permit = control.permit
-	if (!permit) return
-	const intents = intentsRaw as SettleIntent[]
-	const target = intents.find((item) => item.idempotencyKey === permit.idempotencyKey)
-	if (permit.status === 'consumed') {
-		if (!target || target.intentId !== permit.intentId || target.requestFingerprint !== permit.requestFingerprint) {
-			stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'consumed permit has no matching durable intent')
-		}
-		return
-	}
-	if (target) stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'available permit target intent already exists')
-	if (permit.replaces) {
-		const replaced = intents.find((item) => item.idempotencyKey === permit.replaces!.idempotencyKey)
-		if (!replaced || !OPEN_INTENT_STATUSES.has(replaced.status) || replaced.txHash !== permit.replaces.txHash ||
-			replaced.requestFingerprint !== permit.replaces.requestFingerprint) {
-			stateRefuse('STATE_SIGNER_CONTROL_INVALID', 'available replacement permit owner does not match live intent')
-		}
-	}
-}
-
-/**
- * Span and retired-boundary bookkeeping lives inside metrics (unknown metrics fields are tolerated by older loaders).
- * Spans must be sorted, disjoint, non-empty and at or below the current boundary; a span needs a boundary.
- */
-function checkSpanMetrics(raw: Record<string, unknown>, boundaryH: number | null): void {
-	const m = raw.metrics
-	if (!isPlainRecord(m)) return
-	if (m.explicitHolds !== undefined) {
-		const h = m.explicitHolds
-		if (!isPlainRecord(h) || h.version !== 1 || !Array.isArray(h.frozen) || !Array.isArray(h.held)) stateRefuse('STATE_HOLDS_INVALID', 'metrics.explicitHolds invalid')
-		checkUnknownKeys(h, new Set(['version', 'frozen', 'held']), 'STATE_HOLDS_INVALID', 'metrics.explicitHolds')
-		const seen = new Set<string>()
-		for (const k of [...(h.frozen as unknown[]), ...(h.held as unknown[])]) {
-			if (typeof k !== 'string' || !/^0x[0-9a-f]{64}$/.test(k) || seen.has(k)) stateRefuse('STATE_HOLDS_INVALID', 'metrics.explicitHolds keys must be unique lower-case 32-byte hex')
-			seen.add(k)
-		}
-	}
-	if (m.realtimeSpans !== undefined) {
-		if (!Array.isArray(m.realtimeSpans)) stateRefuse('STATE_SPAN_INVALID', 'metrics.realtimeSpans must be an array')
-		let prevTo = -1
-		m.realtimeSpans.forEach((s: unknown, i: number) => {
-			const at = `metrics.realtimeSpans[${i}]`
-			if (!isPlainRecord(s)) stateRefuse('STATE_SPAN_INVALID', `${at} is not an object`)
-			checkUnknownKeys(s, new Set(['from', 'to']), 'STATE_SPAN_INVALID', at)
-			const from = s.from
-			const to = s.to
-			if (!isIntAtLeast(from, 0) || !isIntAtLeast(to, 0) || from > to || from <= prevTo) {
-				stateRefuse('STATE_SPAN_INVALID', `${at} invalid, unsorted or overlapping`)
-			}
-			if (boundaryH === null || to > boundaryH) stateRefuse('STATE_SPAN_INVALID', `${at} is above boundaryH or no boundaryH`)
-			prevTo = to
-		})
-	}
-	if (m.retiredBoundaries !== undefined) {
-		if (!Array.isArray(m.retiredBoundaries)) stateRefuse('STATE_SPAN_INVALID', 'metrics.retiredBoundaries must be an array')
-		m.retiredBoundaries.forEach((r: unknown, i: number) => {
-			const at = `metrics.retiredBoundaries[${i}]`
-			if (!isPlainRecord(r)) stateRefuse('STATE_SPAN_INVALID', `${at} is not an object`)
-			if (
-				!isIntAtLeast(r.blockNumber, 0) ||
-				typeof r.blockHash !== 'string' ||
-				!STATE_HEX32_RE.test(r.blockHash) ||
-				!isIntAtLeast(r.historicalCursor, -1) ||
-				!isIntAtLeast(r.realtimeCursor, -1) ||
-				typeof r.retiredAt !== 'string'
-			) {
-				stateRefuse('STATE_SPAN_INVALID', `${at} invalid`)
-			}
-		})
-	}
-}
-
 /**
  * Pure, fail-closed schema check run before any migration. Throws `[reason=CODE] ...` on the first problem.
  * cursorMin = deploy floor − 1 (never below −1); cursors below it are refused, not clamped.
@@ -1921,6 +1620,7 @@ function loadState(): DualCursorState {
 	const loaded = fromDiskV3(raw as Record<string, unknown>, floor)
 	// The loaded persisted view is the baseline: the first commit writes only if it changes something.
 	durableDiskView = { file, view: diskViewV3(loaded) }
+	noteLedgerBytes(Buffer.byteLength(text))
 	assertStateWriterLeaseCurrent()
 	return loaded
 }
@@ -2021,9 +1721,19 @@ function writeLedgerIfChanged(file: string, state: DualCursorState): boolean {
 	const view = diskViewV3(state)
 	if (durableDiskView !== null && durableDiskView.file === file && durableDiskView.view === view) return false
 	durableDiskView = null
-	atomicWriteState(file, toDiskV3(state))
+	const disk = toDiskV3(state)
+	atomicWriteState(file, disk)
 	durableDiskView = { file, view }
+	noteLedgerBytes(Buffer.byteLength(JSON.stringify(disk)))
 	return true
+}
+
+/** Size of the persisted ledger as last read or written (framework 6). Above 4 MB it warns; above 64 MB new scans are refused. */
+let ledgerDiskBytes = 0
+function noteLedgerBytes(bytes: number): void {
+	ledgerDiskBytes = bytes
+	const status = ledgerSizeStatus(bytes)
+	if (status === 'warn') logger(Colors.yellow(`[validatorClRewardPayout] ledger is ${bytes} bytes, above ${CL_LEDGER_WARN_BYTES}: compact it before it reaches ${CL_LEDGER_REFUSE_SCAN_BYTES}`))
 }
 
 function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, allowStopRelease: boolean): Promise<DualCursorState> {
@@ -2989,13 +2699,26 @@ const OPEN_INTENT_STATUSES: ReadonlySet<string> = new Set(['prepared', 'broadcas
  * Applied before the flush window is cut, so held rows never occupy a quota slot.
  */
 /**
- * Rows the chain showed as already paid at a finalized block although no open intent of this ledger names them (a range
- * read again after a rollback puts them back, for one). Nothing is removed or booked: the row stays in pending. It takes
- * no place in the payment window until a cursor goes back or the process starts again, when it is asked about anew.
- * Remembered per ledger file.
- * Value: the number of rollbacks when it was seen.
+ * Rows the chain showed as consumed at a finalized block while an open intent of this ledger still holds their key. Those
+ * rows are not retired (framework 3): the intent's own recovery decides them, and until then the row stays in pending but
+ * takes no place in the payment window. Remembered per ledger file. Value: the number of rollbacks when it was seen.
  */
 const seenUsedOnChain = new Map<string, number>()
+
+/**
+ * consumed_final (framework 3): retire the pending rows the chain showed consumed at a finalized block, in one mutation that
+ * re-checks the open intents. Rows an open intent holds stay. Returns how many rows left pending.
+ */
+async function retireConsumedFinalRows(eventKeys: readonly string[]): Promise<number> {
+	if (eventKeys.length === 0) return 0
+	let removed = 0
+	await mutateState((latest) => {
+		const next = retireConsumedFinal(latest, eventKeys)
+		removed = latest.pending.length - next.pending.length
+		return next
+	})
+	return removed
+}
 
 /** Neither can ever be paid as things are, so neither may take a place at the head of the window. */
 function takesNoPlaceInWindow(p: PendingEntryJson, key: string): boolean {
@@ -3999,8 +3722,10 @@ async function submitPayoutBatchOnchain(
 	// Recheck chain state after estimateGas and immediately before the serialized durable guard.
 	const finalGate = await checkBatchUnconsumedFinalized(provider, readContract, entries)
 	if (finalGate.consumed.length) {
-		// This candidate never performs an unbound pre-intent ledger mutation. The explicit recovery lane
-		// may reconcile consumed rows only under the exact already-consumed intent permit.
+		// Nothing is signed. A row the finalized chain shows consumed, and no open intent holds, is retired from pending (framework 3);
+		// the check and the removal happen in one mutation, and the rows an open intent holds wait for its exact recovery.
+		for (const e of finalGate.consumed) seenUsedOnChain.set(seenUsedKey(e.eventKey.toLowerCase()), cursorRollbacks)
+		await retireConsumedFinalRows(finalGate.consumed.map((e) => e.eventKey))
 		return 'state_conflict'
 	}
 	if (finalGate.unknown.length || finalGate.payable.length !== entries.length) return 'receipt_unknown'
@@ -4908,7 +4633,10 @@ async function flushPendingBatches(
 	const handle = async (sub: PayoutEntry[]): Promise<void> => {
 		const chk = await checkBatchUnconsumedFinalized(provider, readContract, sub)
 		for (const e of chk.consumed) seenUsedOnChain.set(seenUsedKey(e.eventKey.toLowerCase()), cursorRollbacks)
-		if (chk.consumed.length) logger(Colors.yellow(`[validatorClRewardPayout] batch pre-check: ${chk.consumed.length} finalized consumed; retained until exact intent recovery`))
+		if (chk.consumed.length) {
+			const retired = await retireConsumedFinalRows(chk.consumed.map((e) => e.eventKey))
+			logger(Colors.yellow(`[validatorClRewardPayout] batch pre-check: ${chk.consumed.length} finalized consumed; ${retired} retired from pending, the rest wait for their open intent's recovery`))
+		}
 		if (chk.unknown.length) logger(Colors.yellow(`[validatorClRewardPayout] batch pre-check: ${chk.unknown.length} unknown (RPC error); not signed this tick`))
 		if (!chk.payable.length || flushRoundStopped) return
 		const live = signableKeySet(peekLatestState())
@@ -5233,6 +4961,10 @@ async function scanLineStep(
 		return
 	}
 
+	if (ledgerSizeStatus(ledgerDiskBytes) === 'refuse_scan') {
+		logger(Colors.red(`[validatorClRewardPayout] ${kind} scan refused: ledger ${ledgerDiskBytes} bytes is above ${CL_LEDGER_REFUSE_SCAN_BYTES}; compact or migrate it, the cap is not raised here`))
+		return
+	}
 	const chunk = resolveChunkBlocks() * resolveChunksPerTick()
 	const plan = planScanRangesV3(peekLatestState(), liveHead, {
 		confirmationDepth: depth,

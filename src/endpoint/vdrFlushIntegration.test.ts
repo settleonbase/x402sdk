@@ -9,10 +9,11 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { ethers } from 'ethers'
-import { commitScanProgressV3, prepareSettleIntent, type PendingEntryJson, type SettleIntent } from './vdrDualCursor.js'
+import { attachIntentToState, commitScanProgressV3, prepareSettleIntent, type PendingEntryJson, type SettleIntent } from './vdrDualCursor.js'
 import { paidThroughFor, v3Disk } from './clV3TestSeed.js'
 import {
 	__engHarnessEnterResidentSession,
+	__engHarnessPersistIntentBeforeSign,
 	__engHarnessFlushPendingOnce,
 	__engHarnessResetStateCache,
 	__setFlushTestHooks,
@@ -65,6 +66,8 @@ type ChainInfo = {
 	estimate?: (n: number) => bigint
 	/** The signer records the call, then the reply is lost: the daemon gets an error and no txHash (ACK lost). */
 	signerFail?: string
+	/** Called with the count of finalized-block reads so far (test only): lets a test change the chain between two reads. */
+	onFinalizedRead?: (count: number) => void
 }
 
 async function install(file: string, consumed: (key: string) => unknown, chain: ChainInfo = {}): Promise<Env> {
@@ -79,11 +82,13 @@ async function install(file: string, consumed: (key: string) => unknown, chain: 
 	const receipts = new Map<string, { status: number; hash: string; blockNumber: number; blockHash: string }>()
 	const sent: Env['sent'] = []
 	const settledKeys = new Set<string>()
+	let finalizedReads = 0
 	const provider = {
 		async getNetwork() {
 			return { chainId: 224422n }
 		},
 		async getBlock(tag: string | number) {
+			if (tag === 'finalized') chain.onFinalizedRead?.(++finalizedReads)
 			const n = tag === 'finalized' ? 150 : Number(tag)
 			return { number: n, hash: n === 150 ? H_HASH : '0x' + n.toString(16).padStart(64, '0') }
 		},
@@ -126,7 +131,7 @@ function freshDir(): string {
 	return mkdtempSync(path.join(process.env.VDR_TEST_TMP || tmpdir(), 'flush-it-'))
 }
 
-test('B1: second sub-batch consumed removal keeps the first sub-batch intent, settled total and cursors; C is retained, not signed', async () => {
+test('B1: second sub-batch consumed removal keeps the first sub-batch intent, settled total and cursors; C is retired, not signed', async () => {
 	const file = path.join(freshDir(), 'state.json')
 	const A = seed('A', 1)
 	const B = seed('B', 1)
@@ -140,8 +145,8 @@ test('B1: second sub-batch consumed removal keeps the first sub-batch intent, se
 	} finally {
 		__setFlushTestHooks(null)
 	}
-	// C is consumed on chain and has no local intent. It is never signed. E, which comes after C, is signed in the same tick:
-	// a retained row does not block the rows behind it.
+	// C is consumed on chain and has no local intent. It is never signed and leaves pending as consumed_final (framework 3). E, which
+	// comes after C, is signed in the same tick.
 	assert.equal(env.sent.length, 2, 'two settle txs, [A,B] and [E]; C is not signed')
 	const s = peekValidatorClRewardPayoutState()
 	assert.equal(s.settleIntents.length, 2, 'the first sub-batch intent survives the later consumed removal')
@@ -151,12 +156,12 @@ test('B1: second sub-batch consumed removal keeps the first sub-batch intent, se
 	assert.deepEqual(s.settleIntents.map((i) => i.eventKeys).flat().filter((k) => k.toLowerCase() === keyOf('C')), [], 'C never enters an intent')
 	// The settled total is A + B + E. C adds nothing to the first batch total, so the block allowance is unchanged by it.
 	assert.equal(s.firstBatchSettledWei, (AMT * 3n).toString(), 'the settled total is A + B + E; C is not counted')
-	assert.deepEqual(s.pending.map((p) => p.eventKey.toLowerCase()), [keyOf('C')], 'C is retained as consumed with no local intent: not signed, not removed')
+	assert.deepEqual(s.pending.map((p) => p.eventKey.toLowerCase()), [], 'C is consumed on chain with no open intent: retired from pending (consumed_final), not signed')
 	// v3: cursors are memory-only and no scan step runs here, so the flush must leave them where the start left them.
 	assert.equal(s.historicalCursor, before.historicalCursor, 'a flush does not move the history cursor')
 	assert.equal(s.realtimeCursor, before.realtimeCursor, 'a flush does not move the realtime cursor')
 	assert.equal(s.boundaryH ?? null, null, 'no scan step ran: H is not fixed')
-	assert.ok((s.catchupPaidThrough?.block ?? -1) < 2, 'the paid prefix stops below the retained key C at block 2')
+	assert.ok((s.catchupPaidThrough?.block ?? -1) < 2, 'no run boundary is fixed here, so the paid prefix does not fold past block 2')
 })
 test('B2/B3: a consumed-read error is UNKNOWN: not signed, pending kept', async () => {
 	const file = path.join(freshDir(), 'state.json')
@@ -378,4 +383,48 @@ test('over_cap: a 4-entry batch whose estimate exceeds the gas cap is split and 
 	const s = peekValidatorClRewardPayoutState()
 	assert.equal(s.pending.length, 0)
 	assert.equal(s.settleIntents.filter((i) => i.status === 'confirmed').length, 2)
+})
+
+test('r5 M11: persist refuses a second open intent for a key an open intent holds (second layer behind the candidate filter)', async () => {
+	const file = path.join(freshDir(), 'state.json')
+	const A = seed('A', 1)
+	const K = keyOf('A')
+	// The owner differs by amount, so it is not the same request as the candidate below.
+	const owner = prepareSettleIntent({ to: PROXY, guardianIds: [1n], amounts: [AMT + 1n], eventKeys: [K], gasLimit: 100000, keyArray: 'test-key-array', scanLines: ['historical'] })
+	writeLedger(file, [pendingJson(A)], [{ ...owner, status: 'prepared' }])
+	await install(file, () => false)
+	const candidate = prepareSettleIntent({ to: PROXY, guardianIds: [1n], amounts: [AMT], eventKeys: [K], gasLimit: 100000, keyArray: 'test-key-array', scanLines: ['historical'] })
+	try {
+		const outcome = await __engHarnessPersistIntentBeforeSign(candidate, [{ guardianId: 1n, amount: AMT, eventKey: K, blockNumber: 1, withdrawalIndex: 0, scanLine: 'historical' }])
+		assert.notEqual(outcome, 'persisted', 'no second open intent is written for the key')
+	} finally {
+		__setFlushTestHooks(null)
+	}
+	const s = peekValidatorClRewardPayoutState()
+	assert.equal(s.settleIntents.filter((i) => i.eventKeys.map((k) => k.toLowerCase()).includes(K)).length, 1, 'still exactly one open intent for the key')
+})
+
+test('r5 M12: a key the finalized chain shows consumed after the pre-check is not signed; the final gate retires it', async () => {
+	const file = path.join(freshDir(), 'state.json')
+	const A = seed('A', 1)
+	const B = seed('B', 1)
+	writeLedger(file, [pendingJson(A), pendingJson(B)])
+	const consumedKeys = new Set<string>()
+	const reads: number[] = []
+	const env = await install(file, (k) => consumedKeys.has(k.toLowerCase()), {
+		onFinalizedRead: (count) => {
+			reads.push(count)
+			// The pre-check reads the finalized block first; the second read is the final gate, after the payee check.
+			if (count === 2) consumedKeys.add(keyOf('A'))
+		},
+	})
+	try {
+		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
+	} finally {
+		__setFlushTestHooks(null)
+	}
+	const s = peekValidatorClRewardPayoutState()
+	assert.ok(reads.length >= 2, `the final gate reads the finalized block again (reads=${reads.length})`)
+	assert.equal(env.sent.some((x) => x.eventKeys?.includes(keyOf('A'))), false, 'A is not signed')
+	assert.equal(s.pending.some((p) => p.eventKey.toLowerCase() === keyOf('A')), false, 'A is retired from pending by the final gate')
 })
