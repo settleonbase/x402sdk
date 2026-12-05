@@ -31,6 +31,9 @@ walk(packageRoot)
 assert.deepEqual(entryFiles, [entryPath], 'production package must have one resident entry')
 assert.equal((entrySource.match(/require\(reporterPath\)/g) || []).length, 1, 'resident entry must load one Claim reporter')
 assert.equal(/labMiningPool|local.?wallet|withSettleWallet/i.test(entrySource), false, 'resident entry must not expose the retired Lab/local-wallet path')
+// CL v3 closure: the ledger seeds and the interval model ship with the reporter; the test-only v3 seed must not.
+for (const mod of ['endpoint/clIntervalModel.js', 'endpoint/clLedgerMigrateV3.js']) assert.ok(fs.existsSync(path.join(packageRoot, 'dist', mod)), `production closure must ship ${mod}`)
+assert.equal(fs.existsSync(path.join(packageRoot, 'dist/endpoint/clV3TestSeed.js')), false, 'the test-only v3 seed must not ship')
 const expectedPaths = fs.readFileSync(manifestPath, 'utf8').trim().split(/\r?\n/).map((line) => line.trim().split(/\s+/, 2)[1]).sort()
 const actualPaths = []
 function listFiles(directory, prefix = '') {

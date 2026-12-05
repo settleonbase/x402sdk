@@ -19,6 +19,7 @@
     "../../src/endpoint/p4ReviewDisposition.ts",
     "../../src/endpoint/vdrDualCursor.ts",
     "../../src/endpoint/vdrPayoutSigner.ts",
+    "../../src/endpoint/clLedgerMigrateV3.ts",
     "../../src/endpoint/claimStopControl.ts",
     "../../src/chainAddresses.ts",
     "../../src/logger.ts",

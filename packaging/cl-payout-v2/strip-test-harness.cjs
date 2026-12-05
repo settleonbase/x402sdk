@@ -26,7 +26,7 @@ const file = path.resolve(sourcePath)
 const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 const remove = []
 const replace = []
-const testFunction = (name) => name === '__setFlushTestHooks' || name === 'refuseInResident' ||
+const testFunction = (name) => name === '__setFlushTestHooks' || name === 'refuseInResident' || name === 'sameLedgerPath' ||
 	name === 'applyInjectedP4Evidence' || name === 'peekValidatorClRewardPayoutState' || name.startsWith('__engHarness')
 const hasIdentifier = (node, names) => {
 	let found = false
@@ -62,7 +62,7 @@ function walk(node, functionName = '') {
 		if (exportModifier) remove.push([exportModifier.getStart(source), exportModifier.end])
 	}
 	if (ts.isVariableStatement(node) && node.declarationList.declarations.some((decl) =>
-		['flushTestHooks', 'engAbortAfterSuccessfulSettles', 'engSuccessfulSettles', 'preaggregateBuildGateForTest'].includes(nameOf(decl)))) {
+		['flushTestHooks', 'engAbortAfterSuccessfulSettles', 'engSuccessfulSettles', 'preaggregateBuildGateForTest', 'testResidentSession'].includes(nameOf(decl)))) {
 		remove.push([node.getFullStart(), node.end])
 		return
 	}
