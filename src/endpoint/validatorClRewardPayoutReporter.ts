@@ -126,7 +126,17 @@ import {
 	UNVERIFIED_FINAL_REFUSAL_NOTE_PREFIX,
 	withdrawalEventKey,
 	type LegacyClPayoutState,
+	foldStateV3,
+	toDiskV3,
+	diskViewV3,
+	fromDiskV3,
+	startRunV3,
+	reorgRollbackV3,
+	planScanRangesV3,
+	commitScanProgressV3,
+	recordExceptionsV3,
 } from './vdrDualCursor'
+import type { ClExceptionRow } from './clIntervalModel'
 import {
 	applyP4DispositionAtomically,
 	captureP4CommitSnapshot,
@@ -222,7 +232,7 @@ let flushTestHooks: FlushTestHooks = {}
 /**
  * The one writer of the ledger file. Not exported: nothing outside this module can replace the ledger through it.
  */
-function atomicWriteState(filePath: string, state: DualCursorState): void {
+function atomicWriteState(filePath: string, state: object): void {
 	const dir = path.dirname(filePath)
 	fs.mkdirSync(dir, { recursive: true })
 	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
@@ -1822,69 +1832,27 @@ function checkSpanMetrics(raw: Record<string, unknown>, boundaryH: number | null
  */
 export function assertLoadableState(raw: unknown, cursorMin = -1): void {
 	if (!isPlainRecord(raw)) stateRefuse('STATE_ROOT_NOT_OBJECT', 'state root is not a JSON object')
-	if (raw.version === undefined) {
-		checkUnknownKeys(raw, STATE_LEGACY_KEYS, 'STATE_LEGACY_UNRECOGNISED', 'legacy state')
-		if (!isIntAtLeast(raw.lastProcessedBlock, cursorMin)) {
-			stateRefuse('STATE_SCHEMA_INVALID', 'legacy state requires lastProcessedBlock (integer at or above floor)')
-		}
-		if (raw.pending !== undefined) {
-			if (!Array.isArray(raw.pending)) stateRefuse('STATE_PENDING_INVALID', 'legacy pending must be an array')
-			checkPendingRows(raw.pending)
-		}
-		if (raw.scanTargetBlock !== undefined && !isIntAtLeast(raw.scanTargetBlock, 0)) {
-			stateRefuse('STATE_SCHEMA_INVALID', 'legacy scanTargetBlock invalid')
-		}
-		if (raw.firstBatchSettledWei !== undefined && !(typeof raw.firstBatchSettledWei === 'string' && STATE_DEC_RE.test(raw.firstBatchSettledWei))) {
-			stateRefuse('STATE_SCHEMA_INVALID', 'legacy firstBatchSettledWei invalid')
-		}
-		if (raw.updatedAt !== undefined && typeof raw.updatedAt !== 'string') stateRefuse('STATE_SCHEMA_INVALID', 'legacy updatedAt invalid')
-		if (raw.gasWaitStartedAt !== undefined && typeof raw.gasWaitStartedAt !== 'string') {
-			stateRefuse('STATE_SCHEMA_INVALID', 'legacy gasWaitStartedAt invalid')
-		}
-		return
+	if (raw.version !== 3) {
+		stateRefuse('STATE_VERSION_UNSUPPORTED', `version=${String(raw.version)}: this build reads CL ledger v3 only; migrate a v2 ledger offline with scripts/cl-ledger-migrate-v3.ts`)
 	}
-	if (raw.version !== 2) stateRefuse('STATE_VERSION_UNSUPPORTED', `version=${String(raw.version)} (only 2, or legacy without version)`)
-	checkUnknownKeys(raw, STATE_V2_KEYS, 'STATE_UNKNOWN_FIELD', 'state')
-	for (const k of ['boundaryH', 'historicalCursor', 'realtimeCursor', 'pending', 'settleIntents']) {
-		if (!(k in raw)) stateRefuse('STATE_SCHEMA_INVALID', `missing required field ${k}`)
+	try {
+		fromDiskV3(raw, cursorMin + 1)
+	} catch (e: unknown) {
+		stateRefuse('STATE_SCHEMA_INVALID', (e as Error)?.message ?? String(e))
 	}
-	if (!isIntAtLeast(raw.historicalCursor, cursorMin)) stateRefuse('STATE_CURSOR_INVALID', 'historicalCursor must be an integer at or above floor')
-	if (!isIntAtLeast(raw.realtimeCursor, cursorMin)) stateRefuse('STATE_CURSOR_INVALID', 'realtimeCursor must be an integer at or above floor')
-	const hist = raw.historicalCursor
-	const rt = raw.realtimeCursor
-	if (raw.boundaryH === null) {
-		if (hist !== rt) stateRefuse('STATE_RELATION_INVALID', 'boundaryH null requires historicalCursor === realtimeCursor')
-	} else {
-		const b = raw.boundaryH
-		if (!isPlainRecord(b)) stateRefuse('STATE_BOUNDARY_INVALID', 'boundaryH must be null or an object')
-		checkUnknownKeys(b, STATE_BOUNDARY_KEYS, 'STATE_BOUNDARY_INVALID', 'boundaryH')
-		if (!isIntAtLeast(b.blockNumber, 0) || typeof b.blockHash !== 'string' || !STATE_HEX32_RE.test(b.blockHash)) {
-			stateRefuse('STATE_BOUNDARY_INVALID', 'boundaryH needs integer blockNumber and 0x-prefixed 32-byte blockHash')
-		}
-		const H = b.blockNumber as number
-		if (hist > H) stateRefuse('STATE_RELATION_INVALID', 'historicalCursor is above boundaryH')
-		if (rt < H) stateRefuse('STATE_RELATION_INVALID', 'realtimeCursor is below boundaryH')
-	}
-	if (!Array.isArray(raw.pending)) stateRefuse('STATE_PENDING_INVALID', 'pending must be an array')
-	checkPendingRows(raw.pending)
-	if (!Array.isArray(raw.settleIntents)) stateRefuse('STATE_INTENT_INVALID', 'settleIntents must be an array')
-	checkIntentRows(raw.settleIntents)
-	if (raw.signerControl !== undefined) checkSignerControl(raw.signerControl)
-	checkSignerControlBinding(raw.signerControl, raw.settleIntents as unknown[])
-	checkSpanMetrics(raw, raw.boundaryH === null ? null : (raw.boundaryH as { blockNumber: number }).blockNumber)
-	if (isPlainRecord(raw.metrics) && raw.metrics.unresolved !== undefined && !(Array.isArray(raw.metrics.unresolved) && raw.metrics.unresolved.length === 0)) {
-		stateRefuse('STATE_UNRESOLVED_IN_LEDGER', 'metrics.unresolved is retired; parked rows live in the unresolved sidecar beside the ledger')
-	}
-	if (raw.firstBatchSettledWei !== undefined && !(typeof raw.firstBatchSettledWei === 'string' && STATE_DEC_RE.test(raw.firstBatchSettledWei))) {
-		stateRefuse('STATE_SCHEMA_INVALID', 'firstBatchSettledWei invalid')
-	}
-	if (raw.metrics !== undefined && !isPlainRecord(raw.metrics)) stateRefuse('STATE_SCHEMA_INVALID', 'metrics must be an object')
-	if (raw.updatedAt !== undefined && typeof raw.updatedAt !== 'string') stateRefuse('STATE_SCHEMA_INVALID', 'updatedAt invalid')
-	if (raw.gasWaitStartedAt !== undefined && typeof raw.gasWaitStartedAt !== 'string') stateRefuse('STATE_SCHEMA_INVALID', 'gasWaitStartedAt invalid')
-	if (raw.lastProcessedBlock !== undefined && !isIntAtLeast(raw.lastProcessedBlock, cursorMin)) {
-		stateRefuse('STATE_CURSOR_INVALID', 'lastProcessedBlock invalid')
-	}
-	if (raw.scanTargetBlock !== undefined && !isIntAtLeast(raw.scanTargetBlock, 0)) stateRefuse('STATE_SCHEMA_INVALID', 'scanTargetBlock invalid')
+}
+
+/** A fresh v3 ledger: every block at or below floor − 1 is settled by definition, so the catch-up starts at the deploy floor. */
+export function freshStateV3(deployFloor: number, nowIso: string): DualCursorState {
+	return fromDiskV3({
+		version: 3,
+		catchupPaidThrough: { block: deployFloor - 1 },
+		followPaidRanges: [],
+		settleIntents: [],
+		exceptions: [],
+		metrics: {},
+		updatedAt: nowIso,
+	}, deployFloor)
 }
 
 /** Fail-closed state load: any read/parse/schema failure refuses (reason code in message). Never resets. */
@@ -1895,7 +1863,8 @@ function loadState(): DualCursorState {
 	if (!fs.existsSync(file)) {
 		if (process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE === '1') {
 			logger(Colors.yellow(`[validatorClRewardPayout] fresh state allowed (ALLOW_FRESH_STATE=1) file=${file}`))
-			const fresh = migrateLegacyToDualCursor(null, floor)
+			const fresh = freshStateV3(floor, new Date().toISOString())
+			durableDiskView = null
 			assertStateWriterLeaseCurrent()
 			return fresh
 		}
@@ -1918,7 +1887,9 @@ function loadState(): DualCursorState {
 	} catch (e: unknown) {
 		throw new Error(`${(e as Error)?.message ?? e} file=${file}`)
 	}
-	const loaded = migrateLegacyToDualCursor(raw as LegacyClPayoutState, floor)
+	const loaded = fromDiskV3(raw as Record<string, unknown>, floor)
+	// The loaded persisted view is the baseline: the first commit writes only if it changes something.
+	durableDiskView = { file, view: diskViewV3(loaded) }
 	assertStateWriterLeaseCurrent()
 	return loaded
 }
@@ -2011,6 +1982,19 @@ function scanDiscardStatus(): { alert: boolean; redAfter: number; historical: Li
 }
 
 /** allowStopRelease is passed only by the ops entry's release command. */
+/** The persisted view (framework §5) last written or loaded for a ledger file. A commit whose view is unchanged does not write. */
+let durableDiskView: { file: string; view: string } | null = null
+
+/** Write the v3 disk image only when the persisted view changes. Returns whether a write happened. Throws on write failure. */
+function writeLedgerIfChanged(file: string, state: DualCursorState): boolean {
+	const view = diskViewV3(state)
+	if (durableDiskView !== null && durableDiskView.file === file && durableDiskView.view === view) return false
+	durableDiskView = null
+	atomicWriteState(file, toDiskV3(state))
+	durableDiskView = { file, view }
+	return true
+}
+
 function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, allowStopRelease: boolean): Promise<DualCursorState> {
 	return enqueueStateJob(() => {
 		const resident = residentStateWriterLease
@@ -2058,6 +2042,8 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			if (projection && reporterStopping && next.signerControl?.stop !== true) {
 				next = { ...next, signerControl: { ...(next.signerControl ?? {}), stop: true } }
 			}
+			// Framework §3: every mutation folds the watermarks before it is written (a no-op before this run's boundary is set).
+			if (next.version === 3) next = foldStateV3(next)
 			if (next === base) return base
 			assertHoldsNotShrunk(base, next)
 			// Every ledger write passes here. Counted before the write: a failed write only costs one more reading of a range.
@@ -2093,7 +2079,8 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 				updatedAt: new Date().toISOString(),
 			}
 			try {
-				atomicWriteState(file, committed)
+				// Only a changed persisted view writes. A signer receipt's terminal row and the recomputed watermark share this one atomic write.
+				writeLedgerIfChanged(file, committed)
 				lease.updateLedgerIdentity()
 			} catch (error) {
 				reporterCacheHasDurableWriteProof = false
@@ -3374,7 +3361,8 @@ function homeKeySet(state: DualCursorState): Set<string> {
 	for (const i of state.settleIntents) for (const k of i.eventKeys) homes.add(k.toLowerCase())
 	for (const k of explicitHoldSets(state).all) homes.add(k)
 	// v3: rows moved to the exceptions ledger (explicit hold, overcap, parked) already have a home.
-	for (const row of state.exceptions ?? []) homes.add(row.eventKey.toLowerCase())
+	// A parked row is a mirror: its owner is the unresolved sidecar, which promotes it. Other exception reasons are homes.
+	for (const row of state.exceptions ?? []) if (row.reason !== 'parked') homes.add(row.eventKey.toLowerCase())
 	return homes
 }
 
@@ -3387,7 +3375,8 @@ function openHomeKeySet(state: DualCursorState): Set<string> {
 	for (const p of state.pending) homes.add(p.eventKey.toLowerCase())
 	for (const i of state.settleIntents) if (OPEN_INTENT_STATUSES.has(i.status)) for (const k of i.eventKeys) homes.add(k.toLowerCase())
 	for (const k of explicitHoldSets(state).all) homes.add(k)
-	for (const row of state.exceptions ?? []) homes.add(row.eventKey.toLowerCase())
+	// A parked row is a mirror: its owner is the unresolved sidecar, which promotes it. Other exception reasons are homes.
+	for (const row of state.exceptions ?? []) if (row.reason !== 'parked') homes.add(row.eventKey.toLowerCase())
 	return homes
 }
 
@@ -3521,13 +3510,17 @@ async function promoteUnresolved(readContract: ethers.Contract): Promise<void> {
 		}
 		moved.push({ guardianId: String(guardianId), amount: r.amount, eventKey: key, blockNumber: r.blockNumber, withdrawalIndex: r.withdrawalIndex, scanLine: r.scanLine })
 	}
-	if (moved.length) {
+	if (moved.length || consumed.length) {
+		// The parked mirror leaves the ledger with its row, in the same mutation: promoted (now pending) or terminal (consumed on chain).
+		const leaving = new Set([...moved.map((m) => m.eventKey.toLowerCase()), ...consumed.map((k) => k.toLowerCase())])
 		await mutateState((s) => {
 			const present = new Set(s.pending.map((p) => p.eventKey.toLowerCase()))
-			return { ...s, pending: [...s.pending, ...moved.filter((p) => !present.has(p.eventKey))] }
+			const pending = [...s.pending, ...moved.filter((p) => !present.has(p.eventKey))]
+			const exceptions = (s.exceptions ?? []).filter((e) => e.reason !== 'parked' || !leaving.has(e.eventKey.toLowerCase()))
+			return { ...s, pending, exceptions }
 		})
-		logger(Colors.cyan(`[validatorClRewardPayout] unresolved rows bound and queued=${moved.length}`))
 	}
+	if (moved.length) logger(Colors.cyan(`[validatorClRewardPayout] unresolved rows bound and queued=${moved.length}`))
 	if (consumed.length) {
 		sidecar.tombstone(consumed, 'consumed_on_chain')
 		logger(Colors.yellow(`[validatorClRewardPayout] unresolved rows already consumed on chain, not queued: ${consumed.length}`))
@@ -4911,11 +4904,12 @@ async function commitScanRange(
 	ticket: ScanTicket,
 	unresolved: readonly UnresolvedRowJson[] = []
 ): Promise<number | null> {
-	const rows = scanned
-		.filter((e) => e.scanLine === line && e.blockNumber >= from && e.blockNumber <= okThrough)
-		.map(entryToJson)
+	const inWindow = scanned.filter((e) => e.scanLine === line && e.blockNumber >= from && e.blockNumber <= okThrough)
+	// A row above the per-block cap can never be signed: it goes to exceptions (reason overcap), not to pending (framework §9-1 default).
+	const overCap = inWindow.filter((e) => e.amount > CL_SOURCE_BLOCK_CAP_WEI)
+	const rows = inWindow.filter((e) => e.amount <= CL_SOURCE_BLOCK_CAP_WEI).map(entryToJson)
 	const parked = unresolved.filter((r) => r.scanLine === line && r.blockNumber >= from && r.blockNumber <= okThrough)
-	// Parked rows are written to the sidecar first, then the cursor (plan A order). A rescan of the same block parks nothing twice.
+	// Parked rows are written to the sidecar first, then the cursor (plan A order). The sidecar stays the promotable store.
 	parkRows(parked)
 	let added = 0
 	await mutateState((s) => {
@@ -4924,7 +4918,12 @@ async function commitScanRange(
 			ticket.refused = refused
 			return s
 		}
-		const next = commitScanProgress(s, { line, okThrough, entries: rows, okThroughHash })
+		const exceptionRows: ClExceptionRow[] = [
+			...overCap.map((e) => ({ eventKey: e.eventKey, blockNumber: e.blockNumber, withdrawalIndex: e.withdrawalIndex, reason: 'overcap' as const })),
+			...parked.map((r) => ({ eventKey: r.eventKey, blockNumber: r.blockNumber, withdrawalIndex: r.withdrawalIndex, reason: 'parked' as const })),
+		]
+		const recorded = recordExceptionsV3(s, exceptionRows)
+		const next = commitScanProgressV3(recorded, { line, okThrough, entries: rows, okThroughHash })
 		added = next.pending.length - s.pending.length
 		return next
 	})
@@ -4932,6 +4931,7 @@ async function commitScanRange(
 	flushTestHooks.onScanCommit?.({ line, from, okThrough })
 	return added
 }
+
 
 type WorkerKind = 'historical' | 'realtime' | 'flush'
 const WORKER_KINDS: readonly WorkerKind[] = ['historical', 'realtime', 'flush']
@@ -5024,6 +5024,56 @@ function blockHashAtHeight(block: RpcBlock | null, n: number): string {
  * hash come from the same block. If that block cannot be read, or reports another height, the result is UNKNOWN:
  * nothing changes and nothing falls back to the tip hash.
  */
+/** Framework §4/§6 bounds (detail, chosen by the engineering seat): pending is memory-only, so scanning pauses at this queue size. */
+const PENDING_SCAN_CAP = 600
+/** Framework §4/§6 bounds (detail): the catch-up runs at most this many blocks ahead of the paid prefix B. */
+const SCAN_LOOKAHEAD_MAX = 8192
+
+/**
+ * Framework §6, at start: the paid prefix B and each hashed follow range end must still be on the live chain. A mismatch on B
+ * steps it down by 64 blocks until it matches (the one exception to B only moving forward), with an alert. A mismatched follow
+ * range is dropped and is rescanned by the catch-up line. An unreadable hash is UNKNOWN: the start is deferred, nothing changes.
+ */
+async function verifyPaidLedgerAtStart(provider: ethers.JsonRpcProvider): Promise<boolean> {
+	const floorBlock = Math.max(-1, resolveDeployBlockFloor() - 1)
+	for (let step = 0; step < 1_000_000; step++) {
+		const paid = peekLatestState().catchupPaidThrough
+		if (!paid || paid.hash === undefined || paid.block <= floorBlock) break
+		const block = await fetchBlockWithWithdrawals(provider, paid.block)
+		const hash = blockHashAtHeight(block, paid.block)
+		if (!hash) {
+			logger(Colors.yellow(`[validatorClRewardPayout] paid prefix B=${paid.block}: hash unavailable or height mismatch; UNKNOWN, start deferred`))
+			return false
+		}
+		if (hash === paid.hash) break
+		const cut = Math.max(floorBlock, paid.block - 64)
+		const cutBlock = cut >= 0 ? await fetchBlockWithWithdrawals(provider, cut) : null
+		const cutHash = cut >= 0 ? blockHashAtHeight(cutBlock, cut) : ''
+		if (!cutHash) {
+			logger(Colors.yellow(`[validatorClRewardPayout] paid prefix step-down to ${cut}: hash unavailable or height mismatch; UNKNOWN, rollback deferred`))
+			return false
+		}
+		await mutateState((s) => reorgRollbackV3(s, { blockNumber: cut, blockHash: cutHash }))
+		logger(Colors.red(`[validatorClRewardPayout] ALERT paid prefix B=${paid.block} hash mismatch; stepped down to ${cut} hash=${cutHash.slice(0, 14)}… (audit)`))
+	}
+	for (const range of peekLatestState().followPaidRanges ?? []) {
+		if (range.toHash === undefined) continue
+		const block = await fetchBlockWithWithdrawals(provider, range.to)
+		const hash = blockHashAtHeight(block, range.to)
+		if (!hash) {
+			logger(Colors.yellow(`[validatorClRewardPayout] follow range ${range.from}..${range.to}: hash unavailable or height mismatch; UNKNOWN, start deferred`))
+			return false
+		}
+		if (hash === range.toHash) continue
+		await mutateState((s) => ({
+			...s,
+			followPaidRanges: (s.followPaidRanges ?? []).filter((r) => r.from !== range.from || r.to !== range.to),
+		}))
+		logger(Colors.red(`[validatorClRewardPayout] ALERT follow range ${range.from}..${range.to} hash mismatch; dropped and rescanned (audit)`))
+	}
+	return true
+}
+
 async function fixBoundaryFromLiveHead(
 	provider: ethers.JsonRpcProvider,
 	liveHead: number,
@@ -5036,21 +5086,22 @@ async function fixBoundaryFromLiveHead(
 	if (!hash) {
 		logger(
 			Colors.yellow(
-				`[validatorClRewardPayout] H candidate ${n}: hash unavailable or height mismatch; UNKNOWN, boundary unchanged this step`
+				`[validatorClRewardPayout] A candidate ${n}: hash unavailable or height mismatch; UNKNOWN, boundary unchanged this step`
 			)
 		)
 		return false
 	}
+	if (!(await verifyPaidLedgerAtStart(provider))) return false
 	let held = false
 	await mutateState((s) => {
-		const fixed = fixBoundaryAtStart(s, { blockNumber: n, blockHash: hash })
-		held = fixed.held
-		return fixed.state
+		const started = startRunV3(s, { blockNumber: n, blockHash: hash })
+		held = started.held
+		return started.state
 	})
 	if (held) {
 		logger(
 			Colors.yellow(
-				`[validatorClRewardPayout] H candidate ${n} is below a ledger cursor; held until the head moves past it (H never goes backward)`
+				`[validatorClRewardPayout] A candidate ${n} is below the paid prefix B; held until the head moves past it (A never goes backward)`
 			)
 		)
 		return false
@@ -5059,12 +5110,13 @@ async function fixBoundaryFromLiveHead(
 	if (gen === bootGen) bootFixed = true
 	logger(
 		Colors.cyan(
-			`[validatorClRewardPayout] fixed H=${n} hash=${hash.slice(0, 14)}… histCursor=${after.historicalCursor} ` +
-				`rtCursor=${after.realtimeCursor} spans=${(after.metrics.realtimeSpans ?? []).length} depth=${depth}`
+			`[validatorClRewardPayout] fixed A=${n} hash=${hash.slice(0, 14)}… B=${after.catchupPaidThrough?.block ?? 'none'} ` +
+				`Sc=${after.historicalCursor} Sf=${after.realtimeCursor} depth=${depth}`
 		)
 	)
 	return true
 }
+
 
 /**
  * Every scan step: (1) reorg check of the current boundary H. An unreadable block or a wrong height is UNKNOWN, never a
@@ -5104,7 +5156,7 @@ async function checkAndLockBoundary(provider: ethers.JsonRpcProvider, liveHead: 
 					s.boundaryH &&
 					s.boundaryH.blockNumber === boundary.blockNumber &&
 					s.boundaryH.blockHash === boundary.blockHash
-						? applyReorgRollback(s, boundary.blockNumber, { blockNumber: cut, blockHash: cutHash })
+						? reorgRollbackV3(s, { blockNumber: cut, blockHash: cutHash })
 						: s
 				)
 				logger(
@@ -5138,24 +5190,32 @@ async function scanLineStep(
 	const depth = resolveConfirmationDepth()
 	if (!(await checkAndLockBoundary(provider, liveHead, depth))) return
 
-	// History never scans a block a realtime span already completed: it jumps the cursor over the span (no RPC, no rows).
-	if (kind === 'historical' && needsSpanSkip(peekLatestState())) {
-		const before = peekLatestState()
-		const after = await mutateState((s) => skipHistoricalOverSpans(s))
-		flushTestHooks.onSpanSkip?.({ from: before.historicalCursor + 1, to: after.historicalCursor })
-		logger(
-			Colors.cyan(
-				`[validatorClRewardPayout] history skipped realtime-complete span ${before.historicalCursor + 1}..${after.historicalCursor} (not rescanned)`
-			)
-		)
+	// Framework §6 bounds, both checked before any read: a full pending queue stops scanning (it still never pays while STOP is
+	// closed), and the catch-up never runs more than SCAN_LOOKAHEAD_MAX blocks ahead of its paid prefix B.
+	const bounded = peekLatestState()
+	if (bounded.pending.length >= PENDING_SCAN_CAP) {
+		logger(Colors.yellow(`[validatorClRewardPayout] ${kind} scan paused: pending=${bounded.pending.length} reached cap=${PENDING_SCAN_CAP}`))
+		return
+	}
+	if (kind === 'historical' && bounded.catchupPaidThrough && bounded.historicalCursor - bounded.catchupPaidThrough.block > SCAN_LOOKAHEAD_MAX) {
+		logger(Colors.yellow(`[validatorClRewardPayout] historical scan paused: Sc=${bounded.historicalCursor} is more than ${SCAN_LOOKAHEAD_MAX} ahead of B=${bounded.catchupPaidThrough.block}`))
+		return
 	}
 
 	const chunk = resolveChunkBlocks() * resolveChunksPerTick()
-	const plan = planScanRanges(peekLatestState(), liveHead, {
+	const plan = planScanRangesV3(peekLatestState(), liveHead, {
 		confirmationDepth: depth,
 		historicalChunk: chunk,
 		realtimeChunk: chunk,
 	})
+	// Paid ranges are jumped without a read (framework §4): the line's cursor moves to the plan's position before the window is read.
+	const cursorBefore = kind === 'historical' ? peekLatestState().historicalCursor : peekLatestState().realtimeCursor
+	const cursorAfter = kind === 'historical' ? plan.historicalCursor : plan.realtimeCursor
+	if (cursorAfter !== cursorBefore) {
+		await mutateState((s) => (kind === 'historical' ? { ...s, historicalCursor: plan.historicalCursor } : { ...s, realtimeCursor: plan.realtimeCursor }))
+		flushTestHooks.onSpanSkip?.({ from: cursorBefore + 1, to: cursorAfter })
+	}
+
 	const range = kind === 'historical' ? plan.historical : plan.realtime
 	if (!range) return
 	const { from, to } = range
@@ -5546,7 +5606,7 @@ export function startValidatorClRewardPayoutReporter(): void {
 				lastProcessedBlock: initialState.historicalCursor,
 				updatedAt: new Date().toISOString(),
 			}
-			atomicWriteState(lease.filePath, stoppedState)
+			writeLedgerIfChanged(lease.filePath, stoppedState)
 			lease.updateLedgerIdentity()
 		}
 		startupReport = { previousStop: initialState.signerControl?.stop ?? null, retiredPermit: retired.permit, ...stopControlSummary(stoppedState) }
