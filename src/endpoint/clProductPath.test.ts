@@ -8,10 +8,10 @@
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
+import test, { afterEach } from 'node:test'
 import { Interface, ethers } from 'ethers'
 import { FileGuardianStore, MemGuardianStore, type GuardianChange } from './guardianDb'
 import { UnresolvedSidecar, unresolvedSidecarPath } from './unresolvedSidecar'
@@ -396,10 +396,20 @@ function captureLog() {
 	return { lines, restore: () => (console.log = original) }
 }
 
+/** Directories this file created. Only these are removed, after each test. */
+const fixtureDirs: string[] = []
+afterEach(() => {
+	// Reset first: releases this process's writer lease and sidecar handle before their directory is removed.
+	__engHarnessResetStateCache()
+	for (const dir of fixtureDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
 /** Each case starts as a new process: per-process holds, caches and signer backoff are cleared. */
 function freshFile(): string {
 	__engHarnessResetStateCache()
-	return path.join(mkdtempSync(path.join(process.env.VDR_TEST_TMP || tmpdir(), 'clprod-')), 'state.json')
+	const dir = mkdtempSync(path.join(process.env.VDR_TEST_TMP || tmpdir(), 'clprod-'))
+	fixtureDirs.push(dir)
+	return path.join(dir, 'state.json')
 }
 
 const pendingKeys = (): string[] => peekValidatorClRewardPayoutState().pending.map((p) => lower(p.eventKey))

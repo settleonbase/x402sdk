@@ -1,163 +1,65 @@
 import assert from 'node:assert/strict'
-import { createServer, request as httpRequest } from 'node:http'
-import { mkdtempSync } from 'node:fs'
-import { readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import path from 'node:path'
 import test from 'node:test'
-import { buildVdrSignerTx, readVdrSignerConfig, sendConfiguredSettle, SETTLE_SELECTOR } from './vdrPayoutSigner.js'
+import {
+	assertSettleBatchShape,
+	buildSignerClRequestBody,
+	buildVdrSignerTx,
+	readVdrSignerConfig,
+	sendClJobPayment,
+	SETTLE_SELECTOR,
+	type ClJobPayment,
+	type VdrSignerTx,
+} from './vdrPayoutSigner.js'
 
 const HASH = '0x' + 'ab'.repeat(32)
+const VDR = '0xc71e246DD78B37C2fABc905D340932F28F503433'
+const KEY_ARRAY = 'vdr-payout-test'
+const SKIP_REASON = '目标符号 sendConfiguredSettle 自 9dc154c2 起不存在，覆盖由本文件及 clProductPath 的 v3 用例承接（逐条见上方注释）'
 
-function listenFake(socketPath: string) {
-	const seen: unknown[] = []
-	const server = createServer((req, res) => {
-		const chunks: Buffer[] = []
-		req.on('data', (chunk) => chunks.push(chunk))
-		req.on('end', () => {
-			const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-				method?: string
-				params?: { value?: string; data?: string; chainId?: number; keyArray?: string; gasLimit?: string }
-			}
-			seen.push(body)
-			const tx = body.params
-			if (!tx || tx.value !== '0') {
-				res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'native value must be 0' } }))
-				return
-			}
-			if (!String(tx.data || '').toLowerCase().startsWith(SETTLE_SELECTOR)) {
-				res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'refusing selector' } }))
-				return
-			}
-			res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { hash: HASH } }))
-		})
-	})
-	return new Promise<{ server: typeof server; seen: unknown[] }>((resolve) => {
-		server.listen(socketPath, () => resolve({ server, seen }))
-	})
+function clPayment(): ClJobPayment {
+	return { keyArray: KEY_ARRAY, chainId: 224422, to: VDR, data: SETTLE_SELECTOR, value: '0', idempotencyKey: `vdr-settle:${HASH}`, clSourceRows: [] }
 }
 
-test('missing socket or keyArray fails closed and does not call withSettleWallet', async () => {
+// Skipped. Original assertions and their v3 coverage:
+//  - the reporter has no withSettleWallet / shiftSettleConet path: vdrPayoutJoint.test.ts, 'v3 reporter reaches the signer only through sendClJobPayment'.
+//  - no socket or keyArray gives no config, and the send fails closed: 'v3 signer boundary' below.
+test('missing socket or keyArray fails closed and does not call withSettleWallet', { skip: SKIP_REASON }, () => {})
+
+// Skipped. Original assertions and their v3 coverage:
+//  - the signer receives signer_sendTransaction with value 0, chainId 224422, keyArray, gasLimit and the settleNodeRewards selector: 'v3 settle request body' below.
+//  - the signer refuses a non-zero value, 0 or 30 entries, and unequal arrays: 'v3 settle request body' and 'v3 batch shape' below.
+test('fake socket accepts only settleNodeRewards with value 0', { skip: SKIP_REASON }, () => {})
+
+test('v3 signer boundary: no socket or keyArray gives no config; an empty keyArray and a missing payment channel are refused', async () => {
 	assert.equal(readVdrSignerConfig({}), null)
-	await assert.rejects(
-		() => sendConfiguredSettle({
-			to: '0xc71e246DD78B37C2fABc905D340932F28F503433',
-			guardianIds: [1n],
-			amounts: [2n],
-			eventKeys: [HASH],
-			gasLimit: 200000,
-			env: {},
-		}),
-		/not configured/
+	assert.equal(readVdrSignerConfig({ CONET_VALIDATOR_CL_REWARD_PAYOUT_SIGNER_SOCKET: '/tmp/unused.sock' }), null)
+	assert.throws(
+		() => buildVdrSignerTx({ keyArray: ' ', to: VDR, guardianIds: [1n], amounts: [1n], eventKeys: [HASH], gasLimit: 21_000 }),
+		/keyArray is not configured/
 	)
-	const reporter = readFileSync(path.join(process.env.LAB_SRC_DIR || __dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
-	assert.equal(reporter.includes('withSettleWallet('), false)
-	assert.equal(reporter.includes('shiftSettleConet('), false)
-	assert.match(reporter, /sendConfiguredSettle/)
+	await assert.rejects(() => sendClJobPayment({ socketPath: '/tmp/unused.sock', keyArray: KEY_ARRAY }, clPayment()), /authenticated guarded CL payment is unavailable/)
 })
 
-test('fake socket accepts only settleNodeRewards with value 0', async () => {
-	const dir = mkdtempSync(path.join(tmpdir(), 'vdr-signer-'))
-	const socketPath = path.join(dir, 'signer.sock')
-	const fake = await listenFake(socketPath)
-	try {
-		const sent = await sendConfiguredSettle({
-			to: '0xc71e246DD78B37C2fABc905D340932F28F503433',
-			guardianIds: [7n],
-			amounts: [9n],
-			eventKeys: [HASH],
-			gasLimit: 1_695_000,
-			env: {
-				CONET_VALIDATOR_CL_REWARD_PAYOUT_SIGNER_SOCKET: socketPath,
-				CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY: 'vdr-payout-test',
-			},
-		})
-		assert.equal(sent.hash, HASH)
-		const body = fake.seen[0] as { method: string; params: { value: string; chainId: number; keyArray: string; gasLimit: string; data: string } }
-		assert.equal(body.method, 'signer_sendTransaction')
-		assert.equal(body.params.value, '0')
-		assert.equal(body.params.chainId, 224422)
-		assert.equal(body.params.keyArray, 'vdr-payout-test')
-		assert.equal(body.params.gasLimit, '1695000')
-		assert.equal(body.params.data.slice(0, 10).toLowerCase(), SETTLE_SELECTOR)
+test('v3 settle request body: value 0, chainId 224422, the settleNodeRewards selector and the keyArray; a non-zero value and an undecodable batch are refused', () => {
+	const built = buildVdrSignerTx({ keyArray: KEY_ARRAY, to: VDR, guardianIds: [7n], amounts: [9n], eventKeys: [HASH], gasLimit: 1_695_000 })
+	const tx: VdrSignerTx = { ...built, ticketRef: 'ticket-1', sourceBlocks: [100], clSourceRows: [{ blockNumber: 100, withdrawalIndex: 7 }] }
+	const body = JSON.parse(buildSignerClRequestBody(tx)) as { method: string; params: Record<string, unknown> }
+	assert.equal(body.method, 'signer_sendTransaction')
+	assert.equal(body.params.value, '0')
+	assert.equal(body.params.chainId, 224422)
+	assert.equal(body.params.keyArray, KEY_ARRAY)
+	assert.equal(body.params.gasLimit, '1695000')
+	assert.equal(String(body.params.data).slice(0, 10).toLowerCase(), SETTLE_SELECTOR)
+	assert.throws(() => buildSignerClRequestBody({ ...tx, value: '1' } as unknown as VdrSignerTx), /native value must be 0/)
+	assert.throws(() => buildSignerClRequestBody({ ...tx, data: SETTLE_SELECTOR + '00' }))
+})
 
-		const bad = buildVdrSignerTx({
-			keyArray: 'vdr-payout-test',
-			to: '0xc71e246DD78B37C2fABc905D340932F28F503433',
-			guardianIds: [1n],
-			amounts: [1n],
-			eventKeys: [HASH],
-			gasLimit: 21000,
-		})
-		const refused = await new Promise<string>((resolve, reject) => {
-			const payload = JSON.stringify({
-				jsonrpc: '2.0',
-				id: 1,
-				method: 'signer_sendTransaction',
-				params: { ...bad, value: '1' },
-			})
-			const req = httpRequest(
-				{
-					socketPath,
-					path: '/rpc',
-					method: 'POST',
-					headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
-				},
-				(res) => {
-					const chunks: Buffer[] = []
-					res.on('data', (chunk) => chunks.push(chunk))
-					res.on('end', () => {
-						const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { error?: { message?: string } }
-						resolve(parsed.error?.message ?? '')
-					})
-				}
-			)
-			req.on('error', reject)
-			req.end(payload)
-		})
-		assert.match(refused, /native value must be 0/)
-		const seenBeforeLimits = fake.seen.length
-
-		const env = {
-			CONET_VALIDATOR_CL_REWARD_PAYOUT_SIGNER_SOCKET: socketPath,
-			CONET_VALIDATOR_CL_REWARD_PAYOUT_KEY_ARRAY: 'vdr-payout-test',
-		}
-		await assert.rejects(
-			() => sendConfiguredSettle({
-				to: '0xc71e246DD78B37C2fABc905D340932F28F503433',
-				guardianIds: [],
-				amounts: [],
-				eventKeys: [],
-				gasLimit: 21000,
-				env,
-			}),
-			/1\.\.29, got 0/
-		)
-		const thirty = Array.from({ length: 30 }, (_, i) => BigInt(i + 1))
-		await assert.rejects(
-			() => sendConfiguredSettle({
-				to: '0xc71e246DD78B37C2fABc905D340932F28F503433',
-				guardianIds: thirty,
-				amounts: thirty,
-				eventKeys: Array.from({ length: 30 }, () => HASH),
-				gasLimit: 21000,
-				env,
-			}),
-			/1\.\.29, got 30/
-		)
-		await assert.rejects(
-			() => sendConfiguredSettle({
-				to: '0xc71e246DD78B37C2fABc905D340932F28F503433',
-				guardianIds: [1n],
-				amounts: [1n, 2n],
-				eventKeys: [HASH],
-				gasLimit: 21000,
-				env,
-			}),
-			/equal length/
-		)
-		assert.equal(fake.seen.length, seenBeforeLimits)
-	} finally {
-		await new Promise<void>((resolve) => fake.server.close(() => resolve()))
-	}
+test('v3 batch shape: zero entries, 30 entries and unequal arrays are refused; 1 and 29 entries are accepted', () => {
+	assert.throws(() => assertSettleBatchShape([], [], []), /got 0/)
+	const thirty = Array.from({ length: 30 }, (_, i) => BigInt(i + 1))
+	assert.throws(() => assertSettleBatchShape(thirty, thirty, thirty.map(() => HASH)), /got 30/)
+	assert.throws(() => assertSettleBatchShape([1n], [1n, 2n], [HASH]), /equal length/)
+	assert.doesNotThrow(() => assertSettleBatchShape([1n], [1n], [HASH]))
+	const twentyNine = thirty.slice(0, 29)
+	assert.doesNotThrow(() => assertSettleBatchShape(twentyNine, twentyNine, twentyNine.map(() => HASH)))
 })
