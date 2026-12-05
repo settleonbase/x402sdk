@@ -185,9 +185,13 @@ import {
 	ethersFinalizedTip,
 	ethersGuardianRpc,
 	guardianLibraryStep,
+	// @qa-begin
 	guardianLibraryStepWithKeysForTest,
+	// @qa-end
 	refreshGuardianForPayee,
+	// @qa-begin
 	resetGuardianLibraryDriverForTest,
+	// @qa-end
 	type GuardianLibraryConfig,
 } from './clGuardianDriver'
 import { HttpBeaconIndexSource, type ProjectPubkeySource } from './guardianSync'
@@ -218,6 +222,7 @@ function resolveClaimTxWaitTimeoutMs(): number {
 	return Number.isFinite(n) && n >= 15_000 ? Math.min(600_000, Math.floor(n)) : 120_000
 }
 
+// @qa-begin
 /** Test-only seams (unit/integration tests inject stub provider, read contract and signer). Empty in production. */
 export type FlushTestHooks = {
 	provider?: unknown
@@ -252,6 +257,7 @@ export type FlushTestHooks = {
 	onSpanSkip?: (rec: { from: number; to: number }) => void
 }
 let flushTestHooks: FlushTestHooks = {}
+// @qa-end
 /**
  * The one writer of the ledger file. Not exported: nothing outside this module can replace the ledger through it.
  */
@@ -293,12 +299,15 @@ function atomicWriteState(filePath: string, state: object): void {
 		)
 	}
 }
+// @qa-begin
 export function __setFlushTestHooks(h: FlushTestHooks | null): void {
 	refuseInResident('__setFlushTestHooks')
 	flushTestHooks = h ?? {}
 	if (h) clearSignerBackoff()
 }
+// @qa-end
 
+// @qa-begin
 /**
  * Set only by the test harness session below; production never sets it, so the guard is unchanged in production.
  * While a test session holds the resident writer, the harness entries may run against it, as they run against the in-process ledger.
@@ -309,32 +318,33 @@ let testResidentSession = false
 function refuseInResident(name: string): void {
 	if ((residentStateWriterLease || residentClaimStopProjection) && !testResidentSession) throw new Error(`CLAIM_TEST_ENTRY_REFUSED_IN_RESIDENT ${name}`)
 }
+// @qa-end
 
 function signerTransportAvailable(): boolean {
-	// @send-stand-in-begin (removed from the production build)
+	// @qa-begin
 	if (typeof flushTestHooks.signerSend === 'function' || flushTestHooks.clJob) return true
-	// @send-stand-in-end
+	// @qa-end
 	return realTransportAllowed()
 }
 
 function usesAutonomousSigner(): boolean {
-	// @send-stand-in-begin (removed from the production build)
+	// @qa-begin
 	if (flushTestHooks.clJob) return true
-	// @send-stand-in-end
+	// @qa-end
 	return realTransportAllowed()
 }
 
 class SyntheticSignerDispatchBlocked extends Error {}
 
 function resolveSignerConfig(): VdrSignerConfig | null {
-	// @send-stand-in-begin (removed from the production build)
+	// @qa-begin
 	if (flushTestHooks.signerConfig) return flushTestHooks.signerConfig
-	// @send-stand-in-end
+	// @qa-end
 	return readVdrSignerConfig()
 }
 
 async function sendSignerTx(tx: VdrSignerTx): Promise<{ hash: string }> {
-	// @send-stand-in-begin (removed from the production build)
+	// @qa-begin
 	if (flushTestHooks.signerSend) {
 		assertReporterStopProjectionOpen()
 		const latest = peekLatestState()
@@ -344,11 +354,11 @@ async function sendSignerTx(tx: VdrSignerTx): Promise<{ hash: string }> {
 		}
 		return flushTestHooks.signerSend(tx)
 	}
-	// @send-stand-in-end
+	// @qa-end
 	throw new SyntheticSignerDispatchBlocked('CLAIM_LEGACY_SEND_UNAVAILABLE')
 }
 
-// @send-stand-in-begin (removed from the production build)
+// @qa-begin
 /** Test-only transport for legacy wire response and hold fixtures. */
 function postSignerClRequest(tx: VdrSignerTx, socketPath: string, timeoutMs = 60_000): Promise<{ hash: string }> {
 	if (!socketPath.trim()) return Promise.reject(new Error('vdr payout signer socket is not configured'))
@@ -378,8 +388,9 @@ function postSignerClRequest(tx: VdrSignerTx, socketPath: string, timeoutMs = 60
 		req.end(body)
 	})
 }
-// @send-stand-in-end
+// @qa-end
 
+// @qa-begin
 /** Transport check for test builds only; the production package is built without it. */
 /** Test builds only: one scan of a block range, as a scan worker reads it (no ledger write). */
 /** Test seam (stripped from the production closure): the persist step before a signature, run on its own. */
@@ -396,6 +407,7 @@ export function __engHarnessSignerSendOnce(tx: VdrSignerTx, socketPath: string, 
 	refuseInResident('__engHarnessSignerSendOnce')
 	return postSignerClRequest(tx, socketPath, timeoutMs)
 }
+// @qa-end
 
 /** The real signer transport exists only for a resident writer whose STOP was released through the ops entry. */
 function realTransportAllowed(): boolean {
@@ -403,10 +415,10 @@ function realTransportAllowed(): boolean {
 }
 
 async function readSignerReadiness(config: VdrSignerConfig): Promise<SignerReadiness> {
-	// @send-stand-in-begin (removed from the production build)
+	// @qa-begin
 	if (flushTestHooks.signerStatus) return flushTestHooks.signerStatus()
 	if (flushTestHooks.signerSend) return { ready: true, reason: 'test stand-in' }
-	// @send-stand-in-end
+	// @qa-end
 	if (!realTransportAllowed()) return { ready: false, reason: 'not_a_released_resident' }
 	return signerReadiness(config)
 }
@@ -454,12 +466,16 @@ function assertReporterStopProjectionOpen(): void {
 }
 
 function makeReadContract(addr: string, provider: ethers.JsonRpcProvider): ethers.Contract {
+	// @qa-begin
 	if (flushTestHooks.contract) return flushTestHooks.contract(addr) as ethers.Contract
+	// @qa-end
 	return new ethers.Contract(addr, PAYOUT_ABI, provider)
 }
 
 function createClaimRpcProvider(): ethers.JsonRpcProvider {
+	// @qa-begin
 	if (flushTestHooks.provider) return flushTestHooks.provider as ethers.JsonRpcProvider
+	// @qa-end
 	const req = new ethers.FetchRequest(resolveClaimRpcUrl())
 	req.timeout = resolveClaimRpcHttpTimeoutMs()
 	return new ethers.JsonRpcProvider(req, undefined, { staticNetwork: true, batchMaxCount: 1 })
@@ -1633,7 +1649,9 @@ function latestStateSync(): DualCursorState {
 		stateCache = { file, state: loadState() }
 		reporterCacheVersion += 1
 		reporterCacheHasDurableWriteProof = false
+		// @qa-begin
 		invalidatePreaggregatedProjection('cache-load')
+		// @qa-end
 	}
 	return stateCache.state
 }
@@ -1772,12 +1790,16 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			// One-off harness writers reload under the cross-process lock; the resident owns the ledger for its full life.
 			if (transient) {
 				stateCache = null
+				// @qa-begin
 				invalidatePreaggregatedProjection('cross-process-lock-refresh')
+				// @qa-end
 			}
 			// Any mutator entry may alter the current object; revoke preaggregation before calling it.
 			reporterCacheHasDurableWriteProof = false
 			reporterCacheVersion += 1
+			// @qa-begin
 			invalidatePreaggregatedProjection('mutation-start')
+			// @qa-end
 			const base = latestStateSync()
 			let next = fn(base)
 			if (projection && reporterStopping && next.signerControl?.stop !== true) {
@@ -1825,7 +1847,9 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 				lease.updateLedgerIdentity()
 			} catch (error) {
 				reporterCacheHasDurableWriteProof = false
+				// @qa-begin
 				invalidatePreaggregatedProjection('write-uncertain')
+				// @qa-end
 				stateWriteUncertain = error instanceof StateWriteUncertainError
 					? error
 					: new StateWriteUncertainError('state write failed; future writes are blocked', false, { cause: error })
@@ -1848,7 +1872,9 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			stateCache = { file, state: committed }
 			reporterCacheVersion += 1
 			reporterCacheHasDurableWriteProof = true
+			// @qa-begin
 			invalidatePreaggregatedProjection('commit')
+			// @qa-end
 			return committed
 		} catch (error) {
 			primaryError = error
@@ -1915,7 +1941,7 @@ async function mutatePaymentState(
 	return { state, allowed }
 }
 
-/** Re-read the ledger file inside the queue (tick start, harness). Fail-closed: loadState throws on any problem. */
+/** Re-read the ledger file inside the queue (tick start). Fail-closed: loadState throws on any problem. */
 function refreshStateFromDisk(): Promise<DualCursorState> {
 	return enqueueStateJob(() => {
 		const resident = residentStateWriterLease
@@ -1927,7 +1953,9 @@ function refreshStateFromDisk(): Promise<DualCursorState> {
 		try {
 			assertStateWriterLeaseCurrent()
 			stateCache = null
+			// @qa-begin
 			invalidatePreaggregatedProjection('refresh')
+			// @qa-end
 			result = latestStateSync()
 		} catch (error) {
 			primaryError = error
@@ -1949,6 +1977,7 @@ function refreshStateFromDisk(): Promise<DualCursorState> {
 	})
 }
 
+// @qa-begin
 /**
  * Bounded, read-only projection for isolated engineering proof only. This is not a
  * service endpoint and deliberately refuses cache misses: its queue callback must
@@ -2680,6 +2709,7 @@ export function __engHarnessProjectionExpiredLateCount(): number {
 	refuseInResident('__engHarnessProjectionExpiredLateCount')
 	return engProjectionExpiredLateCallbacks
 }
+// @qa-end
 
 /** Derived view of state.pending keyed by eventKey. Read-only: it is never written back. */
 function pendingMapFromState(state: DualCursorState): Map<string, PayoutEntry> {
@@ -2921,11 +2951,13 @@ async function fetchBlockWithWithdrawals(
 // ---------- reward payee resolution (CL-1204D): block withdrawal -> validatorIndex -> unified GuardianStore ----------
 
 /**
- * The guardian store of this process. A test hook wins; otherwise the file named by CONET_CL_GUARDIAN_DB_FILE.
+ * The guardian store of this process is the file named by CONET_CL_GUARDIAN_DB_FILE.
  * Neither means the store is unavailable: every row is unknown and nothing is paid.
  */
 function guardianStoreForResolution(): GuardianStore | null {
+	// @qa-begin
 	if (flushTestHooks.guardianStore) return flushTestHooks.guardianStore
+	// @qa-end
 	const file = activeGuardianLibraryFile() ?? process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? ''
 	if (!file) return null
 	return getGuardianStoreInstance(file)
@@ -2952,9 +2984,9 @@ async function collectPayoutEntriesForBlock(
 	scanLine: ScanLine,
 	unresolvedOut: UnresolvedRowJson[]
 ): Promise<PayoutEntry[]> {
-	// @send-stand-in-begin (removed from the production build)
+	// @qa-begin
 	if (flushTestHooks.contract && !flushTestHooks.guardianStore && !flushTestHooks.guardianLibrary) return standInEntries(contract, proxyLower, blockNumber, block, scanLine)
-	// @send-stand-in-end
+	// @qa-end
 	const entries: PayoutEntry[] = []
 	const nowMs = Date.now()
 	for (const w of block.withdrawals ?? []) {
@@ -3019,12 +3051,12 @@ function sourceWithdrawal(block: RpcBlock | null, proxyLower: string, entry: Pay
  * check leaves the window for a while. A row that cannot be read waits. Nothing that was not read is signed.
  */
 async function rowsWithCurrentPayee(entries: PayoutEntry[], provider: ethers.JsonRpcProvider, contract: ethers.Contract, proxy: string): Promise<PayoutEntry[]> {
-	// @send-stand-in-begin (removed from the production build)
+	// @qa-begin
 	if (flushTestHooks.provider && !flushTestHooks.guardianStore && !flushTestHooks.guardianLibrary) {
 		const payee = flushTestHooks.clJob?.beneficiary
 		return payee ? entries.map((entry) => ({ ...entry, expectedBeneficiary: payee(entry) })) : entries
 	}
-	// @send-stand-in-end
+	// @qa-end
 	const proxyLower = proxy.toLowerCase()
 	const kept: PayoutEntry[] = []
 	const blocks = new Map<number, RpcBlock | null>()
@@ -3282,7 +3314,7 @@ async function promoteUnresolved(readContract: ethers.Contract): Promise<void> {
 	sidecar.compactIfWorthwhile()
 }
 
-// @send-stand-in-begin (removed from the production build)
+// @qa-begin
 /** Test builds only: the earlier resolution, for tests that are not about the judgement. */
 async function standInEntries(contract: ethers.Contract, proxyLower: string, blockNumber: number, block: RpcBlock, scanLine: ScanLine): Promise<PayoutEntry[]> {
 	const entries: PayoutEntry[] = []
@@ -3298,7 +3330,7 @@ async function standInEntries(contract: ethers.Contract, proxyLower: string, blo
 	}
 	return entries
 }
-// @send-stand-in-end
+// @qa-end
 
 type StrictReceiptStatus = 0 | 1
 const BLOCK_HASH_RE = /^0x[0-9a-f]{64}$/i
@@ -3551,16 +3583,16 @@ function stillPreparedForDispatch(state: DualCursorState, expected: SettleIntent
 
 function readAutonomousPayment(config: VdrSignerConfig, intent: SettleIntent): Promise<ClJobObservation> {
 	const identity = { paymentKey: intent.idempotencyKey, requestFingerprint: intent.requestFingerprint }
-	// @send-stand-in-begin (removed from the production build)
+	// @qa-begin
 	if (flushTestHooks.clJob) return flushTestHooks.clJob.read(identity, intent.eventKeys)
-	// @send-stand-in-end
+	// @qa-end
 	return readClJobPayment(config.socketPath, identity, intent.eventKeys)
 }
 
 function postAutonomousPayment(config: VdrSignerConfig, payment: ClJobPayment): Promise<void> {
-	// @send-stand-in-begin (removed from the production build)
+	// @qa-begin
 	if (flushTestHooks.clJob) return flushTestHooks.clJob.send(payment)
-	// @send-stand-in-end
+	// @qa-end
 	if (!realTransportAllowed()) throw new SyntheticSignerDispatchBlocked('CLAIM_DISPATCH_ONLY_FROM_RELEASED_RESIDENT')
 	return sendClJobPayment(config, payment)
 }
@@ -3774,9 +3806,9 @@ async function dispatchPersistedIntent(
 	)
 
 	try {
-		// @send-stand-in-begin (removed from the production build)
+		// @qa-begin
 		await flushTestHooks.beforeSignerDispatch?.()
-		// @send-stand-in-end
+		// @qa-end
 		if (stateWriteUncertain || flushRoundStopped || !stillPreparedForDispatch(peekLatestState(), intent)) return 'state_conflict'
 		const { hash } = await sendSignerTx(tx)
 		clearSignerBackoff()
@@ -4003,6 +4035,7 @@ async function submitPayableBatch(
 	if (outcome === 'accepted') return
 	if (outcome === 'ok') {
 		// Status=1 receipt credit and pending removal were committed atomically with the live intent check.
+		// @qa-begin
 		// 1712Z Anvil mid-restart: optional abort after N successful settles.
 		if (engAbortAfterSuccessfulSettles != null) {
 			engSuccessfulSettles += 1
@@ -4012,6 +4045,7 @@ async function submitPayableBatch(
 				)
 			}
 		}
+		// @qa-end
 		return
 	}
 	if (outcome === 'dry_run_no_send') {
@@ -4228,6 +4262,7 @@ function holdReplacedIntent(prev: SettleIntent): void {
 	logger(Colors.yellow(`[validatorClRewardPayout] replaced/dropped intent held: no rebuild, no new signature idem=${prev.idempotencyKey.slice(0, 24)}…`))
 }
 
+// @qa-begin
 /** Test-only evidence lease path into the same serialized durable state writer. No production evidence provider exists. */
 async function applyInjectedP4Evidence(intent: SettleIntent): Promise<boolean> {
 	const source = flushTestHooks.p4EvidenceProvider
@@ -4272,6 +4307,7 @@ async function applyInjectedP4Evidence(intent: SettleIntent): Promise<boolean> {
 		await lease?.release()
 	}
 }
+// @qa-end
 
 function receiptProvesClJobRow(
 	receipt: ethers.TransactionReceipt, intent: SettleIntent, eventKey: string
@@ -4387,8 +4423,10 @@ async function recoverOpenIntents(provider: ethers.JsonRpcProvider): Promise<voi
 			await recoverAutonomousPayment(provider, intent)
 			continue
 		}
+		// @qa-begin
 		// Only the local harness currently has a complete test evidence lease.
 		if (isP4ObservationTarget(intent) && await applyInjectedP4Evidence(intent)) continue
+		// @qa-end
 
 		// Only a present pending row that disagrees with the intent holds here. Absent rows (memory-only pending after a restart)
 		// fall through to the on-chain ACK-lost check below, which credits, holds on unknown or partial, or resumes the normal path.
@@ -4509,13 +4547,13 @@ async function guardianStepForFlush(provider: ethers.JsonRpcProvider, vdr: strin
 	const file = process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? ''
 	if (!file) return
 	try {
-		// @send-stand-in-begin (removed from the production build)
+		// @qa-begin
 		if (flushTestHooks.guardianStore) return
 		if (flushTestHooks.guardianLibrary) {
 			await guardianLibraryStepWithKeysForTest(flushTestHooks.guardianLibrary.cfg, file, flushTestHooks.guardianLibrary.keys, logger)
 			return
 		}
-		// @send-stand-in-end
+		// @qa-end
 		await guardianLibraryStep(
 			{
 				rpc: ethersGuardianRpc(provider),
@@ -4687,7 +4725,9 @@ async function commitScanRange(
 		return next
 	})
 	if (ticket.refused) return null
+	// @qa-begin
 	flushTestHooks.onScanCommit?.({ line, from, okThrough })
+	// @qa-end
 	return added
 }
 
@@ -4700,7 +4740,10 @@ const workerRun: Record<WorkerKind, number> = { historical: 0, realtime: 0, flus
 const workerTimers: Partial<Record<WorkerKind, ReturnType<typeof setTimeout>>> = {}
 
 function resolveWorkerRpcTimeoutMs(): number {
-	return flushTestHooks.workerTimeoutMs ?? resolveClaimRpcHttpTimeoutMs()
+	// @qa-begin
+	if (flushTestHooks.workerTimeoutMs != null) return flushTestHooks.workerTimeoutMs
+	// @qa-end
+	return resolveClaimRpcHttpTimeoutMs()
 }
 
 /**
@@ -4723,7 +4766,9 @@ let flushJobWatch: FlushJobWatch | null = null
 let flushWatchdogAlerts = 0
 
 function resolveFlushJobWatchdogMs(): number {
+	// @qa-begin
 	if (flushTestHooks.flushJobWatchdogMs !== undefined) return flushTestHooks.flushJobWatchdogMs
+	// @qa-end
 	const n = Number(process.env.CONET_VALIDATOR_CL_FLUSH_JOB_WATCHDOG_MS || FLUSH_JOB_WATCHDOG_DEFAULT_MS)
 	return Number.isFinite(n) && n >= 60_000 ? Math.min(86_400_000, Math.floor(n)) : FLUSH_JOB_WATCHDOG_DEFAULT_MS
 }
@@ -4976,7 +5021,9 @@ async function scanLineStep(
 	const cursorAfter = kind === 'historical' ? plan.historicalCursor : plan.realtimeCursor
 	if (cursorAfter !== cursorBefore) {
 		await mutateState((s) => (kind === 'historical' ? { ...s, historicalCursor: plan.historicalCursor } : { ...s, realtimeCursor: plan.realtimeCursor }))
+		// @qa-begin
 		flushTestHooks.onSpanSkip?.({ from: cursorBefore + 1, to: cursorAfter })
+		// @qa-end
 	}
 
 	const range = kind === 'historical' ? plan.historical : plan.realtime
@@ -5107,12 +5154,14 @@ async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeo
 	return outcome
 }
 
+// @qa-begin
 /** Sequential runner (harness / tests): one step of each worker in order. The timers never use it. */
 async function payoutTick(): Promise<void> {
 	await runWorkerStep('historical')
 	await runWorkerStep('realtime')
 	await runWorkerStep('flush')
 }
+// @qa-end
 
 function scheduleWorker(kind: WorkerKind): void {
 	if (!payoutStarted) return
@@ -5122,6 +5171,7 @@ function scheduleWorker(kind: WorkerKind): void {
 	}, resolveTickMs())
 }
 
+// @qa-begin
 /** Test/ops harness: run one step of a single worker (used to drive workers concurrently in tests). */
 export async function __engHarnessRunWorkerOnce(kind: WorkerKind, opsServer?: StopControlServer): Promise<'done' | 'busy' | 'timeout'> {
 	refuseInResident('__engHarnessRunWorkerOnce')
@@ -5135,6 +5185,7 @@ export async function __engHarnessRunWorkerOnce(kind: WorkerKind, opsServer?: St
 		stopControlServer = null
 	}
 }
+// @qa-end
 
 /** A permit left over from the earlier permit gate is removed: nothing may become payable through it later. */
 function retireAvailablePermit(control: SignerControlState): { control: SignerControlState; permit: { id: string; intentId: string; idempotencyKey: string } | null } {
@@ -5305,7 +5356,9 @@ function assessGuardianStatusAt(status: GuardianStatus, scanStart: number): Guar
  * stop the daemon. Until the store is ready every row stays unresolved and none is paid.
  */
 export function assessGuardianStoreForStart(scanStart: number): GuardianStartAssessment {
+	// @qa-begin
 	if (flushTestHooks.guardianStore) return assessGuardianStatusAt(flushTestHooks.guardianStore.status(), scanStart)
+	// @qa-end
 	const file = process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? ''
 	if (!file) return { ok: false, reason: 'guardian_db_not_configured', detail: 'CONET_CL_GUARDIAN_DB_FILE is unset' }
 	if (!fs.existsSync(file)) return { ok: false, reason: 'guardian_db_missing', detail: `no guardian store file at ${file}` }
@@ -5327,7 +5380,9 @@ export function startValidatorClRewardPayoutReporter(): void {
 	if (payoutStarted) return
 	if (reporterStopping || reporterStopPromise) throw new Error('STATE_WRITER_STOP_DRAIN_IN_PROGRESS')
 	if (residentStateWriterLease) throw new Error('STATE_WRITER_LEASE_RETAINED; manual review required before restart')
+	// @qa-begin
 	if (Object.keys(flushTestHooks).length) throw new Error('CLAIM_TEST_HOOKS_INSTALLED_BEFORE_RESIDENT_START')
+	// @qa-end
 	if (!payoutEnabled()) {
 		logger(Colors.yellow('[validatorClRewardPayout] disabled (set CONET_VALIDATOR_CL_REWARD_PAYOUT=1)'))
 		return
@@ -5379,7 +5434,9 @@ export function startValidatorClRewardPayoutReporter(): void {
 		if (notReadyAlert) logger(Colors.red(notReadyAlert))
 		reporterCacheVersion += 1
 		reporterCacheHasDurableWriteProof = false
+		// @qa-begin
 		invalidatePreaggregatedProjection('resident-start')
+		// @qa-end
 		writeStopProjection(projection, true)
 		clearProjectionFence(projection)
 	} catch (e) {
@@ -5470,6 +5527,7 @@ export async function stopValidatorClRewardPayoutReporter(): Promise<void> {
 	}
 }
 
+// @qa-begin
 /** Test/ops helper: load migrated dual-cursor state without starting the daemon. */
 /**
  * The latest committed state, as the writer holds it. CL v3 keeps pending and scan positions in memory, so a disk reread would
@@ -5669,3 +5727,4 @@ export function __engHarnessResetStateCache(): void {
 	bootFixed = false
 	bootFixing = null
 }
+// @qa-end

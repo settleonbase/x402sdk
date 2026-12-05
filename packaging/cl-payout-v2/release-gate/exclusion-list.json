@@ -1,0 +1,191 @@
+{
+  "markers": {
+    "begin": "// @qa-begin",
+    "end": "// @qa-end"
+  },
+  "closure": [
+    "chainAddresses.ts",
+    "endpoint/clGuardianDriver.ts",
+    "endpoint/clIntervalModel.ts",
+    "endpoint/clLedgerMigrateV3.ts",
+    "endpoint/clLedgerMigrateV3Cli.ts",
+    "endpoint/clLimits.ts",
+    "endpoint/clPaymentHttps.ts",
+    "endpoint/claimStopControl.ts",
+    "endpoint/guardianDb.ts",
+    "endpoint/guardianEvents.ts",
+    "endpoint/guardianSync.ts",
+    "endpoint/p4ReviewDisposition.ts",
+    "endpoint/unresolvedSidecar.ts",
+    "endpoint/validatorClRewardPayoutReporter.ts",
+    "endpoint/vdrDualCursor.ts",
+    "endpoint/vdrPayoutSigner.ts",
+    "logger.ts",
+    "onchainTxSerialQueue.ts"
+  ],
+  "surfaces": {
+    "endpoint/validatorClRewardPayoutReporter.ts": [
+      "startValidatorClRewardPayoutReporter",
+      "stopValidatorClRewardPayoutReporter"
+    ]
+  },
+  "excludedTokens": [
+    "__engHarness",
+    "__setFlushTestHooks",
+    "peekValidatorClRewardPayoutState",
+    "flushTestHooks",
+    "signerSend",
+    "signerStatus",
+    "test stand-in",
+    "CLAIM_TEST_",
+    "ENG_ABORT_AFTER_SUCCESSFUL_SETTLES",
+    "onScanCommit",
+    "onSpanSkip",
+    "beforeSignerDispatch",
+    "p4EvidenceProvider",
+    "workerTimeoutMs",
+    "flushJobWatchdogMs",
+    "resetGuardianLibraryDriverForTest",
+    "guardianLibraryStepWithKeysForTest",
+    "GENESIS_NODE_SEAT_TEST_",
+    "preaggregateBuildGateForTest",
+    "invalidatePreaggregatedProjection",
+    "reporter_preaggregated_synthetic_snapshot",
+    "engProjectionExpiredLateCallbacks",
+    "standInEntries",
+    "applyInjectedP4Evidence",
+    "postSignerClRequest",
+    "payoutTick",
+    "refuseInResident",
+    "testResidentSession",
+    "sameLedgerPath",
+    "signer_sendClPayout",
+    "labMiningPoolPayoutSigner",
+    "validatorLabMiningPoolClPayoutReporter",
+    "withSettleWallet",
+    "new ethers.Wallet",
+    "@send-stand-in",
+    "MemGuardianStore",
+    "setFailure",
+    "@qa-"
+  ],
+  "productionAnchors": [
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "if (outcome === 'ok') {"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "if (cursorAfter !== cursorBefore) {"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "historicalCursor: plan.historicalCursor } : { ...s, realtimeCursor: plan.realtimeCursor }))"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "return resolveClaimRpcHttpTimeoutMs()"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "function pendingMapFromState("
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "CLAIM_DISPATCH_ONLY_FROM_RELEASED_RESIDENT"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "export function startValidatorClRewardPayoutReporter(): void {"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "export async function stopValidatorClRewardPayoutReporter(): Promise<void> {"
+    }
+  ],
+  "extraScanFiles": [
+    "../resident-entry.mjs"
+  ],
+  "genericPatterns": [
+    {
+      "id": "mem-store",
+      "regex": "\\bMem[A-Z][A-Za-z]*Store\\b"
+    },
+    {
+      "id": "for-test",
+      "regex": "ForTest\\b"
+    },
+    {
+      "id": "test-hook",
+      "regex": "[Tt]est hooks?\\b"
+    },
+    {
+      "id": "set-failure",
+      "regex": "\\bsetFailure\\b"
+    },
+    {
+      "id": "inject",
+      "regex": "\\b[Ii]nject"
+    },
+    {
+      "id": "stub",
+      "regex": "\\b[Ss]tub"
+    },
+    {
+      "id": "fake",
+      "regex": "\\b[Ff]ake"
+    },
+    {
+      "id": "mock",
+      "regex": "\\b[Mm]ock"
+    },
+    {
+      "id": "harness",
+      "regex": "[Hh]arness"
+    },
+    {
+      "id": "stand-in",
+      "regex": "[Ss]tand-in"
+    },
+    {
+      "id": "test-only",
+      "regex": "[Tt]est[- ]only|[Tt]est builds?\\b"
+    }
+  ],
+  "waivers": [
+    {
+      "kind": "hit",
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "id": "harness",
+      "line": "One-off harness writers reload under the cross-process lock",
+      "reason": "Comment on the transient branch of commitStateMutation, taken when no resident lease is held. The code is production and not marked. In the formal package this branch is reached only in the window after shutdown has released the resident lease; the formal package exports only start and stop. Writes in that window are not covered by this waiver."
+    },
+    {
+      "kind": "hit",
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "id": "harness",
+      "line": "The standalone regression harness retains the old estimator",
+      "reason": "Comment that points at a separate regression tool keeping an older estimator. The function it sits on is production code; the separate tool is outside the closure."
+    },
+    {
+      "kind": "hit",
+      "file": "endpoint/vdrDualCursor.ts",
+      "id": "harness",
+      "line": "harness mid-restart",
+      "reason": "Historical scenario name (restart with ACK lost before the boundary is fixed). The code it describes is the production dual-cursor load path and contains no QA branch."
+    },
+    {
+      "kind": "hit",
+      "file": "endpoint/vdrDualCursor.ts",
+      "id": "harness",
+      "line": "legacy harness path",
+      "reason": "Historical term for the legacy intent path (intents without block numbers). The code is production and kept on purpose."
+    },
+    {
+      "kind": "token",
+      "file": "../resident-entry.mjs",
+      "token": "RESIDENT_RUN_MS",
+      "reason": "Operational switch: when set to a positive value, stops the resident process after that many milliseconds. When unset (default 0), no timer is armed and the process runs until signalled."
+    }
+  ]
+}

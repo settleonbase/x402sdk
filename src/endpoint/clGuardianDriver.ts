@@ -93,11 +93,13 @@ export function activeGuardianLibraryFile(): string | null {
 	return active?.file ?? null
 }
 
+// @qa-begin
 /** Test hook: forgets the in-process driver state (the files on disk are not touched). */
 export function resetGuardianLibraryDriverForTest(): void {
 	active = null
 	poisoned.clear()
 }
+// @qa-end
 
 /** ethers JSON-RPC adapter for GuardianRpc. A state that is no longer served surfaces as a thrown error, which guardianSync maps. */
 export function ethersGuardianRpc(provider: ethers.JsonRpcProvider): GuardianRpc {
@@ -240,6 +242,7 @@ export async function guardianLibraryStep(cfg: GuardianLibraryConfig, file: stri
 	return stepWith(cfg, file, () => pinnedKeys(cfg), log)
 }
 
+// @qa-begin
 /**
  * Test seam only: the same step with an explicit project list. The reporter must call guardianLibraryStep, which pins the
  * list by SHA256 and count. Test fixtures cannot match the pinned hash, so the tests use this entry point.
@@ -252,6 +255,7 @@ export async function guardianLibraryStepWithKeysForTest(
 ): Promise<StepResult> {
 	return stepWith(cfg, file, () => ({ ok: true, pk }), log)
 }
+// @qa-end
 
 async function stepWith(cfg: GuardianLibraryConfig, file: string, keysFor: () => KeysResult, log: Logger): Promise<StepResult> {
 	if (!active) {

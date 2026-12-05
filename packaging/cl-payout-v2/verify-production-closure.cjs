@@ -10,14 +10,13 @@ const manifestPath = path.resolve(process.argv[3] || '')
 assert.ok(fs.existsSync(manifestPath), 'production closure manifest is required')
 const reporterPath = path.join(packageRoot, 'dist/endpoint/validatorClRewardPayoutReporter.js')
 const entryPath = path.join(packageRoot, 'resident-entry.mjs')
-const reporterSource = fs.readFileSync(reporterPath, 'utf8')
 const entrySource = fs.readFileSync(entryPath, 'utf8')
-for (const token of [
-	'__engHarness', '__setFlushTestHooks', 'peekValidatorClRewardPayoutState', 'flushTestHooks',
-	'signerSend', 'test stand-in', 'CLAIM_TEST_ENTRY_REFUSED_IN_RESIDENT', 'ENG_ABORT_AFTER_SUCCESSFUL_SETTLES',
-	'signer_sendClPayout', 'labMiningPoolPayoutSigner', 'validatorLabMiningPoolClPayoutReporter',
-	'withSettleWallet', 'new ethers.Wallet',
-]) assert.equal(reporterSource.includes(token), false, `forbidden token in production reporter: ${token}`)
+// Every compiled closure file must be free of the excluded tokens; the list is shared with the release gate.
+const exclusion = JSON.parse(fs.readFileSync(path.join(__dirname, 'release-gate/exclusion-list.json'), 'utf8'))
+for (const rel of exclusion.closure) {
+	const compiledSource = fs.readFileSync(path.join(packageRoot, 'dist', rel.replace(/\.ts$/, '.js')), 'utf8')
+	for (const token of exclusion.excludedTokens) assert.equal(compiledSource.includes(token), false, `excluded token in production dist ${rel}: ${token}`)
+}
 
 const entryFiles = []
 function walk(directory) {

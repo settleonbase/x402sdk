@@ -2,7 +2,7 @@
 # 复现 cl-payout-v2 当前发布包。校验清单为 MANIFEST.expected.sha256（当前包）。
 # 冻结包 88cdc832 的原清单已移为历史文件 MANIFEST.frozen-88cdc832.sha256，不参与校验。
 # 编译器：packaging/cl-payout-v2/tsconfig.json（Claim reporter 闭包），typescript 5.8.3。
-# production source is copied into OUT and the test harness is stripped there before compilation.
+# production source is copied into OUT; QA-marked ranges are removed there by the release gate before compilation.
 # 依赖：NM 须为干净依赖树，至少含 typescript@5.8.3、ethers@6.16.0、colors@1.4.0、@types/node（及 ethers 传递依赖）。
 # 用法：OUT=<仓库外输出目录> NM=<干净依赖树 node_modules> [VERIFY_NWS=1] bash packaging/cl-payout-v2/build.sh
 set -euo pipefail
@@ -30,7 +30,9 @@ cp -R "$ROOT/src/." "$OUT/production-src/"
 # Preserve the reviewed reporter's configuration source only in this build closure.
 cp "$HERE/chainAddresses.build-source.ts" "$OUT/production-src/chainAddresses.ts"
 ln -s "$NM" "$OUT/production-src/node_modules"
-node "$HERE/strip-test-harness.cjs" "$OUT/production-src/endpoint/validatorClRewardPayoutReporter.ts" "$NM/typescript"
+(cd "$HERE/release-gate" && $SHA -c GATE.expected.sha256 >/dev/null) || { echo "FATAL: release gate files do not match GATE.expected.sha256"; exit 7; }
+node "$HERE/release-gate/gate.cjs" "$OUT/production-src" || { echo "FATAL: release gate failed"; exit 7; }
+node "$HERE/release-gate/strip-marked.cjs" "$OUT/production-src"
 node - "$HERE/tsconfig.json" "$OUT/tsconfig.production.json" "$OUT/production-src" <<'NODE'
 const fs = require('node:fs')
 const path = require('node:path')
@@ -41,6 +43,7 @@ config.files = config.files.map((file) => path.join(sourceRoot, file.replace(/^\
 fs.writeFileSync(outputPath, `${JSON.stringify(config, null, 2)}\n`)
 NODE
 node "$NM/typescript/bin/tsc" -p "$OUT/tsconfig.production.json" --outDir "$OUT/build"
+node "$HERE/release-gate/regression-checks.cjs" "$OUT/build" || { echo "FATAL: regression checks failed"; exit 8; }
 REPORTER_BUILD="$OUT/build/endpoint/validatorClRewardPayoutReporter.js"
 grep -Fq "CLAIM_DISPATCH_ONLY_FROM_RELEASED_RESIDENT" "$REPORTER_BUILD" || { echo "FATAL: Claim release guard missing"; exit 5; }
 grep -Fq "scheduleRetainedP4Observation(state);" "$REPORTER_BUILD" || { echo "FATAL: Claim retained-intent observation call missing"; exit 5; }
@@ -49,9 +52,6 @@ grep -Fq "clSourceRows: tx.clSourceRows" "$SIGNER_BUILD" || { echo "FATAL: Claim
 grep -Fq "SIGNER_TRANSACTION_METHOD = 'signer_sendTransaction';" "$SIGNER_BUILD" || { echo "FATAL: Claim must use the verified generic signer_sendTransaction route"; exit 5; }
 if grep -Eq "signer_sendClPayout|labMiningPoolPayoutSigner|validatorLabMiningPoolClPayoutReporter|withSettleWallet|new ethers\.Wallet" "$REPORTER_BUILD" "$SIGNER_BUILD"; then
   echo "FATAL: Claim production closure contains the retired Lab/local-wallet signer path"; exit 5
-fi
-if grep -Eq "__engHarness|__setFlushTestHooks|peekValidatorClRewardPayoutState|flushTestHooks|signerSend|test stand-in|CLAIM_TEST_ENTRY_REFUSED_IN_RESIDENT|ENG_ABORT_AFTER_SUCCESSFUL_SETTLES" "$REPORTER_BUILD"; then
-  echo "FATAL: Claim production reporter retains a test-only export or stand-in"; exit 5
 fi
 # Legacy open-intent drop: the migration module must carry its count and digest guards; the CLI must name the explicit switch.
 MIGRATE_BUILD="$OUT/build/endpoint/clLedgerMigrateV3.js"

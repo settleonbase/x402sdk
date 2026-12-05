@@ -7,8 +7,8 @@ import fs from 'node:fs'
  * Every answer is a Resolution. Anything that cannot be read with certainty is `unknown` with a reason, and the caller
  * must not pay, must not consume the event key, and must not treat it as an unbinding.
  *
- * Two stores implement the same contract: MemGuardianStore (tests and in-process use) and FileGuardianStore
- * (append-only JSONL, one line per commit, fsync before the commit is reported as done). A torn last line, which is
+ * The production store is FileGuardianStore (append-only JSONL, one line per commit, fsync before the commit is
+ * reported as done). A torn last line, which is
  * what an interrupted commit leaves, is ignored and therefore not committed. Any other damage makes the store
  * unavailable: every resolution is then unknown(db_unavailable).
  */
@@ -200,6 +200,7 @@ function statusOf(state: State): GuardianStatus {
 	}
 }
 
+// @qa-begin
 export class MemGuardianStore implements GuardianStore {
 	private state: State = emptyState()
 	private failure: string | null = null
@@ -222,6 +223,7 @@ export class MemGuardianStore implements GuardianStore {
 		this.state = applyCommit(this.state, batch)
 	}
 }
+// @qa-end
 
 interface StoredLine {
 	v: 1
