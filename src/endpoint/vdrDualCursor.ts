@@ -11,6 +11,17 @@
 import path from 'node:path'
 import { ethers } from 'ethers'
 import { buildVdrSignerTx, clJobIdentity, type ClJobPayment, type ClSourceRow, type VdrSignerTx } from './vdrPayoutSigner'
+import {
+	appendException,
+	foldWatermarks,
+	nextChaseWindow,
+	normalizeRanges,
+	parseIntervals,
+	serializeIntervals,
+	type ClBlockRef,
+	type ClExceptionRow,
+	type ClFollowRange,
+} from './clIntervalModel'
 
 export const VDR_DUAL_CURSOR_VERSION = 2 as const
 
@@ -95,6 +106,10 @@ export type SignerPermitState = {
 export type SignerControlState = { stop: boolean; permit?: SignerPermitState }
 
 /** Inclusive block range [from, to] that the realtime line already scanned and committed under an earlier boundary. */
+/**
+ * @deprecated CL 追链 v2 (version 3) 不再使用：跟链已付区间由 DualCursorState.followPaidRanges 持有，且只由水位折算写入。
+ * 仅供 v2 旧用例与 applyReorgRollback 使用。
+ */
 export type RealtimeSpan = { from: number; to: number }
 
 /** A boundary H replaced by a later process start. Kept for reconciliation only; it never moves a cursor. */
@@ -274,7 +289,8 @@ export function explicitHoldsDigest(state: Pick<DualCursorState, 'metrics'>): st
 }
 
 export type DualCursorState = {
-	version: typeof VDR_DUAL_CURSOR_VERSION
+	/** 2 = legacy dual-cursor ledger; 3 = CL 追链 v2 ledger (framework §1). */
+	version: typeof VDR_DUAL_CURSOR_VERSION | 3
 	boundaryH: BoundaryH | null
 	/** Last contiguous historical block fully scanned into pending (≤ H when H set). */
 	historicalCursor: number
@@ -302,6 +318,16 @@ export type DualCursorState = {
 	 */
 	lastProcessedBlock?: number
 	scanTargetBlock?: number
+	/** v3: catch-up paid prefix B (persisted). Every row at or below B is settled, skipped or recorded in exceptions. */
+	catchupPaidThrough?: ClBlockRef
+	/** v3: follow paid ranges (persisted), sorted, disjoint, non-adjacent, all above B. */
+	followPaidRanges?: ClFollowRange[]
+	/** v3: rows that left the pending queue without payment proof (persisted, capped). */
+	exceptions?: ClExceptionRow[]
+	/** v3: migration record carried from the v2 ledger (persisted). */
+	legacy?: Record<string, unknown>
+	/** v3 memory only: last scanned block hash per line, for watermark hashes. Never persisted. */
+	scanAnchors?: { historical?: BoundaryH; realtime?: BoundaryH }
 }
 
 export type LegacyClPayoutState = {
@@ -521,6 +547,7 @@ export function realtimeSpanContaining(state: DualCursorState, block: number): R
 }
 
 /** True when the history line's next block is already covered by a realtime span (skip it, do not scan it). */
+/** @deprecated CL 追链 v2：v3 的跳区间由 nextChaseWindow 完成。 */
 export function needsSpanSkip(state: DualCursorState): boolean {
 	return realtimeSpanContaining(state, state.historicalCursor + 1) !== null
 }
@@ -529,6 +556,7 @@ export function needsSpanSkip(state: DualCursorState): boolean {
  * Advance the historical cursor over realtime-completed spans without scanning anything. Spans that the cursor has
  * passed are dropped. Returns the same object when no span starts at historicalCursor + 1.
  */
+/** @deprecated CL 追链 v2：v3 的跳区间由 nextChaseWindow 完成。 */
 export function skipHistoricalOverSpans(state: DualCursorState): DualCursorState {
 	if (!needsSpanSkip(state)) return state
 	let h = state.historicalCursor
@@ -558,6 +586,7 @@ export function skipHistoricalOverSpans(state: DualCursorState): DualCursorState
 export type BoundaryFixResult = { state: DualCursorState; held: boolean }
 
 /**
+ * @deprecated CL 追链 v2：运行边界由 startRunV3 每次启动设定，本函数仅供 v2 旧用例（vdrBoundaryFix）使用。
  * Fix H anew on every process start. `candidate` is the live confirmed block: its number and hash come from the same
  * block (the caller verifies the height before calling).
  *
@@ -625,6 +654,7 @@ export function isHistoricalComplete(state: DualCursorState): boolean {
  * Realtime: max(H+1, realtimeCursor+1) … min(safeTip, from+chunk-1)
  * Tip jumps: caller passes current tip; planner fills every missing block via from=cursor+1.
  */
+/** @deprecated CL 追链 v2：由 planScanRangesV3 取代。 */
 export function planScanRanges(
 	state: DualCursorState,
 	liveTip: number,
@@ -735,6 +765,7 @@ export function commitScanProgress(state: DualCursorState, input: ScanCommitInpu
  * roll both cursors back to parentBlock and drop pending / intents at/after that height.
  */
 /**
+ * @deprecated CL 追链 v2：由 reorgRollbackV3 取代，本函数仅供 v2 旧用例使用。
  * Reorg of the boundary H: its hash no longer matches the chain. Roll back to a safe point below the mismatch.
  * - The boundary becomes the safe point block (number and hash read from the live chain, see the caller); both cursors
  *   move to it (realtime cannot sit below the boundary, so the ledger loads after restart).
@@ -1289,4 +1320,331 @@ export async function dispatchClWorkWindow<T>(items: readonly T[], concurrency: 
 	const results = await Promise.allSettled(Array.from({ length: Math.min(concurrency, items.length) }, () => dispatch()))
 	const failure = results.find((result) => result.status === 'rejected')
 	if (failure?.status === 'rejected') throw failure.reason
+}
+
+// ---------------------------------------------------------------------------
+// CL 追链 v2 ledger (version 3). Framework §1–§4, §6. Pure: no IO, no RPC.
+//   In memory:  historicalCursor = Sc (catch-up scan), realtimeCursor = Sf (follow scan), boundaryH = A (this run).
+//   Persisted:  catchupPaidThrough = B, followPaidRanges, settleIntents, exceptions, signer control, metrics.explicitHolds.
+//   pending is memory only; it is never written. Watermarks are folded after every mutation (foldStateV3).
+// ---------------------------------------------------------------------------
+
+const V3_OPEN_STATUSES: ReadonlySet<string> = new Set(['prepared', 'broadcast', 'uncertain', 'review_hold'])
+
+/** Top-level keys a version 3 ledger may contain. Any other key is refused at load. */
+export const CL_LEDGER_V3_TOP_KEYS: ReadonlySet<string> = new Set([
+	'version', 'catchupPaidThrough', 'followPaidRanges', 'settleIntents', 'exceptions',
+	'signerControl', 'firstBatchSettledWei', 'gasWaitStartedAt', 'metrics', 'legacy', 'updatedAt',
+])
+
+/** A block number with its canonical hash, as known from the live chain. */
+export type BlockAnchor = BoundaryH
+
+/** Disk image of a version 3 ledger. `pending` and scan positions are absent on purpose. */
+export type ClLedgerV3Disk = {
+	version: 3
+	catchupPaidThrough: ClBlockRef
+	followPaidRanges: ClFollowRange[]
+	settleIntents: SettleIntent[]
+	exceptions: ClExceptionRow[]
+	signerControl?: SignerControlState
+	firstBatchSettledWei?: string
+	gasWaitStartedAt?: string
+	metrics: Record<string, unknown>
+	legacy?: Record<string, unknown>
+	updatedAt: string
+}
+
+/** Unsettled block numbers an open intent holds back. Rows the signer already paid or skipped do not count. */
+function unsettledIntentBlocks(intent: SettleIntent, paidThrough: number): number[] {
+	const job = intent.clJob
+	// A legacy open intent carries no block numbers. Hold the watermark at B until the intent resolves.
+	if (!job) return [paidThrough + 1]
+	const done = new Set([...job.paidRows, ...(job.skippedRows ?? [])].map((row) => normalizeEventKey(row.eventKey)))
+	const blocks: number[] = []
+	job.sourceRows.forEach((row, index) => {
+		const key = intent.eventKeys[index] === undefined ? undefined : normalizeEventKey(intent.eventKeys[index]!)
+		if (key !== undefined && done.has(key)) return
+		blocks.push(row.blockNumber)
+	})
+	return blocks
+}
+
+function knownHashOf(state: DualCursorState, block: number): string | undefined {
+	for (const anchor of [state.boundaryH, state.scanAnchors?.historical, state.scanAnchors?.realtime]) {
+		if (anchor && anchor.blockNumber === block) return anchor.blockHash
+	}
+	return undefined
+}
+
+/**
+ * Fold the watermarks (framework §3). Rows held by explicit holds leave pending for exceptions and no longer block.
+ * Returns the same object when nothing persistent changes. Pure.
+ */
+export function foldStateV3(state: DualCursorState): DualCursorState {
+	if (state.version !== 3 || !state.boundaryH || !state.catchupPaidThrough || !state.followPaidRanges) return state
+	const holds = explicitHoldSets(state)
+	let exceptions = state.exceptions ?? []
+	let pending = state.pending
+	const heldRows = pending.filter((p) => holds.all.has(normalizeEventKey(p.eventKey)))
+	if (heldRows.length > 0) {
+		pending = pending.filter((p) => !holds.all.has(normalizeEventKey(p.eventKey)))
+		for (const row of heldRows) {
+			const key = normalizeEventKey(row.eventKey)
+			exceptions = appendException(exceptions, {
+				eventKey: key,
+				blockNumber: row.blockNumber,
+				withdrawalIndex: row.withdrawalIndex,
+				reason: holds.frozen.has(key) ? 'frozen' : 'held',
+			})
+		}
+	}
+	const unsettled: number[] = pending.map((p) => p.blockNumber)
+	for (const intent of state.settleIntents) {
+		if (V3_OPEN_STATUSES.has(intent.status)) unsettled.push(...unsettledIntentBlocks(intent, state.catchupPaidThrough.block))
+	}
+	const folded = foldWatermarks({
+		state: { paidThrough: state.catchupPaidThrough, ranges: state.followPaidRanges },
+		runTarget: state.boundaryH.blockNumber,
+		scanCatchup: state.historicalCursor,
+		scanFollow: state.realtimeCursor,
+		unsettledBlocks: unsettled,
+		hashOf: (block) => knownHashOf(state, block),
+	})
+	const sameB = folded.state.paidThrough.block === state.catchupPaidThrough.block &&
+		folded.state.paidThrough.hash === state.catchupPaidThrough.hash
+	const sameRanges = JSON.stringify(folded.state.ranges) === JSON.stringify(state.followPaidRanges)
+	if (sameB && sameRanges && heldRows.length === 0) return state
+	return {
+		...state,
+		pending,
+		exceptions,
+		catchupPaidThrough: folded.state.paidThrough,
+		followPaidRanges: folded.state.ranges,
+	}
+}
+
+/** Disk image of a version 3 ledger (framework §1). `pending` and scan positions are dropped. */
+export function toDiskV3(state: DualCursorState): ClLedgerV3Disk {
+	if (!state.catchupPaidThrough || !state.followPaidRanges) throw new Error('CL_LEDGER_NOT_V3')
+	const intervals = serializeIntervals({ paidThrough: state.catchupPaidThrough, ranges: state.followPaidRanges })
+	const m = state.metrics
+	const metrics: Record<string, unknown> = {
+		historicalBlocksScannedTotal: m.historicalBlocksScannedTotal,
+		realtimeBlocksScannedTotal: m.realtimeBlocksScannedTotal,
+		historicalPendingFlushed: m.historicalPendingFlushed,
+		realtimePendingFlushed: m.realtimePendingFlushed,
+		lastHistoryCursor: m.lastHistoryCursor,
+		lastRealtimeCursor: m.lastRealtimeCursor,
+		updatedAt: m.updatedAt,
+	}
+	if (m.explicitHolds !== undefined) metrics.explicitHolds = m.explicitHolds
+	if (m.unusableIndexRows !== undefined) metrics.unusableIndexRows = m.unusableIndexRows
+	const disk: ClLedgerV3Disk = {
+		version: 3,
+		catchupPaidThrough: intervals.catchupPaidThrough,
+		followPaidRanges: intervals.followPaidRanges,
+		settleIntents: state.settleIntents,
+		exceptions: state.exceptions ?? [],
+		metrics,
+		updatedAt: state.updatedAt,
+	}
+	if (state.signerControl !== undefined) disk.signerControl = state.signerControl
+	if (state.firstBatchSettledWei !== undefined) disk.firstBatchSettledWei = state.firstBatchSettledWei
+	if (state.gasWaitStartedAt !== undefined) disk.gasWaitStartedAt = state.gasWaitStartedAt
+	if (state.legacy !== undefined) disk.legacy = state.legacy
+	return disk
+}
+
+/**
+ * The part of the disk image that a write must change: no timestamps, no scan counters. A mutation whose disk view equals
+ * the last written view does not write (framework §5: write only when the persisted view changes).
+ */
+export function diskViewV3(state: DualCursorState): string {
+	const disk = toDiskV3(state)
+	const { updatedAt: _updatedAt, metrics, ...rest } = disk
+	const { updatedAt: _metricsUpdatedAt, historicalBlocksScannedTotal: _h, realtimeBlocksScannedTotal: _r,
+		historicalPendingFlushed: _hp, realtimePendingFlushed: _rp, lastHistoryCursor: _lh, lastRealtimeCursor: _lr, ...persistentMetrics } = metrics as Record<string, unknown>
+	return JSON.stringify({ ...rest, metrics: persistentMetrics })
+}
+
+/** Load a version 3 ledger into memory. pending is empty; scan positions start at B until startRunV3 sets this run's A. */
+export function fromDiskV3(raw: Record<string, unknown>, deployFloor: number): DualCursorState {
+	for (const key of Object.keys(raw)) {
+		if (!CL_LEDGER_V3_TOP_KEYS.has(key)) throw new Error(`CL_LEDGER_V3_UNKNOWN_KEY ${key}`)
+	}
+	if (raw.version !== 3) throw new Error('CL_LEDGER_V3_VERSION')
+	const intervals = parseIntervals(raw as { catchupPaidThrough?: unknown; followPaidRanges?: unknown }, Math.max(-1, deployFloor - 1))
+	if (!Array.isArray(raw.settleIntents) || !Array.isArray(raw.exceptions)) throw new Error('CL_LEDGER_V3_SHAPE')
+	const rawMetrics = (raw.metrics && typeof raw.metrics === 'object' ? raw.metrics : {}) as Partial<DualCursorMetrics> & Record<string, unknown>
+	const b = intervals.paidThrough.block
+	const metrics: DualCursorMetrics = {
+		realtimeLatencyMsSamples: [],
+		historicalBlocksScannedTotal: Number(rawMetrics.historicalBlocksScannedTotal ?? 0),
+		realtimeBlocksScannedTotal: Number(rawMetrics.realtimeBlocksScannedTotal ?? 0),
+		historicalPendingFlushed: Number(rawMetrics.historicalPendingFlushed ?? 0),
+		realtimePendingFlushed: Number(rawMetrics.realtimePendingFlushed ?? 0),
+		lastHistoryCursor: b,
+		lastRealtimeCursor: b,
+		updatedAt: typeof rawMetrics.updatedAt === 'string' ? rawMetrics.updatedAt : new Date().toISOString(),
+	}
+	if (rawMetrics.explicitHolds !== undefined) metrics.explicitHolds = rawMetrics.explicitHolds as ExplicitHolds
+	if (rawMetrics.unusableIndexRows !== undefined) metrics.unusableIndexRows = rawMetrics.unusableIndexRows as DualCursorMetrics['unusableIndexRows']
+	const state: DualCursorState = {
+		version: 3,
+		boundaryH: null,
+		historicalCursor: b,
+		realtimeCursor: b,
+		pending: [],
+		settleIntents: raw.settleIntents as SettleIntent[],
+		metrics,
+		updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+		catchupPaidThrough: intervals.paidThrough,
+		followPaidRanges: intervals.ranges,
+		exceptions: raw.exceptions as ClExceptionRow[],
+	}
+	if (raw.signerControl !== undefined) state.signerControl = raw.signerControl as SignerControlState
+	if (raw.firstBatchSettledWei !== undefined) state.firstBatchSettledWei = raw.firstBatchSettledWei as string
+	if (raw.gasWaitStartedAt !== undefined) state.gasWaitStartedAt = raw.gasWaitStartedAt as string
+	if (raw.legacy !== undefined) state.legacy = raw.legacy as Record<string, unknown>
+	return state
+}
+
+/**
+ * Set this run's boundary A = candidate (live head minus confirmation depth, with its hash). The catch-up starts at B,
+ * the follow line starts at A. Held when the candidate is below B. Framework §4.
+ */
+export function startRunV3(state: DualCursorState, candidate: BoundaryH): { state: DualCursorState; held: boolean } {
+	if (state.version !== 3 || !state.catchupPaidThrough) throw new Error('CL_LEDGER_NOT_V3')
+	const b = state.catchupPaidThrough.block
+	if (candidate.blockNumber < b) return { state, held: true }
+	return {
+		state: {
+			...state,
+			boundaryH: { blockNumber: candidate.blockNumber, blockHash: candidate.blockHash },
+			historicalCursor: b,
+			realtimeCursor: candidate.blockNumber,
+			scanAnchors: undefined,
+			lastProcessedBlock: b,
+			scanTargetBlock: candidate.blockNumber,
+		},
+		held: false,
+	}
+}
+
+/**
+ * Reorg rollback of the run boundary (framework §6). Both scan positions move to the cut, pending rows above it are dropped
+ * and rescanned, follow ranges above it are trimmed. A paid prefix B above the cut steps down to it (the one exception to
+ * B only moving forward). Settle intents are kept: their keys stay owned until recovery judges the transaction.
+ */
+export function reorgRollbackV3(state: DualCursorState, cut: BlockAnchor): DualCursorState {
+	if (state.version !== 3 || !state.catchupPaidThrough || !state.followPaidRanges) throw new Error('CL_LEDGER_NOT_V3')
+	const ranges = state.followPaidRanges.filter((r) => r.to <= cut.blockNumber).map((r) => ({ ...r }))
+	const paidThrough: ClBlockRef = state.catchupPaidThrough.block > cut.blockNumber
+		? { block: cut.blockNumber, hash: cut.blockHash }
+		: state.catchupPaidThrough
+	const normalized = normalizeRanges(ranges, paidThrough)
+	return {
+		...state,
+		boundaryH: { blockNumber: cut.blockNumber, blockHash: cut.blockHash },
+		historicalCursor: Math.min(state.historicalCursor, cut.blockNumber),
+		realtimeCursor: Math.min(state.realtimeCursor, cut.blockNumber),
+		pending: state.pending.filter((p) => p.blockNumber <= cut.blockNumber),
+		catchupPaidThrough: normalized.paidThrough,
+		followPaidRanges: normalized.ranges,
+		scanAnchors: undefined,
+	}
+}
+
+export type ScanPlanV3 = {
+	historical: { from: number; to: number } | null
+	realtime: { from: number; to: number } | null
+	/** Scan position after skipping paid ranges (no RPC). Apply it before the window is read. */
+	historicalCursor: number
+	realtimeCursor: number
+	tipForPlan: number
+}
+
+/** Plan this tick's windows (framework §4). Catch-up reads (Sc, A]; follow reads (Sf, head − depth], both skipping paid ranges. */
+export function planScanRangesV3(
+	state: DualCursorState,
+	liveTip: number,
+	opts: { confirmationDepth?: number; historicalChunk?: number; realtimeChunk?: number } = {}
+): ScanPlanV3 {
+	const depth = opts.confirmationDepth ?? 2
+	const histChunk = Math.max(1, opts.historicalChunk ?? 32)
+	const rtChunk = Math.max(1, opts.realtimeChunk ?? 32)
+	const safeTip = Math.max(0, Math.floor(liveTip) - depth)
+	const ranges = state.followPaidRanges ?? []
+	if (!state.boundaryH) {
+		return { historical: null, realtime: null, historicalCursor: state.historicalCursor, realtimeCursor: state.realtimeCursor, tipForPlan: safeTip }
+	}
+	const hist = nextChaseWindow(state.historicalCursor, state.boundaryH.blockNumber, ranges, histChunk)
+	const rt = nextChaseWindow(state.realtimeCursor, safeTip, ranges, rtChunk)
+	return {
+		historical: hist.window,
+		realtime: rt.window,
+		historicalCursor: hist.cursor,
+		realtimeCursor: rt.cursor,
+		tipForPlan: safeTip,
+	}
+}
+
+export type ScanCommitV3Input = {
+	line: ScanLine
+	okThrough: number
+	entries: PendingEntryJson[]
+	okThroughHash?: string
+	nowMs?: number
+}
+
+/**
+ * Merge entries into pending and advance the line's scan position (framework §4), in one pure step. Rows whose key is
+ * already in exceptions are not queued again. The watermark fold runs in the caller's mutation, not here.
+ */
+export function commitScanProgressV3(state: DualCursorState, input: ScanCommitV3Input): DualCursorState {
+	const nowMs = input.nowMs ?? Date.now()
+	const excepted = new Set((state.exceptions ?? []).map((row) => normalizeEventKey(row.eventKey)))
+	const pendingMap = new Map<string, PendingEntryJson>()
+	for (const p of state.pending) pendingMap.set(normalizeEventKey(p.eventKey), p)
+	const metrics = { ...state.metrics, updatedAt: new Date().toISOString() }
+	for (const e of input.entries) {
+		const key = normalizeEventKey(e.eventKey)
+		if (!key || pendingMap.has(key) || excepted.has(key)) continue
+		pendingMap.set(key, { ...e, eventKey: key, scanLine: input.line, enqueuedAtMs: e.enqueuedAtMs ?? nowMs })
+	}
+	const pending = [...pendingMap.values()].sort((a, b) => a.blockNumber - b.blockNumber || a.withdrawalIndex - b.withdrawalIndex)
+	const anchor = input.okThroughHash === undefined ? undefined : { blockNumber: input.okThrough, blockHash: input.okThroughHash }
+	if (input.line === 'historical') {
+		if (input.okThrough < state.historicalCursor) throw new Error('CL_HISTORICAL_CURSOR_BACKWARD')
+		metrics.historicalBlocksScannedTotal += Math.max(0, input.okThrough - state.historicalCursor)
+		metrics.lastHistoryCursor = input.okThrough
+		return {
+			...state,
+			historicalCursor: input.okThrough,
+			pending,
+			metrics,
+			scanAnchors: { ...state.scanAnchors, historical: anchor },
+			updatedAt: new Date().toISOString(),
+		}
+	}
+	if (input.okThrough < state.realtimeCursor) throw new Error('CL_REALTIME_CURSOR_BACKWARD')
+	metrics.realtimeBlocksScannedTotal += Math.max(0, input.okThrough - state.realtimeCursor)
+	metrics.lastRealtimeCursor = input.okThrough
+	return {
+		...state,
+		realtimeCursor: input.okThrough,
+		pending,
+		metrics,
+		scanAnchors: { ...state.scanAnchors, realtime: anchor },
+		updatedAt: new Date().toISOString(),
+	}
+}
+
+/** Add exceptions for rows that left pending without payment proof (parked in sidecar, overcap). Capped by appendException. */
+export function recordExceptionsV3(state: DualCursorState, rows: ClExceptionRow[]): DualCursorState {
+	if (rows.length === 0) return state
+	let exceptions = state.exceptions ?? []
+	for (const row of rows) exceptions = appendException(exceptions, { ...row, eventKey: normalizeEventKey(row.eventKey) })
+	return { ...state, exceptions }
 }
