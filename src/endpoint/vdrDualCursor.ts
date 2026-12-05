@@ -1415,12 +1415,15 @@ export function foldStateV3(state: DualCursorState): DualCursorState {
 		folded.state.paidThrough.hash === state.catchupPaidThrough.hash
 	const sameRanges = JSON.stringify(folded.state.ranges) === JSON.stringify(state.followPaidRanges)
 	if (sameB && sameRanges && heldRows.length === 0) return state
+	// The catch-up position is never behind the paid prefix: a paid range that touches B is absorbed into B, and the history line
+	// must not read those blocks again (framework 4).
 	return {
 		...state,
 		pending,
 		exceptions,
 		catchupPaidThrough: folded.state.paidThrough,
 		followPaidRanges: folded.state.ranges,
+		historicalCursor: Math.max(state.historicalCursor, folded.state.paidThrough.block),
 	}
 }
 
@@ -1605,12 +1608,14 @@ export type ScanCommitV3Input = {
 export function commitScanProgressV3(state: DualCursorState, input: ScanCommitV3Input): DualCursorState {
 	const nowMs = input.nowMs ?? Date.now()
 	const excepted = new Set((state.exceptions ?? []).map((row) => normalizeEventKey(row.eventKey)))
+	// A key that a confirmed intent owns was credited when its receipt was judged: a re-scan after a restart does not queue it again.
+	const credited = new Set(state.settleIntents.filter((i) => i.status === 'confirmed').flatMap((i) => i.eventKeys.map((k) => normalizeEventKey(k))))
 	const pendingMap = new Map<string, PendingEntryJson>()
 	for (const p of state.pending) pendingMap.set(normalizeEventKey(p.eventKey), p)
 	const metrics = { ...state.metrics, updatedAt: new Date().toISOString() }
 	for (const e of input.entries) {
 		const key = normalizeEventKey(e.eventKey)
-		if (!key || pendingMap.has(key) || excepted.has(key)) continue
+		if (!key || pendingMap.has(key) || excepted.has(key) || credited.has(key)) continue
 		pendingMap.set(key, { ...e, eventKey: key, scanLine: input.line, enqueuedAtMs: e.enqueuedAtMs ?? nowMs })
 	}
 	const pending = [...pendingMap.values()].sort((a, b) => a.blockNumber - b.blockNumber || a.withdrawalIndex - b.withdrawalIndex)

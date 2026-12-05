@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { ethers } from 'ethers'
+import { paidThroughFor, v3Disk } from './clV3TestSeed.js'
+import { commitScanProgressV3 } from './vdrDualCursor.js'
 import {
 	prepareRebuiltSettleIntent,
 	prepareSettleIntent,
@@ -17,7 +19,10 @@ import {
 	type SettleIntent,
 } from './vdrDualCursor.js'
 import {
+	__engHarnessEnterResidentSession,
 	__engHarnessFlushPendingOnce,
+	__engHarnessResetStateCache,
+	mutateState,
 	__setFlushTestHooks,
 	peekValidatorClRewardPayoutState,
 } from './validatorClRewardPayoutReporter.js'
@@ -54,21 +59,12 @@ function freshFile(): string {
 	return path.join(mkdtempSync(path.join(process.env.VDR_TEST_TMP || tmpdir(), 'replace-')), 'state.json')
 }
 
+/** Pending is memory-only in v3: the disk keeps the paid prefix below the rows and the open intents; install seeds the rows. */
+let seedRows: PendingEntryJson[] = []
 function writeLedger(file: string, pending: PendingEntryJson[], intents: SettleIntent[]): void {
-	writeFileSync(
-		file,
-		JSON.stringify({
-			version: 2,
-			signerControl: { stop: false },
-			boundaryH: { blockNumber: 150, blockHash: '0x' + 'ab'.repeat(32) },
-			historicalCursor: 100,
-			realtimeCursor: 150,
-			pending,
-			settleIntents: intents,
-			firstBatchSettledWei: '0',
-			updatedAt: new Date().toISOString(),
-		})
-	)
+	__engHarnessResetStateCache()
+	seedRows = pending
+	writeFileSync(file, JSON.stringify(v3Disk({ paidThrough: paidThroughFor(100, pending.map((p) => p.blockNumber)), settleIntents: intents })))
 }
 
 type Chain = {
@@ -101,7 +97,7 @@ function dedupeSigner(chain: Chain) {
 	return { send, stats }
 }
 
-function install(file: string, chain: Chain, send: (tx: { idempotencyKey: string }) => Promise<{ hash: string }>): void {
+async function install(file: string, chain: Chain, send: (tx: { idempotencyKey: string }) => Promise<{ hash: string }>): Promise<void> {
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE = file
 	process.env.CONET_VALIDATOR_DEPOSIT_REDEEM = PROXY
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK = '1'
@@ -139,6 +135,9 @@ function install(file: string, chain: Chain, send: (tx: { idempotencyKey: string
 		signerConfig: { socketPath: '/nonexistent-test-socket', keyArray: KEY_ARRAY },
 		signerSend: send as never,
 	})
+	__engHarnessEnterResidentSession()
+	if (seedRows.length) await mutateState((st) => commitScanProgressV3(st, { line: 'historical', okThrough: st.historicalCursor, entries: seedRows }))
+	seedRows = []
 }
 
 /** Capture console output (the logger writes through console.log) for alert assertions. */
@@ -159,7 +158,7 @@ test('replaced batch is held, not rebuilt: no new signature, no new idempotencyK
 	chain.txs.set(DEAD_TX, { hash: DEAD_TX, from: SIGNER, nonce: 5, to: PROXY, data: dead.data } as { from: string; nonce: number })
 	chain.latest = 6 // nonce 5 is taken by another transaction: the dead one can never mine
 	const signer = dedupeSigner(chain)
-	install(file, chain, signer.send)
+	await install(file, chain, signer.send)
 	const log = captureLog()
 	try {
 		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
@@ -190,7 +189,7 @@ test('partially consumed replaced batch is held: no rebuild, no re-issue of a co
 	chain.latest = 6
 	chain.consumed.add(keyOf('C'))
 	const signer = dedupeSigner(chain)
-	install(file, chain, signer.send)
+	await install(file, chain, signer.send)
 	const log = captureLog()
 	try {
 		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })

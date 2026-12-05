@@ -276,9 +276,15 @@ export function __setFlushTestHooks(h: FlushTestHooks | null): void {
 	if (h) clearSignerBackoff()
 }
 
+/**
+ * Set only by the test harness session below; production never sets it, so the guard is unchanged in production.
+ * While a test session holds the resident writer, the harness entries may run against it, as they run against the in-process ledger.
+ */
+let testResidentSession = false
+
 /** Test and harness entry points must not reach a resident writer: it is controlled only through the ops entry. */
 function refuseInResident(name: string): void {
-	if (residentStateWriterLease || residentClaimStopProjection) throw new Error(`CLAIM_TEST_ENTRY_REFUSED_IN_RESIDENT ${name}`)
+	if ((residentStateWriterLease || residentClaimStopProjection) && !testResidentSession) throw new Error(`CLAIM_TEST_ENTRY_REFUSED_IN_RESIDENT ${name}`)
 }
 
 function signerTransportAvailable(): boolean {
@@ -1835,6 +1841,9 @@ export function assertLoadableState(raw: unknown, cursorMin = -1): void {
 	if (raw.version !== 3) {
 		stateRefuse('STATE_VERSION_UNSUPPORTED', `version=${String(raw.version)}: this build reads CL ledger v3 only; migrate a v2 ledger offline with scripts/cl-ledger-migrate-v3.ts`)
 	}
+	if (isPlainRecord(raw.metrics) && raw.metrics.unresolved !== undefined && !(Array.isArray(raw.metrics.unresolved) && raw.metrics.unresolved.length === 0)) {
+		stateRefuse('STATE_UNRESOLVED_IN_LEDGER', 'metrics.unresolved is retired; parked rows live in the unresolved sidecar beside the ledger')
+	}
 	try {
 		fromDiskV3(raw, cursorMin + 1)
 	} catch (e: unknown) {
@@ -3199,7 +3208,7 @@ async function collectPayoutEntriesForBlock(
 	unresolvedOut: UnresolvedRowJson[]
 ): Promise<PayoutEntry[]> {
 	// @send-stand-in-begin (removed from the production build)
-	if (flushTestHooks.contract && !flushTestHooks.guardianStore) return standInEntries(contract, proxyLower, blockNumber, block, scanLine)
+	if (flushTestHooks.contract && !flushTestHooks.guardianStore && !flushTestHooks.guardianLibrary) return standInEntries(contract, proxyLower, blockNumber, block, scanLine)
 	// @send-stand-in-end
 	const entries: PayoutEntry[] = []
 	const nowMs = Date.now()
@@ -5708,8 +5717,12 @@ export async function stopValidatorClRewardPayoutReporter(): Promise<void> {
 }
 
 /** Test/ops helper: load migrated dual-cursor state without starting the daemon. */
+/**
+ * The latest committed state, as the writer holds it. CL v3 keeps pending and scan positions in memory, so a disk reread would
+ * not show them; the disk view is loadState's job.
+ */
 export function peekValidatorClRewardPayoutState(): DualCursorState {
-	return loadState()
+	return latestStateSync()
 }
 
 /** 1712Z Anvil/eng: abort flush after N successful on-chain settles (simulate power-cut). */
@@ -5757,7 +5770,8 @@ export async function __engHarnessFlushPendingOnce(opts: {
 	refuseInResident('__engHarnessFlushPendingOnce')
 	let aborted = false
 	if (opts.resumeFromState) {
-		await refreshStateFromDisk()
+		// A resident test session is the truth for memory-only fields: a restart is modelled by __engHarnessResetStateCache, not a reload.
+		if (!testResidentSession) await refreshStateFromDisk()
 	} else {
 		// Seeds replace the ledger's pending rows and intents (harness only); rows are kept in ledger order.
 		const seeded = new Map<string, PayoutEntry>()
@@ -5784,7 +5798,8 @@ export async function __engHarnessFlushPendingOnce(opts: {
 				: opts.resetFirstBatchSettled !== false
 					? { firstBatchSettledWei: '0' }
 					: {}
-		await refreshStateFromDisk()
+		// A resident test session is the truth for memory-only fields: a restart is modelled by __engHarnessResetStateCache, not a reload.
+		if (!testResidentSession) await refreshStateFromDisk()
 		await mutateState((s) => ({
 			...s,
 			pending: rows,
@@ -5835,7 +5850,51 @@ export function __engHarnessOpsStatus(paymentKey?: string): Promise<Record<strin
 	return handleStopControl({ cmd: 'status', paymentKey }, resolveStateFile())
 }
 
+/**
+ * Test harness: a resident-like session for in-process tests. A resident keeps pending and scan positions in memory between
+ * mutations (framework §1); a transient writer reloads the ledger on every mutation and would drop them. This session takes the
+ * same writer lease and skips the claim STOP projection, which only the ops entry drives. Test processes only.
+ */
+/** The lease records the canonical path (realpath of the parent); the state file may be named through a symlink such as /var. */
+function sameLedgerPath(leasePath: string, file: string): boolean {
+	const abs = path.resolve(file)
+	try {
+		return leasePath === path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs))
+	} catch {
+		return false
+	}
+}
+
+export function __engHarnessEnterResidentSession(): void {
+	if (testResidentSession && residentStateWriterLease && sameLedgerPath(residentStateWriterLease.filePath, resolveStateFile())) return
+	__engHarnessLeaveResidentSession()
+	const lease = acquireStateWriterLease(resolveStateFile())
+	residentStateWriterLease = lease
+	residentClaimStopProjection = null
+	residentStopReleased = false
+	residentWriterAcceptingMutations = true
+	testResidentSession = true
+	stateCache = null
+	reporterCacheHasDurableWriteProof = false
+	invalidatePreaggregatedProjection('resident-test-enter')
+	latestStateSync()
+}
+
+/** Test harness: end the resident-like session and release its writer lease (a new session loads the ledger from disk). */
+export function __engHarnessLeaveResidentSession(): void {
+	const lease = residentStateWriterLease
+	if (!testResidentSession) return
+	testResidentSession = false
+	residentStateWriterLease = null
+	residentWriterAcceptingMutations = false
+	stateCache = null
+	reporterCacheHasDurableWriteProof = false
+	invalidatePreaggregatedProjection('resident-test-leave')
+	lease?.release()
+}
+
 export function __engHarnessResetStateCache(): void {
+	__engHarnessLeaveResidentSession()
 	refuseInResident('__engHarnessResetStateCache')
 	clearSignerBackoff()
 	resetGuardianLibraryDriverForTest()

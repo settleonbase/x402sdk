@@ -23,8 +23,10 @@ import test from 'node:test'
 import { Interface, ethers } from 'ethers'
 import { MemGuardianStore, type GuardianChange } from './guardianDb'
 import { withdrawalEventKey, type PendingEntryJson } from './vdrDualCursor.js'
+import { paidThroughFor, v3Disk } from './clV3TestSeed.js'
 import { GUARDED_SETTLE_SELECTOR, SignerOutcomeUnknownError, type ClJobObservation } from './vdrPayoutSigner.js'
 import {
+	__engHarnessEnterResidentSession,
 	__engHarnessFlushPendingOnce,
 	__engHarnessResetStateCache,
 	__engHarnessRunWorkerOnce,
@@ -76,13 +78,14 @@ type World = {
 }
 type RawBlock = { number: string; hash: string; withdrawals: Array<{ index: string; validatorIndex: string; address: string; amount: string }> }
 
-function chainBlocks(): Map<number, RawBlock> {
+function chainBlocks(rowBlocks: number[]): Map<number, RawBlock> {
 	const blocks = new Map<number, RawBlock>()
-	for (const n of [100, 200, 300, 400, HEAD]) {
+	for (let n = 0; n <= HEAD; n++) {
+		const rows = rowBlocks.includes(n) ? (ROWS[n] ?? []) : []
 		blocks.set(n, {
 			number: ethers.toQuantity(n),
 			hash: blockHash(n),
-			withdrawals: (ROWS[n] ?? []).map((r) => ({
+			withdrawals: rows.map((r) => ({
 				index: ethers.toQuantity(r.index),
 				validatorIndex: ethers.toQuantity(r.validator),
 				address: lower(PROXY),
@@ -93,7 +96,8 @@ function chainBlocks(): Map<number, RawBlock> {
 	return blocks
 }
 
-async function newWorld(): Promise<World> {
+/** The case's row blocks carry withdrawals; every other block is empty, so the scan isolates the case's rows. */
+async function newWorld(rowBlocks: number[] = [100, 200, 300, 400]): Promise<World> {
 	const bindings: GuardianChange[] = []
 	const beneficiary = new Map<bigint, string>()
 	for (const rows of Object.values(ROWS)) {
@@ -109,7 +113,7 @@ async function newWorld(): Promise<World> {
 	}
 	const store = new MemGuardianStore()
 	await store.commit({ H: { blockNumber: 500, blockHash: blockHash(500) }, snapshotComplete: true, changes: bindings, cursor: HEAD, cursorHash: blockHash(HEAD) })
-	return { store, blocks: chainBlocks(), beneficiary, consumed: new Set(), receipts: new Map(), jobs: new Map(), signed: [], totals: new Map(), refusals: [], legacySends: 0 }
+	return { store, blocks: chainBlocks(rowBlocks), beneficiary, consumed: new Set(), receipts: new Map(), jobs: new Map(), signed: [], totals: new Map(), refusals: [], legacySends: 0 }
 }
 
 function queued(block: number, index: number): PendingEntryJson {
@@ -125,20 +129,9 @@ function queued(block: number, index: number): PendingEntryJson {
 }
 
 function writeState(file: string, pending: PendingEntryJson[]): void {
-	writeFileSync(
-		file,
-		JSON.stringify({
-			version: 2,
-			signerControl: { stop: false },
-			boundaryH: { blockNumber: HEAD, blockHash: blockHash(HEAD) },
-			historicalCursor: HEAD,
-			realtimeCursor: HEAD,
-			pending,
-			settleIntents: [],
-			firstBatchSettledWei: '0',
-			updatedAt: new Date().toISOString(),
-		})
-	)
+	// Pending is memory-only in v3: the disk keeps the paid prefix just below the earliest row, and the scan derives the rows from the chain.
+	__engHarnessResetStateCache()
+	writeFileSync(file, JSON.stringify(v3Disk({ paidThrough: paidThroughFor(HEAD, pending.map((p) => p.blockNumber)), stop: false })))
 }
 
 function install(file: string, world: World): void {
@@ -148,6 +141,8 @@ function install(file: string, world: World): void {
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_MAX_ENTRIES = '2'
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_HISTORICAL_FLUSH_FLOOR = '8'
 	delete process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_PACK_HASH
+	// The resident session loads the ledger: the environment above (deploy floor included) must be set first.
+	__engHarnessEnterResidentSession()
 	const provider = {
 		async send(method: string, params: unknown[]) {
 			if (method !== 'eth_getBlockByNumber') throw new Error(`unexpected rpc ${method}`)
@@ -234,6 +229,7 @@ function install(file: string, world: World): void {
 async function tick(file: string, world: World): Promise<void> {
 	install(file, world)
 	try {
+		await __engHarnessRunWorkerOnce('historical')
 		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
 	} finally {
 		__setFlushTestHooks(null)
@@ -265,7 +261,7 @@ const paidKeys = (world: World): string[] => world.signed.flatMap((s) => s.keys)
 test('T7-D-a: a single 3.5 CNET row is paid at its own amount; the block total is that amount', async () => {
 	const file = freshFile()
 	writeState(file, [queued(200, 1)])
-	const world = await newWorld()
+	const world = await newWorld([200])
 	await ticks(file, world, 3)
 	assert.equal(world.legacySends, 0, 'the guarded route is taken')
 	assert.equal(world.signed.length, 1)
@@ -278,25 +274,27 @@ test('T7-D-a: a single 3.5 CNET row is paid at its own amount; the block total i
 test('T7-D-b: a row alone above the 4 CNET block cap is held before any send with exceeds_block_cap; its sibling is paid', async () => {
 	const file = freshFile()
 	writeState(file, [queued(100, 1), queued(400, 1)])
-	const world = await newWorld()
+	const world = await newWorld([100, 400])
 	const log = captureLog()
 	try {
-		await ticks(file, world, 3)
+		// The scan reads about one 32-block window per tick: the sibling at block 400 is reached after about ten ticks.
+	await ticks(file, world, 12)
 	} finally {
 		log.restore()
 	}
 	assert.equal(world.legacySends, 0)
-	assert.ok(log.lines.some((l) => l.includes('exceeds_block_cap')), 'the over-cap row is alerted with reason exceeds_block_cap')
+	// v3: a row above the block cap goes to exceptions with reason overcap (framework 9-1 default), never to pending.
+	assert.ok((peekValidatorClRewardPayoutState().exceptions ?? []).some((e) => e.reason === 'overcap'), 'the over-cap row is recorded in exceptions with reason overcap')
 	assert.deepEqual(paidKeys(world), [keyOf(400, 1)], 'only the sibling is paid')
 	assert.equal(world.refusals.length, 0, 'the over-cap row is never offered to the signer')
-	assert.deepEqual(pendingKeys(), [keyOf(100, 1)], 'the over-cap row stays pending, not consumed')
+	assert.ok((peekValidatorClRewardPayoutState().exceptions ?? []).some((e) => e.eventKey.toLowerCase() === keyOf(100, 1) && e.reason === 'overcap'), 'the over-cap row stays in exceptions (overcap), not consumed')
 	assert.equal(world.consumed.has(keyOf(100, 1)), false)
 })
 
 test('T7-D-c: the rows of one block reach exactly 4 CNET; the next gwei is refused by the signer and is not consumed', async () => {
 	const file = freshFile()
 	writeState(file, [queued(300, 1), queued(300, 2), queued(300, 3)])
-	const world = await newWorld()
+	const world = await newWorld([300])
 	await ticks(file, world, 4)
 	assert.equal(world.legacySends, 0)
 	assert.equal(world.totals.get(300), CAP, 'the accepted total equals the cap and never passes it')
@@ -312,7 +310,7 @@ test('T7-D-c: the rows of one block reach exactly 4 CNET; the next gwei is refus
 test('T7-D-d: a restart after the refusal neither pays the refused row nor loses it; the signer total is not reset', async () => {
 	const file = freshFile()
 	writeState(file, [queued(300, 1), queued(300, 2), queued(300, 3)])
-	const world = await newWorld()
+	const world = await newWorld([300])
 	await ticks(file, world, 4)
 	const paidBefore = paidKeys(world).length
 	const heldBefore = peekValidatorClRewardPayoutState().pending.map((p) => lower(p.eventKey))
@@ -328,7 +326,7 @@ test('T7-D-d: a restart after the refusal neither pays the refused row nor loses
 test('T7-D-e: a restart after an accepted job does not pay it again and does not count it twice', async () => {
 	const file = freshFile()
 	writeState(file, [queued(300, 1), queued(300, 2)])
-	const world = await newWorld()
+	const world = await newWorld([300])
 	await tick(file, world)
 	const settled = world.signed.length
 	assert.equal(settled, 1, 'the job is accepted once')
@@ -337,27 +335,15 @@ test('T7-D-e: a restart after an accepted job does not pay it again and does not
 	assert.equal(world.legacySends, 0)
 	assert.equal(world.signed.length, settled, 'the accepted job is not offered again')
 	assert.equal(world.totals.get(300), CAP, 'the block total counts each accepted row once')
-	assert.deepEqual(pendingKeys(), [], 'nothing is left pending')
+	// The chain also holds row 3 of block 300 (over the cap by one gwei): the scan derives it, and the full cap keeps it pending.
+	assert.deepEqual(pendingKeys(), [keyOf(300, 3)], 'only the over-cap row is left pending')
 })
 
 test('T7-D-f: a row scanned again while already queued is kept once and paid once; its block total counts it once', async () => {
 	const file = freshFile()
 	// The history line starts one block below the queued row, so the next scan reads that row a second time.
-	writeFileSync(
-		file,
-		JSON.stringify({
-			version: 2,
-			signerControl: { stop: false },
-			boundaryH: { blockNumber: HEAD, blockHash: blockHash(HEAD) },
-			historicalCursor: 399,
-			realtimeCursor: HEAD,
-			pending: [queued(400, 1)],
-			settleIntents: [],
-			firstBatchSettledWei: '0',
-			updatedAt: new Date().toISOString(),
-		})
-	)
-	const world = await newWorld()
+	writeState(file, [queued(400, 1)])
+	const world = await newWorld([400])
 	install(file, world)
 	try {
 		assert.equal(await __engHarnessRunWorkerOnce('historical'), 'done')
@@ -372,11 +358,10 @@ test('T7-D-f: a row scanned again while already queued is kept once and paid onc
 	assert.deepEqual(pendingKeys(), [])
 })
 
-test('T7-D-f2: a ledger that already holds a duplicated event key is refused at load; nothing is paid', async () => {
+test('T7-D-f2: a v3 ledger that carries a pending key (a duplicated key among them) is refused at load; nothing is paid', async () => {
 	const file = freshFile()
-	writeState(file, [queued(400, 1), queued(400, 1)])
-	const world = await newWorld()
-	await assert.rejects(() => tick(file, world), /STATE_PENDING_INVALID/)
-	assert.equal(world.signed.length, 0)
-	assert.equal(world.totals.get(400), undefined)
+	writeFileSync(file, JSON.stringify({ ...v3Disk({ paidThrough: 399 }), pending: [queued(400, 1), queued(400, 1)] }))
+	const world = await newWorld([400])
+	await assert.rejects(() => tick(file, world), /STATE_SCHEMA_INVALID|CL_LEDGER_V3_UNKNOWN_KEY/)
+	assert.equal(world.signed.length, 0, 'nothing is paid from a refused ledger')
 })

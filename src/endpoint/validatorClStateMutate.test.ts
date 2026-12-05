@@ -11,9 +11,12 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { ethers } from 'ethers'
-import { attachIntentToState, prepareSettleIntent, type PendingEntryJson, type SettleIntent } from './vdrDualCursor.js'
+import { attachIntentToState, commitScanProgressV3, prepareSettleIntent, type PendingEntryJson, type SettleIntent } from './vdrDualCursor.js'
+import { paidThroughFor, v3Disk } from './clV3TestSeed.js'
 import {
+	__engHarnessEnterResidentSession,
 	__engHarnessFlushPendingOnce,
+	__engHarnessResetStateCache,
 	__setFlushTestHooks,
 	mutateState,
 	peekValidatorClRewardPayoutState,
@@ -40,21 +43,10 @@ function pendingRow(label: string, blockNumber: number): PendingEntryJson {
 	}
 }
 
+/** The disk keeps the paid prefix just below the earliest pending row; pending itself is memory-only (v3). */
 function writeLedger(file: string, pending: PendingEntryJson[]): void {
-	writeFileSync(
-		file,
-		JSON.stringify({
-			version: 2,
-			signerControl: { stop: false },
-			boundaryH: { blockNumber: 150, blockHash: H_HASH },
-			historicalCursor: 100,
-			realtimeCursor: 150,
-			pending,
-			settleIntents: [] as SettleIntent[],
-			firstBatchSettledWei: '0',
-			updatedAt: new Date().toISOString(),
-		})
-	)
+	__engHarnessResetStateCache()
+	writeFileSync(file, JSON.stringify(v3Disk({ paidThrough: paidThroughFor(100, pending.map((p) => p.blockNumber)) })))
 }
 
 function freshFile(): string {
@@ -71,6 +63,12 @@ function intentFor(label: string): SettleIntent {
 		keyArray: KEY_ARRAY,
 		scanLines: ['historical'],
 	})
+}
+
+async function setEnvResident(file: string, pending: PendingEntryJson[]): Promise<void> {
+	setEnv(file)
+	__engHarnessEnterResidentSession()
+	if (pending.length) await mutateState((s) => commitScanProgressV3(s, { line: 'historical', okThrough: s.historicalCursor, entries: pending }))
 }
 
 function setEnv(file: string): void {
@@ -131,7 +129,7 @@ function installStub(beforeSend: () => Promise<void>): { sent: number } {
 test('a1: an intent written by another call during the signer await survives the submit merge', async () => {
 	const file = freshFile()
 	writeLedger(file, [pendingRow('A', 1), pendingRow('B', 1)])
-	setEnv(file)
+	await setEnvResident(file, [pendingRow('A', 1), pendingRow('B', 1)])
 	const other = intentFor('Z')
 	const env = installStub(async () => {
 		await mutateState((s) => attachIntentToState(s, other))
@@ -155,7 +153,7 @@ test('a1: an intent written by another call during the signer await survives the
 test('a2: a settled credit written during the signer await is not overwritten by the submit merge', async () => {
 	const file = freshFile()
 	writeLedger(file, [pendingRow('A', 1), pendingRow('B', 1)])
-	setEnv(file)
+	await setEnvResident(file, [pendingRow('A', 1), pendingRow('B', 1)])
 	const EXTRA = 7n
 	const env = installStub(async () => {
 		await mutateState((s) => ({
@@ -177,7 +175,7 @@ test('a2: a settled credit written during the signer await is not overwritten by
 test('c: two concurrent mutateState calls run one after another and both results are kept', async () => {
 	const file = freshFile()
 	writeLedger(file, [])
-	setEnv(file)
+	await setEnvResident(file, [])
 	const trace: string[] = []
 	const ia = intentFor('A')
 	const ib = intentFor('B')
@@ -209,7 +207,7 @@ test('c: two concurrent mutateState calls run one after another and both results
 test('d: a throwing merge aborts only itself; later merges still commit', async () => {
 	const file = freshFile()
 	writeLedger(file, [])
-	setEnv(file)
+	await setEnvResident(file, [])
 	const ia = intentFor('A')
 	const bad = mutateState(() => {
 		throw new Error('merge refused')

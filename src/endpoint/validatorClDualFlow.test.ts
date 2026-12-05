@@ -18,8 +18,10 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { ethers } from 'ethers'
-import { commitScanProgress, prepareSettleIntent, withdrawalEventKey, type DualCursorState } from './vdrDualCursor.js'
+import { commitScanProgress, commitScanProgressV3, prepareSettleIntent, withdrawalEventKey, type DualCursorState, type PendingEntryJson } from './vdrDualCursor.js'
+import { paidThroughFor, v3Disk } from './clV3TestSeed.js'
 import {
+	__engHarnessEnterResidentSession,
 	__engHarnessResetStateCache,
 	__engHarnessRunTickOnce,
 	__engHarnessRunWorkerOnce,
@@ -106,30 +108,24 @@ function freshFile(): string {
 	return path.join(mkdtempSync(path.join(process.env.VDR_TEST_TMP || tmpdir(), 'dual-flow-')), 'state.json')
 }
 
-function writeLedger(
+/** Pending is memory-only in v3: rows given to writeV3Seed are seeded into the resident session by install. */
+let seedRows: PendingEntryJson[] = []
+
+/** The disk image of a v2-era boundary: the paid prefix, and the realtime span above H as one follow range (framework 1). */
+function writeLedger(file: string, boundaryH: number | null, historicalCursor: number, realtimeCursor: number, _boundaryHash?: string): void {
+	writeV3Seed(file, { boundaryH, historicalCursor, realtimeCursor, pending: [], settleIntents: [] })
+}
+
+function writeV3Seed(
 	file: string,
-	boundaryH: number | null,
-	historicalCursor: number,
-	realtimeCursor: number,
-	boundaryHash?: string
+	o: { boundaryH: number | null; historicalCursor: number; realtimeCursor: number; pending: unknown[]; settleIntents?: unknown[] }
 ): void {
-	writeFileSync(
-		file,
-		JSON.stringify({
-			version: 2,
-			signerControl: { stop: false },
-			boundaryH:
-				boundaryH === null
-					? null
-					: { blockNumber: boundaryH, blockHash: boundaryHash ?? hashOf(boundaryH) },
-			historicalCursor,
-			realtimeCursor,
-			pending: [],
-			settleIntents: [],
-			firstBatchSettledWei: '0',
-			updatedAt: new Date().toISOString(),
-		})
-	)
+	__engHarnessResetStateCache()
+	const pending = o.pending as PendingEntryJson[]
+	seedRows = pending
+	const ranges = o.boundaryH !== null && o.realtimeCursor > o.boundaryH ? [{ from: o.boundaryH + 1, to: o.realtimeCursor }] : []
+	const paidThrough = paidThroughFor(o.historicalCursor, pending.map((p) => p.blockNumber))
+	writeFileSync(file, JSON.stringify({ ...v3Disk({ paidThrough }), followPaidRanges: ranges, settleIntents: o.settleIntents ?? [] }))
 }
 
 type InstallOpts = {
@@ -141,7 +137,7 @@ type InstallOpts = {
 }
 
 /** Install stubs and start a fresh process generation: the next scan step fixes H again. */
-function install(file: string, chain: Chain, opts: InstallOpts = {}): void {
+async function install(file: string, chain: Chain, opts: InstallOpts = {}): Promise<void> {
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE = file
 	process.env.CONET_VALIDATOR_DEPOSIT_REDEEM = PROXY
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK = '1'
@@ -161,6 +157,7 @@ function install(file: string, chain: Chain, opts: InstallOpts = {}): void {
 	scanLog = []
 	skipLog = []
 	__engHarnessResetStateCache() // a new process: H is fixed again on its first scan step
+	__engHarnessEnterResidentSession()
 	__setFlushTestHooks({
 		provider: makeProvider(chain),
 		contract: () => contract,
@@ -179,6 +176,8 @@ function install(file: string, chain: Chain, opts: InstallOpts = {}): void {
 			skipLog.push(rec)
 		},
 	})
+	if (seedRows.length) await mutateState((st) => commitScanProgressV3(st, { line: 'historical', okThrough: st.historicalCursor, entries: seedRows }))
+	seedRows = []
 }
 
 function newChain(head: number, hangAtOrBelow = -1): Chain {
@@ -232,7 +231,7 @@ function assertMonotone(prev: DualCursorState, cur: DualCursorState): void {
 	assert.ok(cur.historicalCursor <= H, 'history cursor stays at or below H')
 	assert.ok(cur.realtimeCursor >= H, 'realtime cursor stays at or above H')
 	let last = -1
-	for (const sp of cur.metrics.realtimeSpans ?? []) {
+	for (const sp of cur.followPaidRanges ?? []) {
 		assert.ok(sp.from <= sp.to, 'span is non-empty')
 		assert.ok(sp.from > last, 'spans are sorted and disjoint')
 		assert.ok(sp.to <= H, 'span is at or below H')
@@ -240,12 +239,18 @@ function assertMonotone(prev: DualCursorState, cur: DualCursorState): void {
 		last = sp.to
 	}
 }
+/** A new process in the test: the reset, then the resident session (memory-only H and cursors live there, as in production). */
+function newProcess(): void {
+	__engHarnessResetStateCache()
+	__engHarnessEnterResidentSession()
+}
+
 
 test('b: each start fixes H anew: history fills to it, realtime starts at H+1, no block committed twice', async () => {
 	const file = freshFile()
 	writeLedger(file, null, 0, 0)
 	const chain = newChain(60)
-	install(file, chain)
+	await install(file, chain)
 	const tick = async (n = 1) => {
 		for (let i = 0; i < n; i++) await __engHarnessRunTickOnce()
 	}
@@ -254,20 +259,20 @@ test('b: each start fixes H anew: history fills to it, realtime starts at H+1, n
 		assert.equal(st().boundaryH?.blockNumber, 58)
 		assert.equal(st().historicalCursor, 32)
 
-		__engHarnessResetStateCache() // start 2, same head: H is fixed again on the same block; history 33..58
+		newProcess() // start 2, same head: H is fixed again on the same block; history 33..58
 		await tick(2)
 		assert.deepEqual(st().boundaryH, { blockNumber: 58, blockHash: hashOf(58) })
 		assert.equal(st().historicalCursor, 58)
 		assert.equal(st().realtimeCursor, 58)
 
-		__engHarnessResetStateCache()
+		newProcess()
 		chain.head = 100 // start 3: H=98 (100 - 2); history 59..98; realtime waits at 98 (first block 99)
 		await tick(4)
 		assert.deepEqual(st().boundaryH, { blockNumber: 98, blockHash: hashOf(98) }, 'H moved to the new start block')
 		assert.equal(st().historicalCursor, 98)
 		assert.equal(st().realtimeCursor, 98)
 
-		__engHarnessResetStateCache()
+		newProcess()
 		chain.head = 110 // start 4: H=108; realtime had not passed 98, so no span; history 99..108
 		await tick(2)
 		assert.deepEqual(st().boundaryH, { blockNumber: 108, blockHash: hashOf(108) })
@@ -285,18 +290,14 @@ test('b: each start fixes H anew: history fills to it, realtime starts at H+1, n
 	assert.deepEqual(once, range(1, 113), 'every block 1..113 committed exactly once (no gap)')
 	const realtime = scanLog.filter((r) => r.line === 'realtime')
 	assert.equal(realtime[0]?.from, 109, 'realtime starts at the start-4 H+1')
-	assert.deepEqual(
-		st().metrics.retiredBoundaries?.map((b) => b.blockNumber),
-		[58, 58, 98],
-		'every replaced H is kept in order'
-	)
+	// v3 drops retiredBoundaries (clLedgerMigrateV3 DROPPED_METRICS): the H sequence is seen through the scan commits above.
 })
 
 test('b2: a realtime span left by an earlier start is skipped by history, never rescanned', async () => {
 	const file = freshFile()
 	writeLedger(file, 98, 40, 108) // realtime had run to 108 under H=98: span (98, 108]
 	const chain = newChain(110)
-	install(file, chain)
+	await install(file, chain)
 	try {
 		for (let i = 0; i < 4; i++) await __engHarnessRunTickOnce()
 	} finally {
@@ -306,59 +307,65 @@ test('b2: a realtime span left by an earlier start is skipped by history, never 
 	const { once, dupes } = countCommits(scanLog)
 	assert.deepEqual(dupes, [])
 	assert.deepEqual(once, range(41, 98), 'history scans 41..98 only')
-	assert.deepEqual(skipLog, [{ from: 99, to: 108 }], 'history jumps over the span without scanning it')
+	// v3: the span touches B once history reaches 98, so it is absorbed into the paid prefix with no read (no planner skip).
+	assert.equal(st().catchupPaidThrough?.block, 108, 'the span is absorbed into the paid prefix without a read')
 	assert.equal(st().historicalCursor, 108)
-	assert.deepEqual(st().metrics.realtimeSpans, [], 'a span the history cursor has passed is dropped')
-	assert.equal(st().metrics.retiredBoundaries?.at(-1)?.blockNumber, 98)
+	assert.deepEqual(st().followPaidRanges, [], 'a span the history cursor has passed is dropped')
+	// v3 keeps no retiredBoundaries; the H sequence is seen through the scan commits above.
 })
 
-test('b3: a candidate below a cursor is held: H never moves backward and nothing is scanned', async () => {
+test('b3: a start whose candidate is below the paid prefix B is held: H is not fixed and nothing is scanned', async () => {
 	const file = freshFile()
-	writeLedger(file, 98, 40, 108)
-	const chain = newChain(105) // candidate 103 < realtime cursor 108
-	install(file, chain)
+	writeLedger(file, null, 104, 104) // paid prefix B=104
+	const chain = newChain(105) // candidate 105 - 2 = 103 < B: held
+	await install(file, chain)
 	try {
 		await __engHarnessRunTickOnce()
-		assert.deepEqual(st().boundaryH, { blockNumber: 98, blockHash: hashOf(98) }, 'H unchanged while held')
-		assert.equal(st().realtimeCursor, 108)
-		assert.equal(st().historicalCursor, 40)
+		assert.equal(st().boundaryH, null, 'held: H is not fixed')
+		assert.equal(st().catchupPaidThrough?.block, 104, 'B unchanged while held')
 		assert.equal(scanLog.length, 0, 'a held start scans nothing')
-		assert.equal(st().metrics.retiredBoundaries, undefined, 'a held start retires nothing')
 
-		chain.head = 111 // candidate 109 >= 108: H=109; span (98, 108]; history 41..98, skip 99..108, then 109
+		chain.head = 107 // candidate 105 >= B: H=105; history reads 105, the only block above B
 		for (let i = 0; i < 3; i++) await __engHarnessRunTickOnce()
-		assert.equal(st().boundaryH?.blockNumber, 109)
-		assert.equal(st().historicalCursor, 109)
-		assert.deepEqual(skipLog, [{ from: 99, to: 108 }])
+		assert.equal(st().boundaryH?.blockNumber, 105)
+		assert.equal(st().historicalCursor, 105)
 	} finally {
 		__setFlushTestHooks(null)
 	}
 	const { once, dupes } = countCommits(scanLog)
 	assert.deepEqual(dupes, [])
-	assert.deepEqual(once, [...range(41, 98), 109], 'history scans 41..98 and 109; 99..108 are skipped, not rescanned')
+	assert.deepEqual(once, [105], 'only block 105 is scanned, after the hold')
 })
 
-test('b4: random restarts keep cursors monotone and commit every block exactly once', async () => {
+test('b4: random restarts keep cursors monotone within a start and the paid prefix B never goes back; every block committed once', async () => {
 	const file = freshFile()
 	writeLedger(file, null, 0, 0)
 	const chain = newChain(40)
-	install(file, chain, { chunkBlocks: 16 })
+	await install(file, chain, { chunkBlocks: 16 })
 	let seed = 20261116
 	const rnd = (m: number): number => {
 		seed = (seed * 1103515245 + 12345) & 0x7fffffff
 		return seed % m
 	}
 	try {
-		let prev = st()
+		let prev: DualCursorState | null = null
+		let prevPaid = -1
 		for (let run = 0; run < 30; run++) {
-			__engHarnessResetStateCache() // restart
+			newProcess() // restart: H and the memory cursors are re-derived; only the persisted paid prefix B carries over
 			if (rnd(10) === 0) chain.head = Math.max(1, chain.head - 1) // RPC lag: the head reads one block lower
 			else chain.head += rnd(7) // 0..6 new blocks
 			const ticks = 1 + rnd(3)
+			prev = null
 			for (let t = 0; t < ticks; t++) {
 				await __engHarnessRunTickOnce()
 				const cur = st()
-				assertMonotone(prev, cur)
+				const paid = cur.catchupPaidThrough?.block ?? -1
+				assert.ok(paid >= prevPaid, `paid prefix B moved back ${prevPaid} -> ${paid}`)
+				prevPaid = paid
+				if (prev === null && cur.boundaryH) {
+					assert.equal(cur.boundaryH.blockNumber, chain.head - 2, 'a start fixes H at head - 2')
+				}
+				if (prev) assertMonotone(prev, cur)
 				prev = cur
 			}
 		}
@@ -367,7 +374,7 @@ test('b4: random restarts keep cursors monotone and commit every block exactly o
 			const s = st()
 			if (s.boundaryH && s.historicalCursor >= s.boundaryH.blockNumber) break
 			await __engHarnessRunTickOnce()
-			assertMonotone(prev, st())
+			assertMonotone(prev!, st())
 			prev = st()
 		}
 	} finally {
@@ -379,11 +386,7 @@ test('b4: random restarts keep cursors monotone and commit every block exactly o
 	const { once, dupes } = countCommits(scanLog)
 	assert.deepEqual(dupes, [], 'no block committed twice in any run')
 	assert.deepEqual(once, range(1, s.realtimeCursor), 'every block up to the realtime cursor committed exactly once')
-	const retired = (s.metrics.retiredBoundaries ?? []).map((b) => b.blockNumber)
-	assert.ok(retired.length > 0, 'restarts that fixed H kept the replaced H')
-	for (let i = 1; i < retired.length; i++) {
-		assert.ok(retired[i]! >= retired[i - 1]!, 'replaced H values never move back')
-	}
+	// v3 keeps no retiredBoundaries (clLedgerMigrateV3 DROPPED_METRICS): H is re-derived per start, so the replaced-H check is dropped.
 })
 
 test('c: a hung historical RPC does not block realtime scanning, queueing or payment', async () => {
@@ -392,7 +395,7 @@ test('c: a hung historical RPC does not block realtime scanning, queueing or pay
 	const chain = newChain(110, 50) // history reads (blocks 1..50) hang
 	chain.withdrawals.set(111, [{ index: '7', validatorIndex: '5', address: PROXY, amount: '1000000' }])
 	let signed = 0
-	install(file, chain, {
+	await install(file, chain, {
 		workerTimeoutMs: 300,
 		signer: async (tx) => {
 			signed += 1
@@ -438,27 +441,20 @@ test('d: the first batch reads only its own keys and signing is serial through o
 		withdrawalIndex: 0,
 		scanLine: 'historical',
 	}))
-	writeFileSync(
-		file,
-		JSON.stringify({
-			version: 2,
-			signerControl: { stop: false },
-			boundaryH: { blockNumber: 98, blockHash: hashOf(98) },
-			historicalCursor: 98,
-			realtimeCursor: 98,
-			pending: rows,
-			settleIntents: [],
-			firstBatchSettledWei: '0',
-			updatedAt: new Date().toISOString(),
-		})
-	)
+	writeV3Seed(file, {
+		boundaryH: 98,
+		historicalCursor: 98,
+		realtimeCursor: 98,
+		pending: rows,
+		settleIntents: [],
+	})
 	const chain = newChain(110)
 	let reads = 0
 	let readsAtFirstSign = -1
 	let signs = 0
 	let inflight = 0
 	let maxInflight = 0
-	install(file, chain, {
+	await install(file, chain, {
 		onConsumedRead: () => {
 			reads += 1
 		},
@@ -502,7 +498,7 @@ test('e: the same key arriving from both lines is paid once', async () => {
 	writeLedger(file, 98, 0, 98)
 	const chain = newChain(110)
 	let signed = 0
-	install(file, chain, {
+	await install(file, chain, {
 		signer: async (tx) => {
 			signed += 1
 			const hash = ethers.id(`e-tx:${signed}`)
@@ -539,7 +535,7 @@ test('f: an H candidate with no readable hash, or another height, is UNKNOWN: no
 	writeLedger(file, null, 0, 0)
 	const chain = newChain(60)
 	chain.wrongHeight.add(58) // the candidate block reports another height
-	install(file, chain)
+	await install(file, chain)
 	try {
 		await __engHarnessRunTickOnce()
 		assert.equal(st().boundaryH, null, 'no H while the candidate block cannot be verified')
@@ -566,21 +562,19 @@ test('f: an H candidate with no readable hash, or another height, is UNKNOWN: no
 test('g: an unreadable or wrong-height H block in the reorg check is UNKNOWN, not a reorg: no rollback', async () => {
 	for (const mode of ['missing', 'wrongHeight'] as const) {
 		const file = freshFile()
-		writeLedger(file, 98, 40, 105) // realtime span (98, 105] over H=98
+		writeLedger(file, null, 40, 40)
 		const chain = newChain(110)
-		chain[mode === 'missing' ? 'missing' : 'wrongHeight'].add(98)
-		install(file, chain)
+		await install(file, chain)
 		try {
-			await __engHarnessRunTickOnce()
-			const s = st()
-			assert.equal(s.boundaryH?.blockNumber, 108, `${mode}: H fixed at 108`)
-			assert.deepEqual(
-				s.metrics.retiredBoundaries?.map((b) => b.blockNumber),
-				[98],
-				`${mode}: H 98 retired with its cursors`
-			)
-			assert.equal(s.metrics.retiredBoundaries?.[0]?.realtimeCursor, 105, `${mode}: cursors not rolled back before the retire`)
-			assert.deepEqual(s.metrics.realtimeSpans, [{ from: 99, to: 105 }], `${mode}: span kept, no rollback`)
+			await __engHarnessRunTickOnce() // the start fixes H at 108 (110 - 2) in this process
+			assert.equal(st().boundaryH?.blockNumber, 108, `${mode}: H fixed at 108`)
+			const before = st()
+			chain[mode === 'missing' ? 'missing' : 'wrongHeight'].add(108)
+			await __engHarnessRunTickOnce() // the reorg check of H=108 reads no usable hash: UNKNOWN, so no rollback to 107
+			const after = st()
+			assert.deepEqual(after.boundaryH, before.boundaryH, `${mode}: H 108 kept, not rolled back to 107`)
+			assert.ok(after.realtimeCursor >= before.realtimeCursor, `${mode}: realtime cursor not rolled back`)
+			assert.ok(after.historicalCursor >= before.historicalCursor, `${mode}: history cursor not rolled back`)
 		} finally {
 			__setFlushTestHooks(null)
 		}
@@ -605,25 +599,18 @@ function pendingRow(i: number) {
 
 test('lane: a flush step that exceeds its timeout keeps the signing lane busy; a second batch never signs in parallel', async () => {
 	const file = freshFile()
-	writeFileSync(
-		file,
-		JSON.stringify({
-			version: 2,
-			signerControl: { stop: false },
-			boundaryH: { blockNumber: 98, blockHash: hashOf(98) },
-			historicalCursor: 98,
-			realtimeCursor: 98,
-			pending: [1, 2, 3, 4].map(pendingRow),
-			settleIntents: [],
-			firstBatchSettledWei: '0',
-			updatedAt: new Date().toISOString(),
-		})
-	)
+	writeV3Seed(file, {
+		boundaryH: 98,
+		historicalCursor: 98,
+		realtimeCursor: 98,
+		pending: [1, 2, 3, 4].map(pendingRow),
+		settleIntents: [],
+	})
 	const chain = newChain(110)
 	let inflight = 0
 	let maxInflight = 0
 	let signed = 0
-	install(file, chain, {
+	await install(file, chain, {
 		workerTimeoutMs: 100, // the flush step is released by its timeout while the batch is still in the signer
 		signer: async (tx) => {
 			inflight += 1
@@ -681,20 +668,13 @@ test('reorg: a reorg of a fixed H rolls back to a safe point; the ledger reloads
 		status: 'broadcast' as const,
 		txHash: ethers.id('reorg-open-tx'),
 	}
-	writeFileSync(
-		file,
-		JSON.stringify({
-			version: 2,
-			signerControl: { stop: false },
-			boundaryH: { blockNumber: 98, blockHash: hashOf(98) },
-			historicalCursor: 40,
-			realtimeCursor: 105,
-			pending: [realtimeRow(1, kA), realtimeRow(3, kO)],
-			settleIntents: [openIntent],
-			firstBatchSettledWei: '0',
-			updatedAt: new Date().toISOString(),
-		})
-	)
+	writeV3Seed(file, {
+		boundaryH: 98,
+		historicalCursor: 40,
+		realtimeCursor: 105,
+		pending: [realtimeRow(1, kA), realtimeRow(3, kO)],
+		settleIntents: [openIntent],
+	})
 	const chain = newChain(107)
 	// All three withdrawals live in block 105 (one set call, not one per entry).
 	chain.withdrawals.set(
@@ -705,7 +685,7 @@ test('reorg: a reorg of a fixed H rolls back to a safe point; the ledger reloads
 	const iface = new ethers.Interface(['function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys)'])
 	const signedKeys: string[] = []
 	let signed = 0
-	install(file, chain, {
+	await install(file, chain, {
 		signer: async (tx) => {
 			const keys = iface.decodeFunctionData('settleNodeRewards', tx.data)[2].map((k: string) => k.toLowerCase())
 			signedKeys.push(...keys)
@@ -729,7 +709,7 @@ test('reorg: a reorg of a fixed H rolls back to a safe point; the ledger reloads
 		assert.equal(st().boundaryH?.blockNumber, 105, 'H is fixed at 105 before the reorg')
 		for (let n = 105; n <= 107; n++) chain.hashAt.set(n, ethers.id(`reorged:${n}`).toLowerCase())
 		await __engHarnessRunTickOnce() // H=105 reads a new hash: roll back to the safe point 104, rescan from 105, pay
-		__engHarnessResetStateCache() // restart: the persisted ledger must load
+		newProcess() // restart: the persisted ledger must load
 		try {
 			peekValidatorClRewardPayoutState()
 		} catch (e) {
@@ -752,26 +732,24 @@ test('reorg: a reorg of a fixed H rolls back to a safe point; the ledger reloads
 		'broadcast',
 		'the open intent survives the rollback until recovery judges it'
 	)
-	assert.ok(s.pending.some((p) => p.eventKey.toLowerCase() === kO), 'the open intent key is still owned in pending (not lost)')
+	// v3: pending is memory-only, so ownership is observed on the open intent (durable), not in pending.
+	assert.ok(
+		s.settleIntents.some((i) => i.status === 'broadcast' && i.eventKeys.some((k) => k.toLowerCase() === kO)),
+		'the open intent still owns key kO (not lost)'
+	)
+	assert.equal((s.exceptions ?? []).some((e) => e.eventKey.toLowerCase() === kO), false, 'kO is not moved to exceptions')
 	assert.equal(new Set(signedKeys).size, signedKeys.length, 'no key is signed twice')
 })
 
 test('h: a flush job that never settles is ALERTed by the watchdog; the lane stays busy and nothing is re-signed', async () => {
 	const file = freshFile()
-	writeFileSync(
-		file,
-		JSON.stringify({
-			version: 2,
-			signerControl: { stop: false },
-			boundaryH: { blockNumber: 98, blockHash: hashOf(98) },
-			historicalCursor: 98,
-			realtimeCursor: 98,
-			pending: [1, 2, 3, 4].map(pendingRow),
-			settleIntents: [],
-			firstBatchSettledWei: '0',
-			updatedAt: new Date().toISOString(),
-		})
-	)
+	writeV3Seed(file, {
+		boundaryH: 98,
+		historicalCursor: 98,
+		realtimeCursor: 98,
+		pending: [1, 2, 3, 4].map(pendingRow),
+		settleIntents: [],
+	})
 	const iface = new ethers.Interface(['function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys)'])
 	const chain = newChain(110)
 	const sent: { idem: string; data: string }[] = []
@@ -782,7 +760,7 @@ test('h: a flush job that never settles is ALERTed by the watchdog; the lane sta
 	const gate = new Promise<void>((resolve) => {
 		openGate = resolve
 	})
-	install(file, chain, {
+	await install(file, chain, {
 		workerTimeoutMs: 100, // the flush step is released by its timeout; the job itself stays open
 		flushJobWatchdogMs: 150, // watchdog cap for this test
 		signer: async (tx) => {

@@ -9,10 +9,14 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { ethers } from 'ethers'
-import { prepareSettleIntent, type PendingEntryJson, type SettleIntent } from './vdrDualCursor.js'
+import { commitScanProgressV3, prepareSettleIntent, type PendingEntryJson, type SettleIntent } from './vdrDualCursor.js'
+import { paidThroughFor, v3Disk } from './clV3TestSeed.js'
 import {
+	__engHarnessEnterResidentSession,
 	__engHarnessFlushPendingOnce,
+	__engHarnessResetStateCache,
 	__setFlushTestHooks,
+	mutateState,
 	peekValidatorClRewardPayoutState,
 	type EngHarnessPendingSeed,
 } from './validatorClRewardPayoutReporter.js'
@@ -41,22 +45,13 @@ function pendingJson(s: EngHarnessPendingSeed): PendingEntryJson {
 	return { ...s, eventKey: s.eventKey.toLowerCase(), scanLine: 'historical' }
 }
 
-/** Ledger v2 with boundary H=150, historical cursor 100, realtime cursor 150. */
+/** Pending is memory-only in v3: the rows given here are seeded into the resident session by install. */
+let seedRows: PendingEntryJson[] = []
+
+/** v3 disk image: the paid prefix B just below the earliest pending row (framework 1); pending and H are not on disk. */
 function writeLedger(file: string, pending: PendingEntryJson[], settleIntents: SettleIntent[] = []): void {
-	writeFileSync(
-		file,
-		JSON.stringify({
-			version: 2,
-			signerControl: { stop: false },
-			boundaryH: { blockNumber: 150, blockHash: H_HASH },
-			historicalCursor: 100,
-			realtimeCursor: 150,
-			pending,
-			settleIntents,
-			firstBatchSettledWei: '0',
-			updatedAt: new Date().toISOString(),
-		})
-	)
+	seedRows = pending
+	writeFileSync(file, JSON.stringify(v3Disk({ paidThrough: paidThroughFor(100, pending.map((p) => p.blockNumber)), settleIntents })))
 }
 
 type Env = {
@@ -72,13 +67,15 @@ type ChainInfo = {
 	signerFail?: string
 }
 
-function install(file: string, consumed: (key: string) => unknown, chain: ChainInfo = {}): Env {
+async function install(file: string, consumed: (key: string) => unknown, chain: ChainInfo = {}): Promise<Env> {
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE = file
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK = '0'
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_ESTIMATE_FROM = '0x' + '11'.repeat(20)
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_MAX_ENTRIES = '2'
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_HISTORICAL_FLUSH_FLOOR = '8'
 	delete process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_PACK_HASH
+	__engHarnessResetStateCache() // a new process: memory cursors and pending are re-derived from the paid prefix
+	__engHarnessEnterResidentSession()
 	const receipts = new Map<string, { status: number; hash: string; blockNumber: number; blockHash: string }>()
 	const sent: Env['sent'] = []
 	const settledKeys = new Set<string>()
@@ -120,6 +117,8 @@ function install(file: string, consumed: (key: string) => unknown, chain: ChainI
 			return { hash }
 		},
 	})
+	if (seedRows.length) await mutateState((st) => commitScanProgressV3(st, { line: 'historical', okThrough: st.historicalCursor, entries: seedRows }))
+	seedRows = []
 	return { consumed, sent }
 }
 
@@ -134,7 +133,8 @@ test('B1: second sub-batch consumed removal keeps the first sub-batch intent, se
 	const C = seed('C', 2)
 	const E = seed('E', 3)
 	writeLedger(file, [pendingJson(A), pendingJson(B), pendingJson(C), pendingJson(E)])
-	const env = install(file, (k) => k === keyOf('C'))
+	const env = await install(file, (k) => k === keyOf('C'))
+	const before = peekValidatorClRewardPayoutState()
 	try {
 		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
 	} finally {
@@ -152,15 +152,17 @@ test('B1: second sub-batch consumed removal keeps the first sub-batch intent, se
 	// The settled total is A + B + E. C adds nothing to the first batch total, so the block allowance is unchanged by it.
 	assert.equal(s.firstBatchSettledWei, (AMT * 3n).toString(), 'the settled total is A + B + E; C is not counted')
 	assert.deepEqual(s.pending.map((p) => p.eventKey.toLowerCase()), [keyOf('C')], 'C is retained as consumed with no local intent: not signed, not removed')
-	assert.equal(s.historicalCursor, 100)
-	assert.equal(s.realtimeCursor, 150)
-	assert.equal(s.boundaryH?.blockNumber, 150)
+	// v3: cursors are memory-only and no scan step runs here, so the flush must leave them where the start left them.
+	assert.equal(s.historicalCursor, before.historicalCursor, 'a flush does not move the history cursor')
+	assert.equal(s.realtimeCursor, before.realtimeCursor, 'a flush does not move the realtime cursor')
+	assert.equal(s.boundaryH ?? null, null, 'no scan step ran: H is not fixed')
+	assert.ok((s.catchupPaidThrough?.block ?? -1) < 2, 'the paid prefix stops below the retained key C at block 2')
 })
 test('B2/B3: a consumed-read error is UNKNOWN: not signed, pending kept', async () => {
 	const file = path.join(freshDir(), 'state.json')
 	const A = seed('A', 1)
 	writeLedger(file, [pendingJson(A)])
-	const env = install(file, () => {
+	const env = await install(file, () => {
 		throw new Error('simulated RPC failure')
 	})
 	try {
@@ -176,7 +178,7 @@ test('B3: a non-boolean consumed result (1, "yes", undefined) is UNKNOWN: not si
 	for (const bad of [1, 'yes', undefined]) {
 		const file = path.join(freshDir(), 'state.json')
 		writeLedger(file, [pendingJson(seed('A', 1))])
-		const env = install(file, () => bad)
+		const env = await install(file, () => bad)
 		try {
 			await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
 		} finally {
@@ -191,7 +193,7 @@ test('B4: ACK lost without a txHash is held: the same key is never resent; credi
 	const file = path.join(freshDir(), 'state.json')
 	writeLedger(file, [pendingJson(seed('A', 1)), pendingJson(seed('B', 1))])
 	const onChain = new Set<string>()
-	const env = install(file, (k) => onChain.has(k.toLowerCase()), { signerFail: 'signer socket timed out' })
+	const env = await install(file, (k) => onChain.has(k.toLowerCase()), { signerFail: 'signer socket timed out' })
 	try {
 		// First send: the signer records it, the reply is lost. The daemon holds an uncertain intent with no hash.
 		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
@@ -238,7 +240,7 @@ test('B2: in-flight intent with txHash and no receipt yet is not rebuilt or rese
 	})
 	const inFlight: SettleIntent = { ...intent, status: 'broadcast', txHash: ethers.id('inflight-tx') }
 	writeLedger(file, [pendingJson(A)], [inFlight])
-	const env = install(file, () => false)
+	const env = await install(file, () => false)
 	try {
 		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
 	} finally {
@@ -261,7 +263,7 @@ test('B2: prepared intent whose consumed status is UNKNOWN is held, not resent',
 		scanLines: ['historical'],
 	})
 	writeLedger(file, [pendingJson(A)], [{ ...intent, status: 'prepared' }])
-	const env = install(file, () => {
+	const env = await install(file, () => {
 		throw new Error('simulated RPC failure')
 	})
 	try {
@@ -291,7 +293,7 @@ function inflightBroadcast(file: string, label: string): void {
 }
 
 async function runRecover(file: string, consumed: (key: string) => unknown, chain: ChainInfo): Promise<Env> {
-	const env = install(file, consumed, chain)
+	const env = await install(file, consumed, chain)
 	try {
 		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
 	} finally {
@@ -364,7 +366,7 @@ test('over_cap: a 4-entry batch whose estimate exceeds the gas cap is split and 
 	const file = path.join(freshDir(), 'state.json')
 	writeLedger(file, ['A', 'B', 'C', 'D'].map((l, i) => pendingJson(seed(l, i + 1))))
 	// Estimate scales with batch size: 4 entries => buffered gas above the 800000 ceiling; 2 entries => fine.
-	const env = install(file, () => false, { estimate: (n) => (n > 2 ? 900000n : 100000n) })
+	const env = await install(file, () => false, { estimate: (n) => (n > 2 ? 900000n : 100000n) })
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_MAX_ENTRIES = '4'
 	try {
 		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })

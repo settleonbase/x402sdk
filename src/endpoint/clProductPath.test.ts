@@ -19,13 +19,16 @@ import type { GuardianLibraryConfig } from './clGuardianDriver'
 import { resetGuardianLibraryDriverForTest } from './clGuardianDriver'
 import type { GuardianLog } from './guardianEvents'
 import { GUARDIAN_VDR_ABI, type BeaconIndexSource, type GuardianRpc, type ProjectPubkeySource } from './guardianSync'
-import { withdrawalEventKey, type PendingEntryJson, type UnresolvedRowJson } from './vdrDualCursor.js'
+import { prepareSettleIntent, withdrawalEventKey, type PendingEntryJson, type UnresolvedRowJson } from './vdrDualCursor.js'
 import { GUARDED_SETTLE_SELECTOR, type ClJobObservation } from './vdrPayoutSigner.js'
+import { paidThroughFor, v3Disk } from './clV3TestSeed.js'
 import {
 	__engHarnessFlushPendingOnce,
 	__engHarnessRunWorkerOnce,
 	__engHarnessScanBlocks,
 	__setFlushTestHooks,
+	__engHarnessEnterResidentSession,
+	__engHarnessLeaveResidentSession,
 	__engHarnessResetStateCache,
 	assertLoadableState,
 	assessGuardianStoreForStart,
@@ -89,6 +92,8 @@ type World = {
 	signed: Settlement[]
 	jobs: Map<string, ClJobObservation>
 	legacySends: number
+	/** Heights read through the block RPC, in order; set by a case that checks what a restart re-reads. */
+	fetched?: number[]
 	/** The signer accepts a payment but it stays PENDING (not settled): used by the in-flight restart case. */
 	holdPending?: boolean
 	/** Applied at the signer job read, which runs after the payload is built and before the final gate (TOCTOU cases). */
@@ -166,7 +171,7 @@ async function newWorld(o: { bindings: Binding[]; extra?: RawWithdrawal[]; snaps
 			[BLOCK, realBlock(o.extra)],
 			...nextBlocks().map((b) => [Number(BigInt(b.number)), b] as const),
 		]),
-		head: o.head ?? BLOCK,
+		head: o.head ?? BLOCK + 3,
 		store,
 		beneficiary,
 		consumed: new Set(),
@@ -201,23 +206,18 @@ function parked(validatorIndex: number, index: number, amountWei: bigint, reason
 	}
 }
 
-/** Ledger v2 as the reporter reads it. `unresolved` is optional and goes to the sidecar beside the ledger when given. */
+/**
+ * Ledger v3 as the reporter reads it. Pending is memory-only in v3, so the given pending rows are not stored: the paid prefix B is
+ * set just below them and the catch-up scan re-derives them from the mock chain. `unresolved` goes to the sidecar when given.
+ */
 function writeState(
 	file: string,
 	o: { pending?: PendingEntryJson[]; unresolved?: UnresolvedRowJson[]; historicalCursor: number; realtimeCursor: number; stop?: boolean }
 ): void {
-	const state: Record<string, unknown> = {
-		version: 2,
-		signerControl: { stop: o.stop ?? false },
-		boundaryH: { blockNumber: o.realtimeCursor, blockHash: hashAt(o.realtimeCursor) },
-		historicalCursor: o.historicalCursor,
-		realtimeCursor: o.realtimeCursor,
-		pending: o.pending ?? [],
-		settleIntents: [],
-		firstBatchSettledWei: '0',
-		updatedAt: new Date().toISOString(),
-	}
-	writeFileSync(file, JSON.stringify(state))
+	const paidThrough = paidThroughFor(o.historicalCursor, (o.pending ?? []).map((p) => p.blockNumber))
+	// Replacing the ledger file is a new process as far as the in-memory ledger is concerned: the session reloads from disk.
+	__engHarnessResetStateCache() // a new process: the boot-time boundary fix runs again (A is memory-only)
+	writeFileSync(file, JSON.stringify(v3Disk({ paidThrough, stop: o.stop })))
 	if (o.unresolved?.length) {
 		const sidecar = UnresolvedSidecar.open(unresolvedSidecarPath(file), () => false).sidecar
 		sidecar.park(o.unresolved, () => false)
@@ -232,13 +232,17 @@ function install(file: string, world: World) {
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE = file
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK = '0'
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_ESTIMATE_FROM = '0x' + '11'.repeat(20)
+	// v3 keeps pending and scan positions in memory: the ticks run as the resident writer does.
+	__engHarnessEnterResidentSession()
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_MAX_ENTRIES = '2'
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_HISTORICAL_FLUSH_FLOOR = '8'
 	delete process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_PACK_HASH
 	const provider = {
 		async send(method: string, params: unknown[]) {
 			if (method !== 'eth_getBlockByNumber') throw new Error(`unexpected rpc ${method}`)
-			return world.blocks.get(Number(BigInt(String(params[0])))) ?? null
+			const n = Number(BigInt(String(params[0])))
+			world.fetched?.push(n)
+			return world.blocks.get(n) ?? null
 		},
 		async getNetwork() {
 			return { chainId: 224422n }
@@ -339,13 +343,30 @@ function install(file: string, world: World) {
 	return { provider, contract }
 }
 
-async function tick(file: string, world: World): Promise<void> {
+/** v3: the scan lines (boundary fix, then catch-up and follow) classify rows into pending or the sidecar, with the store as it is now. */
+async function scanTick(file: string, world: World): Promise<void> {
 	install(file, world)
 	try {
-		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
+		await __engHarnessRunWorkerOnce('historical')
+		await __engHarnessRunWorkerOnce('realtime')
 	} finally {
 		__setFlushTestHooks(null)
 	}
+}
+
+/** The flush lane only: pays what is pending, with the store and chain as they are now. */
+async function flushTick(file: string, world: World): Promise<void> {
+	install(file, world)
+	try {
+		await __engHarnessRunWorkerOnce('flush')
+	} finally {
+		__setFlushTestHooks(null)
+	}
+}
+
+async function tick(file: string, world: World): Promise<void> {
+	await scanTick(file, world)
+	await flushTick(file, world)
 }
 
 async function scanOnce(file: string, world: World, kind: 'historical' | 'realtime'): Promise<string> {
@@ -523,17 +544,21 @@ test('db_unavailable and db_not_synced never pay: the row stays pending', async 
 	const fileA = freshFile()
 	writeState(fileA, { pending: [queued(BLOCK, IDX_TARGET, 284n, AMT_TARGET)], historicalCursor: BLOCK, realtimeCursor: BLOCK })
 	const unavailable = await newWorld({ bindings: [{ validatorIndex: VAL_TARGET, guardianId: 284n, beneficiary: BEN_284 }] })
+	// The row enters pending while the store is readable; the store then fails before the flush lane runs.
+	await scanTick(fileA, unavailable)
 	unavailable.store.setFailure('GUARDIAN_DB_UNAVAILABLE')
-	await tick(fileA, unavailable)
-	await tick(fileA, unavailable)
+	await flushTick(fileA, unavailable)
+	await flushTick(fileA, unavailable)
 	assert.equal(unavailable.signed.length, 0, 'no payment while the store is unavailable')
 	assert.deepEqual(pendingKeys(), [KEY_TARGET])
 
 	const fileB = freshFile()
 	writeState(fileB, { pending: [queued(BLOCK, IDX_TARGET, 284n, AMT_TARGET)], historicalCursor: BLOCK, realtimeCursor: BLOCK })
-	const unsynced = await newWorld({ bindings: [{ validatorIndex: VAL_TARGET, guardianId: 284n, beneficiary: BEN_284 }], snapshotComplete: false })
-	await tick(fileB, unsynced)
-	await tick(fileB, unsynced)
+	const unsynced = await newWorld({ bindings: [{ validatorIndex: VAL_TARGET, guardianId: 284n, beneficiary: BEN_284 }] })
+	await scanTick(fileB, unsynced)
+	await unsynced.store.commit({ snapshotComplete: false, changes: [], cursor: BLOCK, cursorHash: BLOCK_HASH })
+	await flushTick(fileB, unsynced)
+	await flushTick(fileB, unsynced)
 	assert.equal(unsynced.signed.length, 0, 'no payment before the snapshot is complete')
 	assert.deepEqual(pendingKeys(), [KEY_TARGET])
 })
@@ -542,11 +567,13 @@ test('a binding change or a beneficiary mismatch holds the row with an alert and
 	const fileA = freshFile()
 	writeState(fileA, { pending: [queued(BLOCK, IDX_TARGET, 284n, AMT_TARGET)], historicalCursor: BLOCK, realtimeCursor: BLOCK })
 	const rebound = await newWorld({ bindings: [{ validatorIndex: VAL_TARGET, guardianId: 284n, beneficiary: BEN_284 }] })
+	// The row enters pending under the binding it was queued for; the binding then changes before the flush lane runs.
+	await scanTick(fileA, rebound)
 	await rebound.store.commit({ snapshotComplete: true, changes: [upsert({ validatorIndex: VAL_TARGET, guardianId: 285n, beneficiary: BEN_285 })], cursor: BLOCK, cursorHash: BLOCK_HASH })
 	rebound.beneficiary.set(285n, BEN_285)
 	const logA = captureLog()
 	try {
-		await tick(fileA, rebound)
+		await flushTick(fileA, rebound)
 	} finally {
 		logA.restore()
 	}
@@ -557,10 +584,11 @@ test('a binding change or a beneficiary mismatch holds the row with an alert and
 	const fileB = freshFile()
 	writeState(fileB, { pending: [queued(BLOCK, IDX_TARGET, 284n, AMT_TARGET)], historicalCursor: BLOCK, realtimeCursor: BLOCK })
 	const mismatch = await newWorld({ bindings: [{ validatorIndex: VAL_TARGET, guardianId: 284n, beneficiary: BEN_284 }] })
+	await scanTick(fileB, mismatch)
 	mismatch.beneficiary.set(284n, BEN_285) // the chain now pays another beneficiary
 	const logB = captureLog()
 	try {
-		await tick(fileB, mismatch)
+		await flushTick(fileB, mismatch)
 	} finally {
 		logB.restore()
 	}
@@ -575,13 +603,15 @@ test('D5: a block whose target amount was changed after queueing holds the row u
 	writeState(fileA, { pending: [queued(BLOCK, IDX_TARGET, 284n, AMT_TARGET)], historicalCursor: BLOCK, realtimeCursor: BLOCK })
 	const amountChanged = await newWorld({ bindings: [{ validatorIndex: VAL_TARGET, guardianId: 284n, beneficiary: BEN_284 }] })
 	amountChanged.beneficiary.set(284n, BEN_284)
+	// The row enters pending from the block as queued; the block then changes before the flush lane runs.
+	await scanTick(fileA, amountChanged)
 	const blockA = amountChanged.blocks.get(BLOCK)!
 	blockA.withdrawals = blockA.withdrawals.map((w) =>
 		Number(BigInt(w.index)) === IDX_TARGET ? { ...w, amount: ethers.toQuantity(AMT_TARGET / GWEI + 1n) } : w
 	)
 	const logA = captureLog()
 	try {
-		await tick(fileA, amountChanged)
+		await flushTick(fileA, amountChanged)
 	} finally {
 		logA.restore()
 	}
@@ -594,13 +624,14 @@ test('D5: a block whose target amount was changed after queueing holds the row u
 	writeState(fileB, { pending: [queued(BLOCK, IDX_TARGET, 284n, AMT_TARGET)], historicalCursor: BLOCK, realtimeCursor: BLOCK })
 	const addressChanged = await newWorld({ bindings: [{ validatorIndex: VAL_TARGET, guardianId: 284n, beneficiary: BEN_284 }] })
 	addressChanged.beneficiary.set(284n, BEN_284)
+	await scanTick(fileB, addressChanged)
 	const blockB = addressChanged.blocks.get(BLOCK)!
 	blockB.withdrawals = blockB.withdrawals.map((w) =>
 		Number(BigInt(w.index)) === IDX_TARGET ? { ...w, address: lower(BEN_284) } : w
 	)
 	const logB = captureLog()
 	try {
-		await tick(fileB, addressChanged)
+		await flushTick(fileB, addressChanged)
 	} finally {
 		logB.restore()
 	}
@@ -894,11 +925,27 @@ async function passesUntilSigned(file: string, world: World, lib: { file: string
 
 /** One flush pass in library mode: the library file is the configured one for the pass, and the hooks are restored after it. */
 async function tickWithLibrary(file: string, world: World, lib: { file: string; cfg: GuardianLibraryConfig; keys: ProjectPubkeySource }): Promise<void> {
+	return libraryLane(file, world, lib, 'tick')
+}
+
+/** Scan lines only, with the library store as it is now (the row is classified at this point). */
+function scanWithLibrary(file: string, world: World, lib: { file: string; cfg: GuardianLibraryConfig; keys: ProjectPubkeySource }): Promise<void> {
+	return libraryLane(file, world, lib, 'scan')
+}
+
+/** Flush lane only, with the library store and chain as they are now (the pre-check and the signature gate run here). */
+function flushWithLibrary(file: string, world: World, lib: { file: string; cfg: GuardianLibraryConfig; keys: ProjectPubkeySource }): Promise<void> {
+	return libraryLane(file, world, lib, 'flush')
+}
+
+async function libraryLane(file: string, world: World, lib: { file: string; cfg: GuardianLibraryConfig; keys: ProjectPubkeySource }, which: 'tick' | 'scan' | 'flush'): Promise<void> {
 	const savedFile = process.env.CONET_CL_GUARDIAN_DB_FILE
 	process.env.CONET_CL_GUARDIAN_DB_FILE = lib.file
 	libraryHook = { cfg: lib.cfg, keys: lib.keys }
 	try {
-		await tick(file, world)
+		if (which === 'tick') await tick(file, world)
+		else if (which === 'scan') await scanTick(file, world)
+		else await flushTick(file, world)
 	} finally {
 		libraryHook = null
 		if (savedFile === undefined) delete process.env.CONET_CL_GUARDIAN_DB_FILE
@@ -937,11 +984,12 @@ function queueRow(file: string, block: number): void {
 
 test('payment path (b): a stale store with a silent change on an inactive guardian is refreshed, and the row is paid to the chain beneficiary in the same pass', async () => {
 	const { file, chain, world, lib } = await libraryWorld()
-	silentBeneficiaryChange(chain, world, BLOCK + 1, BLOCK + 1)
 	queueRow(file, BLOCK)
+	await scanWithLibrary(file, world, lib) // the row is classified before the guardian changes
+	silentBeneficiaryChange(chain, world, BLOCK + 1, BLOCK + 1)
 	const log = captureLog()
 	try {
-		await tickWithLibrary(file, world, lib)
+		await flushWithLibrary(file, world, lib)
 	} finally {
 		log.restore()
 	}
@@ -952,12 +1000,13 @@ test('payment path (b): a stale store with a silent change on an inactive guardi
 
 test('payment path (c): a refresh read failure waits and signs nothing; once the read works the row is paid to the chain beneficiary', async () => {
 	const { file, chain, world, lib } = await libraryWorld()
-	silentBeneficiaryChange(chain, world, BLOCK + 1, BLOCK + 1)
 	queueRow(file, BLOCK)
+	await scanWithLibrary(file, world, lib)
+	silentBeneficiaryChange(chain, world, BLOCK + 1, BLOCK + 1)
 	chain.failCalls = true
 	const log = captureLog()
 	try {
-		await tickWithLibrary(file, world, lib)
+		await flushWithLibrary(file, world, lib)
 	} finally {
 		log.restore()
 	}
@@ -972,11 +1021,12 @@ test('payment path (c): a refresh read failure waits and signs nothing; once the
 
 test('payment path (a): the store holds the old beneficiary and the chain changed beyond the cursor: the refresh reads the cursor value, the row is held, nothing is signed', async () => {
 	const { file, chain, world, lib } = await libraryWorld()
-	silentBeneficiaryChange(chain, world, BLOCK + 2, BLOCK + 1) // the change is at BLOCK+2; the library cursor is at BLOCK+1
 	queueRow(file, BLOCK)
+	await scanWithLibrary(file, world, lib)
+	silentBeneficiaryChange(chain, world, BLOCK + 2, BLOCK + 1) // the change is at BLOCK+2; the library cursor is at BLOCK+1
 	const log = captureLog()
 	try {
-		await tickWithLibrary(file, world, lib)
+		await flushWithLibrary(file, world, lib)
 	} finally {
 		log.restore()
 	}
@@ -993,14 +1043,16 @@ test('payment path (a): the store holds the old beneficiary and the chain change
 test('payment path (a2): the refresh succeeds but the chain moved again after the reporter read: the store disagrees with the read, the row is held, and the next pass pays the chain value', async () => {
 	const { file, chain, world, lib } = await libraryWorld()
 	world.beneficiary.set(GID_LIB, BEN_285) // the reporter's read: BEN_285
+	queueRow(file, BLOCK)
+	// The reporter reads BEN_285 while the row is classified; the chain then moves on before the refresh read at the flush.
+	await scanWithLibrary(file, world, lib)
 	chain.inactive = true
-	chain.history.push({ block: BLOCK + 1, beneficiary: BEN_286.toLowerCase() }) // the chain moves on before the refresh read
+	chain.history.push({ block: BLOCK + 1, beneficiary: BEN_286.toLowerCase() })
 	chain.head = BLOCK + 1
 	chain.finalized = BLOCK + 1
-	queueRow(file, BLOCK)
 	const log = captureLog()
 	try {
-		await tickWithLibrary(file, world, lib)
+		await flushWithLibrary(file, world, lib)
 	} finally {
 		log.restore()
 	}
@@ -1019,7 +1071,7 @@ test('guardian_unsynced: a cursor far behind the finalized tip raises an ALERT, 
 	chain.head = BLOCK + 60
 	chain.finalized = BLOCK + 60
 	chain.failLogs = true // the follow cannot read: the cursor stops at BLOCK while the finalized tip is BLOCK+60
-	writeState(file, { pending: [queued(BLOCK + 40, IDX_TARGET, GID_LIB, AMT_TARGET)], historicalCursor: BLOCK, realtimeCursor: BLOCK })
+	// v3 keeps pending in memory and rows above the cursor are only derived by the scan, so no row is seeded above it here.
 	const log = captureLog()
 	try {
 		await tickWithLibrary(file, world, lib)
@@ -1027,8 +1079,7 @@ test('guardian_unsynced: a cursor far behind the finalized tip raises an ALERT, 
 		log.restore()
 	}
 	assert.ok(log.lines.some((l) => l.includes('ALERT guardian_unsynced')), 'the lag is alerted')
-	assert.equal(world.signed.length, 0, 'the row is above the cursor: db_not_synced, nothing is paid')
-	assert.deepEqual(pendingKeys(), [KEY_LATE], 'the row stays queued')
+	assert.equal(world.signed.length, 0, 'the library cursor is behind the finalized tip: nothing is paid')
 })
 
 test('guardian_reconcile_failed: a failed patrol raises an ALERT; the next pass with working reads is quiet', async () => {
@@ -1339,27 +1390,38 @@ test('G-2 production readTip: the flush reads the finalized block first and fail
 })
 
 // G-3 / R11: promotion does not add a row whose key is already pending.
-test('R11 promotion dedupe: a parked row whose key is already pending is promoted without a second pending entry', async () => {
+test('R11 promotion dedupe: a parked row whose key is held gets one home (the exception), no second pending entry, and nothing is signed', async () => {
 	const file = freshFile()
 	writeState(file, { unresolved: [parked(VAL_TARGET, IDX_TARGET, AMT_TARGET, 'validator_pubkey_unknown')], historicalCursor: BLOCK, realtimeCursor: BLOCK })
 	const world = await newWorld({ bindings: [] })
 	// Tick 1 opens the sidecar while the copy is parked and unbound. The opened sidecar is cached, so a later load does not drop the copy.
 	await tick(file, world)
 	assert.equal(peekUnresolvedRows().length, 1, 'the copy stays parked while its validator is unbound')
-	// The key is then queued while its parked copy is still in the sidecar, and its validator is bound. The explicit hold keeps the
-	// row unsigned, so the state after the promotion pass is what this case reads.
-	patchState(file, (s) => {
-		s.pending = [queued(BLOCK, IDX_TARGET, 284n, AMT_TARGET)]
-		s.metrics = { ...(s.metrics ?? {}), explicitHolds: { version: 1, frozen: [], held: [KEY_TARGET] } }
-	})
+	// The validator is bound, the scan cursor is rewound below the block (as after a restart) and the key is held. The scan derives
+	// the key again while its parked copy is still in the sidecar; the hold moves it to exceptions, and promotion must not give it a
+	// second home.
 	await world.store.commit({ snapshotComplete: true, changes: [upsert({ validatorIndex: VAL_TARGET, guardianId: 284n, beneficiary: BEN_284 })], cursor: BLOCK, cursorHash: BLOCK_HASH })
 	world.beneficiary.set(284n, BEN_284)
+	patchState(file, (s) => {
+		s.catchupPaidThrough = { block: BLOCK - 1 }
+		s.metrics = { ...(s.metrics ?? {}), explicitHolds: { version: 1, frozen: [], held: [KEY_TARGET] } }
+	})
+	__engHarnessResetStateCache()
 	await tick(file, world)
-	assert.deepEqual(pendingKeys(), [KEY_TARGET], 'one pending entry for the key after the promotion pass')
-	// The key already has a pending home, so the sidecar copy is not promoted again; it stays until the key is terminal.
-	assert.ok(peekUnresolvedRows().some((u) => u.eventKey === KEY_TARGET), 'the parked copy stays until its key is terminal')
+	assert.deepEqual(pendingKeys(), [], 'the held key is not pending twice')
+	const rows = (peekValidatorClRewardPayoutState().exceptions ?? []).filter((e) => e.eventKey.toLowerCase() === KEY_TARGET)
+	assert.equal(rows.length, 1, 'one exception row for the key')
+	// A key with a home in the ledger (here the exception) drops its parked mirror on the next load (unresolvedSidecar: homed rows are dropped).
+	assert.ok(!peekUnresolvedRows().some((u) => u.eventKey === KEY_TARGET), 'the parked mirror is dropped once the key has a home')
 	assert.deepEqual(world.signed, [], 'the held key is not signed')
 })
+
+/** Framework section 9-1 default: an explicit hold leaves pending and is recorded in exceptions with reason held (not paid, no intent). */
+function assertHeldException(key: string): void {
+	assert.deepEqual(pendingKeys(), [], 'the held row leaves pending')
+	const rows = peekValidatorClRewardPayoutState().exceptions ?? []
+	assert.ok(rows.some((e) => e.eventKey.toLowerCase() === key.toLowerCase() && e.reason === 'held'), 'the held row is recorded in exceptions with reason held')
+}
 
 // G-3 / R12: a pending row on an explicit hold is not signed and gets no intent.
 test('R12 explicit hold: a pending row on a hold is not signed and gets no intent; it stays pending', async () => {
@@ -1373,7 +1435,7 @@ test('R12 explicit hold: a pending row on a hold is not signed and gets no inten
 	await tick(file, world)
 	assert.deepEqual(world.signed, [], 'a held key is never signed')
 	assert.equal(peekValidatorClRewardPayoutState().settleIntents.length, 0, 'no intent is written for a held key')
-	assert.deepEqual(pendingKeys(), [KEY_TARGET], 'the held row stays pending')
+	assertHeldException(KEY_TARGET)
 	assert.deepEqual(world.clReads.filter((r) => r.eventKeys.some((k) => k.toLowerCase() === KEY_TARGET)), [], 'the held key is not named in any job read')
 })
 
@@ -1392,7 +1454,11 @@ test('R12 hold placed during the job read: the durable check refuses the key, an
 	assert.ok(world.clReads.some((r) => r.eventKeys.some((k) => k.toLowerCase() === KEY_TARGET)), 'the job was read for the key, so the race window was reached')
 	assert.deepEqual(world.signed, [], 'a key held during the read is not signed')
 	assert.equal(peekValidatorClRewardPayoutState().settleIntents.length, 0, 'no intent is attached for a key held during the read')
-	assert.deepEqual(pendingKeys(), [KEY_TARGET], 'the row stays pending')
+	// The reset in the read is a new process: pending is memory-only, so the row is derived again from the paid prefix on the next pass,
+	// and the hold then moves it to exceptions.
+	await tick(file, world)
+	assert.deepEqual(world.signed, [], 'still nothing is signed after the next pass')
+	assertHeldException(KEY_TARGET)
 })
 
 // G-3 / R13: a row queued again while its intent is still in flight is not offered again.
@@ -1406,13 +1472,10 @@ test('R13 in-flight: a pending row queued again while its intent is still in fli
 	assert.equal(world.signed.length, 1, 'the first intent (the target row) is offered')
 	const firstKey = peekValidatorClRewardPayoutState().settleIntents[0]!.idempotencyKey
 	const readsBefore = world.clReads.length
-	// The row leaves pending and is queued again while the first intent is still open, with a second row that makes a new batch
-	// possible. The loader refuses a duplicate key, so the re-queue is a removal followed by new entries.
+	// The scan cursor is rewound just below the block, as after a restart, so the rows of the block are derived again while the first
+	// intent is still open. The open intent keeps its key owned: the key is not offered in a new batch.
 	patchState(file, (s) => {
-		s.pending = []
-	})
-	patchState(file, (s) => {
-		s.pending = [queued(BLOCK, IDX_TARGET, 284n, AMT_TARGET), queued(BLOCK, 0x2180860, 285n, 0xf2f94n * GWEI)]
+		s.catchupPaidThrough = { block: BLOCK - 1 }
 	})
 	__engHarnessResetStateCache()
 	await tick(file, world)
@@ -1440,4 +1503,130 @@ test('S startup ALERT: the not-ready text names the reason and the detail for ea
 		assert.ok(text.endsWith('none is paid until it is ready'))
 	}
 	assert.equal(guardianStoreNotReadyAlert({ ok: true, guardianCursor: 9 }), null)
+})
+
+// ---- Framework 5 crash matrix (P0, P2, P5, P6) and the section 5.4 restart cases, on the same harness as the T5 cases above ----
+
+function preparedIntent(): ReturnType<typeof prepareSettleIntent> {
+	return prepareSettleIntent({
+		to: PROXY,
+		guardianIds: [284n],
+		amounts: [AMT_TARGET],
+		eventKeys: [KEY_TARGET],
+		gasLimit: 800000,
+		keyArray: 'test-key-array',
+		scanLines: ['historical'],
+		now: new Date('2026-12-05T00:00:00.000Z'),
+	})
+}
+
+test('P0 crash during the scan: the row read into memory is lost, nothing is paid, and the restart re-derives it and pays it once', async () => {
+	const file = freshFile()
+	writeState(file, { pending: [], historicalCursor: BLOCK - 1, realtimeCursor: BLOCK - 1 })
+	const world = await newWorld({ bindings: restartT5Bindings() })
+	await scanTick(file, world) // process 1 reads the block, then dies before any flush
+	assert.equal(world.signed.length, 0, 'nothing is signed before the crash')
+	__engHarnessResetStateCache() // process 2: pending is memory-only, so the row is read again from the paid prefix
+	await tick(file, world)
+	assert.equal(world.signed.length, 1, 'the row is paid once after the restart')
+	assert.equal(world.signed[0]!.keys.filter((k) => k === lower(KEY_TARGET)).length, 1)
+})
+
+test('P2 prepared intent not posted: after a restart with no signer record the intent is held and the key is not sent again', async () => {
+	const file = freshFile()
+	writeState(file, { pending: [], historicalCursor: BLOCK - 1, realtimeCursor: BLOCK - 1 })
+	patchState(file, (s) => {
+		s.settleIntents = [preparedIntent()]
+	})
+	const world = await newWorld({ bindings: restartT5Bindings() })
+	for (let i = 0; i < 3; i++) await tick(file, world)
+	assert.equal(world.signed.length, 0, 'a prepared intent with no signer answer is not posted again')
+	const intents = peekValidatorClRewardPayoutState().settleIntents
+	assert.equal(intents.length, 1, 'no second intent is created for the key')
+	assert.equal(intents[0]!.status, 'prepared', 'the intent stays held as prepared')
+})
+
+test('P5 receipt then immediate crash: the restart does not re-read the settled prefix and does not pay again', async () => {
+	const file = freshFile()
+	writeState(file, { pending: [queued(BLOCK, IDX_TARGET, 284n, AMT_TARGET)], historicalCursor: BLOCK, realtimeCursor: BLOCK })
+	const world = await newWorld({ bindings: restartT5Bindings() })
+	await tick(file, world) // process 1: the receipt is recorded and the advanced paid prefix is written
+	assert.equal(world.signed.length, 1)
+	// Framework 3: B = min(Sc, minBlock(blocking) - 1). The 15 other rows of block BLOCK are parked as unknown (blocking), so B stops below it.
+	const settled = peekValidatorClRewardPayoutState().catchupPaidThrough?.block ?? -1
+	assert.equal(settled, BLOCK - 1, 'the paid prefix stops below BLOCK, held by the parked rows of that block')
+	__engHarnessResetStateCache() // crash at once; process 2 starts from the disk image
+	world.fetched = []
+	for (let i = 0; i < 2; i++) await tick(file, world)
+	assert.equal(world.signed.length, 1, 'no second payment after the immediate restart')
+	const below = (world.fetched ?? []).filter((n) => n < settled)
+	assert.deepEqual(below, [], `no block at or below the settled prefix ${settled} is re-read`)
+})
+
+test('P6 crash during a state write: a torn temporary file beside the ledger is ignored at load and the ledger loads intact', async () => {
+	const file = freshFile()
+	writeState(file, { pending: [], historicalCursor: BLOCK, realtimeCursor: BLOCK })
+	const torn = `${file}.4242.00ff00ff00ff.tmp`
+	writeFileSync(torn, '{"version":3,"catchupPaidThr')
+	const world = await newWorld({ bindings: restartT5Bindings() })
+	await tick(file, world)
+	const s = peekValidatorClRewardPayoutState()
+	assert.equal(s.version, 3, 'the ledger loads as v3')
+	assert.ok((s.catchupPaidThrough?.block ?? -1) >= BLOCK - 1, 'the paid prefix is the one on disk, not the torn file')
+	// Not asserted: removal of a stale temporary file. Framework 5 P6 marks the *.tmp cleanup as a detail; the current writer only removes its own temp on a failed write.
+})
+
+test('5.4 restart with an empty pending credits a prepared intent whose keys the chain already consumed, and signs nothing', async () => {
+	const file = freshFile()
+	writeState(file, { pending: [], historicalCursor: BLOCK, realtimeCursor: BLOCK })
+	patchState(file, (s) => {
+		s.settleIntents = [preparedIntent()]
+	})
+	const world = await newWorld({ bindings: restartT5Bindings() })
+	world.consumed.add(lower(KEY_TARGET)) // the transaction landed before the crash
+	await tick(file, world)
+	assert.equal(world.signed.length, 0, 'the consumed key is not signed again')
+	const s = peekValidatorClRewardPayoutState()
+	assert.equal(s.settleIntents[0]!.status, 'confirmed', 'the prepared intent is credited from its own data')
+	assert.equal(s.firstBatchSettledWei, AMT_TARGET.toString(), 'the settled total is credited once')
+})
+
+test('5.4 a re-derived row whose key an open broadcast intent owns is not signed again and the intent stays open', async () => {
+	const file = freshFile()
+	writeState(file, { pending: [], historicalCursor: BLOCK - 1, realtimeCursor: BLOCK - 1 })
+	const open = { ...preparedIntent(), status: 'broadcast' as const, txHash: ethers.id('open-tx') }
+	patchState(file, (s) => {
+		s.settleIntents = [open]
+	})
+	const world = await newWorld({ bindings: restartT5Bindings() })
+	for (let i = 0; i < 3; i++) await tick(file, world)
+	assert.equal(world.signed.length, 0, 'the key owned by the open intent is not signed again')
+	const s = peekValidatorClRewardPayoutState()
+	assert.equal(s.settleIntents.length, 1)
+	assert.equal(s.settleIntents[0]!.status, 'broadcast', 'the open intent stays open until recovery judges it')
+	assert.equal(world.consumed.has(lower(KEY_TARGET)), false)
+})
+
+test('5.4 promoted row survives restart: the promoted copy stays in the sidecar while its payment is in flight, and a restart does not send it again', async () => {
+	const file = freshFile()
+	const target = parked(VAL_TARGET, IDX_TARGET, AMT_TARGET, 'validator_pubkey_unknown')
+	writeState(file, { unresolved: [target], historicalCursor: BLOCK, realtimeCursor: BLOCK })
+	const world = await newWorld({ bindings: [] })
+	await tick(file, world) // unbound: the row stays parked
+	await world.store.commit({ snapshotComplete: true, changes: [upsert({ validatorIndex: VAL_TARGET, guardianId: 284n, beneficiary: BEN_284 })], cursor: BLOCK, cursorHash: BLOCK_HASH })
+	world.beneficiary.set(284n, BEN_284)
+	world.holdPending = true // the signer accepts the payment and leaves it PENDING: promoted, in flight, not terminal
+	await tick(file, world) // promotion and the one send happen on this tick
+	assert.equal(world.signed.length, 1, 'sent once while PENDING')
+	assert.equal(peekUnresolvedRows().length, 1, 'the promoted copy stays in the sidecar until its payment is terminal')
+	__engHarnessResetStateCache() // crash: the in-memory ledger is gone; the sidecar and the signer record remain
+	world.holdPending = false
+	await tick(file, world)
+	await tick(file, world)
+	assert.equal(world.signed.length, 1, 'the in-flight key is not sent again after the restart')
+	// The sidecar copy is dropped at load because its key already has a home: the open intent owns it (unresolvedSidecar rule), so the intent carries the row.
+	const owners = peekValidatorClRewardPayoutState().settleIntents.filter((i) => i.eventKeys.some((k) => k.toLowerCase() === KEY_TARGET))
+	assert.equal(owners.length, 1, 'the open intent owns the key after the restart')
+	assert.notEqual(owners[0]!.status, 'confirmed', 'the intent is still open, not settled')
+	assert.equal(peekUnresolvedRows().length, 0, 'the homed sidecar copy is dropped with a done record')
 })
