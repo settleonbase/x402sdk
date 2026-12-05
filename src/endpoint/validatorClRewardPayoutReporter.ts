@@ -1081,6 +1081,25 @@ function clearProjectionFence(paths: ClaimStopProjectionPaths): void {
 	claimStopFenceOwned = false
 }
 
+/** Removes temporary files left by a crashed ledger write (atomicWriteState naming only). Call only while the state-writer lease is held. */
+function removeStaleLedgerTemps(parent: string, ledgerBase: string): string[] {
+	const escaped = ledgerBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+	const pattern = new RegExp(`^${escaped}\\.\\d+\\.\\d+\\.tmp$`)
+	const removed: string[] = []
+	for (const name of fs.readdirSync(parent)) {
+		if (!pattern.test(name)) continue
+		const full = path.join(parent, name)
+		const st = fs.lstatSync(full)
+		if (!st.isFile() || st.isSymbolicLink()) continue
+		fs.unlinkSync(full)
+		removed.push(name)
+	}
+	if (removed.length > 0) {
+		logger(Colors.yellow(`[validatorClRewardPayout] removed ${removed.length} stale ledger temp file(s) from a crashed write: ${removed.join(', ')}`))
+	}
+	return removed
+}
+
 /**
  * Candidate-local cross-process writer exclusion. The lock directory is adjacent to the canonical ledger path,
  * created atomically and deliberately left behind after a crash or uncertain write; stale locks require manual
@@ -1169,6 +1188,9 @@ function acquireStateWriterLease(filePath: string): StateWriterLease {
 			throw error
 		}
 	}
+	// Framework 5 P6: a writer that died mid-write leaves its temporary file beside the ledger. The lease is held here, so no live
+	// writer can own a temp file; only this writer's naming (<ledger>.<pid>.<ms>.tmp, see atomicWriteState) is removed.
+	removeStaleLedgerTemps(parent, path.basename(canonicalFile))
 	return {
 		filePath: canonicalFile,
 		parentPath: parent,
@@ -5905,6 +5927,7 @@ export function __engHarnessResetStateCache(): void {
 	seenUsedOnChain.clear()
 	waitingOutsideWindow.clear()
 	stateCache = null
+	stateWriteUncertain = null // as a new process: no earlier write is uncertain
 	reporterCacheHasDurableWriteProof = false
 	reporterCacheVersion += 1
 	preaggregateSyntheticMode = false

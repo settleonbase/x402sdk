@@ -158,3 +158,18 @@ test('the receipt hashes the dropped material and is deterministic for the same 
 test('canonicalJson ignores key order', () => {
 	assert.equal(canonicalJson({ b: 1, a: { d: 2, c: [3] } }), canonicalJson({ a: { c: [3], d: 2 }, b: 1 }))
 })
+
+test('refuses a ledger whose metrics.unresolved holds parked rows, and reports the count without migrating', () => {
+	const parked = [pendingRow(KEY_B, SEED + 20), pendingRow(KEY_C, SEED + 21)]
+	const base = v2().metrics as Record<string, unknown>
+	assert.throws(
+		() => migrateV2ToV3(v2({ metrics: { ...base, unresolved: parked } }), OPTS),
+		(e: unknown) => e instanceof ClLedgerMigrationRefused && e.code === 'UNRESOLVED_PRESENT' && (e.detail as { count: number }).count === 2
+	)
+})
+
+test('an empty metrics.unresolved list is retired: it is dropped and the migration proceeds', () => {
+	const base = v2().metrics as Record<string, unknown>
+	const { ledger } = migrateV2ToV3(v2({ metrics: { ...base, unresolved: [] } }), OPTS)
+	assert.equal('unresolved' in (ledger.metrics as Record<string, unknown>), false)
+})

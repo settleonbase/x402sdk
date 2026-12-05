@@ -12,8 +12,8 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { ethers } from 'ethers'
-import { sendConfiguredSettle } from './vdrPayoutSigner.ts'
-import { scanBlocksIntoPending, type UnresolvedWithdrawal } from './validatorClRewardPayoutReporter.ts'
+import { sendConfiguredSettle } from './vdrPayoutSigner.js'
+import { scanBlocksIntoPending, type UnresolvedWithdrawal } from './validatorClRewardPayoutReporter.js'
 
 /** Wallet-signer checkout used by this test. Set WALLET_SIGNER_REPO; unset fails closed when the test runs. */
 function signerRepo(): string {
@@ -243,7 +243,7 @@ function post(socketPath: string, params: unknown) {
 }
 
 test('reporter settle reaches signer 18db908 and the signer rejects bad calls', { timeout: 180_000 }, async () => {
-	const reporter = readFileSync(new URL('./validatorClRewardPayoutReporter.ts', import.meta.url), 'utf8')
+	const reporter = readFileSync(path.join(process.env.LAB_SRC_DIR || __dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
 	assert.equal(reporter.includes('withSettleWallet('), false)
 	assert.equal(reporter.includes('shiftSettleConet('), false)
 	assert.doesNotMatch(reporter, /from ['"][^'"]*settleContractPool['"]/)

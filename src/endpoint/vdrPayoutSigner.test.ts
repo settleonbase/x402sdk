@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { buildVdrSignerTx, readVdrSignerConfig, sendConfiguredSettle, SETTLE_SELECTOR } from './vdrPayoutSigner.ts'
+import { buildVdrSignerTx, readVdrSignerConfig, sendConfiguredSettle, SETTLE_SELECTOR } from './vdrPayoutSigner.js'
 
 const HASH = '0x' + 'ab'.repeat(32)
 
@@ -50,7 +50,7 @@ test('missing socket or keyArray fails closed and does not call withSettleWallet
 		}),
 		/not configured/
 	)
-	const reporter = readFileSync(new URL('./validatorClRewardPayoutReporter.ts', import.meta.url), 'utf8')
+	const reporter = readFileSync(path.join(process.env.LAB_SRC_DIR || __dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
 	assert.equal(reporter.includes('withSettleWallet('), false)
 	assert.equal(reporter.includes('shiftSettleConet('), false)
 	assert.match(reporter, /sendConfiguredSettle/)

@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -37,6 +37,7 @@ import {
 	type GuardianStartAssessment,
 	peekUnresolvedRows,
 	unresolvedMetricsStatus,
+	mutateState,
 } from './validatorClRewardPayoutReporter.js'
 
 const PROXY = ethers.getAddress('0xc71e246DD78B37C2fABc905D340932F28F503433')
@@ -1563,17 +1564,20 @@ test('P5 receipt then immediate crash: the restart does not re-read the settled 
 	assert.deepEqual(below, [], `no block at or below the settled prefix ${settled} is re-read`)
 })
 
-test('P6 crash during a state write: a torn temporary file beside the ledger is ignored at load and the ledger loads intact', async () => {
+test('P6 crash during a state write: the torn temporary file of this writer is removed at startup, the ledger loads intact, and a foreign temp name is left alone', async () => {
 	const file = freshFile()
 	writeState(file, { pending: [], historicalCursor: BLOCK, realtimeCursor: BLOCK })
-	const torn = `${file}.4242.00ff00ff00ff.tmp`
+	const torn = `${file}.4242.1733390000000.tmp` // atomicWriteState naming: <ledger>.<pid>.<ms>.tmp
+	const foreign = `${file}.4242.00ff00ff00ff.tmp` // a different writer's naming: not this writer's temp
 	writeFileSync(torn, '{"version":3,"catchupPaidThr')
+	writeFileSync(foreign, 'other writer')
 	const world = await newWorld({ bindings: restartT5Bindings() })
 	await tick(file, world)
 	const s = peekValidatorClRewardPayoutState()
 	assert.equal(s.version, 3, 'the ledger loads as v3')
 	assert.ok((s.catchupPaidThrough?.block ?? -1) >= BLOCK - 1, 'the paid prefix is the one on disk, not the torn file')
-	// Not asserted: removal of a stale temporary file. Framework 5 P6 marks the *.tmp cleanup as a detail; the current writer only removes its own temp on a failed write.
+	assert.equal(existsSync(torn), false, 'the stale temporary file of a crashed write is removed at startup')
+	assert.equal(existsSync(foreign), true, 'a temp file with another naming is not touched')
 })
 
 test('5.4 restart with an empty pending credits a prepared intent whose keys the chain already consumed, and signs nothing', async () => {
@@ -1629,4 +1633,45 @@ test('5.4 promoted row survives restart: the promoted copy stays in the sidecar 
 	assert.equal(owners.length, 1, 'the open intent owns the key after the restart')
 	assert.notEqual(owners[0]!.status, 'confirmed', 'the intent is still open, not settled')
 	assert.equal(peekUnresolvedRows().length, 0, 'the homed sidecar copy is dropped with a done record')
+})
+
+test('P1 row selected but its intent is not durable: nothing is signed, and the restart re-derives the row and pays it once', async () => {
+	const file = freshFile()
+	writeState(file, { pending: [], historicalCursor: BLOCK - 1, realtimeCursor: BLOCK - 1 })
+	const world = await newWorld({ bindings: restartT5Bindings() })
+	const dir = path.dirname(file)
+	await scanTick(file, world) // process 1 reads the block and selects the target row in memory
+	assert.ok(pendingKeys().includes(lower(KEY_TARGET)), 'the target row is selected before the flush')
+	chmodSync(dir, 0o500) // the intent cannot be written: its temporary file cannot be created in the ledger directory
+	try {
+		await flushTick(file, world)
+	} finally {
+		chmodSync(dir, 0o700)
+	}
+	assert.equal(world.signed.length, 0, 'no signature is sent while the intent is not durable')
+	assert.equal(world.consumed.size, 0, 'no key is consumed')
+	__engHarnessResetStateCache() // process 2: pending is memory-only, so the row is read again from the paid prefix
+	await tick(file, world)
+	assert.equal(world.signed.length, 1, 'the row is paid once after the restart')
+	assert.equal(world.signed[0]!.keys.filter((k) => k === lower(KEY_TARGET)).length, 1)
+})
+
+test('5.4 a pending row whose amount differs from the prepared intent is held: the intent is not credited and nothing is signed', async () => {
+	const file = freshFile()
+	writeState(file, { pending: [], historicalCursor: BLOCK - 1, realtimeCursor: BLOCK - 1 })
+	const world = await newWorld({ bindings: restartT5Bindings() })
+	await scanTick(file, world) // the row is queued in memory at AMT_TARGET
+	assert.ok(pendingKeys().includes(lower(KEY_TARGET)), 'the row is pending before the intent exists')
+	// A prepared intent for the same key with one gwei more: the pending row and the intent disagree.
+	await mutateState((s) => ({
+		...s,
+		settleIntents: [{ ...preparedIntent(), amounts: [(AMT_TARGET + GWEI).toString()] }],
+	}))
+	for (let i = 0; i < 2; i++) await flushTick(file, world)
+	assert.ok(pendingKeys().includes(lower(KEY_TARGET)), 'the conflicting row stays pending: it is not dropped')
+	assert.equal(world.signed.length, 0, 'nothing is signed for the conflicting row or the intent')
+	const s = peekValidatorClRewardPayoutState()
+	assert.equal(s.settleIntents.length, 1)
+	assert.equal(s.settleIntents[0]!.status, 'prepared', 'the intent is held in place: not re-signed, not confirmed')
+	assert.equal(BigInt(s.firstBatchSettledWei ?? '0'), 0n, 'the settled total is not moved')
 })
