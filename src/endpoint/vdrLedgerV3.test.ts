@@ -185,7 +185,7 @@ test('reorgRollbackV3 trims pending and follow ranges above the cut and steps B 
 	assert.deepEqual(rolled.followPaidRanges, [], 'range 51..60 crosses the cut at 56 and is trimmed')
 })
 
-// ---- CL 追链 v2 review r5: intent pruning (M-2), consumed_final retirement (M-1), load-time refusal (M-3) ----
+// ---- CL 追链 v2: intent pruning, consumed_final retirement, load-time refusal ----
 
 const BENEFICIARY_R5 = `0x${'33'.repeat(20)}`
 

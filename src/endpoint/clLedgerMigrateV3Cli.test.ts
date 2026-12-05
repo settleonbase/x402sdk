@@ -1,5 +1,5 @@
 /**
- * Offline v2 → v3 migration CLI (review r5, M-3 migration items): refusal writes no backup, a held writer lock refuses,
+ * Offline v2 → v3 migration CLI (refusal, writer lock and backup order): refusal writes no backup, a held writer lock refuses,
  * and a clean source is backed up exclusively before the v3 ledger replaces it. Runs the compiled CLI in a child process.
  */
 import assert from 'node:assert/strict'

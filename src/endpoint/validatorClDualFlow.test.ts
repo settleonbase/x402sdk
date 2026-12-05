@@ -823,7 +823,7 @@ test('h: a flush job that never settles is ALERTed by the watchdog; the lane sta
 	}
 })
 
-// ---- CL 追链 v2 review r5: consumed_final (M-1), disk readback after receipt (M4), open intent holds W (M1), no second open intent (M11), final consumed gate (M12) ----
+// ---- CL 追链 v2: consumed_final, disk readback after receipt, open intent holds W, no second open intent, final consumed gate ----
 
 /** Signer stand-in for the dual-flow chain: records the keys of each settle and marks them consumed with a receipt. */
 function recordingSigner(chain: Chain, signedKeys: string[]) {

@@ -28,5 +28,5 @@ test('unresolved pubkey does not advance the cursor and a duplicate eventKey is 
 //  - the signer refuses a non-zero value: buildSignerClRequestBody, vdrPayoutSigner.test.ts 'v3 settle request body'.
 //  - the signer refuses 0 or 30 entries and unequal arrays: assertSettleBatchShape, vdrPayoutSigner.test.ts 'v3 batch shape'.
 //  - the signer refuses an undecodable ABI: buildSignerClRequestBody, vdrPayoutSigner.test.ts 'v3 settle request body'.
-//  - the signer refuses a `to` outside its policy: NOT covered in this repository. The CL side carries no policy check; the policy belongs to the external signer (wallet-signer 18db908 policy). Residual gap, reported to PM.
+//  - the signer refuses a `to` outside its policy: NOT covered in this repository. The CL side carries no policy check; the policy belongs to the external signer (wallet-signer 18db908 policy). Residual gap: not covered by this suite.
 test('reporter settle reaches signer 18db908 and the signer rejects bad calls', { skip: SKIP_REASON }, () => {})

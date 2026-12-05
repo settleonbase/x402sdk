@@ -5,7 +5,7 @@
  *      metrics.explicitHolds（原样）、计数器。
  * 丢弃：pending（按区间规则重扫，已付由链上 consumed 与签字机 paid_events 拦截）、已确认与终态 intent、
  *      realtimeSpans／retiredBoundaries／realtimeLatencyMsSamples。丢弃物以数量与 SHA256 记入回执。
- * 拒绝（不替 PM 决定）：非 v2；种子非法；pending 中有块号 ≤ 种子的行；开放 intent 无 clJob 或其行块号 ≤ 种子；未知状态；
+ * 拒绝条件：非 v2；种子非法；pending 中有块号 ≤ 种子的行；开放 intent 无 clJob 或其行块号 ≤ 种子；未知状态；
  *      metrics.unresolved 非空（停驻行不写入 v3 台账，须先处理或迁入 sidecar；以行数报出，不写任何文件）。
  */
 import { createHash } from 'node:crypto'

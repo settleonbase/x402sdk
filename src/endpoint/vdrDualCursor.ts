@@ -1545,7 +1545,7 @@ export function fromDiskV3(raw: Record<string, unknown>, deployFloor: number): D
 	if (raw.version !== 3) throw new Error('CL_LEDGER_V3_VERSION')
 	const intervals = parseIntervals(raw as { catchupPaidThrough?: unknown; followPaidRanges?: unknown }, Math.max(-1, deployFloor - 1))
 	if (!Array.isArray(raw.settleIntents) || !Array.isArray(raw.exceptions)) throw new Error('CL_LEDGER_V3_SHAPE')
-	// Every entry is checked, not just the arrays: a malformed intent, permit, or exception row is refused at load (framework 1, review M-3).
+	// Every entry is checked, not just the arrays: a malformed intent, permit, or exception row is refused at load (framework 1).
 	checkIntentRows(raw.settleIntents)
 	checkExceptionRows(raw.exceptions)
 	if (raw.signerControl !== undefined) checkSignerControl(raw.signerControl)
