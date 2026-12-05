@@ -2316,6 +2316,8 @@ function currentProjectionQuotaVersion(): string {
 }
 
 function withinSyntheticProjectionBudget(state: DualCursorState): boolean {
+	// CL v3 is not projected; false makes the caller report unknown.
+	if (state.version === 3) return false
 	if (state.pending.length > QUEUE_PROJECTION_MAX_PENDING || state.settleIntents.length > QUEUE_PROJECTION_MAX_INTENTS) return false
 	let estimatedBytes = 1024
 	let nodes = 0
@@ -2778,6 +2780,8 @@ function unknownQueueProjection(reason: string): ClaimQueueProjection {
 
 function projectCommittedQueueState(cache: { file: string; state: DualCursorState }): ClaimQueueProjection {
 	const state = cache.state
+	// CL v3 ledgers are not projected yet: the claim queue reads them as unknown, never as an empty queue.
+	if (state.version === 3) return unknownQueueProjection('ledger_v3_not_projected')
 	if (state.version !== 2 || !Array.isArray(state.pending) || !Array.isArray(state.settleIntents)) {
 		return unknownQueueProjection('state_shape_unknown')
 	}
@@ -3369,6 +3373,21 @@ function homeKeySet(state: DualCursorState): Set<string> {
 	for (const p of state.pending) homes.add(p.eventKey.toLowerCase())
 	for (const i of state.settleIntents) for (const k of i.eventKeys) homes.add(k.toLowerCase())
 	for (const k of explicitHoldSets(state).all) homes.add(k)
+	// v3: rows moved to the exceptions ledger (explicit hold, overcap, parked) already have a home.
+	for (const row of state.exceptions ?? []) homes.add(row.eventKey.toLowerCase())
+	return homes
+}
+
+/**
+ * Keys that are still owed a payment decision: pending, keys of open intents, explicit holds and exceptions.
+ * Settled (confirmed or failed) intents are not homes: their sidecar rows wait for the on-chain check to tombstone them.
+ */
+function openHomeKeySet(state: DualCursorState): Set<string> {
+	const homes = new Set<string>()
+	for (const p of state.pending) homes.add(p.eventKey.toLowerCase())
+	for (const i of state.settleIntents) if (OPEN_INTENT_STATUSES.has(i.status)) for (const k of i.eventKeys) homes.add(k.toLowerCase())
+	for (const k of explicitHoldSets(state).all) homes.add(k)
+	for (const row of state.exceptions ?? []) homes.add(row.eventKey.toLowerCase())
 	return homes
 }
 
@@ -3481,9 +3500,13 @@ async function promoteUnresolved(readContract: ethers.Contract): Promise<void> {
 		if (resolution.kind === 'bound') bound.set(key, resolution.guardianId)
 	}
 	if (!bound.size) return
+	const homes = openHomeKeySet(peekLatestState())
 	const moved: PendingEntryJson[] = []
 	const consumed: string[] = []
 	for (const [key, guardianId] of bound) {
+		// Pending is memory-only, so a promoted row stays in the sidecar until it reaches a terminal state (consumed on chain).
+		// A row that already has an open home is left alone this pass.
+		if (homes.has(key.toLowerCase())) continue
 		const r = sidecar.readRow(key)
 		let used: unknown
 		try {
@@ -3505,7 +3528,6 @@ async function promoteUnresolved(readContract: ethers.Contract): Promise<void> {
 		})
 		logger(Colors.cyan(`[validatorClRewardPayout] unresolved rows bound and queued=${moved.length}`))
 	}
-	if (moved.length) sidecar.tombstone(moved.map((m) => m.eventKey), 'promoted')
 	if (consumed.length) {
 		sidecar.tombstone(consumed, 'consumed_on_chain')
 		logger(Colors.yellow(`[validatorClRewardPayout] unresolved rows already consumed on chain, not queued: ${consumed.length}`))
@@ -3745,8 +3767,22 @@ type SubmitOutcome =
 	| 'signer_refused_retry'
 	| 'source_not_current'
 
-function intentCoversPending(intent: SettleIntent, pending: Map<string, PayoutEntry>): boolean {
-	return intent.eventKeys.every((k) => pending.has(k.toLowerCase()))
+/**
+ * Pending rows that belong to the intent, judged against the intent's own record.
+ * Returns -1 when a present row disagrees with the intent (guardian, amount or scan line); otherwise the number of rows present.
+ * Absent rows are not counted as a mismatch: CL v3 keeps pending in memory only.
+ */
+function intentPendingMatch(state: DualCursorState, intent: SettleIntent): number {
+	const wanted = new Map(intent.eventKeys.map((key, index) => [key.toLowerCase(), index]))
+	let present = 0
+	for (const raw of state.pending) {
+		const index = wanted.get(raw.eventKey.toLowerCase())
+		if (index === undefined) continue
+		const entry = entryFromJson(raw)
+		if (!entry || entry.guardianId !== BigInt(intent.guardianIds[index] ?? '-1') || entry.amount !== BigInt(intent.amounts[index] ?? '-1') || (entry.scanLine ?? 'historical') !== intent.scanLines[index]) return -1
+		present += 1
+	}
+	return present
 }
 
 /** Pure: credit an intent confirmed with receipt status 1 once, and clear its pending keys. */
@@ -3822,17 +3858,11 @@ function creditCurrentIntent(state: DualCursorState, expected: SettleIntent, app
 	const live = state.settleIntents.find((item) => item.idempotencyKey === expected.idempotencyKey)
 	if (!sameLiveIntent(live, expected, expectedTxHash) || hasOtherOpenOwner(state, expected)) return state
 	if (!OPEN_INTENT_STATUSES.has(live.status) && live.status !== 'confirmed') return state
-	const wanted = new Map(expected.eventKeys.map((key, index) => [key.toLowerCase(), index]))
-	let found = 0
-	for (const raw of state.pending) {
-		const index = wanted.get(raw.eventKey.toLowerCase())
-		if (index === undefined) continue
-		const entry = entryFromJson(raw)
-		if (!entry || entry.guardianId !== BigInt(expected.guardianIds[index] ?? '-1') || entry.amount !== BigInt(expected.amounts[index] ?? '-1') || (entry.scanLine ?? 'historical') !== expected.scanLines[index]) return state
-		found += 1
-	}
-	if (found === 0 && live.status === 'confirmed') return state
-	if (found !== wanted.size) return state
+	// The intent's own record is the authority for the credit. Pending is memory-only in CL v3, so after a restart it is empty:
+	// absence of a pending row is not a mismatch; a present row that disagrees with the intent is.
+	const present = intentPendingMatch(state, expected)
+	if (present < 0) return state
+	if (present === 0 && live.status === 'confirmed') return state
 	if (applied) applied.value = true
 	return creditConfirmedIntent(state, live)
 }
@@ -4611,7 +4641,9 @@ async function recoverOpenIntents(provider: ethers.JsonRpcProvider): Promise<voi
 		// Only the local harness currently has a complete test evidence lease.
 		if (isP4ObservationTarget(intent) && await applyInjectedP4Evidence(intent)) continue
 
-		if (!intentCoversPending(intent, pendingMapFromState(peekLatestState())) && intent.status === 'prepared') {
+		// Only a present pending row that disagrees with the intent holds here. Absent rows (memory-only pending after a restart)
+		// fall through to the on-chain ACK-lost check below, which credits, holds on unknown or partial, or resumes the normal path.
+		if (intent.status === 'prepared' && intentPendingMatch(peekLatestState(), intent) < 0) {
 			// A prepared write may have reached the signer before its status update; partial pending mismatch is never auto-dropped.
 			const onChainPrep = await intentConsumedOnChain(provider, intent.to, intent.eventKeys)
 			if (onChainPrep === 'unknown' || onChainPrep === 'partial') {
@@ -4624,7 +4656,7 @@ async function recoverOpenIntents(provider: ethers.JsonRpcProvider): Promise<voi
 				logger(Colors[credited.allowed && applied.value ? 'green' : 'yellow'](`[validatorClRewardPayout] prepared intent ${credited.allowed && applied.value ? 'credited from finalized chain state' : 'credit held: live record changed or permit closed'} idem=${intent.idempotencyKey.slice(0, 24)}…`))
 				continue
 			}
-			logger(Colors.yellow(`[validatorClRewardPayout] prepared intent missing pending keys but finalized state is open; hold, do not drop/re-sign idem=${intent.idempotencyKey.slice(0, 24)}…`))
+			logger(Colors.yellow(`[validatorClRewardPayout] prepared intent pending row conflicts with the intent; hold, do not drop/re-sign idem=${intent.idempotencyKey.slice(0, 24)}…`))
 			continue
 		}
 

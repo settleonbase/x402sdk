@@ -659,8 +659,9 @@ test('starvation: a row parked behind 250 permanent unknowns is promoted on the 
 	const log = captureLog()
 	try {
 		await tick(file, world)
-		assert.ok(!peekUnresolvedRows().some((u) => u.eventKey === KEY_TARGET), 'promoted on the first tick after the bind')
-		assert.equal(peekUnresolvedRows().length, 250)
+		assert.deepEqual(pendingKeys(), [KEY_TARGET], 'promoted to pending on the first tick after the bind')
+		// The promoted copy stays in the sidecar until its payment is terminal: pending is memory-only, so a restart must not lose it.
+		assert.equal(peekUnresolvedRows().length, 251)
 		assert.equal(
 			log.lines.filter((l) => l.includes('unresolved rows bound and queued=1')).length,
 			1,
@@ -1355,7 +1356,8 @@ test('R11 promotion dedupe: a parked row whose key is already pending is promote
 	world.beneficiary.set(284n, BEN_284)
 	await tick(file, world)
 	assert.deepEqual(pendingKeys(), [KEY_TARGET], 'one pending entry for the key after the promotion pass')
-	assert.ok(!peekUnresolvedRows().some((u) => u.eventKey === KEY_TARGET), 'the parked copy is resolved (promoted)')
+	// The key already has a pending home, so the sidecar copy is not promoted again; it stays until the key is terminal.
+	assert.ok(peekUnresolvedRows().some((u) => u.eventKey === KEY_TARGET), 'the parked copy stays until its key is terminal')
 	assert.deepEqual(world.signed, [], 'the held key is not signed')
 })
 
