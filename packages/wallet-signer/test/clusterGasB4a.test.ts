@@ -7,7 +7,7 @@ import { getAddress, zeroPadValue } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import {
-	CL_CLUSTER_GAS_MAX_FEE_WEI, CL_CLUSTER_GAS_TARGET_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, GAS_KEEPER_CLIENT, GasKeeper,
+	CL_CLUSTER_GAS_MAX_FEE_WEI, CL_CLUSTER_GAS_TARGET_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, GAS_KEEPER_CLIENT, GasKeeper, CLUSTER_RETRY_MIN_INTERVAL_MS,
 	LAB_POSTSIGN_MAX_FEE_WEI, LAB_POSTSIGN_TARGET_WEI, LAB_POSTSIGN_THRESHOLD_WEI, gasKeeperTopupIdempotencyKey,
 } from '../src/gasKeeper'
 import type { Keyring } from '../src/keyring'
@@ -44,6 +44,11 @@ function fixture(members: string[] = [W1]) {
 	const alerts: { level: string; code: string }[] = []
 	const audits: Record<string, unknown>[] = []
 	const flags = { failSend: false }
+	/** Balance reads of the provider (r2.7 B5f S2-4: a retry burst must read nothing inside its window). */
+	const reads = { balance: 0 }
+	// Each retry sweep asks the clock once, so every call here is a new 5 s event window: the existing cases keep their one-sweep-per-call meaning (r2.7 B5f).
+	let advancingTime = 1_000_000
+	const advancingClock = () => (advancingTime += CLUSTER_RETRY_MIN_INTERVAL_MS)
 	const keyring = { unlocked: true, pmAddress: PM }
 	const denied = new Set<string>([DENIED.toLowerCase()])
 	const registry = {
@@ -51,7 +56,7 @@ function fixture(members: string[] = [W1]) {
 		arrays: [{ name: ARRAY, account: 10, count: members.length, chains: [CNET_CHAIN], status: 'active', addresses: members, createdAt: '2026-12-06T00:00:00.000Z' }],
 	}
 	const provider = {
-		getBalance: async (a: string) => balances.get(a.toLowerCase()) ?? 0n,
+		getBalance: async (a: string) => { reads.balance++; return balances.get(a.toLowerCase()) ?? 0n },
 		getFeeData: async () => ({ gasPrice: fee.price, maxFeePerGas: fee.price }),
 		getCode: async (a: string) => codes.get(a.toLowerCase()) ?? '0x',
 	}
@@ -75,15 +80,15 @@ function fixture(members: string[] = [W1]) {
 	const alerter = { send: (level: string, code: string) => { alerts.push({ level, code }) } } as unknown as Alerter
 	const audit = { write: (event: Record<string, unknown>) => { audits.push(event) } } as unknown as AuditLog
 	const keepers: GasKeeper[] = []
-	const build = (keeperEnabled = true) => {
+	const build = (keeperEnabled = true, clock: () => number = advancingClock) => {
 		const keeper = new GasKeeper({}, 60_000, txm as unknown as TxManager, keyring as unknown as Keyring,
-			() => registry as unknown as RegistryBody, () => denied, alerter, audit, statePath, false)
+			() => registry as unknown as RegistryBody, () => denied, alerter, audit, statePath, false, clock)
 		keeper.enableClusterGas(ARRAY, undefined, keeperEnabled)
 		keepers.push(keeper)
 		return keeper
 	}
 	return {
-		dir, statePath, balances, codes, fee, records, sends, alerts, audits, flags, keyring,
+		dir, statePath, balances, codes, fee, records, sends, alerts, audits, flags, reads, keyring,
 		gk: build(), build,
 		markMined: (key: string) => {
 			const rec = records.get(key)!
@@ -95,7 +100,8 @@ function fixture(members: string[] = [W1]) {
 	}
 }
 
-test('B5e S2-1: with the gas keeper disabled a cluster wallet is deferred as gas-keeper-disabled, and no top-up is sent', async () => {
+// B5e S2-1 (switch per B5f, R-SIG1r): the old title read "with the gas keeper disabled ... deferred as gas-keeper-disabled". The gate is now the cluster top-up switch.
+test('B5e S2-1: with the cluster top-up switch off a cluster wallet is deferred as cluster-topup-disabled, and no top-up is sent', async () => {
 	const f = fixture()
 	try {
 		const disabled = f.build(false)
@@ -105,7 +111,70 @@ test('B5e S2-1: with the gas keeper disabled a cluster wallet is deferred as gas
 		await drain()
 		assert.equal(released, false)
 		assert.equal(f.sends.length, 0)
-		assert.ok(f.audits.some((e) => e.event === 'cl.cluster.gas.defer' && e.reason === 'gas-keeper-disabled'), 'the defer reason is audited')
+		assert.ok(f.audits.some((e) => e.event === 'cl.cluster.gas.defer' && e.reason === 'cluster-topup-disabled'), 'the defer reason is audited')
+	} finally {
+		f.cleanup()
+	}
+})
+
+// r2.7 B5f S2-1 (R-SIG1r): the cluster top-up switch is on while the gas keeper is never started (no periodic loop). The post-use top-up runs with no timer.
+// Negative control: a switch that also starts the keeper loop turns this test red, because a timer is then created.
+test('B5f S2-1: with the cluster top-up switch on and the gas keeper never started, a post-use top-up runs with zero timers (R-SIG1r)', async () => {
+	const f = fixture()
+	const realSetTimeout = globalThis.setTimeout
+	const realSetInterval = globalThis.setInterval
+	const timers = { created: 0 }
+	globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => { timers.created++; return realSetTimeout(...args) }) as typeof setTimeout
+	globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => { timers.created++; return realSetInterval(...args) }) as typeof setInterval
+	try {
+		const keeper = f.build(true)
+		f.balances.set(W1.toLowerCase(), LOW)
+		let released = false
+		const hold = keeper.holdClusterWallet(W1).then(() => { released = true })
+		await drain()
+		assert.equal(f.sends.length, 1, 'the post-use balance below 0.001 CNET sends one top-up')
+		assert.equal(f.sends[0]!.value, CL_CLUSTER_GAS_TARGET_WEI - LOW)
+		assert.equal(released, false, 'the wallet waits for the confirmed top-up')
+		f.markMined(f.sends[0]!.idempotencyKey)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		keeper.retryClusterHolds()
+		await hold
+		assert.equal(released, true, 'the wallet is released after the confirmed top-up')
+		assert.equal(timers.created, 0, 'the cluster top-up path creates no timer')
+	} finally {
+		globalThis.setTimeout = realSetTimeout
+		globalThis.setInterval = realSetInterval
+		f.cleanup()
+	}
+})
+
+// r2.7 B5f S2-4: retry sweeps are coalesced by a 5 s window and read the chain only when a sweep runs. No timer is involved.
+test('B5f S2-4: a burst of retry events inside one 5 s window reads nothing; the first event after the window runs one sweep', async () => {
+	const f = fixture()
+	try {
+		let now = 1_000_000
+		f.balances.set(W1.toLowerCase(), LOW)
+		f.flags.failSend = true
+		const keeper = f.build(true, () => now)
+		void keeper.holdClusterWallet(W1)
+		await drain()
+		const perAttempt = f.reads.balance
+		assert.ok(perAttempt > 0, 'the hold runs one attempt, which reads the balances')
+		// No sweep ran before this, so the first retry runs one sweep; the rest of the burst, inside the same window, read nothing.
+		keeper.retryClusterHolds()
+		await drain()
+		const afterFirstSweep = f.reads.balance
+		assert.equal(afterFirstSweep, perAttempt * 2, 'the first retry runs exactly one sweep')
+		for (let i = 0; i < 29; i++) keeper.retryClusterHolds()
+		await drain()
+		assert.equal(f.reads.balance, afterFirstSweep, 'the rest of the burst inside the window reads nothing')
+		now += CLUSTER_RETRY_MIN_INTERVAL_MS
+		keeper.retryClusterHolds()
+		await drain()
+		assert.equal(f.reads.balance, afterFirstSweep + perAttempt, 'the first event after the window runs exactly one sweep')
+		for (let i = 0; i < 30; i++) keeper.retryClusterHolds()
+		await drain()
+		assert.equal(f.reads.balance, afterFirstSweep + perAttempt, 'the next burst is coalesced again')
 	} finally {
 		f.cleanup()
 	}

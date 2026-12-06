@@ -55,6 +55,8 @@ export const LAB_POSTSIGN_MAX_FEE_WEI = 30_000_000n
 export const CL_CLUSTER_CHAIN_ID = GAS_KEEPER_CHAIN_ID
 export const CL_CLUSTER_GAS_THRESHOLD_WEI = 1_000_000_000_000_000n
 export const CL_CLUSTER_GAS_TARGET_WEI = 100_000_000_000_000_000n
+/** Minimum spacing of event-driven cluster retry sweeps (r2.7 B5f, S2-4). Inside it a sweep is coalesced away; there is no timer (R-PET26). */
+export const CLUSTER_RETRY_MIN_INTERVAL_MS = 5_000
 export const CL_CLUSTER_GAS_MAX_FEE_WEI = 30_000_000n
 const OWNER_CALL = '0x8da5cb5b'
 
@@ -305,8 +307,13 @@ export class GasKeeper {
 	private clusterArray?: string
 	/** Receives each post-use balance of a cluster wallet (r2.7 B4b1). Set by enableClusterGas; it only observes. */
 	private clusterBalance?: (address: string, balanceWei: bigint) => void
-	/** config.gasKeeper.enabled, given by enableClusterGas. False means no cluster top-up is attempted at all (r2.7 B5e, S2-1). */
-	private clusterKeeperEnabled = false
+	/**
+	 * The cluster top-up switch (config.clSignerPool.clusterTopUp), given by enableClusterGas. False means no cluster top-up is attempted at all (r2.7 B5e,
+	 * S2-1). It is independent of config.gasKeeper.enabled and starts no timer (r2.7 B5f, R-SIG1r).
+	 */
+	private clusterTopUpEnabled = false
+	/** When the last event-driven retry sweep started (r2.7 B5f, S2-4). */
+	private lastSweepAt?: number
 	/**
 	 * Wallets held out of the cluster queue until their top-up is confirmed. `busy` = an attempt is queued or running; `again` = an event
 	 * arrived meanwhile, so one more attempt follows (events are coalesced, never stacked). `watch` = the unsubscribe of the terminal-record listener that waits for a broadcast top-up (r2.7 B4a-fix3).
@@ -324,6 +331,8 @@ export class GasKeeper {
 		private readonly audit: AuditLog,
 		private readonly statePath: string,
 		private readonly postSignEnabled = false,
+		/** Clock of the retry-sweep spacing (r2.7 B5f, S2-4). Injected by tests; the default is the wall clock. */
+		private readonly clock: () => number = Date.now,
 	) {}
 
 	start(): void {
@@ -370,12 +379,13 @@ export class GasKeeper {
 	/**
 	 * Names the CL registry array whose ACTIVE members are cluster signing wallets (r2.7 B4a). Without it, no cluster top-up runs.
 	 * `observeBalance` gets every balance this keeper reads for a cluster wallet, which is the post-use check (r2.7 B4b1, R-PET26).
-	 * `keeperEnabled` is config.gasKeeper.enabled. It defaults to false: while it is false every cluster top-up attempt defers and funds nothing (r2.7 B5e, S2-1).
+	 * `topUpEnabled` is config.clSignerPool.clusterTopUp (r2.7 B5f, R-SIG1r; it was config.gasKeeper.enabled in B5e). It defaults to false: while it is false
+	 * every cluster top-up attempt defers and funds nothing (r2.7 B5e, S2-1). Enabling it starts no timer.
 	 */
-	enableClusterGas(arrayName: string, observeBalance?: (address: string, balanceWei: bigint) => void, keeperEnabled = false): void {
+	enableClusterGas(arrayName: string, observeBalance?: (address: string, balanceWei: bigint) => void, topUpEnabled = false): void {
 		this.clusterArray = arrayName
 		this.clusterBalance = observeBalance
-		this.clusterKeeperEnabled = keeperEnabled
+		this.clusterTopUpEnabled = topUpEnabled
 	}
 
 	/**
@@ -403,6 +413,10 @@ export class GasKeeper {
 	 * wallet one attempt. There is no timer and no periodic balance read. `except` is the wallet whose own event this is.
 	 */
 	retryClusterHolds(except?: string): void {
+		// A sweep that starts within CLUSTER_RETRY_MIN_INTERVAL_MS of the last one is coalesced away: the first event after the window runs one sweep (r2.7 B5f, S2-4).
+		const now = this.clock()
+		if (this.lastSweepAt !== undefined && now - this.lastSweepAt < CLUSTER_RETRY_MIN_INTERVAL_MS) return
+		this.lastSweepAt = now
 		const skip = except === undefined ? undefined : getAddress(except).toLowerCase()
 		for (const address of [...this.clusterHolds.keys()]) {
 			if (address !== skip) this.attemptClusterHold(address)
@@ -487,7 +501,7 @@ export class GasKeeper {
 			const reg = this.registry()
 			const arrayName = this.clusterArray
 			// A disabled keeper tops up no cluster wallet, so the PM funds nothing here (r2.7 B5e, S2-1).
-			if (!this.clusterKeeperEnabled) return defer('gas-keeper-disabled')
+			if (!this.clusterTopUpEnabled) return defer('cluster-topup-disabled')
 			if (!arrayName || !reg || !this.keyring.pmAddress) return defer('registry-or-pm-unavailable')
 			if (!this.keyring.unlocked) return defer('signer-locked')
 			const provider = this.txm.provider(chainId)

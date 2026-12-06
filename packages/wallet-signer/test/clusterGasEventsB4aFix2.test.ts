@@ -11,7 +11,7 @@ import { getAddress, zeroPadValue } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import {
-	CL_CLUSTER_GAS_TARGET_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, GAS_KEEPER_CLIENT, GasKeeper,
+	CL_CLUSTER_GAS_TARGET_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, CLUSTER_RETRY_MIN_INTERVAL_MS, GAS_KEEPER_CLIENT, GasKeeper,
 } from '../src/gasKeeper'
 import type { Keyring } from '../src/keyring'
 import type { RegistryBody } from '../src/registry'
@@ -38,6 +38,9 @@ function fixture() {
 	const sends: { idempotencyKey: string; value: bigint; to: string }[] = []
 	const audits: Record<string, unknown>[] = []
 	const lookups = { count: 0 }
+	// r2.7 B5f S2-4: retries inside one CLUSTER_RETRY_MIN_INTERVAL_MS window are coalesced; the clock is injected so tests choose when a window ends.
+	let now = 1_000_000
+	const clock = () => now
 	const registry = {
 		version: 2, pm: PM, attestor: PM, updatedAt: '2026-12-06T00:00:00.000Z',
 		arrays: [{ name: ARRAY, account: 10, count: 1, chains: [CNET_CHAIN], status: 'active', addresses: [W1], createdAt: '2026-12-06T00:00:00.000Z' }],
@@ -79,7 +82,7 @@ function fixture() {
 	const keepers: GasKeeper[] = []
 	const build = () => {
 		const keeper = new GasKeeper({}, 60_000, txm as unknown as TxManager, keyring as unknown as Keyring,
-			() => registry as unknown as RegistryBody, () => denied, alerter, audit, statePath, false)
+			() => registry as unknown as RegistryBody, () => denied, alerter, audit, statePath, false, clock)
 		keeper.enableClusterGas(ARRAY, undefined, true)
 		keepers.push(keeper)
 		return keeper
@@ -92,6 +95,7 @@ function fixture() {
 			for (const listener of [...terminalListeners]) listener({ client: GAS_KEEPER_CLIENT, idempotencyKey: key, status: 'mined', hash: rec.hash })
 		},
 		listenerCount: () => terminalListeners.size,
+		advance(ms: number) { now += ms },
 		readsOf: (wallet: string) => reads.get(wallet.toLowerCase()) ?? 0,
 		cleanup: () => { for (const keeper of keepers) keeper.stop(); rmSync(dir, { recursive: true, force: true }) },
 	}
@@ -195,6 +199,7 @@ test('B4a-fix2 own completion: a wallet is not retried by its own event, but ano
 		f.gk.retryClusterHolds(W1)
 		await drain()
 		assert.equal(f.readsOf(W1), 1, 'the completing wallet does not retry itself')
+		f.advance(CLUSTER_RETRY_MIN_INTERVAL_MS) // another wallet's event 5 s later is outside the floor
 		f.gk.retryClusterHolds(addr(0x12))
 		await drain()
 		assert.equal(f.readsOf(W1), 2, 'another wallet completing gives the parked wallet one attempt')

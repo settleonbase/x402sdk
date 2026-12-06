@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Interface, getAddress } from 'ethers'
-import { checkPmGrantTarget, runPmGrantAdmin, reconcilePmGrant, PM_GRANT_VDR, type PmGrantDeps, type PmGrantReader } from '../src/pmGrantAdmin'
+import { checkPmGrantTarget, runPmGrantAdmin, runRegisteredPmGrantAdmin, reconcilePmGrant, PM_GRANT_VDR, type DerivedTargetFacts, type PmGrantDeps, type PmGrantReader } from '../src/pmGrantAdmin'
 import { startRpcServers } from '../src/rpcServer'
 import { SignerService } from '../src/service'
 import { loadConfig } from '../src/config'
@@ -212,6 +212,30 @@ test('reconcile: receipt status 0x0 marks failed; admin already true marks confi
 		const failDeps = { ...h.deps, reader: { ...h.deps.reader, async call() { return FALSE }, async receipt() { return { status: '0x0' } } } }
 		assert.equal((await reconcilePmGrant(failDeps as PmGrantDeps, LAB)).status, 'failed')
 		assert.equal(h.calls.send, 1)
+	} finally { h.cleanup() }
+})
+
+// r2.7 B5f S2-2: pm.reconcile on a registered derived target passes its enrollment facts. Before B5f the service passed none, so this target was refused
+// as "not on the allowlist" and could never leave uncertain. Negative control: reconcile that ignores `facts` refuses here and the test turns red.
+test('B5f S2-2: a registered derived target uncertain with no journal record is reconciled to aborted, and may be sent again', async () => {
+	const DERIVED = getAddress('0x' + '5a'.repeat(20))
+	const h = harness({ sendThrows: true })
+	try {
+		const facts: DerivedTargetFacts = {
+			enrollment: { account: 10, index: 2, child: 2, address: DERIVED, pm: PM, stage: 'authorized' },
+			deriveAddress: () => DERIVED,
+			keyRole: () => 'derived',
+			inPoolArray: () => true,
+		}
+		await assert.rejects(runRegisteredPmGrantAdmin(h.deps, DERIVED, () => facts), /outcome unknown/)
+		assert.equal(st(h)[DERIVED.toLowerCase()]!.status, 'uncertain')
+		assert.equal(h.journal.has('pm-grant:224422:' + DERIVED.toLowerCase()), false, 'the journal holds no record for the target')
+		const reconciled = await reconcilePmGrant(h.deps, DERIVED, () => facts)
+		assert.equal(reconciled.status, 'aborted', 'no chain admin and no journal record: nothing was broadcast')
+		assert.equal(st(h)[DERIVED.toLowerCase()]!.status, 'aborted')
+		assert.equal(h.calls.send, 1, 'reconcile never signs')
+		await assert.rejects(runRegisteredPmGrantAdmin(h.deps, DERIVED, () => facts), /outcome unknown/)
+		assert.equal(h.calls.send, 2, 'an aborted target may be sent again under the same key')
 	} finally { h.cleanup() }
 })
 

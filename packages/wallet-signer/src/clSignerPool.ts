@@ -1,7 +1,6 @@
-import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { validChild } from './registry'
-import { getAddress, Interface, isAddress, type JsonRpcProvider } from 'ethers'
+import { AbiCoder, getAddress, Interface, isAddress, keccak256, type JsonRpcProvider } from 'ethers'
 import { ErrorCode, SignerError, denied } from './errors'
 import { ARRAY_NAME_RE } from './registry'
 import { errorMessage } from './redact'
@@ -64,6 +63,11 @@ export type ClSignerPoolConfig = {
 	minGasBalanceWei: string
 	maxGrantGasPriceWei: string
 	expansion: ClExpansionConfig
+	/**
+	 * The cluster post-use Gas top-up switch (r2.7 B5f, R-SIG1r). Off by default: while it is off no cluster wallet is leased, admitted or topped up.
+	 * It is independent of config.gasKeeper.enabled and starts no timer.
+	 */
+	clusterTopUp: boolean
 }
 
 function expansionConfig(raw: unknown): ClExpansionConfig {
@@ -113,6 +117,7 @@ export function normalizeClSignerPoolConfig(raw: unknown): ClSignerPoolConfig | 
 	if (typeof r.contract !== 'string' || !isAddress(r.contract) || BigInt(r.contract) === 0n) {
 		throw new Error('config: clSignerPool.contract must be the VDR address')
 	}
+	if (r.clusterTopUp !== undefined && typeof r.clusterTopUp !== 'boolean') throw new Error('config: clSignerPool.clusterTopUp must be a boolean')
 	const integer = (key: string, min: number, max = Number.MAX_SAFE_INTEGER): number => {
 		const value = r[key]
 		if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
@@ -138,6 +143,7 @@ export function normalizeClSignerPoolConfig(raw: unknown): ClSignerPoolConfig | 
 		minGasBalanceWei: wei('minGasBalanceWei'),
 		maxGrantGasPriceWei: wei('maxGrantGasPriceWei'),
 		expansion: expansionConfig(r.expansion),
+		clusterTopUp: r.clusterTopUp === true,
 	}
 }
 
@@ -243,11 +249,30 @@ function isWait(step: NextStep): step is Wait {
 	return step.kind === 'wait' || step.kind === 'blocked'
 }
 
-/** Step identity (r2.7 B4b2): the hash of the step's kind, stage, address, key, calldata and amount. A stale approval never matches. */
-export function clStepId(step: Pick<Action, 'kind' | 'stage' | 'address' | 'key' | 'calldata' | 'amountWei'>): string {
-	return createHash('sha256').update(JSON.stringify({
-		kind: step.kind, stage: step.stage, address: step.address.toLowerCase(), key: step.key, calldata: step.calldata, amountWei: step.amountWei ?? null,
-	})).digest('hex')
+/**
+ * Step identity (r2.7 B4b2; B0 E.3 algorithm, r2.7 B5f S2-5): keccak256(abi.encode(string stage, address address, string key, bytes calldata)). A local
+ * step has no calldata and hashes as `0x`. `kind` and `amountWei` are not part of it (B0 E.3 names exactly these four fields).
+ */
+export function clStepId(step: { stage: Stage; address: string; key: string; calldata: string | null }): string {
+	return keccak256(AbiCoder.defaultAbiCoder().encode(
+		['string', 'address', 'string', 'bytes'], [step.stage, getAddress(step.address), step.key, step.calldata ?? '0x'],
+	))
+}
+
+/** Accepts `0x` plus 64 hex, or the 64 hex without `0x` (the earlier form). Returns the lowercase `0x` form, or undefined when malformed. */
+function normalizeStepId(value: unknown): string | undefined {
+	if (typeof value !== 'string') return undefined
+	const hex = /^(?:0x)?([0-9a-f]{64})$/i.exec(value)
+	return hex ? `0x${hex[1]!.toLowerCase()}` : undefined
+}
+
+/** The operator-facing kind of a step (B0 E.3). Local steps keep their internal names: B0 lists only the signing kinds (open item, see the receipt). */
+function operatorKind(kind: Action['kind']): string {
+	switch (kind) {
+		case 'redeem': return 'addRedeemAdmin'
+		case 'admin': return 'addAdmin'
+		default: return kind
+	}
 }
 
 /** The three `pm.newAdmin` actions (r2.7 B4b2, B0 E.2). Any other key, a `target`, or a missing `approvedStepId` is refused before anything runs. */
@@ -272,6 +297,28 @@ export function parseNewAdminArgs(args: unknown): NewAdminCommand {
 			throw new SignerError(ErrorCode.INVALID_PARAMS, 'pm.newAdmin action must be preview, step or status')
 	}
 }
+
+/**
+ * The `pm.newAdmin` preview of one step, in the B0 E.3 shape (r2.7 B5f). `to`, `calldata`, `gasCap` and `maxGasPriceWei` are null where the step has none.
+ * `amountWei` is shown for a fund step only, and is not part of `stepId`.
+ */
+export type PreviewStep = {
+	state: 'step'
+	mode: 'manual' | 'auto'
+	kind: string
+	stage: Stage
+	address: string
+	to: string | null
+	calldata: string | null
+	key: string
+	gasCap: string | null
+	maxGasPriceWei: string | null
+	stepId: string
+	amountWei?: string
+}
+
+/** Minimum spacing of event-driven passes (r2.7 B5f, S2-4). An event inside the window is coalesced: it is not queued, and the first event after the window runs one pass. There is no timer (R-PET26). */
+const KICK_MIN_INTERVAL_MS = 5_000
 
 export type ClExpansionState = 'idle' | 'wouldExpand' | 'in-progress' | 'blocked' | 'capped'
 export type ClExpansionStatus = {
@@ -303,6 +350,8 @@ export class ClSignerPool {
 	private readonly fundPending = new Set<string>()
 	private readonly fundSettled = new Set<string>()
 	private journalAvailable = true
+	/** When the last event-driven pass started (r2.7 B5f, S2-4). */
+	private lastKickAt?: number
 
 	constructor(
 		readonly config: ClSignerPoolConfig,
@@ -459,17 +508,28 @@ export class ClSignerPool {
 		const now = this.now()
 		if (this.deps.signQueue() > this.config.expansion.queueAbove) this.pressureSince ??= now
 		else this.pressureSince = undefined
+		this.requestKick()
+	}
+
+	/**
+	 * Starts an event-driven pass unless one started within KICK_MIN_INTERVAL_MS (r2.7 B5f, S2-4). A coalesced event is not queued, so a burst of queue
+	 * events costs at most one pass per window, and the chain reads of a backlog are bounded by the window, not by the event count.
+	 */
+	private requestKick(): void {
+		const now = this.now()
+		if (this.lastKickAt !== undefined && now - this.lastKickAt < KICK_MIN_INTERVAL_MS) return
+		this.lastKickAt = now
 		void this.kick()
 	}
 
-	/** Manual preview (r2.7 B4b2, admin socket): the next step and its id. It may read the chain to decide the step, and it signs nothing. */
-	async preview(): Promise<{ state: 'step'; stepId: string; step: Record<string, unknown> } | { state: 'wait' | 'blocked'; reason: string }> {
+	/** Manual preview (r2.7 B4b2, B5f S2-5): the next step in the B0 E.3 shape, with its id. It may read the chain to decide the step, and it signs nothing. */
+	async preview(): Promise<PreviewStep | { state: 'wait' | 'blocked'; mode: 'manual' | 'auto'; kind: 'none'; reason: string }> {
 		this.assertIdle()
 		this.managing = true
 		try {
 			const next = await this.operatorStep()
-			if (isWait(next)) return { state: next.kind, reason: next.reason }
-			return { state: 'step', stepId: clStepId(next), step: this.describe(next) }
+			if (isWait(next)) return { state: next.kind, mode: this.config.expansion.mode, kind: 'none', reason: next.reason }
+			return this.describe(next)
 		} finally {
 			this.managing = false
 		}
@@ -477,12 +537,12 @@ export class ClSignerPool {
 
 	/**
 	 * Manual step (r2.7 B4b2, admin socket). Executes exactly one step, and only when `approvedStepId` equals the id of the step that is next now.
-	 * A missing or different id refuses before any signature.
+	 * The id may be `0x` plus 64 hex, or 64 hex. A missing, malformed or different id refuses before any signature. A fund step is refused here
+	 * (r2.7 B5f, S2-5): its amount is not bound by the id, so an approval could match a different amount.
 	 */
-	async step(approvedStepId: unknown): Promise<{ executed: Record<string, unknown> }> {
-		if (typeof approvedStepId !== 'string' || !/^[0-9a-f]{64}$/.test(approvedStepId)) {
-			throw new SignerError(ErrorCode.INVALID_PARAMS, 'approvedStepId must be the 64-hex step id from preview')
-		}
+	async step(approvedStepId: unknown): Promise<{ executed: PreviewStep }> {
+		const approved = normalizeStepId(approvedStepId)
+		if (approved === undefined) throw new SignerError(ErrorCode.INVALID_PARAMS, 'approvedStepId must be 0x plus 64 hex, or 64 hex, from preview')
 		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
 		if (!this.deps.canManage()) throw denied('CL wallet pool is not available for signing')
 		this.assertIdle()
@@ -490,8 +550,9 @@ export class ClSignerPool {
 		try {
 			const next = await this.operatorStep()
 			if (isWait(next)) throw denied(`no step to execute (${next.reason}); nothing was signed`)
-			if (clStepId(next) !== approvedStepId) throw denied('approved step id does not match the next step; nothing was signed')
-			this.deps.audit({ event: 'cl.expand.approved', stepId: approvedStepId, kind: next.kind, stage: next.stage, address: next.address })
+			if (clStepId(next) !== approved) throw denied('approved step id does not match the next step; nothing was signed')
+			if (next.kind === 'fund') throw denied('fund step is not executed by pm.newAdmin: its step id does not bind the amount; nothing was signed', { reason: 'fund-amount-unbound' })
+			this.deps.audit({ event: 'cl.expand.approved', stepId: approved, kind: operatorKind(next.kind), stage: next.stage, address: next.address })
 			await this.execute(next)
 			return { executed: this.describe(next) }
 		} finally {
@@ -698,11 +759,40 @@ export class ClSignerPool {
 		return { account: row.account, index: row.index, child: row.child, address: row.address, pm: row.pm, stage: row.stage }
 	}
 
-	private describe(step: Action): Record<string, unknown> {
+	/**
+	 * The enrollment fact of a registry member of this pool (r2.7 B5f, S2-2): the same fact the pool's own grant step passes to the grant path. It is the
+	 * enrollment row when one exists, otherwise the registry coordinate of an existing member. Undefined when the address is not a registry member. Reads nothing.
+	 */
+	registeredFact(address: string): DerivedEnrollmentFact | undefined {
+		const registry = this.registry()
+		const lower = address.toLowerCase()
+		const index = registry.addresses.findIndex((member) => member.toLowerCase() === lower)
+		if (index < 0) return undefined
+		const row = this.enrollments.get(index)
+		if (row !== undefined) return this.enrollmentFact(row)
+		const child = registry.children?.[index]
 		return {
-			kind: step.kind, stage: step.stage, address: step.address, key: step.key, calldata: step.calldata, signs: step.signs,
+			account: registry.account, index, ...(child === undefined ? {} : { child }),
+			address: getAddress(registry.addresses[index]!), pm: getAddress(this.deps.pm()), stage: 'active',
+		}
+	}
+
+	/** The B0 E.3 preview of one step. The id is the one the operator approves; target, calldata and caps are the ones the step signs (r2.7 B5f, S2-5). */
+	private describe(step: Action): PreviewStep {
+		const grant = step.kind === 'redeem' || step.kind === 'admin'
+		return {
+			state: 'step',
+			mode: this.config.expansion.mode,
+			kind: operatorKind(step.kind),
+			stage: step.stage,
+			address: step.address,
+			to: grant ? this.config.contract : step.kind === 'fund' ? step.address : null,
+			calldata: step.calldata,
+			key: step.key,
+			gasCap: grant ? GRANT_GAS_CAP.toString() : null,
+			maxGasPriceWei: grant ? this.config.maxGrantGasPriceWei : null,
+			stepId: clStepId(step),
 			...(step.kind === 'fund' ? { amountWei: step.amountWei } : {}),
-			...(step.kind === 'redeem' || step.kind === 'admin' ? { gasCapWei: step.kind === 'redeem' ? GRANT_GAS_CAP.toString() : undefined, maxGasPriceWei: this.config.maxGrantGasPriceWei } : {}),
 		}
 	}
 
@@ -813,9 +903,11 @@ export class ClSignerPool {
 				if (this.registry().addresses[row.index]?.toLowerCase() !== row.address.toLowerCase()) {
 					throw denied('CL pool activation precedes its array entry')
 				}
+				// The Gas balance is read before anything is stored (r2.7 B5f, S2-3). A failed read stores nothing: the row stays `funded`, and the next pass retries.
+				const balance = await this.balance(row.address)
 				const activatedAt = row.activatedAt ?? this.now()
 				this.store({ ...row, stage: 'active', activatedAt })
-				this.noteFacts(row.address, { admin: true, redeemAdmin: true, balance: await this.balance(row.address) })
+				this.noteFacts(row.address, { admin: true, redeemAdmin: true, balance })
 				this.deps.onActive(row.address)
 				this.deps.audit({ event: 'cl.expand.done', address: row.address, index: row.index })
 				this.deps.alert?.('info', `cl-expand-done:${row.index}`, `CL wallet ${row.address} is active`)

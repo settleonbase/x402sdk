@@ -158,11 +158,11 @@ const batchRule = (maxItems = 50) => ({
 const singleRule = { to: CONTRACT, selectors: ['withdrawNative(address,uint256)'], maxValueWei: '0', maxGas: 200000, args: { '0': { in: [POOL, PROJECT] } } }
 
 /** `keeper` is config.gasKeeper.enabled (default on: the withdraw and cluster tests need it, B5e S2-1). `price` is the chain 224422 fee ceiling of the grant (B5e S2-6); null omits it. */
-type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean; maxItems?: number; keeper?: boolean; price?: number | null }
+type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean; maxItems?: number; keeper?: boolean; price?: number | null; topUp?: boolean }
 
 /** An unlocked service with the CL cluster attached and the CL STOP fence open. Wallets join the cluster only when `wallets` is true. */
 async function fixture(t: TestContext, opts: Opts = {}) {
-	const { wallets = true, mixed = false, stop = true, withdrawBatch = true, maxItems = 50, keeper = true, price = 0.03 } = opts
+	const { wallets = true, mixed = false, stop = true, withdrawBatch = true, maxItems = 50, keeper = true, price = 0.03, topUp = true } = opts
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5b-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
@@ -220,7 +220,7 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 		clScopeStop: true,
 		clWithdrawBatch: withdrawBatch,
 		clAdmission: { ledgerId, ledgerInstanceId },
-		clSignerPool: {
+		clSignerPool: { clusterTopUp: topUp,
 			client: CLIENT, keyArray: ARRAY, contract: CONTRACT, minWallets: 2, maxWallets: 2, growAtPending: 2,
 			growAfterMs: 50, cooldownMs: 100, minGasBalanceWei: '1', maxGrantGasPriceWei: '20000000',
 		},
@@ -467,30 +467,39 @@ test('B5e S1-1: on the STOP projection the batch withdraw key is refused by the 
 	assert.throws(() => internals.openClStop(withdrawRequest(), false), (error: unknown) => /Claim STOP is active/.test((error as Error).message))
 })
 
-// B5e S2-1 (r2.7): with config.gasKeeper.enabled false, no cluster wallet is leased and no withdraw is admitted.
-test('B5e S2-1: with the gas keeper disabled a withdraw is refused at intake as POLICY_DENIED with reason policy, and nothing is queued or signed', async (t) => {
-	const { svc, internals, raws, signatures } = await fixture(t, { keeper: false })
+// B5e S2-1 (r2.7). Switch per B5f (R-SIG1r): with clSignerPool.clusterTopUp off, no cluster wallet is leased and no withdraw is admitted.
+// Old (B5e): fixture(t, { keeper: false }) meant config.gasKeeper.enabled false. New (B5f): fixture(t, { topUp: false }) means the switch off.
+test('B5e S2-1: with the cluster top-up switch off a withdraw is refused at intake as POLICY_DENIED with reason policy, and nothing is queued or signed', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t, { topUp: false })
 	openStopForTest(internals)
 	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(90)]) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'policy'))
 	assert.equal(internals.clWithdrawPending, 0)
 	assert.equal(internals.clCluster!.pendingRequests(), 0)
 	assert.equal(signatures.count, 0)
 	assert.equal(raws.length, 0)
-	assert.ok((svc.clReadinessStatus() as { reasons: string[] }).reasons.includes('gas-keeper-disabled'), 'the readiness reason is kept')
+	assert.ok((svc.clReadinessStatus() as { reasons: string[] }).reasons.includes('cluster-topup-disabled'), 'the readiness reason is the switch (B5f; was gas-keeper-disabled in B5e)')
 })
 
-test('B5e S2-1: with the gas keeper disabled no cluster wallet is leased, so a queued job waits', async (t) => {
-	const { internals } = await fixture(t, { keeper: false })
+test('B5e S2-1: with the cluster top-up switch off no cluster wallet is leased, so a queued job waits', async (t) => {
+	const { internals } = await fixture(t, { topUp: false })
 	let leased = false
 	void internals.clCluster!.run('b5e-probe-off', async () => { leased = true })
 	await sleep(300)
 	assert.equal(leased, false)
 })
 
-test('B5e S2-1 control: with the gas keeper enabled the same cluster probe is leased', async (t) => {
+test('B5e S2-1 control: with the cluster top-up switch on the same cluster probe is leased', async (t) => {
 	const { internals } = await fixture(t, { keeper: true })
 	let leased = false
 	void internals.clCluster!.run('b5e-probe-on', async () => { leased = true })
+	await waitUntil(() => leased, 5000)
+})
+
+// B5f S2-1 (R-SIG1r): the gate is the switch, not config.gasKeeper.enabled. With the gas keeper disabled (no timer loop) and the switch on, the cluster leases.
+test('B5f S2-1: with the gas keeper disabled and the cluster top-up switch on, the cluster still leases (the two switches are independent)', async (t) => {
+	const { internals } = await fixture(t, { keeper: false, topUp: true })
+	let leased = false
+	void internals.clCluster!.run('b5f-probe-independent', async () => { leased = true })
 	await waitUntil(() => leased, 5000)
 })
 

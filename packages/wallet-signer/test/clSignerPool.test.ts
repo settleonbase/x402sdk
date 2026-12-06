@@ -49,6 +49,7 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 	const audit: string[] = []
 	const calls: string[] = []
 	let sign = 0
+	let clock = Date.now() // r2.7 B5f S2-4: the kick window reads this clock through deps.now; the test advances it
 	let grant: ReturnType<ClSignerPoolDeps['getGrant']>
 	let adminGrant: ReturnType<ClSignerPoolDeps['getGrant']>
 	let receiptIsFinal = false
@@ -62,6 +63,7 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 	})!
 	let stopped = false
 	const deps: ClSignerPoolDeps = {
+		now: () => clock,
 		registry: () => ({ account: 10, addresses: [...active], children: active.map((_address, index) => index) }),
 		derive: (_account, index) => addresses[index]!,
 		reserve: async (account, index) => ({ child: index, address: addresses[index]!, requestId: 'cl:' + account + ':' + index }),
@@ -133,6 +135,7 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 	return {
 		create, path, grants, adminGrants, funds, activated, audit, active, latest, finalized, adminLatest, adminFinal, balances, failReads, calls,
 		setSign(value: number) { sign = value },
+			advance(ms: number) { clock += ms },
 		setStop(value: boolean) { stopped = value },
 		confirm(wrongTarget = false) {
 			receiptIsFinal = true
@@ -193,18 +196,21 @@ test('CL pool stages one grant, reconciles a lost response after restart, and ad
 	assert.deepEqual(f.active, [FIRST, SECOND], 'a wrong grant log is refused before the array entry')
 	f.confirm()
 	const pauses = f.audit.filter((event) => event === 'cl.pool.paused').length
+	f.advance(5000) // r2.7 B5f S2-4: 5 s after the last kick on this pool
 	resumed.noteQueue()
 	await waitFor(() => f.audit.filter((event) => event === 'cl.pool.paused').length > pauses)
 	assert.deepEqual(f.active, [FIRST, SECOND], 'a granted wallet cannot enter the array under STOP')
 	assert.equal(f.adminGrants.length, 0, 'no addAdmin under STOP')
 	assert.equal(f.grants.length, 1)
 	f.setStop(false)
+	f.advance(5000) // r2.7 B5f S2-4: 5 s after the last kick on this pool
 	resumed.noteQueue()
 	await waitFor(() => f.adminGrants.length === 1)
 	// Old assertion (the wallet joined the array only after readback) is replaced: the array entry now precedes addAdmin (r2.7 B4b2, R-SIG1o).
 	assert.deepEqual(f.active, [FIRST, SECOND, STAGED])
 	assert.deepEqual(f.adminGrants, [STAGED])
 	f.confirmAdmin()
+	f.advance(5000) // r2.7 B5f S2-4: 5 s after the last kick on this pool
 	resumed.noteQueue()
 	await waitFor(() => f.audit.includes('cl.pool.active'))
 	assert.deepEqual(f.activated, [STAGED])

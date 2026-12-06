@@ -204,7 +204,7 @@ async function fixture(t: TestContext) {
 		gasKeeper: { enabled: true, refusedOwners: ['0x000000000000000000000000000000000000dead'], intervalMs: 60000, chains: {} }, // B5e S2-1: the cluster needs the keeper enabled
 		clScopeStop: true,
 		clAdmission: { ledgerId, ledgerInstanceId },
-		clSignerPool: {
+		clSignerPool: { clusterTopUp: true,
 			client: CLIENT, keyArray: ARRAY, contract: CONTRACT, minWallets: 3, maxWallets: 3, growAtPending: 3,
 			growAfterMs: 50, cooldownMs: 100, minGasBalanceWei: '1', maxGrantGasPriceWei: '20000000',
 		},

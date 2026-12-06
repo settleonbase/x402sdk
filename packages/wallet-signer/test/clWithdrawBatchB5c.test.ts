@@ -165,8 +165,8 @@ const batchRule = {
 
 /** An unlocked service with the CL cluster attached. The fence is a pass-through that records routes. Wallets join the cluster only when `wallets` is true. */
 /** `keeper` is config.gasKeeper.enabled (default on, B5e S2-1): the cluster leases and tops up only with the keeper enabled. */
-async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: boolean; keeper?: boolean } = {}) {
-	const { wallets = true, realFence = false, keeper = true } = opts
+async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: boolean; keeper?: boolean; topUp?: boolean } = {}) {
+	const { wallets = true, realFence = false, keeper = true, topUp = true } = opts
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5c-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
@@ -225,7 +225,7 @@ async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: bo
 		clScopeStop: true,
 		clWithdrawBatch: true,
 		clAdmission: { ledgerId, ledgerInstanceId },
-		clSignerPool: {
+		clSignerPool: { clusterTopUp: topUp,
 			client: CLIENT, keyArray: ARRAY, contract: CONTRACT, minWallets: 2, maxWallets: 2, growAtPending: 2,
 			growAfterMs: 50, cooldownMs: 100, minGasBalanceWei: '1', maxGrantGasPriceWei: '20000000',
 		},
@@ -391,14 +391,15 @@ test('B5c: a completed wallet is held by the gas keeper before it rejoins the cl
 	assert.deepEqual(held, [members[0]!.toLowerCase()], 'the completed wallet is checked once for its gas')
 })
 
-test('B5c: readiness is withheld without the gas keeper, with a reason (fail closed)', async (t) => {
-	const { svc, internals } = await fixture(t, { keeper: false })
+// Switch per B5f (R-SIG1r): the readiness gate is clSignerPool.clusterTopUp. Old: fixture(t, { keeper: false }) and reasons ['gas-keeper-disabled'].
+test('B5c: readiness is withheld without the cluster top-up switch, with a reason (fail closed)', async (t) => {
+	const { svc, internals } = await fixture(t, { topUp: false })
 	// Readiness is event-maintained and synchronous since r2.7 B5d; the stub keeps the same answer shape.
 	internals.clPool.readiness = () => ({ withdrawReady: true, fullyReady: true, wallets: [] })
 	const status = await svc.clReadinessStatus() as { withdrawReady: boolean; fullyReady: boolean; reasons: string[] }
 	assert.equal(status.withdrawReady, false)
 	assert.equal(status.fullyReady, false)
-	assert.deepEqual(status.reasons, ['gas-keeper-disabled'])
+	assert.deepEqual(status.reasons, ['cluster-topup-disabled'])
 })
 
 test('B5c: status is QUEUED for an accepted key with no wallet, and UNKNOWN for an unknown key', async (t) => {

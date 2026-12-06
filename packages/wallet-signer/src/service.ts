@@ -7,7 +7,7 @@ import {
 	PM_VDR_IMPLEMENTATION_OPERATION, type FixedPmOperation,
 } from './pmRewardLibCreate'
 import { PM_VDR_UPGRADE_OPERATION } from './pmVdrUpgrade'
-import { runPmGrantAdmin, runRegisteredPmGrantAdmin, reconcilePmGrant, grantedAdminTarget, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, PM_GRANT_SELECTOR, PM_GRANT_VDR, type PmGrantDeps } from './pmGrantAdmin'
+import { runPmGrantAdmin, runRegisteredPmGrantAdmin, reconcilePmGrant, grantedAdminTarget, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, PM_GRANT_SELECTOR, PM_GRANT_VDR, type DerivedEnrollmentFact, type DerivedTargetFacts, type PmGrantDeps } from './pmGrantAdmin'
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -236,8 +236,9 @@ export class SignerService {
 		)
 		// CL cluster wallets are the ACTIVE members of the CL pool array. Their top-up is separate from the Lab post-sign path (r2.7 B4a).
 		// Every post-use Gas read of a cluster wallet feeds the pool's recorded balance (r2.7 B4b1). The pool reads nothing per request.
-		// The keeper's enabled flag gates every cluster top-up attempt (r2.7 B5e, S2-1). Off means no wallet is funded from the PM.
-		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => this.clPool?.noteBalance(address, balance), config.gasKeeper.enabled === true)
+		// The cluster top-up switch gates every cluster top-up attempt (r2.7 B5e, S2-1; the switch is clSignerPool.clusterTopUp since B5f, R-SIG1r). Off means no
+		// wallet is funded from the PM. The switch is independent of gasKeeper.enabled and starts no timer.
+		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => this.clPool?.noteBalance(address, balance), config.clSignerPool.clusterTopUp === true)
 		// A PM grant mined on chain admits its wallet at once, as an unlock would (r2.7 B4a-fix3). Memory-only listener: no timer, no chain read here.
 		this.txm.onTerminal((rec) => this.onPmGrantTerminal(rec))
 		this.txm.setPostSignHook(async (_client, address, internal) => {
@@ -361,7 +362,7 @@ export class SignerService {
 		// Without the gas keeper no cluster wallet is ever topped up, so neither readiness level holds (r2.7 B5c, fail closed).
 		const reasons: string[] = []
 		if (this.state !== 'unlocked') reasons.push('locked')
-		if (this.config.gasKeeper?.enabled !== true) reasons.push('gas-keeper-disabled')
+		if (this.config.clSignerPool?.clusterTopUp !== true) reasons.push('cluster-topup-disabled')
 		if (this.config.clWithdrawBatch !== true) reasons.push('withdraw-batch-disabled')
 		if (this.config.clScopeStop !== true) reasons.push('scope-stop-disabled')
 		if (!this.clPolicyShape().batch) reasons.push('batch-policy-not-canonical')
@@ -757,9 +758,27 @@ export class SignerService {
 		})
 	}
 
+	/**
+	 * The facts a registered derived target is checked against (r2.7 B5f, S2-2): the pool's enrollment fact and the local keyring and HD facts. Read locally
+	 * only; no chain read here.
+	 */
+	private derivedTargetFacts(enrollment: DerivedEnrollmentFact | undefined, keyArray: string): DerivedTargetFacts {
+		return {
+			enrollment,
+			deriveAddress: (account, child) => this.mutable().hd.address(account, child),
+			keyRole: (addr) => this.keyring.info(addr)?.role,
+			inPoolArray: (addr) => this.keyring.info(addr)?.array === keyArray,
+		}
+	}
+
 	/** Admin-socket only. Reads chain state for a target and never signs. */
 	async pmReconcile(target: unknown): Promise<{ target: string; status: string }> {
-		const result = await reconcilePmGrant(this.pmGrantDeps(), target)
+		// A registered derived member of the pool is reconciled with the same enrollment fact the grant step uses (r2.7 B5f, S2-2). Any other target keeps
+		// the reviewed allowlist, as before.
+		const pool = this.clPool
+		const fact = pool !== undefined && typeof target === 'string' && isAddress(target) ? pool.registeredFact(target) : undefined
+		const facts = pool !== undefined && fact !== undefined ? () => this.derivedTargetFacts(fact, pool.config.keyArray) : undefined
+		const result = await reconcilePmGrant(this.pmGrantDeps(), target, facts)
 		// A grant the chain now shows as confirmed admits its wallet, as a mined grant does (r2.7 B4a-fix3).
 		if (result.status === 'confirmed') this.admitClWallet(result.target)
 		return result
@@ -830,8 +849,9 @@ export class SignerService {
 		if (!authentication || !this.guardedClIngress || !work || !this.clPool || !cluster || this.config.clWithdrawBatch !== true || this.config.clScopeStop !== true) {
 			throw denied('CL withdraw admission is unavailable', { reason: 'policy' })
 		}
-		// Without the gas keeper no cluster wallet is topped up, so a withdraw could never be paid. Refused before any other step (r2.7 B5e, S2-1).
-		if (this.config.gasKeeper.enabled !== true) throw denied('CL withdraw requires the gas keeper', { reason: 'policy' })
+		// Without the cluster top-up switch no cluster wallet is topped up, so a withdraw could never be paid. Refused before any other step (r2.7 B5e, S2-1;
+		// the switch is clSignerPool.clusterTopUp since B5f, R-SIG1r).
+		if (this.config.clSignerPool?.clusterTopUp !== true) throw denied('CL withdraw requires the cluster top-up switch', { reason: 'policy' })
 		this.authorizeClient(client)
 		const chainId = p.chainId === undefined ? CL_CHAIN_ID : Number(p.chainId)
 		const identity = parseClWithdrawRequest(p, this.clPool.config.contract, chainId)
@@ -1016,8 +1036,8 @@ export class SignerService {
 				return list
 			},
 			// Queued requests are not leased while the CL scope is stopped. The admission generation is null unless the fence is open (r2.7 B3c).
-			// No wallet is leased while the gas keeper is disabled, since no cluster wallet could be topped up (r2.7 B5e, S2-1).
-			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined && this.clStop.admissionGeneration() !== null && this.config.gasKeeper.enabled === true,
+			// No wallet is leased while the cluster top-up switch is off, since no cluster wallet could be topped up (r2.7 B5e, S2-1; switch per B5f).
+			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined && this.clStop.admissionGeneration() !== null && this.config.clSignerPool?.clusterTopUp === true,
 			audit: (event) => this.audit.write(event as never),
 			// Q_sign is evaluated on queue events only (r2.7 B4b2): every enqueue and lease of a cluster request reports here.
 			queueChanged: () => pool.noteQueue(),
