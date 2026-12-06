@@ -77,7 +77,7 @@ function harness(opt: Opt = {}) {
 		pmAddress: PM,
 		reader,
 		send,
-		journalHash: (k) => journal.get(k) ?? null,
+		journalLookup: (k) => (journal.has(k) ? { hash: journal.get(k)! } : undefined),
 		audit: (e) => { audit.push(e); return 0 as never },
 	}
 	return { dir, statePath, audit, calls, journal, deps, cleanup: () => rmSync(dir, { recursive: true, force: true }) }

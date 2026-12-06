@@ -5,7 +5,8 @@
  * GasKeeper uses, so the grant and gas top-ups never race for the PM nonce.
  * The PM key never leaves the signer. A lost receipt is reconciled by idempotency key and hash, never re-signed.
  */
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { Interface, getAddress, isAddress } from 'ethers'
 import { denied, ErrorCode, SignerError } from './errors'
 
@@ -48,8 +49,11 @@ export type PmGrantDeps = {
 	pmAddress: string
 	reader: PmGrantReader
 	send: PmGrantSend
-	/** Looks up a journaled tx by idempotency key. Returns hash if one exists. */
-	journalHash(idempotencyKey: string): string | null
+	/**
+	 * Looks up the TRUSTED TxManager journal by idempotency key (fail closed: throws when the journal is not trusted).
+	 * undefined means the journal holds no transaction for this key; { hash: null } means a record exists without a hash yet.
+	 */
+	journalLookup(idempotencyKey: string): { hash: string | null } | undefined
 	audit(e: Record<string, unknown>): void
 	now?: () => Date
 }
@@ -88,18 +92,101 @@ function readState(path: string): Record<string, PmGrantRecord> {
 	if (!existsSync(path)) return {}
 	return JSON.parse(readFileSync(path, 'utf8')) as Record<string, PmGrantRecord>
 }
+/**
+ * Durable state write: tmp file fsync'd before rename, then the directory fsync'd so the rename survives a crash.
+ * A state file that is not durable could lose a `pending` or `sent` intent and allow a second grant.
+ */
 function writeState(path: string, s: Record<string, PmGrantRecord>): void {
 	const tmp = `${path}.tmp`
-	writeFileSync(tmp, JSON.stringify(s, null, 2), { mode: 0o600 })
+	const data = Buffer.from(JSON.stringify(s, null, 2), 'utf8')
+	const fd = openSync(tmp, 'w', 0o600)
+	try {
+		let offset = 0
+		while (offset < data.length) {
+			const wrote = writeSync(fd, data, offset)
+			if (wrote <= 0) throw new Error('pm grant state short write')
+			offset += wrote
+		}
+		fsyncSync(fd)
+	} finally {
+		closeSync(fd)
+	}
 	renameSync(tmp, path)
+	const dirFd = openSync(dirname(path), 'r')
+	try {
+		fsyncSync(dirFd)
+	} finally {
+		closeSync(dirFd)
+	}
 }
 const keyFor = (target: string) => `pm-grant:${PM_GRANT_CHAIN_ID}:${target.toLowerCase()}`
 
-/** Grant one target. Refusals throw before any signing. Intent is durable before the first await. */
-export function runPmGrantAdmin(deps: PmGrantDeps, targetIn: unknown): Promise<{ target: string; hash: string | null; status: PmGrantStatus }> {
+/**
+ * Registered derived-target variant (B6). Used for a wallet that the CL enrollment engine derived itself.
+ * It does not read `targets`. Every condition below must hold, otherwise the call is refused before any signing:
+ * 1) enabled, deny list non-empty, target not denied, not VDR, not PM, not zero;
+ * 2) target is the address of this PM's enrollment row, and that row has reached `authorized`;
+ * 3) HD re-derivation of the row coordinate equals the target, the signer holds a non-PM key for it, and it is a pool-array member.
+ */
+export type DerivedEnrollmentFact = { account: number; index: number; child?: number; address: string; pm: string; stage: string }
+export type DerivedTargetFacts = {
+	enrollment: DerivedEnrollmentFact | undefined
+	deriveAddress(account: number, child: number): string
+	keyRole(address: string): string | undefined
+	inPoolArray(address: string): boolean
+}
+/** Stage order of the CL enrollment state machine. The engine owns the vocabulary; B4b appends the admin and funding stages. */
+const ENROLLMENT_STAGE_ORDER = ['planned', 'armed', 'authorized', 'admin-armed', 'admin-authorized', 'funded', 'active'] as const
+function reachedAuthorized(stage: string): boolean {
+	const at = ENROLLMENT_STAGE_ORDER.indexOf(stage as typeof ENROLLMENT_STAGE_ORDER[number])
+	return at >= ENROLLMENT_STAGE_ORDER.indexOf('authorized')
+}
+export function checkRegisteredDerivedTarget(targetIn: unknown, pmAddress: string, cfg: PmGrantConfig | undefined, facts: DerivedTargetFacts): string {
+	if (!cfg || cfg.enabled !== true) throw denied('pm grant admin is disabled')
+	if (typeof targetIn !== 'string' || !isAddress(targetIn)) throw new SignerError(ErrorCode.INVALID_PARAMS, 'target must be an address')
+	const target = getAddress(targetIn)
+	const low = target.toLowerCase()
+	if (low === '0x0000000000000000000000000000000000000000') throw denied('zero address')
+	const deny = new Set((cfg.denyAddresses ?? []).map((a) => getAddress(a).toLowerCase()))
+	if (deny.size === 0) throw denied('deny list not configured; refusing (fail closed)')
+	if (deny.has(low)) throw denied('address is on the deny list')
+	if (low === PM_GRANT_VDR.toLowerCase()) throw denied('target is the contract itself')
+	if (low === getAddress(pmAddress).toLowerCase()) throw denied('target is the PM address')
+	const row = facts.enrollment
+	if (!row || row.address.toLowerCase() !== low || getAddress(row.pm) !== getAddress(pmAddress)) {
+		throw denied('target is not a registered derived enrollment of the current PM')
+	}
+	if (!reachedAuthorized(row.stage)) throw denied(`derived enrollment has not reached authorized (${row.stage})`)
+	let rederived: string
+	try {
+		rederived = getAddress(facts.deriveAddress(row.account, row.child ?? row.index))
+	} catch {
+		throw denied('HD re-derivation failed for the registered coordinate')
+	}
+	if (rederived.toLowerCase() !== low) throw denied('HD re-derivation disagrees with the registered target')
+	const role = facts.keyRole(target)
+	if (role === undefined || role === 'pm') throw denied('registered target has no non-PM key in the signer')
+	if (!facts.inPoolArray(target)) throw denied('registered target is not a member of the pool array')
+	return target
+}
+
+type GrantResult = { target: string; hash: string | null; status: PmGrantStatus }
+
+/** Grant one target from the reviewed allowlist. Refusals throw before any signing. Intent is durable before the first await. */
+export function runPmGrantAdmin(deps: PmGrantDeps, targetIn: unknown): Promise<GrantResult> {
+	return grantSerialized(deps, () => checkPmGrantTarget(targetIn, deps.pmAddress, deps.cfg))
+}
+
+/** Grant a registered derived target (B6 variant). Same one-shot key and state file as the manual path. */
+export function runRegisteredPmGrantAdmin(deps: PmGrantDeps, targetIn: unknown, facts: () => DerivedTargetFacts): Promise<GrantResult> {
+	return grantSerialized(deps, () => checkRegisteredDerivedTarget(targetIn, deps.pmAddress, deps.cfg, facts()))
+}
+
+/** Shared grant body. Runs only inside pmGrantSerial; `resolveTarget` performs the variant's refusal checks first. */
+function grantSerialized(deps: PmGrantDeps, resolveTarget: () => string): Promise<GrantResult> {
 	return pmGrantSerial(async () => {
 		const now = deps.now ?? (() => new Date())
-		const target = checkPmGrantTarget(targetIn, deps.pmAddress, deps.cfg)
+		const target = resolveTarget()
 		const key = keyFor(target)
 		const state = readState(deps.statePath)
 		const prior = state[target.toLowerCase()]
@@ -175,21 +262,32 @@ export function runPmGrantAdmin(deps: PmGrantDeps, targetIn: unknown): Promise<{
 	})
 }
 
-/** Reconcile a target that is pending, sent or uncertain. Reads chain state; never signs. */
-export function reconcilePmGrant(deps: PmGrantDeps, targetIn: unknown): Promise<{ target: string; status: PmGrantStatus }> {
+/**
+ * Reconcile a target that is pending, sent or uncertain. Reads chain state and the trusted journal; never signs.
+ * B6: when the trusted journal holds no transaction for the key (undefined) and the chain shows no admin,
+ * nothing was broadcast and the PM nonce was not consumed, so the record becomes `aborted` and the same key may be re-sent.
+ */
+export function reconcilePmGrant(deps: PmGrantDeps, targetIn: unknown, facts?: () => DerivedTargetFacts): Promise<{ target: string; status: PmGrantStatus }> {
 	return pmGrantSerial(async () => {
-		const target = checkPmGrantTarget(targetIn, deps.pmAddress, deps.cfg)
+		// A registered derived target is reconciled with its enrollment facts; otherwise the reviewed allowlist applies.
+		const target = facts === undefined
+			? checkPmGrantTarget(targetIn, deps.pmAddress, deps.cfg)
+			: checkRegisteredDerivedTarget(targetIn, deps.pmAddress, deps.cfg, facts())
 		const state = readState(deps.statePath)
 		const rec = state[target.toLowerCase()]
 		if (!rec) throw denied('no grant record for this target')
 		if (rec.status === 'confirmed' || rec.status === 'failed') return { target, status: rec.status }
-		const hash = rec.hash ?? deps.journalHash(rec.idempotencyKey)
+		// Throws when the journal is untrusted, leaving the state file unchanged.
+		const journaled = rec.hash === undefined ? deps.journalLookup(rec.idempotencyKey) : undefined
+		const hash = rec.hash ?? journaled?.hash ?? null
 		let next: PmGrantStatus = rec.status
 		if (BigInt(await deps.reader.call(PM_GRANT_VDR, IFACE.encodeFunctionData('admins', [target]))) === 1n) next = 'confirmed'
 		else if (hash) {
 			const r = await deps.reader.receipt(hash)
 			if (r && r.status === '0x1') next = 'confirmed'
 			else if (r && r.status === '0x0') next = 'failed'
+		} else if (rec.hash === undefined && journaled === undefined) {
+			next = 'aborted'
 		}
 		state[target.toLowerCase()] = { ...rec, status: next, hash: hash ?? rec.hash }
 		writeState(deps.statePath, state)

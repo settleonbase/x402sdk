@@ -629,7 +629,11 @@ export class SignerService {
 				const r = await this.txm.send({ ...req, from: pm })
 				return { hash: r.hash ?? null, from: r.from, status: r.status }
 			},
-			journalHash: (key: string) => this.txm.get({ idempotencyKey: key, client: PM_GRANT_CLIENT })?.hash ?? null,
+			// Trusted journal only: throws when untrusted, so reconcile can never read an absent record as proof of no transaction.
+			journalLookup: (key: string) => {
+				const record = this.txm.getTrustedTransaction(PM_GRANT_CLIENT, key)
+				return record === undefined ? undefined : { hash: record.hash ?? null }
+			},
 			audit: (e: Record<string, unknown>) => this.audit.write(e as never),
 		}
 	}
