@@ -314,12 +314,15 @@ test('embedded helper returns false when the reporter refuses for an invalid pub
 		}
 		assert.equal(result.thrown, undefined, 'an invalid fallback URL is a marked refusal, not an unexpected throw')
 		assert.equal(result.value, false, 'the helper returns false')
-		const refusal = lines.find((line) => line.includes('[validatorClRewardPayout] refusing to start'))
-		assert.ok(refusal, 'the reporter logs its refusing line for fallback URLs')
-		assert.ok(refusal!.includes('DEPOSIT_RPC_FALLBACK_URL_INVALID'), refusal)
-		assert.equal(refusal!.includes('leak-user'), false, 'refusal log must not embed userinfo')
-		assert.equal(refusal!.includes('leak-pass'), false, 'refusal log must not embed userinfo')
-		assert.equal(refusal!.includes('https://'), false, 'refusal log must not embed URL')
+		// Every refusal line the start path logged (S3), not only the first: the reporter's line and the embedded paraphrase.
+		const refusalLines = lines.filter((line) => line.includes('refusing to start') || line.includes('embedded CL reward reporter disabled'))
+		assert.equal(refusalLines.length, 2, `the reporter line and the embedded paraphrase are both logged: ${refusalLines.join(' | ')}`)
+		for (const refusal of refusalLines) {
+			assert.ok(refusal.includes('DEPOSIT_RPC_FALLBACK_URL_INVALID'), refusal)
+			assert.equal(refusal.includes('leak-user'), false, 'refusal line must not embed userinfo')
+			assert.equal(refusal.includes('leak-pass'), false, 'refusal line must not embed userinfo')
+			assert.equal(refusal.includes('https://'), false, 'refusal line must not embed URL')
+		}
 		assert.equal(existsSync(`${projection}.fence`), false, 'no stop fence is left')
 		assert.deepEqual(readdirSync(dir), [], 'nothing is written')
 	} finally {

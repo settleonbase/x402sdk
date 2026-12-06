@@ -12,7 +12,6 @@ import {
 	__engHarnessResetClaimRpcBootstrap,
 	__engHarnessSetClaimRpcProbe,
 	bootstrapClaimRpcEndpoints,
-	claimRpcFallbackRefusalMessage,
 	claimRpcSource,
 	createClaimRpcProvider,
 	formatClaimRpcSourceLabel,
@@ -132,6 +131,22 @@ test('parseClaimRpcFallbackUrls: refuses trailing-dot, percent non-whitelist, ID
 	// Percent-decoding a whitelist host still matches the set (WHATWG), never leaks the encoded form in errors.
 	const decoded = parseClaimRpcFallbackUrls('https://rpc1%2econet%2enetwork')
 	assert.deepEqual(decoded.map((e) => e.tag), ['rpc1'])
+})
+
+test('parseClaimRpcFallbackUrls: an empty query or an empty fragment is refused as path_refused (K1 review M1)', () => {
+	const entries = ['https://rpc1.conet.network?', 'https://rpc1.conet.network/?', 'https://rpc1.conet.network#', 'https://rpc1.conet.network/#']
+	for (const entry of entries) {
+		assert.throws(
+			() => parseClaimRpcFallbackUrls(entry),
+			(error: unknown) => {
+				const message = (error as Error).message
+				assert.equal(message, 'DEPOSIT_RPC_FALLBACK_URL_INVALID segment 1: path_refused', entry)
+				assert.equal(message.includes('rpc1.conet.network'), false, `must not embed the URL: ${message}`)
+				return true
+			},
+			entry,
+		)
+	}
 })
 
 test('parseClaimRpcFallbackUrls: single host (rpc1-only or publicrpc-only) is allowed', () => {
@@ -394,6 +409,78 @@ test('sendJsonRpcWithClaimFallback: concurrent MISMATCH drops by object identity
 	)
 })
 
+test('sendJsonRpcWithClaimFallback: a concurrent drop of an earlier slot does not skip the next untried object (K1 review M2)', async () => {
+	// Timing from the review: X verifies local and gets MISMATCH; Y verifies local, gets UNKNOWN, and moves on to rpc1.
+	// X drops local, so rpc1 moves to index 0 while Y still waits on it. Y must not lose publicrpc.
+	const local = unverified('local', 'https://local.test/')
+	const rpc1 = unverified('rpc1', 'https://rpc1.conet.network/')
+	const publicrpc = verified('publicrpc', 'https://publicrpc.conet.network/')
+	const endpoints: ClaimRpcTrackedEndpoint[] = [local, rpc1, publicrpc]
+	let releaseLocal!: () => void
+	const gateLocal = new Promise<void>((resolve) => {
+		releaseLocal = resolve
+	})
+	let releaseRpc1!: () => void
+	const gateRpc1 = new Promise<void>((resolve) => {
+		releaseRpc1 = resolve
+	})
+	let localVerifies = 0
+	const verifyOne = async (ep: ClaimRpcTrackedEndpoint) => {
+		if (ep === local) {
+			localVerifies += 1
+			if (localVerifies === 1) {
+				await gateLocal
+				return 'mismatch' as const
+			}
+			return 'unknown' as const
+		}
+		if (ep === rpc1) {
+			await gateRpc1
+			return 'mismatch' as const
+		}
+		return 'ok' as const
+	}
+	const sendOne = async (url: string) => ({
+		ok: true,
+		status: 200,
+		json: { jsonrpc: '2.0', id: 1, result: url.includes('publicrpc') ? '0xpub' : '0xrpc1' },
+	})
+	const options = { verifyOne, sendOne, onSourceChange: () => {} }
+	const pX = sendJsonRpcWithClaimFallback(endpoints, { id: 1, method: 'eth_chainId', params: [] }, options)
+	const pY = sendJsonRpcWithClaimFallback(endpoints, { id: 2, method: 'eth_chainId', params: [] }, options)
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	assert.equal(localVerifies, 2, 'X and Y both verify local')
+	releaseLocal()
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	releaseRpc1()
+	const [rX, rY] = await Promise.all([pX, pY])
+	assert.equal((rY[0] as { result: string }).result, '0xpub', 'Y reaches publicrpc and returns its result, without RPC_CHAIN_ID_UNKNOWN')
+	assert.equal((rX[0] as { result: string }).result, '0xpub')
+	assert.deepEqual(
+		endpoints.map((e) => e.tag),
+		['publicrpc'],
+		'local and rpc1 are dropped by identity',
+	)
+})
+
+test('sendJsonRpcWithClaimFallback: a mismatch drop advances to the next untried object in the same call (K1 review M2)', async () => {
+	const local = unverified('local', 'https://local.test/')
+	const rpc1 = verified('rpc1', 'https://rpc1.conet.network/')
+	const endpoints: ClaimRpcTrackedEndpoint[] = [local, rpc1]
+	const hits: string[] = []
+	const rows = await sendJsonRpcWithClaimFallback(endpoints, { id: 1, method: 'eth_chainId', params: [] }, {
+		verifyOne: async () => 'mismatch',
+		sendOne: async (url) => {
+			hits.push(url)
+			return { ok: true, status: 200, json: { jsonrpc: '2.0', id: 1, result: '0xrpc1' } }
+		},
+		onSourceChange: () => {},
+	})
+	assert.equal((rows[0] as { result: string }).result, '0xrpc1')
+	assert.deepEqual(hits, ['https://rpc1.conet.network/'], 'the dropped slot is never sent; the next untried one is')
+	assert.deepEqual(endpoints.map((e) => e.tag), ['rpc1'])
+})
+
 test('sendJsonRpcWithClaimFallback: unverified endpoint never returns business result', async () => {
 	const endpoints: ClaimRpcTrackedEndpoint[] = [
 		unverified('local', 'https://local.test/'),
@@ -444,7 +531,7 @@ test('scheduleClaimRpcBootstrapAfterChallenge: production catch path handles boo
 	}
 })
 
-test('handleClaimRpcBootstrapFailure: catch path does not produce unhandledRejection', async () => {
+test('handleClaimRpcBootstrapFailure: a rejection handed over by a catch written in this test leaves no unhandledRejection (S4: the production .catch site is covered by the scheduling test above)', async () => {
 	__engHarnessResetClaimRpcBootstrap()
 	let unhandled = 0
 	const onUnhandled = () => {

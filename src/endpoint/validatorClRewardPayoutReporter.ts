@@ -82,6 +82,9 @@ export function parseClaimRpcFallbackUrls(raw: string | undefined): ClaimRpcEndp
 	let segment = 0
 	for (const part of parts) {
 		segment += 1
+		// K1 review M1: an empty query ("?") or an empty fragment ("#") is still a query or a fragment. The URL parser reports
+		// both as empty strings, so the raw segment is checked here, before parsing.
+		if (part.includes('?') || part.includes('#')) throwClaimRpcFallbackRefusal(segment, 'path_refused')
 		let parsed: URL
 		try {
 			parsed = new URL(part)
@@ -251,14 +254,18 @@ export async function sendJsonRpcWithClaimFallback(
 	const onSourceChange = opts?.onSourceChange ?? refreshClaimRpcSourceLabel
 	const body = JSON.stringify(payload)
 	let lastError: unknown
-	for (let i = 0; i < endpoints.length; ) {
-		const ep = endpoints[i]!
+	// K1 review M2: the walk is by object identity, not by index. Each round takes the first untried object of the current
+	// array, so a drop or a verify by a concurrent request cannot skip or repeat a slot.
+	const tried = new Set<ClaimRpcTrackedEndpoint>()
+	const nextUntried = (): ClaimRpcTrackedEndpoint | undefined => endpoints.find((e) => !tried.has(e))
+	for (let ep = nextUntried(); ep !== undefined; ep = nextUntried()) {
+		tried.add(ep)
 		if (!ep.verified) {
 			if (!verifyOne) {
 				lastError = new Error('CLAIM_RPC_ENDPOINT_UNVERIFIED')
-				if (i + 1 < endpoints.length) {
-					onFallback(ep.tag, endpoints[i + 1]!.tag, 'unverified')
-					i += 1
+				const next = nextUntried()
+				if (next) {
+					onFallback(ep.tag, next.tag, 'unverified')
 					continue
 				}
 				throw lastError
@@ -275,14 +282,15 @@ export async function sendJsonRpcWithClaimFallback(
 				onSourceChange()
 				if (endpoints.length === 0) throw new Error('CLAIM_RPC_ALL_ENDPOINTS_FAILED')
 				if (idx < 0) continue
-				if (idx < endpoints.length) onFallback(ep.tag, endpoints[idx]!.tag, 'chain_mismatch')
-				else throw new Error('CLAIM_RPC_ALL_ENDPOINTS_FAILED')
+				const next = nextUntried()
+				if (!next) throw new Error('CLAIM_RPC_ALL_ENDPOINTS_FAILED')
+				onFallback(ep.tag, next.tag, 'chain_mismatch')
 				continue
 			} else {
 				lastError = new Error('RPC_CHAIN_ID_UNKNOWN')
-				if (i + 1 < endpoints.length) {
-					onFallback(ep.tag, endpoints[i + 1]!.tag, 'unverified_probe')
-					i += 1
+				const next = nextUntried()
+				if (next) {
+					onFallback(ep.tag, next.tag, 'unverified_probe')
 					continue
 				}
 				throw lastError
@@ -293,9 +301,9 @@ export async function sendJsonRpcWithClaimFallback(
 			if (!response.ok) {
 				const reason = `http_${response.status || 0}`
 				lastError = new Error(`CLAIM_RPC_HTTP_${response.status || 0}`)
-				if (i + 1 < endpoints.length) {
-					onFallback(ep.tag, endpoints[i + 1]!.tag, reason)
-					i += 1
+				const next = nextUntried()
+				if (next) {
+					onFallback(ep.tag, next.tag, reason)
 					continue
 				}
 				throw lastError
@@ -306,9 +314,9 @@ export async function sendJsonRpcWithClaimFallback(
 			const rpcError = rows.find((row) => row != null && typeof row === 'object' && 'error' in (row as object) && (row as { error?: unknown }).error != null)
 			if (rpcError) {
 				lastError = new Error('CLAIM_RPC_JSON_RPC_ERROR')
-				if (i + 1 < endpoints.length) {
-					onFallback(ep.tag, endpoints[i + 1]!.tag, 'json_rpc_error')
-					i += 1
+				const next = nextUntried()
+				if (next) {
+					onFallback(ep.tag, next.tag, 'json_rpc_error')
 					continue
 				}
 				return rows
@@ -316,9 +324,9 @@ export async function sendJsonRpcWithClaimFallback(
 			return rows
 		} catch (error) {
 			lastError = error
-			if (i + 1 < endpoints.length) {
-				onFallback(ep.tag, endpoints[i + 1]!.tag, classifyClaimRpcFailure(error))
-				i += 1
+			const next = nextUntried()
+			if (next) {
+				onFallback(ep.tag, next.tag, classifyClaimRpcFailure(error))
 				continue
 			}
 			throw error
@@ -1272,10 +1280,12 @@ function makeReadContract(addr: string, provider: ethers.JsonRpcProvider): ether
 	return new ethers.Contract(addr, PAYOUT_ABI, provider)
 }
 
-/** True when the Claim path wraps public HTTPS fallbacks (observable for tests without reading URLs). */
+// @qa-begin
+/** True when the Claim path wraps public HTTPS fallbacks (observable for tests without reading URLs). Used by the test suite only. */
 export function isClaimRpcFallbackProvider(provider: ethers.JsonRpcProvider): boolean {
 	return provider instanceof ClaimRpcFallbackProvider
 }
+// @qa-end
 
 export function createClaimRpcProvider(): ethers.JsonRpcProvider {
 	// @qa-begin
