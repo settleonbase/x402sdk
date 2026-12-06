@@ -13,6 +13,7 @@ const GRANT_METHOD = 'clPool.addRedeemAdmin'
 const GRANT_GAS_CAP = 150_000n
 const VDR = new Interface([
 	'function addRedeemAdmin(address)',
+	'function admins(address) view returns (bool)',
 	'function redeemAdmins(address) view returns (bool)',
 	'event RedeemAdminAdded(address indexed account)',
 ])
@@ -240,6 +241,33 @@ export class ClSignerPool {
 		return { wallets: usable, complete }
 	}
 
+	/**
+	 * Per-role readiness of the ACTIVE registry members (r2.7 B4a). Read-only: no transaction and no state change.
+	 * withdrawReady: some wallet holds admin with at least the minimum Gas. fullyReady: the pool has minWallets, every member is active,
+	 * and every member holds admin and redeemAdmin with at least the minimum Gas.
+	 */
+	async readiness(): Promise<{ withdrawReady: boolean; fullyReady: boolean; wallets: { address: string; roles: { admin: boolean; redeemAdmin: boolean }; balance: string }[] }> {
+		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
+		await this.checkChain()
+		const registry = this.registry()
+		const active = registry.addresses.filter((_address, index) => {
+			const row = this.enrollments.get(index)
+			return !row || (row.stage === 'active' && row.account === registry.account && row.address === registry.addresses[index])
+		})
+		const minimum = BigInt(this.config.minGasBalanceWei)
+		const rows = await Promise.all(active.map(async (address) => {
+			const [admin, redeemAdmin, balance] = await Promise.all([this.adminRole(address, 'latest'), this.role(address, 'latest'), this.balance(address)])
+			return { address, roles: { admin, redeemAdmin }, balance }
+		}))
+		const funded = (row: (typeof rows)[number]) => row.balance >= minimum
+		return {
+			withdrawReady: rows.some((row) => row.roles.admin && funded(row)),
+			fullyReady: registry.addresses.length >= this.config.minWallets && active.length === registry.addresses.length &&
+				rows.every((row) => row.roles.admin && row.roles.redeemAdmin && funded(row)),
+			wallets: rows.map((row) => ({ address: row.address, roles: row.roles, balance: row.balance.toString() })),
+		}
+	}
+
 	private async tick(): Promise<void> {
 		if (this.managing || !this.journalAvailable || !this.deps.canManage()) return
 		this.managing = true
@@ -399,6 +427,18 @@ export class ClSignerPool {
 		])
 		if (typeof raw !== 'string' || !/^0x0{63}[01]$/i.test(raw)) {
 			throw new SignerError(ErrorCode.UPSTREAM, 'CL pool redeemAdmin read is not a canonical boolean')
+		}
+		return raw.endsWith('1')
+	}
+
+	/** Admin (withdrawNativeBatch) role, read with the same canonical-boolean rule as `role`. */
+	private async adminRole(address: string, at: Anchor | 'latest'): Promise<boolean> {
+		const raw: unknown = await this.deps.provider().send('eth_call', [
+			{ to: this.config.contract, data: VDR.encodeFunctionData('admins', [address]) },
+			at === 'latest' ? at : { blockHash: at.hash, requireCanonical: true },
+		])
+		if (typeof raw !== 'string' || !/^0x0{63}[01]$/i.test(raw)) {
+			throw new SignerError(ErrorCode.UPSTREAM, 'CL pool admin read is not a canonical boolean')
 		}
 		return raw.endsWith('1')
 	}

@@ -207,6 +207,8 @@ export class SignerService {
 			this.p.gasState,
 			config.gasKeeper.postSignEnabled === true,
 		)
+		// CL cluster wallets are the ACTIVE members of the CL pool array. Their top-up is separate from the Lab post-sign path (r2.7 B4a).
+		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray)
 		this.txm.setPostSignHook(async (_client, address, internal) => {
 			if (!internal) await this.postSignBalanceCheck(address)
 		})
@@ -313,6 +315,23 @@ export class SignerService {
 	}
 
 	clPoolStatus(): unknown { return this.clPool?.status() ?? { enabled: false } }
+
+	/**
+	 * Local readiness and cluster status (r2.7 B4a): per-role readiness of the active CL wallets, the cluster membership epoch and queue
+	 * counts, and the expansion placeholder (the engine is not implemented yet; B4b fills it). Read-only; no socket command yet (B5c).
+	 */
+	async clReadinessStatus(): Promise<unknown> {
+		const pool = this.clPool
+		if (!pool) return { enabled: false }
+		const readiness = await pool.readiness()
+		const cluster = this.clCluster?.status()
+		return {
+			...readiness,
+			epoch: cluster?.epoch ?? 0,
+			cluster: cluster ?? null,
+			expansion: { implemented: false, queued: this.clCluster?.pendingRequests() ?? 0, maxWallets: pool.config.maxWallets, wallets: readiness.wallets.length },
+		}
+	}
 
 	listArrays(): unknown {
 		return (this.registry?.arrays ?? []).map((a) => ({ ...a }))
@@ -775,15 +794,19 @@ export class SignerService {
 		})
 	}
 
-	/** Resolves once the wallet has no unfinished signed transaction: the txManager record is terminal and the receipt finalized. */
-	private clWalletCompletion(wallet: string): Promise<void> {
-		return new Promise<void>((resolve) => {
+	/**
+	 * Resolves once the wallet has no unfinished signed transaction (the txManager record is terminal and the receipt finalized), and then its
+	 * gas is confirmed: a balance below 0.001 CNET is topped up to 0.1 first. The wallet stays out of the queue until then (R-PET23, r2.7 B4a).
+	 */
+	private async clWalletCompletion(wallet: string): Promise<void> {
+		await new Promise<void>((resolve) => {
 			const check = () => {
 				if (this.txm.inflightCount(CL_CHAIN_ID, wallet) === 0) resolve()
 				else setTimeout(check, 250).unref()
 			}
 			check()
 		})
+		await this.gasKeeper.holdClusterWallet(wallet)
 	}
 
 	/** Adds idle, eligible settlement wallets to the cluster. Wallets with an open signed transaction join after completion. */

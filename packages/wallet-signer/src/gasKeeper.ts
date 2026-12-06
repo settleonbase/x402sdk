@@ -48,6 +48,14 @@ export const LAB_POSTSIGN_TARGET_WEI = 100_000_000_000_000_000n
  * ceiling as its fee cap; it does not read the shared per-chain `maxFeePerGasWei`, which belongs to the other keeper wallets.
  */
 export const LAB_POSTSIGN_MAX_FEE_WEI = 30_000_000n
+/**
+ * CL signing-wallet cluster top-up (r2.7 B4a, R-PET23). Separate from the Lab post-sign constants above, which are not changed.
+ * A wallet below 0.001 CNET is topped up to 0.1 CNET, at no more than 0.03 Gwei, from the PM balance only.
+ */
+export const CL_CLUSTER_CHAIN_ID = GAS_KEEPER_CHAIN_ID
+export const CL_CLUSTER_GAS_THRESHOLD_WEI = 1_000_000_000_000_000n
+export const CL_CLUSTER_GAS_TARGET_WEI = 100_000_000_000_000_000n
+export const CL_CLUSTER_GAS_MAX_FEE_WEI = 30_000_000n
 
 const OWNER_CALL = '0x8da5cb5b'
 
@@ -239,6 +247,29 @@ export function activeArrayAddresses(registry: RegistryBody, chainId: number, ar
 	return out
 }
 
+/**
+ * Eligibility of a CL cluster signing wallet for a top-up (r2.7 B4a). It is deliberately not `isPostSignArrayTarget`: the wallet must be an
+ * ACTIVE member of the named CL array, not the PM, not denied, and a plain account. The PM is refused even if it is in the array.
+ */
+export async function isClusterArrayTarget(
+	chainId: number,
+	address: string,
+	registry: RegistryBody,
+	pm: string,
+	denied: ReadonlySet<string>,
+	reader: Pick<OwnerReader, 'getCode'>,
+	arrayName: string,
+): Promise<{ ok: boolean; reason?: string }> {
+	const key = getAddress(address).toLowerCase()
+	if (key === getAddress(pm).toLowerCase()) return { ok: false, reason: 'pm' }
+	if (denied.has(key)) return { ok: false, reason: 'denied' }
+	if (!activeArrayAddresses(registry, chainId, arrayName).has(key)) return { ok: false, reason: 'not-active-member' }
+	let code = ''
+	try { code = await reader.getCode(getAddress(address)) } catch { return { ok: false, reason: 'code' } }
+	if (!isEmptyRuntimeCode(code)) return { ok: false, reason: 'code' }
+	return { ok: true }
+}
+
 export type SpendStatus = 'pending' | 'settled' | 'released'
 
 export type SpendRow = {
@@ -270,6 +301,8 @@ export class GasKeeper {
 	private running = false
 	private queue: Promise<void> = Promise.resolve()
 	private postSignActive = new Map<string, Promise<void>>()
+	private clusterArray?: string
+	private readonly clusterHolds = new Map<string, { promise: Promise<void>; resolve: () => void }>()
 
 	constructor(
 		private readonly chains: Record<string, GasKeeperChain>,
@@ -321,6 +354,133 @@ export class GasKeeper {
 		const run = this.serialize(() => this.checkPostSign(address)).finally(() => this.postSignActive.delete(key))
 		this.postSignActive.set(key, run)
 		return run
+	}
+
+	/** Names the CL registry array whose ACTIVE members are cluster signing wallets (r2.7 B4a). Without it, no cluster top-up runs. */
+	enableClusterGas(arrayName: string): void {
+		this.clusterArray = arrayName
+	}
+
+	/**
+	 * Holds a cluster wallet out of the queue until its top-up is confirmed (R-PET23, B4a). Resolves when the balance is at least
+	 * CL_CLUSTER_GAS_THRESHOLD_WEI after confirmation. A failed or unconfirmed attempt keeps the hold: the wallet never returns early.
+	 * The periodic tick retries with the same durable row. One open row per wallet, so a repeated call never sends twice.
+	 */
+	holdClusterWallet(rawAddress: string): Promise<void> {
+		const address = getAddress(rawAddress).toLowerCase()
+		const existing = this.clusterHolds.get(address)
+		if (existing) return existing.promise
+		let resolve!: () => void
+		const promise = new Promise<void>((res) => { resolve = res })
+		this.clusterHolds.set(address, { promise, resolve })
+		this.audit.write({ event: 'cl.cluster.gas.hold', chainId: CL_CLUSTER_CHAIN_ID, address })
+		void this.serialize(() => this.clusterAttempt(address)).then((funded) => this.settleClusterHold(address, funded))
+		return promise
+	}
+
+	private settleClusterHold(address: string, funded: boolean): void {
+		if (!funded) return
+		const hold = this.clusterHolds.get(address)
+		if (!hold) return
+		this.clusterHolds.delete(address)
+		this.audit.write({ event: 'cl.cluster.gas.ready', chainId: CL_CLUSTER_CHAIN_ID, address })
+		hold.resolve()
+	}
+
+	/** Periodic retry: visits held wallets and every ACTIVE cluster member, so a wallet below the threshold is topped up after a restart too. */
+	private async runClusterGas(reg: RegistryBody): Promise<void> {
+		if (!this.clusterArray || !this.keyring.unlocked) return
+		const members = [...activeArrayAddresses(reg, CL_CLUSTER_CHAIN_ID, this.clusterArray)]
+		const targets = new Set<string>([...this.clusterHolds.keys(), ...members])
+		for (const address of targets) {
+			if (!this.keyring.unlocked) return
+			this.settleClusterHold(address, await this.clusterAttempt(address))
+		}
+	}
+
+	/**
+	 * One top-up step for one cluster wallet. Returns true only when the balance is at least the threshold. A pending row is waited on, never
+	 * re-sent. Every refusal or failure returns false, parks the wallet (through its hold), and raises an audit event and an alert.
+	 */
+	private async clusterAttempt(rawAddress: string): Promise<boolean> {
+		const chainId = CL_CLUSTER_CHAIN_ID
+		const chainKey = String(chainId)
+		const address = getAddress(rawAddress)
+		const lower = address.toLowerCase()
+		const defer = (reason: string, extra: Record<string, string> = {}): false => {
+			this.audit.write({ event: 'cl.cluster.gas.defer', chainId, address: lower, reason, ...extra })
+			return false
+		}
+		try {
+			const reg = this.registry()
+			const arrayName = this.clusterArray
+			if (!arrayName || !reg || !this.keyring.pmAddress) return defer('registry-or-pm-unavailable')
+			if (!this.keyring.unlocked) return defer('signer-locked')
+			const provider = this.txm.provider(chainId)
+			const pm = getAddress(reg.pm)
+			if (pm !== getAddress(this.keyring.pmAddress)) return defer('pm-registry-binding')
+			const eligible = await isClusterArrayTarget(chainId, address, reg, pm, this.denied(), provider, arrayName)
+			if (!eligible.ok) {
+				this.alerter.send('warn', `cl-gas-refused:${chainKey}:${lower}`, `CL wallet ${address} is not eligible for a top-up (${eligible.reason})`)
+				return defer(eligible.reason ?? 'refused')
+			}
+			const state = this.loadState()
+			if (!state) return false
+			let balance = await this.readBalance(provider, address)
+			let row = openRow(state, chainKey, lower)
+			let resumable = false
+			if (row) {
+				const gate = this.settleOpenRow(row)
+				this.saveState(state)
+				if (gate === 'busy') return defer('pending-topup', { idempotencyKey: row.idempotencyKey })
+				if (gate === 'resume') resumable = true
+				else {
+					row = undefined
+					balance = await this.readBalance(provider, address)
+				}
+			}
+			if (balance >= CL_CLUSTER_GAS_THRESHOLD_WEI) {
+				// A resumable row was never broadcast and is no longer needed: release it so no late send can follow.
+				if (resumable && row) { row.status = 'released'; this.saveState(state) }
+				return true
+			}
+			const fee = await provider.getFeeData()
+			const worstFee = worstFeeWei(fee.gasPrice, fee.maxFeePerGas)
+			if (worstFee === undefined) throw new Error('fee response unavailable')
+			if (worstFee > CL_CLUSTER_GAS_MAX_FEE_WEI) {
+				this.alerter.send('warn', `cl-gas-fee:${chainKey}:${lower}`, `CL wallet ${address} top-up waits for the fee to fall under 0.03 Gwei`)
+				return defer('fee-cap', { worstFeeWei: worstFee.toString() })
+			}
+			const amount = row ? BigInt(row.amountWei) : CL_CLUSTER_GAS_TARGET_WEI - balance
+			const gasReserve = NATIVE_TOPUP_GAS_LIMIT * worstFee
+			const pmBalance = await this.readBalance(provider, pm)
+			if (pmBalance < amount + gasReserve) {
+				this.alerter.send('critical', `pm-empty:${chainId}`, `PM cannot cover CL wallet top-up of ${address} plus gas`)
+				return defer('pm-short', { amountWei: amount.toString() })
+			}
+			if (!row) {
+				const attempt = nextAttempt(state, chainKey, lower)
+				row = { idempotencyKey: gasKeeperTopupIdempotencyKey(chainId, lower, attempt), chainId: chainKey, address: lower, amountWei: amount.toString(), recordedAt: new Date().toISOString(), status: 'pending', attempt }
+				state.spend.push(row)
+				// Durable before broadcast, so a restart resumes the same key and does not mint a second attempt.
+				this.saveState(state)
+			}
+			const sent = await this.broadcast(state, chainId, pm, address, row)
+			if (!sent) return defer('broadcast-failed', { idempotencyKey: row.idempotencyKey })
+			this.audit.write({ event: 'cl.cluster.gas.topup', chainId, address: lower, amountWei: row.amountWei, idempotencyKey: row.idempotencyKey })
+			if (row.status !== 'settled') return false
+			return (await this.readBalance(provider, address)) >= CL_CLUSTER_GAS_THRESHOLD_WEI
+		} catch (e) {
+			this.alerter.send('warn', `cl-gas-unavailable:${chainKey}:${lower}`, `CL wallet top-up unavailable for ${address}: ${errorMessage(e)}`)
+			this.audit.write({ event: 'cl.cluster.gas.unavailable', chainId, address: lower, reason: errorMessage(e) })
+			return false
+		}
+	}
+
+	private async readBalance(provider: { getBalance(address: string): Promise<bigint> }, address: string): Promise<bigint> {
+		const balance = await provider.getBalance(address)
+		if (typeof balance !== 'bigint' || balance < 0n) throw new Error('balance response is not a non-negative bigint')
+		return balance
 	}
 
 	private async checkPostSign(address: string): Promise<void> {
@@ -476,6 +636,9 @@ export class GasKeeper {
 					process.stderr.write(`[gas] chain ${idStr}: ${errorMessage(e)}\n`)
 				})
 			}
+			await this.runClusterGas(reg).catch((e: unknown) => {
+				process.stderr.write(`[gas] cluster: ${errorMessage(e)}\n`)
+			})
 		} finally {
 			this.running = false
 		}
@@ -497,7 +660,9 @@ export class GasKeeper {
 		// Post-sign-only wallets (config `postSignArray`) are not periodic targets: keep them out of the oracle-owner selection so the periodic
 		// keeper neither funds them nor writes a refusal audit and a warn alert for them every cycle.
 		const postSignOnly = activeArrayAddresses(reg, chainId, cfg.postSignArray)
-		const periodicWallets = wallets.filter((w) => !postSignOnly.has(w.toLowerCase()))
+		// CL cluster wallets (r2.7 B4a) have their own top-up path: outside the periodic targets and the shared caps, as the post-sign array is.
+		const clusterOnly = this.clusterArray ? activeArrayAddresses(reg, chainId, this.clusterArray) : new Set<string>()
+		const periodicWallets = wallets.filter((w) => !postSignOnly.has(w.toLowerCase()) && !clusterOnly.has(w.toLowerCase()))
 		const picked = await selectOracleOwnerRecipients(chainId, periodicWallets, reg, bad, p)
 		if (picked.owner === null) {
 			this.alerter.send('warn', `topup-owner-unread:${chainId}`, `gas keeper could not read BeamioOracle.owner on chain ${chainId}`)
@@ -523,7 +688,7 @@ export class GasKeeper {
 		// Open rows of the post-sign (Lab) array belong to the post-sign path (settleOpenRow adopts the journal record); the periodic keeper must not release them.
 		let dropped = false
 		for (const row of state.spend) {
-			if (row.chainId !== chainKey || row.status !== 'pending' || allowed.has(row.address) || postSignOnly.has(row.address) || row.hash) continue
+			if (row.chainId !== chainKey || row.status !== 'pending' || allowed.has(row.address) || postSignOnly.has(row.address) || clusterOnly.has(row.address) || row.hash) continue
 			row.status = 'released'
 			dropped = true
 			this.audit.write({ event: 'gas.topup-refused', chainId, address: row.address, reason: 'ineligible-pending' })
@@ -592,7 +757,7 @@ export class GasKeeper {
 			}
 			const amount = target - bal
 			// Rows of the post-sign (Lab) array are outside the shared caps: they are excluded from this usage.
-			const used = gasKeeperUsage(state.spend.filter((r) => !postSignOnly.has(r.address)), chainKey, address, nowIso)
+			const used = gasKeeperUsage(state.spend.filter((r) => !postSignOnly.has(r.address) && !clusterOnly.has(r.address)), chainKey, address, nowIso)
 			if (used.addressDaily + amount > BigInt(cfg.perAddressDailyWei)) {
 				this.deferTopup(chainId, chainKey, addr, 'address-cap', { amountWei: amount.toString() })
 				continue
