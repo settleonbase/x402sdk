@@ -47,6 +47,7 @@ import { openVault, readVaultFile } from './vault'
 import { openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool } from './clSignerPool'
 import { WalletCluster, type ClusterLease } from './walletCluster'
+import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_VERSION, clWithdrawRequeues, parseClWithdrawRequest } from './clWithdrawAdmission'
 
 /** A settlement child prepared inside the job scope and ready for a cluster lease (r2.7 B3b). */
 type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint> }
@@ -96,6 +97,10 @@ export class SignerService {
 	private readonly clActiveChildren = new Set<string>()
 	/** r2.7 B3b: FIFO lease of settlement wallets. Completion is watched in the cluster, not inside the job scope. */
 	private clCluster?: WalletCluster
+	/** r2.7 B5b: cl-withdraw-v1 requests not yet finished, by (client, key). Dedupes queued and sending requests; an entry leaves when its run ends. */
+	private readonly clWithdrawQueued = new Map<string, { fingerprint: string }>()
+	/** r2.7 B5b: cl-withdraw-v1 requests waiting for a wallet (not yet leased). Intake answers QUEUE_FULL at CL_WITHDRAW_PENDING_MAX. */
+	private clWithdrawPending = 0
 	private readonly p: ReturnType<typeof paths>
 	private readonly clStop: ClScopeStop
 	private readonly walletAllocator: WalletAllocator
@@ -731,6 +736,7 @@ export class SignerService {
 	}
 
 	async acceptClPayment(client: string, p: SendParams & { admissionVersion: unknown }, authentication: VerifiedClRequest | null, work?: ScopeWork) {
+		if (p.admissionVersion === CL_WITHDRAW_VERSION) return this.acceptClWithdraw(client, p, authentication, work)
 		if (!authentication || !this.guardedClIngress || !work || p.admissionVersion !== CL_JOB_VERSION || !this.clAdmission || !this.clPool || !this.hasGuardedClPolicy()) throw denied('unified CL admission is unavailable')
 		this.authorizeClient(client)
 		const chainId = p.chainId === undefined ? CL_CHAIN_ID : Number(p.chainId)
@@ -764,6 +770,76 @@ export class SignerService {
 		// A newly admitted signing request is an event: parked cluster top-ups get one retry each (r2.7 B4a-fix2, R-PET26).
 		this.gasKeeper.retryClusterHolds()
 		return { admissionVersion: CL_JOB_VERSION, paymentKey: reservation.paymentKey, requestFingerprint: reservation.fingerprint, status: 'ACCEPTED' }
+	}
+
+	/**
+	 * cl-withdraw-v1 batch intake (r2.7 B5b, outline v2.1 problem 2). Every refusal happens before a wallet is leased: the stateless request check,
+	 * the batch route shape, the policy (itemsIn, equalArrays, maxItems), then the CL STOP observation. A request whose (client, key) is already
+	 * queued or sending gets the same ACCEPTED answer and is not queued twice. Above CL_WITHDRAW_PENDING_MAX waiting requests the answer is
+	 * QUEUE_FULL and nothing is queued. An accepted request joins the cluster FIFO with the settlement work.
+	 */
+	async acceptClWithdraw(client: string, p: SendParams & { admissionVersion: unknown }, authentication: VerifiedClRequest | null, work?: ScopeWork) {
+		const cluster = this.clCluster
+		if (!authentication || !this.guardedClIngress || !work || !this.clPool || !cluster || this.config.clWithdrawBatch !== true || this.config.clScopeStop !== true) {
+			throw denied('CL withdraw admission is unavailable')
+		}
+		this.authorizeClient(client)
+		const chainId = p.chainId === undefined ? CL_CHAIN_ID : Number(p.chainId)
+		const identity = parseClWithdrawRequest(p, this.clPool.config.contract, chainId)
+		if (!this.clPool.matches(client, identity.array, chainId, identity.to)) throw denied('CL withdraw does not match the configured route')
+		if (!this.clPolicyShape().batch) throw denied('CL withdraw requires the canonical batch policy rule')
+		const decision = this.policy.checkCall({ client, array: identity.array, chainId, to: identity.to, data: identity.data, value: 0n },
+			{ denied: this.denied, registry: this.registrySet() })
+		if (!decision.maxGas) throw denied('CL signer policy must define a positive maximum gas')
+		const seen = client + '\n' + identity.key
+		const answer = { admissionVersion: CL_WITHDRAW_VERSION, paymentKey: identity.key, requestFingerprint: identity.fingerprint, status: 'ACCEPTED' }
+		const sameRequest = (known: { fingerprint: string }) => {
+			if (known.fingerprint !== identity.fingerprint) throw denied('CL withdraw key is already bound to a different request')
+			return answer
+		}
+		const known = this.clWithdrawQueued.get(seen)
+		if (known) return sameRequest(known)
+		const stop = this.openClStop({ client, array: identity.array, chainId, to: identity.to, idempotencyKey: identity.key }, false)
+		try { await stop.recheck() }
+		finally { stop.close() }
+		// The STOP check awaited, so duplicate and capacity are decided again on the synchronous path that queues the request.
+		const again = this.clWithdrawQueued.get(seen)
+		if (again) return sameRequest(again)
+		if (this.clWithdrawPending >= CL_WITHDRAW_PENDING_MAX) throw new SignerError(ErrorCode.QUEUE_FULL, 'CL withdraw queue is full; retry the same key later')
+		const ceiling = BigInt(decision.maxGas)
+		const price = decision.grant.maxGasPriceGwei?.[String(chainId)]
+		const request: SendRequest = {
+			client, array: identity.array, chainId, to: identity.to, data: identity.data, value: 0n, gasLimit: ceiling, maxGas: ceiling, candidates: [],
+			idempotencyKey: identity.key, maxInflightPerKey: decision.grant.maxInflightPerKey ?? 1, method: decision.method, args: decision.args,
+			maxGasPriceWei: price === undefined ? undefined : BigInt(Math.round(price * 1e9)),
+		}
+		const entry = { fingerprint: identity.fingerprint }
+		this.clWithdrawQueued.set(seen, entry)
+		this.clWithdrawPending++
+		let waiting = true
+		void cluster.run(identity.key, async (wallet: string, lease: ClusterLease) => {
+			if (waiting) { waiting = false; this.clWithdrawPending-- }
+			try {
+				// Each send is checked against the STOP observation on its own. The cluster releases the wallet only after the signed transaction completes.
+				const sendStop = this.openClStop(request)
+				try {
+					await sendStop.recheck()
+					await this.txm.send({ ...request, candidates: [wallet] })
+				} finally { sendStop.close() }
+				lease.occupy()
+			} catch (error) {
+				if (clWithdrawRequeues(error, wallet)) {
+					// The cluster runs this request again at its head, so it is waiting again.
+					waiting = true
+					this.clWithdrawPending++
+				} else if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
+				throw error
+			}
+			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
+		}).catch((error: unknown) => {
+			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: (error as Error).message } as never)
+		})
+		return answer
 	}
 
 	getClPayment(client: string, p: { paymentKey: unknown; requestFingerprint: unknown }, trustedUnix: boolean) {

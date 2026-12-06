@@ -1,0 +1,132 @@
+import { AbiCoder, Interface, getAddress, isAddress, keccak256 } from 'ethers'
+import { ErrorCode, SignerError, denied } from './errors'
+import { CL_WITHDRAW_BATCH_SELECTOR, CL_WITHDRAW_MAX_ITEMS, CL_WITHDRAW_RECIPIENTS } from './clAdmission'
+
+/**
+ * cl-withdraw-v1 batch intake (r2.7 B5b, outline v2.1 problem 2). One request pays one VDR.withdrawNativeBatch call. recipients[i] and
+ * amounts[i] are row i, and rows are strictly ascending by (blockNumber, withdrawalIndex). Every check in this file is stateless. The checks bind
+ * the request to its business key and audit it. They are not an amount ledger: no per-row, per-block or daily amount limit applies (R-PET21, R-PET23).
+ */
+export const CL_WITHDRAW_VERSION = 'cl-withdraw-v1'
+/** Withdraw requests waiting for a wallet. Above this count, intake answers QUEUE_FULL (outline v2.1 problem 5). */
+export const CL_WITHDRAW_PENDING_MAX = 512
+
+export type ClWithdrawRow = { blockNumber: number; withdrawalIndex: number; to: string; amountWei: bigint }
+export type ClWithdrawIdentity = {
+	array: string
+	to: string
+	data: string
+	recipients: readonly string[]
+	amounts: readonly bigint[]
+	rows: readonly ClWithdrawRow[]
+	/** `vdr-withdraw:` + keccak256(abi.encode(chainId, vdr, selector, rows)). Identical rows give the identical key. */
+	key: string
+	/** keccak256(abi.encode(array, vdr, data)). Requests with the same route and calldata share it. */
+	fingerprint: string
+}
+
+const batchIface = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
+const ALLOWED_FIELDS: ReadonlySet<string> = new Set(['admissionVersion', 'keyArray', 'chainId', 'to', 'data', 'value', 'idempotencyKey', 'clWithdrawRows'])
+const ROW_FIELDS = 'amountWei,blockNumber,to,withdrawalIndex'
+const UINT256_MAX = (1n << 256n) - 1n
+const reviewed: ReadonlySet<string> = new Set(CL_WITHDRAW_RECIPIENTS.map((address) => address.toLowerCase()))
+
+const invalid = (message: string): SignerError => new SignerError(ErrorCode.INVALID_PARAMS, message)
+
+/** The business key of one batch: the same rows give the same key on every restart, whichever wallet signs. */
+export function clWithdrawKey(chainId: number, vdr: string, rows: readonly ClWithdrawRow[]): string {
+	const encoded = AbiCoder.defaultAbiCoder().encode(
+		['uint256', 'address', 'bytes4', 'tuple(uint256,uint256,address,uint256)[]'],
+		[chainId, getAddress(vdr), CL_WITHDRAW_BATCH_SELECTOR, rows.map((row) => [row.blockNumber, row.withdrawalIndex, getAddress(row.to), row.amountWei])],
+	)
+	return 'vdr-withdraw:' + keccak256(encoded)
+}
+
+export function clWithdrawFingerprint(array: string, vdr: string, data: string): string {
+	return keccak256(AbiCoder.defaultAbiCoder().encode(['string', 'address', 'bytes'], [array, getAddress(vdr), data.toLowerCase()]))
+}
+
+function parseRow(raw: unknown): ClWithdrawRow {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).sort().join(',') !== ROW_FIELDS) {
+		throw invalid('CL withdraw row has an unexpected shape')
+	}
+	const row = raw as Record<string, unknown>
+	if (!Number.isSafeInteger(row.blockNumber) || (row.blockNumber as number) < 0) throw invalid('CL withdraw row blockNumber is invalid')
+	if (!Number.isSafeInteger(row.withdrawalIndex) || (row.withdrawalIndex as number) < 0) throw invalid('CL withdraw row withdrawalIndex is invalid')
+	if (typeof row.to !== 'string' || !isAddress(row.to)) throw invalid('CL withdraw row to is not an address')
+	if (typeof row.amountWei !== 'string' || !/^[1-9][0-9]*$/.test(row.amountWei) || BigInt(row.amountWei) > UINT256_MAX) {
+		throw invalid('CL withdraw row amountWei must be a positive decimal string')
+	}
+	return { blockNumber: row.blockNumber as number, withdrawalIndex: row.withdrawalIndex as number, to: getAddress(row.to), amountWei: BigInt(row.amountWei) }
+}
+
+function precedes(a: ClWithdrawRow, b: ClWithdrawRow): boolean {
+	return a.blockNumber < b.blockNumber || (a.blockNumber === b.blockNumber && a.withdrawalIndex < b.withdrawalIndex)
+}
+
+/**
+ * Parses and checks one cl-withdraw-v1 request without any state. A refusal throws before a wallet is leased, so nothing is signed.
+ * Checks: the field set; value 0 and no from; the VDR target; rows within [1, CL_WITHDRAW_MAX_ITEMS], strictly ascending and unique, with
+ * reviewed recipients; calldata that decodes and re-encodes to itself; array length equal to the row count; each array element equal to its row;
+ * and the business key.
+ */
+export function parseClWithdrawRequest(body: unknown, vdr: string, chainId: number): ClWithdrawIdentity {
+	if (!body || typeof body !== 'object' || Array.isArray(body)) throw invalid('CL withdraw requires a request object')
+	const p = body as Record<string, unknown>
+	for (const field of Object.keys(p)) {
+		if (!ALLOWED_FIELDS.has(field)) throw invalid(`CL withdraw field ${field} is not allowed`)
+	}
+	if (p.chainId !== undefined && Number(p.chainId) !== chainId) throw denied('CL withdraw chainId does not match the configured route')
+	if (p.value !== '0') throw invalid('CL withdraw value must be "0"')
+	if (typeof p.keyArray !== 'string' || p.keyArray.length === 0) throw invalid('CL withdraw keyArray is required')
+	if (typeof p.to !== 'string' || p.to.toLowerCase() !== vdr.toLowerCase()) throw denied('CL withdraw target is not the configured VDR')
+	if (typeof p.data !== 'string' || !/^0x[0-9a-fA-F]*$/.test(p.data)) throw invalid('CL withdraw data must be hex calldata')
+	if (!Array.isArray(p.clWithdrawRows)) throw invalid('CL withdraw clWithdrawRows must be an array')
+	if (p.clWithdrawRows.length < 1 || p.clWithdrawRows.length > CL_WITHDRAW_MAX_ITEMS) {
+		throw invalid(`CL withdraw row count must be within [1, ${CL_WITHDRAW_MAX_ITEMS}]`)
+	}
+	const rows = p.clWithdrawRows.map(parseRow)
+	for (let i = 1; i < rows.length; i++) {
+		if (!precedes(rows[i - 1]!, rows[i]!)) throw invalid('CL withdraw rows must be strictly ascending and unique')
+	}
+	for (const row of rows) {
+		if (!reviewed.has(row.to.toLowerCase())) throw denied('CL withdraw row recipient is outside the reviewed set')
+	}
+	const data = p.data.toLowerCase()
+	let recipients: string[]
+	let amounts: bigint[]
+	try {
+		const decoded = batchIface.decodeFunctionData('withdrawNativeBatch', data)
+		recipients = (decoded[0] as string[]).map((address) => getAddress(address))
+		amounts = (decoded[1] as bigint[]).map((amount) => BigInt(amount))
+	} catch {
+		throw invalid('CL withdraw data does not decode as withdrawNativeBatch')
+	}
+	if (recipients.length !== amounts.length || recipients.length !== rows.length) throw invalid('CL withdraw array lengths differ from the row count')
+	if (batchIface.encodeFunctionData('withdrawNativeBatch', [recipients, amounts]).toLowerCase() !== data) {
+		throw invalid('CL withdraw data is not the canonical batch encoding')
+	}
+	for (let i = 0; i < rows.length; i++) {
+		const row = rows[i]!
+		if (!reviewed.has(recipients[i]!.toLowerCase())) throw denied('CL withdraw array element is outside the reviewed set')
+		if (recipients[i] !== row.to || amounts[i] !== row.amountWei || amounts[i]! <= 0n) {
+			throw invalid('CL withdraw array element does not match its row')
+		}
+	}
+	const key = clWithdrawKey(chainId, vdr, rows)
+	if (p.idempotencyKey !== key) throw invalid('CL withdraw idempotencyKey is not the business key')
+	return {
+		array: p.keyArray, to: getAddress(vdr), data, recipients, amounts, rows, key,
+		fingerprint: clWithdrawFingerprint(p.keyArray, vdr, data),
+	}
+}
+
+/**
+ * True when a failed run returns its request to the cluster head: a price wait, or a pre-signing failure tagged with this wallet. The cluster
+ * then runs the request again, so it counts as waiting again. Any other failure ends the request.
+ */
+export function clWithdrawRequeues(error: unknown, wallet: string): boolean {
+	if (!(error instanceof SignerError)) return false
+	if (error.code === ErrorCode.GAS_PRICE_TOO_HIGH) return true
+	return (error.data as { preSignWallet?: unknown } | undefined)?.preSignWallet === wallet
+}

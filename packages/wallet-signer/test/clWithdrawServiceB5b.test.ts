@@ -1,0 +1,439 @@
+/**
+ * r2.7 B5b service-level coverage for cl-withdraw-v1 intake. The local RPC answers eth_* only, and every broadcast is recorded. Every keyring
+ * signature goes through Keyring.prototype.signDigest, so a counter on that method is the signing count. The CL STOP observation is the real one
+ * where a test says so. Positive tests replace only the instance's openClStop with an open lease, because the real observation needs a live
+ * challenge reporter (Linux only). The transaction manager is real in every test.
+ */
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { chmodSync, chownSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer as createSocketServer, type Server } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test, type TestContext } from 'node:test'
+import { Interface, Transaction, keccak256 } from 'ethers'
+import { initializeClAdmission } from '../src/clAdmission'
+import { clWithdrawKey, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
+import type { GuardedClIngress, VerifiedClRequest } from '../src/clPaymentIngress'
+import { loadConfig } from '../src/config'
+import { ErrorCode, SignerError } from '../src/errors'
+import { HdRoot, mnemonicToEntropyBytes, newMnemonic } from '../src/hd'
+import { Keyring } from '../src/keyring'
+import { addArray, emptyRegistry, saveRegistry, signRegistry } from '../src/registry'
+import { SignerService } from '../src/service'
+import { createVaultJson } from '../src/vault'
+import type { ScopeWork } from '../src/clScopeStop'
+
+const CLIENT = 'vdr-payout'
+// The configuration check requires the durable CL scope names (CL_SCOPE), as the B3c fixture uses.
+const ARRAY = 'beamio_vdr_payout'
+const CHAIN = 224422
+const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
+const POOL = '0x32bE583C8e778FFfC5107BF34820c2B225336201'
+const PROJECT = '0x12621b7b90d2a8b1911eEA9B1755C78D7D213464'
+const OUTSIDE = '0x000000000000000000000000000000000000dead'
+const PASSWORD = 'b5b-service-password-123'
+const batch = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
+const AUTH = {} as VerifiedClRequest
+const WORK = {} as ScopeWork
+
+type Lease = { occupy(): void }
+type Cluster = {
+	addWallet(address: string): boolean
+	run<T>(key: string, run: (wallet: string, lease: Lease) => Promise<T>, accepts?: (wallet: string) => boolean): Promise<T>
+	pendingRequests(): number
+}
+type Internals = {
+	clPool: unknown
+	clCluster?: Cluster
+	clWorker?: unknown
+	clWithdrawPending: number
+	createClCluster(pool: unknown): Cluster
+	dispatchClJobs(): void
+	activeAddresses(array: string): string[]
+	openClStop(request: unknown, forSigning?: boolean): { recheck(): Promise<void>; close(): void }
+	txm: { send(request: unknown): Promise<unknown> }
+}
+
+function answer(method: string, params: unknown[]): unknown {
+	switch (method) {
+		// Chain 224422 is 0x36ca6. The checkChain path reads this value (r2.7 B4a-fix2 notes).
+		case 'eth_chainId':
+			return '0x36ca6'
+		case 'eth_blockNumber':
+			return '0x10'
+		case 'eth_gasPrice':
+		case 'eth_maxPriorityFeePerGas':
+			return '0x3b9aca00'
+		case 'eth_getBalance':
+			return '0x3635c9adc5dea00000'
+		case 'eth_getTransactionCount':
+			return '0x0'
+		case 'eth_call':
+			return '0x'
+		case 'eth_estimateGas':
+			return '0x7a120'
+		case 'eth_sendRawTransaction':
+			return keccak256(String(params[0]))
+		case 'eth_getBlockByNumber':
+			return {
+				hash: '0x' + '22'.repeat(32), parentHash: '0x' + '22'.repeat(32), number: '0x10', timestamp: '0x65',
+				nonce: '0x0000000000000000', difficulty: '0x0', gasLimit: '0x1c9c380', gasUsed: '0x0',
+				miner: '0x' + '00'.repeat(20), extraData: '0x', baseFeePerGas: '0x1', transactions: [],
+			}
+		default:
+			// Receipts stay absent, so a broadcast is never mined in these fixtures.
+			return null
+	}
+}
+
+async function startRpc(raws: string[]): Promise<{ url: string; close(): Promise<void> }> {
+	const server = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
+		const chunks: Buffer[] = []
+		req.on('data', (chunk: Buffer) => chunks.push(chunk))
+		req.on('end', () => {
+			const msg = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: number; method: string; params?: unknown[] }
+			if (msg.method === 'eth_sendRawTransaction') raws.push(String(msg.params?.[0]))
+			const body = JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: answer(msg.method, msg.params ?? []) })
+			res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+			res.end(body)
+		})
+	})
+	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+	const address = server.address()
+	if (!address || typeof address === 'string') throw new Error('rpc mock did not bind')
+	return { url: `http://127.0.0.1:${address.port}`, close: () => new Promise<void>((done) => server.close(() => done())) }
+}
+
+function stopProjection(uid: number, stop: boolean): string {
+	const projection = {
+		version: 4,
+		signerControl: { stop },
+		writer: {
+			bootId: '00000000-0000-4000-8000-000000000000', pid: 1, startTicks: '1', uid,
+			generation: '0'.repeat(32), lockDev: 0, lockIno: 1, witnessDev: 0, witnessIno: 1,
+		},
+	}
+	return JSON.stringify(projection, null, 2) + '\n'
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function waitUntil(condition: () => boolean, timeoutMs: number): Promise<void> {
+	const deadline = Date.now() + timeoutMs
+	while (!condition()) {
+		if (Date.now() > deadline) throw new Error('condition not reached in time')
+		await sleep(25)
+	}
+}
+
+/** Counts every keyring signature for the rest of the test. Restored in t.after. */
+function countSignatures(t: TestContext): { count: number } {
+	const counter = { count: 0 }
+	const original = Keyring.prototype.signDigest
+	Keyring.prototype.signDigest = function (this: Keyring, address: string, digest: string) {
+		counter.count++
+		return original.call(this, address, digest)
+	}
+	t.after(() => { Keyring.prototype.signDigest = original })
+	return counter
+}
+
+const batchRule = {
+	to: CONTRACT,
+	selectors: ['withdrawNativeBatch(address[],uint256[])'],
+	maxValueWei: '0',
+	maxGas: 1000000,
+	args: { '0': { itemsIn: [POOL, PROJECT], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } },
+	equalArrays: [0, 1],
+}
+const singleRule = { to: CONTRACT, selectors: ['withdrawNative(address,uint256)'], maxValueWei: '0', maxGas: 200000, args: { '0': { in: [POOL, PROJECT] } } }
+
+type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean }
+
+/** An unlocked service with the CL cluster attached and the CL STOP fence open. Wallets join the cluster only when `wallets` is true. */
+async function fixture(t: TestContext, opts: Opts = {}) {
+	const { wallets = true, mixed = false, stop = true, withdrawBatch = true } = opts
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5b-')))
+	const uid = process.getuid!()
+	const gid = process.getgid!()
+	const raws: string[] = []
+	const rpc = await startRpc(raws)
+	const challenge = join(dir, 'challenge.sock')
+	const lease = join(dir, 'lease')
+	const projection = join(dir, 'stop.json')
+	const listener: Server = createSocketServer()
+	let svc: SignerService | undefined
+	let worker: ReturnType<typeof setInterval> | undefined
+	t.after(async () => {
+		if (worker) clearInterval(worker)
+		svc?.stop()
+		await sleep(400)
+		await new Promise<void>((done) => listener.close(() => done()))
+		await rpc.close()
+		rmSync(dir, { recursive: true, force: true })
+	})
+	await new Promise<void>((resolve) => listener.listen(challenge, () => resolve()))
+	chmodSync(challenge, 0o620)
+	writeFileSync(lease, '', { mode: 0o640 })
+	writeFileSync(projection, stopProjection(uid, stop), { mode: 0o640 })
+	for (const file of [challenge, lease, projection]) {
+		chownSync(file, uid, gid)
+		if (file !== challenge) chmodSync(file, 0o640)
+	}
+	chownSync(dir, uid, gid)
+	chmodSync(dir, 0o2710)
+
+	const phrase = newMnemonic()
+	const hd = HdRoot.fromEntropy(mnemonicToEntropyBytes(phrase))
+	const keyring = new Keyring()
+	keyring.load(hd, null)
+	const body = addArray(emptyRegistry(keyring.pmAddress, keyring.attestorAddress), hd, ARRAY, 2, [CHAIN])
+	saveRegistry(join(dir, 'registry.json'), signRegistry(keyring, body))
+	keyring.wipe()
+	hd.wipe()
+	writeFileSync(join(dir, 'vault.json'), await createVaultJson(mnemonicToEntropyBytes(phrase), PASSWORD, 2 ** 12), { mode: 0o600 })
+	const rules = mixed ? [batchRule, singleRule] : [batchRule]
+	writeFileSync(join(dir, 'policy.json'), JSON.stringify({
+		version: 1,
+		clients: { [CLIENT]: { arrays: { [ARRAY]: { chains: [CHAIN], maxInflightPerKey: 8, allow: rules } } } },
+	}))
+	const ledgerId = 'cd'.repeat(16)
+	const ledgerInstanceId = initializeClAdmission(dir, { ledgerId })
+	writeFileSync(join(dir, 'config.json'), JSON.stringify({
+		dataDir: dir,
+		logDir: dir,
+		adminSocket: join(dir, 'admin.sock'),
+		policyFile: join(dir, 'policy.json'),
+		rpc: {},
+		chains: { [String(CHAIN)]: { rpcUrls: [rpc.url] } },
+		gasKeeper: { enabled: false, intervalMs: 60000, chains: {} },
+		clScopeStop: true,
+		clWithdrawBatch: withdrawBatch,
+		clAdmission: { ledgerId, ledgerInstanceId },
+		clSignerPool: {
+			client: CLIENT, keyArray: ARRAY, contract: CONTRACT, minWallets: 2, maxWallets: 2, growAtPending: 2,
+			growAfterMs: 50, cooldownMs: 100, minGasBalanceWei: '1', maxGrantGasPriceWei: '20000000',
+		},
+		claimStopObservation: {
+			client: CLIENT, array: ARRAY, chainId: CHAIN, projectionFile: projection, writerLeaseFile: lease,
+			challengeSocket: challenge, expectedUid: uid, expectedGid: gid,
+		},
+	}))
+	const ingress = { isListening: () => true } as unknown as GuardedClIngress
+	svc = new SignerService(loadConfig(join(dir, 'config.json')), undefined, ingress)
+	await svc.unlock(PASSWORD)
+	// darwin has no /usr/bin/flock, so the fence is written with the same durable format the product writes (0600 temp file, then rename).
+	const generation = randomUUID()
+	const writeFence = (phase: 'open' | 'acquired') => {
+		const temp = join(dir, 'cl-scope-stop', `state-${randomUUID()}.tmp`)
+		writeFileSync(temp, JSON.stringify({ generation, phase }), { mode: 0o600 })
+		renameSync(temp, join(dir, 'cl-scope-stop', 'state.json'))
+	}
+	writeFence('open')
+	const internals = svc as unknown as Internals
+	internals.clCluster = internals.createClCluster(internals.clPool)
+	const members = internals.activeAddresses(ARRAY)
+	assert.equal(members.length, 2)
+	if (wallets) for (const member of members) internals.clCluster.addWallet(member)
+	worker = setInterval(() => internals.dispatchClJobs(), 500)
+	worker.unref()
+	internals.clWorker = worker
+	return { svc, internals, members, raws, signatures: countSignatures(t) }
+}
+
+/** Replaces only the STOP observation of this instance with an open lease. Positive tests use it; refusal tests keep the real one. */
+function openStopForTest(internals: Internals): void {
+	internals.openClStop = () => ({ recheck: async () => {}, close: () => {} })
+}
+
+/** Replaces the transaction manager's send with a recorder: the request is recorded, and nothing is signed or broadcast. darwin needs this (no flock). */
+function recordSends(internals: Internals): unknown[] {
+	const sends: unknown[] = []
+	internals.txm.send = async (request: unknown) => {
+		sends.push(request)
+		return {}
+	}
+	return sends
+}
+
+function rowAt(i: number): ClWithdrawRow {
+	return { blockNumber: 500, withdrawalIndex: i, to: i % 2 === 0 ? POOL : PROJECT, amountWei: BigInt(i + 1) }
+}
+
+/** A request body the way the daemon builds it. Overrides replace or add fields. */
+function requestFor(rows: readonly ClWithdrawRow[], overrides: Record<string, unknown> = {}, recipients?: readonly string[], amounts?: readonly bigint[]) {
+	const data = batch.encodeFunctionData('withdrawNativeBatch', [recipients ?? rows.map((row) => row.to), amounts ?? rows.map((row) => row.amountWei)])
+	return {
+		admissionVersion: CL_WITHDRAW_VERSION, keyArray: ARRAY, chainId: CHAIN, to: CONTRACT, data, value: '0',
+		idempotencyKey: clWithdrawKey(CHAIN, CONTRACT, rows),
+		clWithdrawRows: rows.map((row) => ({ blockNumber: row.blockNumber, withdrawalIndex: row.withdrawalIndex, to: row.to, amountWei: row.amountWei.toString() })),
+		...overrides,
+	}
+}
+
+function refusal(code: number) {
+	return (error: unknown) => error instanceof SignerError && error.code === code
+}
+
+test('B5b: an accepted batch is queued, leased to one cluster wallet, and handed to the transaction manager once in canonical form', async (t) => {
+	const { svc, internals, members } = await fixture(t)
+	openStopForTest(internals)
+	const sends = recordSends(internals)
+	const request = requestFor([rowAt(1), rowAt(2)])
+	const result = await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
+	assert.deepEqual(result, { admissionVersion: CL_WITHDRAW_VERSION, paymentKey: request.idempotencyKey, requestFingerprint: result.requestFingerprint, status: 'ACCEPTED' })
+	await waitUntil(() => sends.length >= 1, 5000)
+	await sleep(200)
+	assert.equal(sends.length, 1, 'exactly one hand-off to the transaction manager')
+	const sent = sends[0] as { to: string; data: string; value: bigint; idempotencyKey: string; candidates: string[]; method: string; clReservation?: unknown }
+	assert.equal(sent.to, CONTRACT)
+	assert.equal(sent.data.toLowerCase(), request.data.toLowerCase(), 'the calldata is the canonical batch')
+	assert.equal(sent.value, 0n)
+	assert.equal(sent.idempotencyKey, request.idempotencyKey, 'the business key is the transaction key')
+	assert.equal(sent.method, 'withdrawNativeBatch(address[],uint256[])')
+	assert.equal(sent.clReservation, undefined, 'a batch is not a settlement child')
+	assert.equal(sent.candidates.length, 1)
+	assert.ok(members.map((m) => m.toLowerCase()).includes(sent.candidates[0]!.toLowerCase()), 'the wallet is a cluster member, never the PM')
+	assert.equal(internals.clWithdrawPending, 0)
+})
+
+// Linux only: the real transaction manager needs /usr/bin/flock for the scope fence, which darwin lacks. Evidence stays pending on a Linux host.
+test('B5b: on Linux the real transaction manager signs once and broadcasts the canonical batch once',
+	{ skip: process.platform === 'linux' ? false : 'needs /usr/bin/flock; pending Linux evidence (r2.7 B5b)' }, async (t) => {
+	const { svc, internals, members, raws, signatures } = await fixture(t)
+	openStopForTest(internals)
+	const request = requestFor([rowAt(1), rowAt(2)])
+	await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
+	await waitUntil(() => raws.length >= 1, 5000)
+	await sleep(200)
+	assert.equal(raws.length, 1, 'exactly one broadcast')
+	assert.equal(signatures.count, 1, 'exactly one keyring signature')
+	const tx = Transaction.from(raws[0]!)
+	assert.equal(tx.to?.toLowerCase(), CONTRACT.toLowerCase())
+	assert.equal(tx.data.toLowerCase(), request.data.toLowerCase(), 'the broadcast calldata is the canonical batch')
+	assert.ok(members.map((m) => m.toLowerCase()).includes(tx.from!.toLowerCase()), 'the signer is a cluster member, never the PM')
+	assert.equal(internals.clWithdrawPending, 0)
+})
+
+test('B5b: a duplicate of a queued key is answered ACCEPTED and is not queued or handed over twice', async (t) => {
+	const { svc, internals, members } = await fixture(t, { wallets: false })
+	openStopForTest(internals)
+	const sends = recordSends(internals)
+	const request = requestFor([rowAt(3), rowAt(4)])
+	await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
+	assert.equal(internals.clWithdrawPending, 1)
+	const again = await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
+	assert.equal(again.status, 'ACCEPTED')
+	assert.equal(internals.clWithdrawPending, 1, 'the duplicate is not a second waiting request')
+	assert.equal(internals.clCluster!.pendingRequests(), 1)
+	await sleep(200)
+	assert.equal(sends.length, 0, 'nothing is handed over while no wallet is in the cluster')
+	for (const member of members) internals.clCluster!.addWallet(member)
+	await waitUntil(() => sends.length >= 1, 5000)
+	await sleep(300)
+	assert.equal(sends.length, 1, 'one hand-off for the key')
+})
+
+test('B5b: a price wait returns the request to the head and it counts as waiting again until it is handed over', async (t) => {
+	const { svc, internals, members } = await fixture(t)
+	openStopForTest(internals)
+	const sends: unknown[] = []
+	let refuseOnce = true
+	internals.txm.send = async (request: unknown) => {
+		sends.push(request)
+		if (refuseOnce) {
+			refuseOnce = false
+			// A price wait before signing: the cluster returns the wallet at once and runs the request again after a jittered backoff.
+			throw new SignerError(ErrorCode.GAS_PRICE_TOO_HIGH, 'gas price above the cap')
+		}
+		return {}
+	}
+	await svc.acceptClPayment(CLIENT, requestFor([rowAt(70), rowAt(71)]) as never, AUTH, WORK)
+	await waitUntil(() => sends.length === 1, 5000)
+	await sleep(50)
+	assert.equal(internals.clWithdrawPending, 1, 'the price-waited request is waiting again')
+	await waitUntil(() => sends.length === 2, 5000)
+	await sleep(50)
+	assert.equal(internals.clWithdrawPending, 0, 'the handed-over request is no longer waiting')
+	assert.equal(members.length, 2)
+})
+
+test('B5b: waiting requests above the limit are refused with QUEUE_FULL and nothing is signed', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t, { wallets: false })
+	openStopForTest(internals)
+	for (let i = 0; i < CL_WITHDRAW_PENDING_MAX; i++) {
+		await svc.acceptClPayment(CLIENT, requestFor([rowAt(10 + i)]) as never, AUTH, WORK)
+	}
+	assert.equal(internals.clWithdrawPending, CL_WITHDRAW_PENDING_MAX)
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(10 + CL_WITHDRAW_PENDING_MAX)]) as never, AUTH, WORK), refusal(ErrorCode.QUEUE_FULL))
+	assert.equal(internals.clWithdrawPending, CL_WITHDRAW_PENDING_MAX, 'the refused request is not counted')
+	assert.equal(raws.length, 0)
+	assert.equal(signatures.count, 0, 'no keyring signature for a queue-full refusal')
+})
+
+test('B5b: an array element outside the reviewed set is refused before any signature', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t)
+	openStopForTest(internals)
+	const rows = [rowAt(20), rowAt(21)]
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor(rows, {}, [POOL, OUTSIDE]) as never, AUTH, WORK), refusal(ErrorCode.POLICY_DENIED))
+	assert.equal(signatures.count, 0, 'keyring signature count stays 0')
+	assert.equal(raws.length, 0)
+	assert.equal(internals.clWithdrawPending, 0)
+})
+
+test('B5b: an array whose length differs from its rows is refused before any signature', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t)
+	openStopForTest(internals)
+	const rows = [rowAt(30), rowAt(31)]
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor(rows, {}, [POOL], [rows[0]!.amountWei]) as never, AUTH, WORK), refusal(ErrorCode.INVALID_PARAMS))
+	assert.equal(signatures.count, 0, 'keyring signature count stays 0')
+	assert.equal(raws.length, 0)
+	assert.equal(internals.clWithdrawPending, 0)
+})
+
+test('B5b: a route with a single-recipient withdrawNative rule beside the batch rule is refused before any signature', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t, { mixed: true })
+	openStopForTest(internals)
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(40)]) as never, AUTH, WORK), refusal(ErrorCode.POLICY_DENIED))
+	assert.equal(signatures.count, 0, 'keyring signature count stays 0')
+	assert.equal(raws.length, 0)
+	assert.equal(internals.clWithdrawPending, 0)
+})
+
+test('B5b: while the CL STOP observation reports STOP, a batch is refused at intake and nothing is queued', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t, { stop: true })
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(50)]) as never, AUTH, WORK), /STOP/)
+	assert.equal(internals.clWithdrawPending, 0)
+	assert.equal(internals.clCluster!.pendingRequests(), 0)
+	assert.equal(signatures.count, 0)
+	assert.equal(raws.length, 0)
+})
+
+test('B5b: an intake whose STOP recheck reports STOP is refused, so the recheck is consulted at intake and nothing is queued', async (t) => {
+	// The real open path refuses first when the projection says STOP. This replaces only the lease's recheck, so the intake check itself is isolated.
+	const { svc, internals, raws, signatures } = await fixture(t, { stop: false })
+	let rechecks = 0
+	internals.openClStop = () => ({
+		recheck: async () => { rechecks++; throw new Error('Claim STOP is active') },
+		close: () => {},
+	})
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(80)]) as never, AUTH, WORK), /Claim STOP is active/)
+	assert.equal(rechecks, 1, 'the intake consults the STOP observation once')
+	assert.equal(internals.clWithdrawPending, 0)
+	assert.equal(internals.clCluster!.pendingRequests(), 0)
+	assert.equal(signatures.count, 0)
+	assert.equal(raws.length, 0)
+})
+
+test('B5b: clWithdrawBatch is off by default, so every batch is refused before any signature', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t, { withdrawBatch: false })
+	openStopForTest(internals)
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(60)]) as never, AUTH, WORK), refusal(ErrorCode.POLICY_DENIED))
+	assert.equal(internals.clWithdrawPending, 0)
+	assert.equal(signatures.count, 0)
+	assert.equal(raws.length, 0)
+})

@@ -24,6 +24,8 @@ export const ErrorCode = {
 	REGISTRY_MISMATCH: -32010,
 	/** RPC node unreachable or broadcast failed. Retry later. */
 	UPSTREAM: -32011,
+	/** cl-withdraw-v1 requests waiting for a wallet reached the limit. Retry the same key later; it is waiting, not a new key (r2.7 B5b). */
+	QUEUE_FULL: -32012,
 } as const
 
 export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode]
@@ -36,6 +38,7 @@ export const RETRYABLE_CODES: ReadonlySet<number> = new Set([
 	ErrorCode.GAS_PRICE_TOO_HIGH,
 	ErrorCode.UPSTREAM,
 	ErrorCode.REGISTRY_MISMATCH,
+	ErrorCode.QUEUE_FULL,
 ])
 
 export class SignerError extends Error {

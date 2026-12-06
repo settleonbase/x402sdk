@@ -119,6 +119,8 @@ export type Config = {
 	pmVdrProxyUpgrade?: boolean
 	/** Enables the fixed, persistent CL stop control. New control stores start stopped. */
 	clScopeStop?: boolean
+	/** Enables the cl-withdraw-v1 batch intake (r2.7 B5b). Off by default; needs clScopeStop and clSignerPool. */
+	clWithdrawBatch?: boolean
 	alerts: { webhookUrl?: string; host?: string }
 	/** Fresh vaults use this scrypt N. 2^18 in production. */
 	scryptN: number
@@ -131,7 +133,7 @@ export type Config = {
 /** Top-level keys this loader consumes. Any other key is refused at load time. */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
-	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
+	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'clWithdrawBatch', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
 ])
 
 export function loadConfig(path: string): Config {
@@ -144,6 +146,7 @@ export function loadConfig(path: string): Config {
 	if (raw.pmVdrImplementationCreate !== undefined && typeof raw.pmVdrImplementationCreate !== 'boolean') throw new Error('config: pmVdrImplementationCreate must be boolean')
 	if (raw.pmRewardLibCreate !== undefined && typeof raw.pmRewardLibCreate !== 'boolean') throw new Error('config: pmRewardLibCreate must be boolean')
 	if (raw.clScopeStop !== undefined && typeof raw.clScopeStop !== 'boolean') throw new Error('config: clScopeStop must be boolean')
+	if (raw.clWithdrawBatch !== undefined && typeof raw.clWithdrawBatch !== 'boolean') throw new Error('config: clWithdrawBatch must be boolean')
 	if (!raw.dataDir) throw new Error('config: dataDir required')
 	if (!raw.adminSocket) throw new Error('config: adminSocket required')
 	if (!raw.policyFile) throw new Error('config: policyFile required')
@@ -163,6 +166,7 @@ export function loadConfig(path: string): Config {
 		}
 	}
 	if (clSignerPool && !raw.chains[String(CL_POOL_CHAIN_ID)]) throw new Error('config: CL signer pool chain is not configured')
+	if (raw.clWithdrawBatch === true && (raw.clScopeStop !== true || !clSignerPool)) throw new Error('config: clWithdrawBatch requires clScopeStop and clSignerPool')
 	const legacyDenied = (raw as { compromisedFile?: unknown }).compromisedFile
 	const modernDenied = raw.deniedAddressesFile
 	if (typeof legacyDenied === 'string' && typeof modernDenied === 'string' && legacyDenied !== modernDenied) {
@@ -190,6 +194,7 @@ export function loadConfig(path: string): Config {
 		claimStopObservation,
 		pmLabInitialGas: normalizePmLabInitialGas(raw.pmLabInitialGas),
 		clScopeStop: raw.clScopeStop === true,
+		clWithdrawBatch: raw.clWithdrawBatch === true,
 		pmOneShot: normalizePmOneShot((raw as { pmOneShot?: unknown }).pmOneShot),
 		pmRewardLibCreate: raw.pmRewardLibCreate === true,
 		pmVdrImplementationCreate: raw.pmVdrImplementationCreate === true,
