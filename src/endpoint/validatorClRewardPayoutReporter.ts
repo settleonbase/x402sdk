@@ -394,14 +394,10 @@ export async function bootstrapClaimRpcEndpoints(config?: { local: ClaimRpcEndpo
 }
 
 function resolveValidatorDepositRedeemAddress(): string | null {
-	const raw = process.env.CONET_VALIDATOR_DEPOSIT_REDEEM?.trim() || CONET_VALIDATOR_DEPOSIT_REDEEM
-	if (!raw) return null
-	try {
-		const a = ethers.getAddress(raw)
-		return a === ethers.ZeroAddress ? null : a
-	} catch {
-		return null
-	}
+	// r2.6 §1 / review M1: the VDR address is the canonical constant. The environment is checked at start (pinClPayRoutingAtStart),
+	// so a different value never reaches the scan or the collection filter.
+	const a = ethers.getAddress(CONET_VALIDATOR_DEPOSIT_REDEEM)
+	return a === ethers.ZeroAddress ? null : a
 }
 import {
 	buildVdrSignerTx,
@@ -557,6 +553,7 @@ import {
 	classifyClPay,
 	miningPoolFromEnvOrCanonical,
 	projectWalletFromEnvOrCanonical,
+	vdrRedeemFromEnvOrCanonical,
 	type ClPayChainRead,
 	type ClPayIgnoreReason,
 } from './clPayClassify'
@@ -634,6 +631,8 @@ export type FlushTestHooks = {
 	oldLabHoldsImported?: boolean
 	/** r2.6: treat withdrawNative as signer-admitted. */
 	withdrawNativeAdmitted?: boolean
+	/** r2.6 review M4: the next N holds writes for receipted lane rows throw (test only). */
+	failLaneHoldWrites?: number
 	/** r2.6: stand-in for withdrawNative broadcast (pool / project wallet lanes). */
 	withdrawNativeSend?: (args: {
 		to: string
@@ -672,10 +671,17 @@ let laneHighGasForcedInSpan = false
 let pinnedMiningPoolAddress = CL_MINING_POOL_ADDRESS
 let pinnedProjectWalletAddress = CL_PROJECT_WALLET_ADDRESS
 
+/**
+ * Lane rows whose withdrawNative receipt is in (status 1) but whose holds are not yet written (r2.6 review M4). They are never
+ * broadcast again; only the holds write is retried. They keep their block above the watermark until the holds are written.
+ */
+const laneReceiptHolds = new Map<string, LaneQueueRow>()
+
 function unpaidLaneBlocks(): number[] {
 	const blocks: number[] = []
 	for (const row of poolLaneQueue.values()) blocks.push(row.blockNumber)
 	for (const row of projectLaneQueue.values()) blocks.push(row.blockNumber)
+	for (const row of laneReceiptHolds.values()) blocks.push(row.blockNumber)
 	return blocks
 }
 
@@ -696,21 +702,27 @@ function projectPubkeyHashSet(): Set<string> {
  */
 function pinClPayRoutingAtStart(): void {
 	try {
+		// r2.6 §1 / review M1: the VDR proxy environment may only confirm the canonical address; another value refuses start.
+		vdrRedeemFromEnvOrCanonical(process.env.CONET_VALIDATOR_DEPOSIT_REDEEM)
 		pinnedMiningPoolAddress = miningPoolFromEnvOrCanonical(process.env.CONET_CL_MINING_POOL)
 		pinnedProjectWalletAddress = projectWalletFromEnvOrCanonical(process.env.CONET_CL_PROJECT_WALLET)
 		projectPubkeyHashesCache = null
 		projectPubkeyHashSet()
 	} catch (e) {
 		const message = (e as Error).message
-		const reason = /PROJECT_WALLET/.test(message)
-			? message.startsWith('CL_PROJECT_WALLET')
+		const reason = /DEPOSIT_REDEEM/.test(message)
+			? message.startsWith('CONET_VALIDATOR_DEPOSIT_REDEEM')
 				? message
-				: 'CL_PROJECT_WALLET_PIN_FAILED'
-			: /MINING_POOL/.test(message)
-				? message.startsWith('CL_MINING_POOL')
+				: 'CONET_VALIDATOR_DEPOSIT_REDEEM_PIN_FAILED'
+			: /PROJECT_WALLET/.test(message)
+				? message.startsWith('CL_PROJECT_WALLET')
 					? message
-					: 'CL_MINING_POOL_PIN_FAILED'
-				: 'CL_PROJECT_PUBKEYS_PIN_FAILED'
+					: 'CL_PROJECT_WALLET_PIN_FAILED'
+				: /MINING_POOL/.test(message)
+					? message.startsWith('CL_MINING_POOL')
+						? message
+						: 'CL_MINING_POOL_PIN_FAILED'
+					: 'CL_PROJECT_PUBKEYS_PIN_FAILED'
 		throw startupRefusalError(`[reason=${reason}] ${message}`)
 	}
 }
@@ -772,12 +784,14 @@ export async function importOldLabPaidEventKeys(eventKeys: readonly string[]): P
 export function __engHarnessPeekLaneQueues(): {
 	pool: LaneQueueRow[]
 	project: LaneQueueRow[]
+	receiptHolds: string[]
 	oldLabImported: boolean
 	withdrawNativeAdmitted: boolean
 } {
 	return {
 		pool: [...poolLaneQueue.values()],
 		project: [...projectLaneQueue.values()],
+		receiptHolds: [...laneReceiptHolds.keys()],
 		oldLabImported: isOldLabHoldsImported(),
 		withdrawNativeAdmitted: isWithdrawNativeAdmitted(),
 	}
@@ -786,6 +800,7 @@ export function __engHarnessPeekLaneQueues(): {
 export function __engHarnessResetLaneQueuesForTest(): void {
 	poolLaneQueue.clear()
 	projectLaneQueue.clear()
+	laneReceiptHolds.clear()
 	projectPubkeyHashesCache = null
 	ignoredSidecarCache = null
 	oldLabHoldsImported = false
@@ -837,6 +852,10 @@ export async function __engHarnessScanLineStepForTest(
 	proxyAddr: string
 ): Promise<void> {
 	await scanLineStep(kind, provider, readContract, proxyAddr)
+}
+
+export function __engHarnessResolveVdrRedeemAddress(): string | null {
+	return resolveValidatorDepositRedeemAddress()
 }
 
 export function __engHarnessPinnedLaneAddresses(): { miningPool: string; projectWallet: string } {
@@ -941,9 +960,31 @@ async function readLaneGasPriceWei(provider: ethers.JsonRpcProvider): Promise<bi
 }
 
 async function recordLaneHolds(eventKeys: readonly string[]): Promise<void> {
+	// @qa-begin
+	if (flushTestHooks.failLaneHoldWrites && flushTestHooks.failLaneHoldWrites > 0) {
+		flushTestHooks.failLaneHoldWrites -= 1
+		throw new Error('LANE_HOLD_WRITE_FAILED')
+	}
+	// @qa-end
 	const keys = [...new Set(eventKeys.map((k) => k.toLowerCase()).filter((k) => /^0x[0-9a-f]{64}$/.test(k)))]
 	if (!keys.length) return
 	await mutateState((s) => holdEventKeys(s, keys))
+}
+
+/**
+ * Writes the holds of receipted lane rows. It never broadcasts: a failed write keeps the rows in laneReceiptHolds and the next pass
+ * retries the write only (r2.6 review M4). The rows are not in any queue, so a failure cannot resend the batch.
+ */
+async function retryLaneReceiptHolds(): Promise<void> {
+	if (!laneReceiptHolds.size) return
+	const keys = [...laneReceiptHolds.keys()]
+	try {
+		await recordLaneHolds(keys)
+	} catch (e) {
+		logger(Colors.red(`[validatorClRewardPayout] ALERT lane_holds_write_failed n=${keys.length}: ${(e as Error).message}; the receipted rows wait for their holds and are not sent again`))
+		return
+	}
+	for (const k of keys) laneReceiptHolds.delete(k)
 }
 
 /**
@@ -951,6 +992,8 @@ async function recordLaneHolds(eventKeys: readonly string[]): Promise<void> {
  * Broadcast only after old-Lab holds import + withdrawNative admission. Holds written only after receipt status==1.
  */
 async function flushLaneQueues(provider: ethers.JsonRpcProvider, contractAddr: string): Promise<void> {
+	// Holds of receipted rows are written first, whatever the gates say: a write never broadcasts (r2.6 review M4).
+	await retryLaneReceiptHolds()
 	if (!paymentLaneOpen(peekLatestState())) return
 	if (!poolLaneQueue.size && !projectLaneQueue.size) return
 	if (!isOldLabHoldsImported() || !isWithdrawNativeAdmitted()) {
@@ -1012,6 +1055,9 @@ async function flushLaneQueues(provider: ethers.JsonRpcProvider, contractAddr: s
 		{ lane: 'pool', to: pinnedMiningPoolAddress, queue: poolLaneQueue },
 		{ lane: 'project_wallet', to: pinnedProjectWalletAddress, queue: projectLaneQueue },
 	]
+	// r2.6 review M4: a row whose key became blocked after it joined (held, credited, or in flight) is dropped here, never sent.
+	const blockedNow = laneBlockedKeySet(peekLatestState())
+	for (const { queue } of lanes) for (const k of [...queue.keys()]) if (blockedNow.has(k)) queue.delete(k)
 	const batches = lanes
 		.filter(({ queue }) => queue.size > 0)
 		.map(({ lane, to, queue }) => {
@@ -1061,8 +1107,14 @@ async function flushLaneQueues(provider: ethers.JsonRpcProvider, contractAddr: s
 			logger(Colors.red(`[validatorClRewardPayout] lane ${lane} withdrawNative receipt status!=1 hash=${receipt.hash}; keep queue, holds not written`))
 			continue
 		}
-		await recordLaneHolds(eventKeys)
-		for (const k of eventKeys) queue.delete(k.toLowerCase())
+		// r2.6 review M4: the receipt is in. The rows leave the queue now, so they are never broadcast again. Their holds are written by
+		// retryLaneReceiptHolds, and until then they wait in laneReceiptHolds (kept above the watermark).
+		for (const r of rows) {
+			const k = r.eventKey.toLowerCase()
+			queue.delete(k)
+			laneReceiptHolds.set(k, { ...r, eventKey: k })
+		}
+		await retryLaneReceiptHolds()
 		logger(Colors.green(`[validatorClRewardPayout] lane ${lane} withdrawNative ok hash=${receipt.hash} n=${eventKeys.length} amount=${amount}`))
 	}
 }
@@ -3933,10 +3985,14 @@ async function resolveGuardianRow(validatorIndex: number, blockNumber: number): 
 	return store.resolve(validatorIndex, blockNumber)
 }
 
-function peekGuardianBinding(validatorIndex: number): ValidatorBinding | null {
+/**
+ * One validator, resolved and read for its binding in one synchronous step: both describe the same store snapshot
+ * (r2.6 review M2). Nothing may await between the two reads, so a commit cannot land between them.
+ */
+function resolveGuardianRowWithBinding(validatorIndex: number, blockNumber: number): { resolution: Resolution; binding: ValidatorBinding | null } {
 	const store = guardianStoreForResolution()
-	if (!store) return null
-	return store.peekBinding(validatorIndex)
+	if (!store) return { resolution: { kind: 'unknown', reason: 'db_unavailable' }, binding: null }
+	return store.resolveWithBinding(validatorIndex, blockNumber)
 }
 
 /**
@@ -3966,17 +4022,46 @@ async function readNodeChain(contract: ethers.Contract, guardianId: bigint): Pro
 	}
 }
 
+/**
+ * Keys a lane row must not join (r2.6 review M4): held or frozen keys, non-parked exception keys, pending keys, and keys of intents
+ * that are confirmed or still in flight. Parked mirrors are not listed: a parked row promoted into a lane must still be able to join.
+ */
+function laneBlockedKeySet(state: DualCursorState): Set<string> {
+	const blocked = new Set<string>(explicitHoldSets(state).all)
+	for (const e of state.exceptions ?? []) if (e.reason !== 'parked') blocked.add(e.eventKey.toLowerCase())
+	for (const p of state.pending) blocked.add(p.eventKey.toLowerCase())
+	for (const i of state.settleIntents) {
+		if (i.status === 'confirmed' || OPEN_INTENT_STATUSES.has(i.status)) for (const k of i.eventKeys) blocked.add(k.toLowerCase())
+	}
+	return blocked
+}
+
+/** Keys that commitScanProgressV3 refuses to add again: pending, every exception, and confirmed intents (review S3). */
+function commitBlockedKeySet(state: DualCursorState): Set<string> {
+	const blocked = new Set<string>()
+	for (const p of state.pending) blocked.add(p.eventKey.toLowerCase())
+	for (const e of state.exceptions ?? []) blocked.add(e.eventKey.toLowerCase())
+	for (const i of state.settleIntents) {
+		if (i.status === 'confirmed') for (const k of i.eventKeys) blocked.add(k.toLowerCase())
+	}
+	return blocked
+}
+
+/** Joins a lane unless the key is blocked (laneBlockedKeySet) or its holds are still being written. Returns whether it joined. */
 function enqueueLaneRow(
 	lane: 'pool' | 'project_wallet',
-	row: LaneQueueRow
-): void {
-	const map = lane === 'pool' ? poolLaneQueue : projectLaneQueue
+	row: LaneQueueRow,
+	blocked: ReadonlySet<string>
+): boolean {
 	const key = row.eventKey.toLowerCase()
-	if (map.has(key)) return
+	if (blocked.has(key) || laneReceiptHolds.has(key)) return false
+	const map = lane === 'pool' ? poolLaneQueue : projectLaneQueue
+	if (map.has(key)) return true
 	// Drop from the other lane if a prior classification had parked it there.
 	const other = lane === 'pool' ? projectLaneQueue : poolLaneQueue
 	other.delete(key)
 	map.set(key, { ...row, eventKey: key })
+	return true
 }
 
 function applyIgnoreMark(row: IgnoredRow): void {
@@ -4016,6 +4101,7 @@ async function collectPayoutEntriesForBlock(
 	const entries: PayoutEntry[] = []
 	const nowMs = Date.now()
 	const projectHashes = projectPubkeyHashSet()
+	const laneBlocked = laneBlockedKeySet(peekLatestState())
 	for (const w of block.withdrawals ?? []) {
 		if (String(w.address ?? '').toLowerCase() !== proxyLower) continue
 		const amountWei = BigInt(String(w.amount ?? '0')) * 1_000_000_000n
@@ -4036,8 +4122,7 @@ async function collectPayoutEntriesForBlock(
 			throw new Error('withdrawal_without_usable_indexes')
 		}
 		const eventKey = withdrawalEventKey(blockNumber, withdrawalIndex).toLowerCase()
-		const resolution = await resolveGuardianRow(validatorIndex, blockNumber)
-		const binding = peekGuardianBinding(validatorIndex)
+		const { resolution, binding } = resolveGuardianRowWithBinding(validatorIndex, blockNumber)
 		const rowPubkeyHash = binding?.pubkeyHash ? binding.pubkeyHash.toLowerCase() : null
 		const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
 		const chain = resolution.kind === 'bound' ? await readNodeChain(contract, resolution.guardianId) : null
@@ -4067,7 +4152,7 @@ async function collectPayoutEntriesForBlock(
 				validatorIndex,
 				scanLine,
 				enqueuedAtMs: nowMs,
-			})
+			}, laneBlocked)
 			continue
 		}
 		if (lane.lane === 'ignore') {
@@ -4341,6 +4426,7 @@ async function promoteUnresolved(readContract: ethers.Contract): Promise<void> {
 	const projectHashes = projectPubkeyHashSet()
 	const homes = openHomeKeySet(peekLatestState())
 	const moved: PendingEntryJson[] = []
+	const laneBlocked = laneBlockedKeySet(peekLatestState())
 	const leavingKeys: string[] = []
 	const consumed: string[] = []
 	const nowMs = Date.now()
@@ -4362,8 +4448,7 @@ async function promoteUnresolved(readContract: ethers.Contract): Promise<void> {
 		}
 		const r = sidecar.readRow(key)
 		const amountWei = BigInt(r.amount)
-		const resolution = await store.resolve(loc.validatorIndex, loc.blockNumber)
-		const binding = store.peekBinding(loc.validatorIndex)
+		const { resolution, binding } = store.resolveWithBinding(loc.validatorIndex, loc.blockNumber)
 		const rowPubkeyHash = binding?.pubkeyHash ? binding.pubkeyHash.toLowerCase() : null
 		const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
 		const chain = resolution.kind === 'bound' ? await readNodeChain(readContract, resolution.guardianId) : null
@@ -4393,7 +4478,7 @@ async function promoteUnresolved(readContract: ethers.Contract): Promise<void> {
 				validatorIndex: loc.validatorIndex,
 				scanLine: r.scanLine,
 				enqueuedAtMs: nowMs,
-			})
+			}, laneBlocked)
 			leavingKeys.push(key)
 			continue
 		}
@@ -5715,6 +5800,8 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract): P
 	const moved: PendingEntryJson[] = []
 	const parked: UnresolvedRowJson[] = []
 	const toClear: string[] = []
+	const laneBlocked = laneBlockedKeySet(peekLatestState())
+	const commitBlocked = commitBlockedKeySet(peekLatestState())
 	const nowMs = Date.now()
 	for (const row of rows) {
 		const key = row.eventKey.toLowerCase()
@@ -5730,8 +5817,7 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract): P
 			continue
 		}
 		const amountWei = BigInt(row.amount)
-		const resolution = await store.resolve(row.validatorIndex, row.blockNumber)
-		const binding = store.peekBinding(row.validatorIndex)
+		const { resolution, binding } = store.resolveWithBinding(row.validatorIndex, row.blockNumber)
 		const rowPubkeyHash = binding?.pubkeyHash ? binding.pubkeyHash.toLowerCase() : null
 		const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
 		const chain = resolution.kind === 'bound' ? await readNodeChain(readContract, resolution.guardianId) : null
@@ -5747,6 +5833,12 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract): P
 			continue
 		}
 		if (lane.lane === 'bound') {
+			// review S3: the same refusal commitScanProgressV3 applies (pending, exceptions, confirmed intents). A row already
+			// credited there is not added again; its ignore mark is cleared because its home is elsewhere.
+			if (commitBlocked.has(key)) {
+				toClear.push(key)
+				continue
+			}
 			moved.push({
 				guardianId: String(lane.guardianId),
 				amount: row.amount,
@@ -5767,7 +5859,7 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract): P
 				validatorIndex: row.validatorIndex,
 				scanLine: row.scanLine,
 				enqueuedAtMs: nowMs,
-			})
+			}, laneBlocked)
 			toClear.push(key)
 			continue
 		}

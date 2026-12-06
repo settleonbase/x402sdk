@@ -75,6 +75,11 @@ export interface GuardianStore {
 	 * Used by CL pay classification for in-list membership; does not change resolveIn kinds.
 	 */
 	peekBinding(validatorIndex: number): ValidatorBinding | null
+	/**
+	 * Resolution and binding for one validator, read in one synchronous step: both describe the same snapshot (r2.6 review M2).
+	 * Read-only: resolveIn's answer kinds and the library format are unchanged.
+	 */
+	resolveWithBinding(validatorIndex: number, atBlock: number): { resolution: Resolution; binding: ValidatorBinding | null }
 	status(): GuardianStatus
 	commit(batch: GuardianCommit): Promise<void>
 }
@@ -223,6 +228,12 @@ export class MemGuardianStore implements GuardianStore {
 		if (this.failure !== null) return null
 		const b = this.state.bindings.get(validatorIndex)
 		return b ? { ...b } : null
+	}
+
+	resolveWithBinding(validatorIndex: number, atBlock: number): { resolution: Resolution; binding: ValidatorBinding | null } {
+		// One synchronous step: both answers come from this.state and this.failure as they are at this instant.
+		const resolution = resolveIn(this.state, this.failure, validatorIndex, atBlock)
+		return { resolution, binding: this.peekBinding(validatorIndex) }
 	}
 
 	status(): GuardianStatus {
@@ -379,6 +390,12 @@ export class FileGuardianStore implements GuardianStore {
 		if (this.failure !== null) return null
 		const b = this.state.bindings.get(validatorIndex)
 		return b ? { ...b } : null
+	}
+
+	resolveWithBinding(validatorIndex: number, atBlock: number): { resolution: Resolution; binding: ValidatorBinding | null } {
+		// One synchronous step: both answers come from this.state and this.failure as they are at this instant.
+		const resolution = resolveIn(this.state, this.failure, validatorIndex, atBlock)
+		return { resolution, binding: this.peekBinding(validatorIndex) }
 	}
 
 	status(): GuardianStatus {

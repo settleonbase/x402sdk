@@ -7,6 +7,7 @@
 
 import { getAddress } from 'ethers'
 import { ZERO_ADDRESS, type Resolution } from './guardianDb'
+import { CONET_VALIDATOR_DEPOSIT_REDEEM } from '../chainAddresses'
 
 /** Mining-pool withdrawNative destination (canonical). */
 export const CL_MINING_POOL_ADDRESS = '0x32bE583C8e778FFfC5107BF34820c2B225336201'
@@ -134,6 +135,15 @@ export function requireCanonicalAddress(label: string, configured: string, canon
 export function projectWalletFromEnvOrCanonical(envRaw: string | undefined): string {
 	if (envRaw === undefined || envRaw.trim() === '') return CL_PROJECT_WALLET_ADDRESS
 	return requireCanonicalAddress('CL_PROJECT_WALLET', envRaw, CL_PROJECT_WALLET_ADDRESS)
+}
+
+/** The VDR proxy of the formal build (chainAddresses). The environment may only confirm it (r2.6 §1, review M1). */
+export const CL_VDR_REDEEM_ADDRESS = CONET_VALIDATOR_DEPOSIT_REDEEM
+
+/** Unset or blank → the canonical VDR. Any other value must equal it, case-insensitively, or the start is refused (no value echoed). */
+export function vdrRedeemFromEnvOrCanonical(envRaw: string | undefined): string {
+	if (envRaw === undefined || envRaw.trim() === '') return CL_VDR_REDEEM_ADDRESS
+	return requireCanonicalAddress('CONET_VALIDATOR_DEPOSIT_REDEEM', envRaw, CL_VDR_REDEEM_ADDRESS)
 }
 
 export function miningPoolFromEnvOrCanonical(envRaw: string | undefined): string {

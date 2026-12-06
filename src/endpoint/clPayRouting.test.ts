@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test, { afterEach } from 'node:test'
 import { ethers } from 'ethers'
-import { MemGuardianStore, type GuardianChange } from './guardianDb'
+import { MemGuardianStore, type GuardianChange, type GuardianCommit, type GuardianStore } from './guardianDb'
+import { CONET_VALIDATOR_DEPOSIT_REDEEM } from '../chainAddresses'
 import { paidThroughFor, v3Disk } from './clV3TestSeed.js'
 import { withdrawalEventKey } from './vdrDualCursor.js'
 import { CL_CNET_1E18, CL_MINING_POOL_ADDRESS, CL_PROJECT_WALLET_ADDRESS, type ClPayChainRead } from './clPayClassify'
@@ -24,6 +25,7 @@ import {
 	__engHarnessPeekIgnoredSidecar,
 	__engHarnessPeekLaneQueues,
 	__engHarnessPinClPayRoutingAtStart,
+	__engHarnessResolveVdrRedeemAddress,
 	__engHarnessReclassifyIgnoredForTest,
 	__engHarnessRefreshPayQueueGate,
 	__engHarnessResetLaneQueuesForTest,
@@ -60,6 +62,7 @@ afterEach(() => {
 	__setFlushTestHooks(null)
 	delete process.env.CONET_CL_PROJECT_WALLET
 	delete process.env.CONET_CL_MINING_POOL
+	delete process.env.CONET_VALIDATOR_DEPOSIT_REDEEM
 	delete process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE
 	for (const dir of fixtureDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
@@ -173,7 +176,7 @@ type World = {
 	chainReads?: number
 }
 
-function install(file: string, world: World, opts: { oldLab?: boolean; admitted?: boolean; projectHashes?: Set<string> } = {}) {
+function install(file: string, world: World, opts: { oldLab?: boolean; admitted?: boolean; projectHashes?: Set<string>; failLaneHoldWrites?: number } = {}) {
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE = file
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK = '0'
 	process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_ESTIMATE_FROM = '0x' + '11'.repeat(20)
@@ -238,6 +241,7 @@ function install(file: string, world: World, opts: { oldLab?: boolean; admitted?
 		},
 		projectPubkeyHashes: opts.projectHashes ?? new Set([PKH_IN]),
 		nodeValidator: (gid) => chainAnswer(world, gid),
+		failLaneHoldWrites: opts.failLaneHoldWrites,
 		oldLabHoldsImported: opts.oldLab ?? true,
 		withdrawNativeAdmitted: opts.admitted ?? true,
 		withdrawNativeSend: async (args) => {
@@ -1153,6 +1157,147 @@ test('poolPaidHoldSurvivesRestart: a paid pool batch is held and not paid again 
 		assert.deepEqual(heldAfter, heldBefore)
 		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
 		assert.equal(world.sends.length, 1, 'held pool keys are not paid again')
+	} finally {
+		__setFlushTestHooks(null)
+		__engHarnessLeaveResidentSession()
+	}
+})
+
+// --- r2.6 review fix: canonical VDR (M1), one-snapshot binding read (M2), lane dedupe and holds retry (M4) ---
+
+test('vdrRedeemEnvOtherAddressRefusesStart: a VDR environment value other than the canonical address refuses start (M1)', () => {
+	const other = '0x' + '5a'.repeat(20)
+	process.env.CONET_VALIDATOR_DEPOSIT_REDEEM = other
+	assert.throws(
+		() => __engHarnessPinClPayRoutingAtStart(),
+		(error: unknown) => {
+			const message = (error as Error).message
+			assert.match(message, /\[reason=CONET_VALIDATOR_DEPOSIT_REDEEM_MISMATCH\]/, message)
+			assert.equal(message.toLowerCase().includes('5a5a5a'), false, 'the refusal never echoes the configured value')
+			return true
+		},
+	)
+})
+
+test('vdrRedeemEnvCanonicalStarts: the canonical address in any letter case starts; unset resolves to the constant (M1)', () => {
+	process.env.CONET_VALIDATOR_DEPOSIT_REDEEM = CONET_VALIDATOR_DEPOSIT_REDEEM.toLowerCase()
+	assert.doesNotThrow(() => __engHarnessPinClPayRoutingAtStart())
+	assert.equal(__engHarnessResolveVdrRedeemAddress(), CONET_VALIDATOR_DEPOSIT_REDEEM)
+	process.env.CONET_VALIDATOR_DEPOSIT_REDEEM = CONET_VALIDATOR_DEPOSIT_REDEEM
+	assert.doesNotThrow(() => __engHarnessPinClPayRoutingAtStart())
+	delete process.env.CONET_VALIDATOR_DEPOSIT_REDEEM
+	assert.equal(__engHarnessResolveVdrRedeemAddress(), CONET_VALIDATOR_DEPOSIT_REDEEM)
+	assert.doesNotThrow(() => __engHarnessPinClPayRoutingAtStart())
+})
+
+/**
+ * A store whose first read is followed by a commit: the commit lands between the two reads of a split resolve-then-peek path.
+ * The production path reads both answers in one synchronous step, so the classification stays on one snapshot (M2).
+ */
+class InterleavedStore implements GuardianStore {
+	private landed = false
+	constructor(
+		private readonly before: MemGuardianStore,
+		private readonly after: MemGuardianStore
+	) {}
+	async resolve(validatorIndex: number, atBlock: number) {
+		const r = await this.before.resolve(validatorIndex, atBlock)
+		this.landed = true
+		return r
+	}
+	peekBinding(validatorIndex: number) {
+		return (this.landed ? this.after : this.before).peekBinding(validatorIndex)
+	}
+	resolveWithBinding(validatorIndex: number, atBlock: number) {
+		return this.before.resolveWithBinding(validatorIndex, atBlock)
+	}
+	status() {
+		return this.before.status()
+	}
+	async commit(batch: GuardianCommit): Promise<void> {
+		await this.before.commit(batch)
+	}
+}
+
+test('resolutionAndBindingComeFromOneSnapshot: a commit between two reads cannot mix two states (M2)', async () => {
+	const file = freshFile()
+	writeState(file, { historicalCursor: PARENT, realtimeCursor: PARENT })
+	const before = await makeStore([upsert(10, 341n, BEN, PKH_IN)])
+	const after = await makeStore([upsert(10, 900n, BEN, PKH_OUT)])
+	const store = new InterleavedStore(before, after)
+	const world = worldFor(store as unknown as MemGuardianStore, [blockWith([{ index: 3, validatorIndex: 10, address: PROXY, amountGwei: 100n }])], [['341', true], ['900', true]])
+	const io = install(file, world, { projectHashes: new Set([PKH_IN]) })
+	try {
+		const r = await __engHarnessScanBlocks(io.provider, io.contract, PROXY, BLOCK, BLOCK, 'historical')
+		assert.equal(r.scanned.length, 1, 'judged on one snapshot: bound to 341, the state before the commit (a mixed read would retry as stale)')
+		assert.equal(r.scanned[0]!.guardianId, 341n)
+	} finally {
+		__setFlushTestHooks(null)
+		__engHarnessLeaveResidentSession()
+	}
+})
+
+test('laneHeldKeyRescanNotQueued: a key already held is not queued again by a rescan (M4)', async () => {
+	const file = freshFile()
+	writeState(file, { historicalCursor: PARENT, realtimeCursor: PARENT })
+	const store = await makeStore([upsert(10, 0n, '', PKH_OUT)])
+	const world = worldFor(store, [blockWith([{ index: 3, validatorIndex: 10, address: PROXY, amountGwei: 100n }])])
+	const io = install(file, world, { projectHashes: new Set([PKH_IN]) })
+	try {
+		await __engHarnessScanBlocks(io.provider, io.contract, PROXY, BLOCK, BLOCK, 'historical')
+		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
+		assert.equal(world.sends.length, 1, 'the lane pays once')
+		assert.equal(peekValidatorClRewardPayoutState().metrics.explicitHolds?.held?.length ?? 0, 1, 'the holds are written')
+		await __engHarnessScanBlocks(io.provider, io.contract, PROXY, BLOCK, BLOCK, 'historical')
+		assert.equal(__engHarnessPeekLaneQueues().pool.length, 0, 'the held key does not re-enter the pool lane')
+		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
+		assert.equal(world.sends.length, 1, 'the held key is not withdrawn again')
+	} finally {
+		__setFlushTestHooks(null)
+		__engHarnessLeaveResidentSession()
+	}
+})
+
+test('laneHoldsWriteFailureNotResent: a failed holds write after a receipt does not resend withdrawNative; the write is retried alone (M4)', async () => {
+	const file = freshFile()
+	writeState(file, { historicalCursor: PARENT, realtimeCursor: PARENT })
+	const store = await makeStore([upsert(10, 0n, '', PKH_OUT)])
+	const world = worldFor(store, [blockWith([{ index: 3, validatorIndex: 10, address: PROXY, amountGwei: 100n }])])
+	const io = install(file, world, { projectHashes: new Set([PKH_IN]), failLaneHoldWrites: 1 })
+	try {
+		await __engHarnessScanBlocks(io.provider, io.contract, PROXY, BLOCK, BLOCK, 'historical')
+		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
+		assert.equal(world.sends.length, 1, 'the receipt is in: one withdrawNative')
+		assert.equal(__engHarnessPeekLaneQueues().pool.length, 0, 'the receipted rows leave the queue')
+		assert.equal(__engHarnessPeekLaneQueues().receiptHolds.length, 1, 'the holds write failed: the rows wait for it')
+		assert.equal(peekValidatorClRewardPayoutState().metrics.explicitHolds?.held?.length ?? 0, 0, 'no holds yet')
+		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
+		assert.equal(world.sends.length, 1, 'the retry writes the holds only: withdrawNative is not sent again')
+		assert.equal(__engHarnessPeekLaneQueues().receiptHolds.length, 0)
+		assert.equal(peekValidatorClRewardPayoutState().metrics.explicitHolds?.held?.length ?? 0, 1, 'the holds are written on the retry')
+	} finally {
+		__setFlushTestHooks(null)
+		__engHarnessLeaveResidentSession()
+	}
+})
+
+test('laneQueuedKeyHeldBeforeFlushNotSent: a queued key that becomes held before the flush is dropped, not withdrawn (M4)', async () => {
+	const file = freshFile()
+	writeState(file, { historicalCursor: PARENT, realtimeCursor: PARENT })
+	const store = await makeStore([upsert(10, 0n, '', PKH_OUT)])
+	const world = worldFor(store, [blockWith([{ index: 3, validatorIndex: 10, address: PROXY, amountGwei: 100n }])])
+	const io = install(file, world, { projectHashes: new Set([PKH_IN]) })
+	try {
+		await __engHarnessScanBlocks(io.provider, io.contract, PROXY, BLOCK, BLOCK, 'historical')
+		assert.equal(__engHarnessPeekLaneQueues().pool.length, 1)
+		const key = withdrawalEventKey(BLOCK, 3).toLowerCase()
+		await mutateState((s) => ({
+			...s,
+			metrics: { ...s.metrics, explicitHolds: { version: 1, frozen: [], held: [key] } },
+		}))
+		await __engHarnessFlushPendingOnce({ contractAddr: PROXY, resumeFromState: true })
+		assert.equal(world.sends.length, 0, 'a held key is not withdrawn')
+		assert.equal(__engHarnessPeekLaneQueues().pool.length, 0, 'and it leaves the queue')
 	} finally {
 		__setFlushTestHooks(null)
 		__engHarnessLeaveResidentSession()

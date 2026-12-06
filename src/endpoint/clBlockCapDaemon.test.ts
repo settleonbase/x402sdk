@@ -336,7 +336,9 @@ test('T7-D-e: a restart after an accepted job does not pay it again and does not
 	const world = await newWorld([300])
 	await ticks(file, world, 4)
 	const settled = world.signed.length
-	assert.ok(settled >= 1, 'at least one job is accepted')
+	// Exact value changed with the fixture: four payable 1 CNET rows (ruling B: a bound row above 1 CNET is ignored) are offered in jobs
+	// of two entries (MAX_ENTRIES = 2 in this file), so two jobs are accepted. The base value 1 belonged to a two-row fixture.
+	assert.equal(settled, 2, 'the four 1 CNET rows are accepted in two jobs of two entries')
 	assert.equal(world.totals.get(300), CAP, 'the four 1 CNET rows fill the block cap')
 	__engHarnessResetStateCache()
 	await ticks(file, world, 3)

@@ -33,7 +33,8 @@ import {
 	type FlushTestHooks,
 } from './validatorClRewardPayoutReporter.js'
 
-const PROXY = ethers.getAddress('0x' + '5a'.repeat(20))
+// r2.6 §1 / review M1: the VDR proxy is the canonical address; the environment may only confirm it (start refuses any other value).
+const PROXY = ethers.getAddress('0xc71e246DD78B37C2fABc905D340932F28F503433')
 const PUBKEY = '0x' + '11'.repeat(48)
 const BENEFICIARY = ethers.getAddress('0x' + '33'.repeat(20))
 const SETTLE_IFACE = new ethers.Interface(['function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys)'])
