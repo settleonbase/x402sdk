@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const guard = path.join(root, 'dist/src/noWebSocket.js')
 const nodeFlags = ['--disable-sigusr1', '--disallow-code-generation-from-strings', '--require', guard]
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conet-wsctl-local-'))
@@ -98,7 +98,7 @@ svc.kill('SIGTERM')
 await new Promise((r) => svc.once('exit', r))
 console.log('SIGNER_STOPPED')
 
-const rpc = await spawnNode([path.join(root, 'src/httpRpcDisconnectAcceptance.js')])
+const rpc = await spawnNode([path.join(root, 'test/acceptance/httpRpcDisconnectAcceptance.js')])
 console.log('RPC_CHILD_EXIT', rpc.code)
 console.log(rpc.out.trim())
 console.log(rpc.err.trim())

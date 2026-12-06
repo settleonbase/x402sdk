@@ -5,7 +5,8 @@
 // Checks:
 //   0  pins: every release-gate file matches GATE.expected.sha256, and no unpinned file exists
 //   1  closure and marker coverage: src .ts files equal the registered closure; marker structure; excluded
-//      identifiers outside markers; TypeScript API cross-check of the closure when typescript is resolvable
+//      identifiers outside markers; TypeScript API cross-check of the closure (mandatory: typescript must resolve from
+//      tsFrom, default the package directory; an unresolvable typescript FAILs, never skips)
 //   2  after pure-deletion stripping: no excluded identifiers; generic QA hits are waived only by reviewed entries
 //      (file sha256 bound, hit count exact); process.env reads limited to the whitelist; production anchors present;
 //      imports stay inside src and on registered dependencies
@@ -142,13 +143,15 @@ function checkPins(gateDir) {
 	return { id: 0, label: 'release-gate pins', summary: `${pinned.size} file(s) checked against ${PIN_FILE}`, problems }
 }
 
-// The TypeScript API cross-check runs only when typescript resolves from the package directory.
-function checkTypeScriptClosure(ctx) {
+// The TypeScript API cross-check is mandatory. typescript must resolve from tsFrom (the exported package directory,
+// which carries node_modules). When it does not, the check FAILs; it is never skipped.
+function checkTypeScriptClosure(ctx, tsFrom) {
 	let tsPath
 	try {
-		tsPath = require.resolve('typescript', { paths: [ctx.pkgDir] })
+		tsPath = require.resolve('typescript', { paths: [tsFrom] })
 	} catch {
-		return { note: 'skipped (typescript is not resolvable from the package directory)', problems: [] }
+		const problem = `TypeScript closure cross-check cannot run: typescript is not resolvable from ${tsFrom}`
+		return { note: `cannot run (typescript is not resolvable from ${tsFrom})`, problems: [problem] }
 	}
 	const ts = require(tsPath)
 	const cfg = ts.readConfigFile(path.join(ctx.pkgDir, RELEASE_TSCONFIG), ts.sys.readFile)
@@ -179,7 +182,7 @@ function checkTypeScriptClosure(ctx) {
 }
 
 // Check 1.
-function checkCoverage(ctx) {
+function checkCoverage(ctx, opts = {}) {
 	const { reg, ts, other } = ctx
 	const problems = []
 	const markers = reg.markers || {}
@@ -208,7 +211,7 @@ function checkCoverage(ctx) {
 			}
 		})
 	}
-	const tsc = checkTypeScriptClosure(ctx)
+	const tsc = checkTypeScriptClosure(ctx, opts.tsFrom || ctx.pkgDir)
 	problems.push(...tsc.problems)
 	return {
 		id: 1,
@@ -403,7 +406,7 @@ function checkSwitches(ctx) {
 	}
 }
 
-function runAll(pkgDir) {
+function runAll(pkgDir, opts = {}) {
 	const results = []
 	const safe = (id, label, fn) => {
 		try {
@@ -420,7 +423,7 @@ function runAll(pkgDir) {
 		results.push({ id: 3, label: 'formal build, service switches and dependency locks', summary: 'registry not loaded', problems: ctx.error })
 		return results
 	}
-	safe(1, 'QA configuration coverage', () => checkCoverage(ctx))
+	safe(1, 'QA configuration coverage', () => checkCoverage(ctx, opts))
 	safe(2, 'strip and rescan', () => checkStripped(ctx))
 	safe(3, 'formal build, service switches and dependency locks', () => checkSwitches(ctx))
 	return results

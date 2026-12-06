@@ -3,7 +3,7 @@
 // Self-test for the wallet-signer release gate (r2.7 G1). No arguments; the working directory does not matter.
 // Assertions:
 //   1. Positive: a clean fixture package passes the frozen check (rc 0, last line RESULT: PASS).
-//   2. Negative controls NC1-NC9: each defect planted into a fixture copy fails the check (rc 1), and the
+//   2. Negative controls NC1-NC10: each defect planted into a fixture copy fails the check (rc 1), and the
 //      detector output names the planted defect.
 //   3. Usage: no arguments, --work inside the export, and a non-empty --work are rejected (rc 2).
 //   4. Stripper: nested and unclosed markers throw; pure deletion keeps every other line verbatim.
@@ -190,16 +190,19 @@ try {
 	check('strip: pure deletion keeps other lines verbatim', pure.ok && pure.text === 'x\ny\n', JSON.stringify(pure))
 
 	const fixturePkg = path.join(clean, 'packages', 'wallet-signer')
-	if (fs.existsSync(path.join(fixturePkg, 'node_modules'))) {
-		const cover = gate.checkCoverage(gate.loadContext(fixturePkg))
-		check(
-			'TypeScript closure cross-check runs on the fixture and agrees with the registry',
-			cover.summary.includes('cross-check ran') && cover.problems.length === 0,
-			cover.problems.join('; ') || cover.summary,
-		)
-	} else {
-		process.stdout.write('[selftest] INFO TypeScript cross-check not asserted: the fixture has no node_modules\n')
-	}
+	const cover = gate.checkCoverage(gate.loadContext(fixturePkg), { tsFrom: fixturePkg })
+	check(
+		'TypeScript closure cross-check is mandatory: typescript resolves from the fixture and the closure agrees with the registry',
+		cover.summary.includes('cross-check ran') && cover.problems.length === 0,
+		cover.problems.join('; ') || cover.summary,
+	)
+	const noTs = fs.mkdtempSync(path.join(base, 'no-typescript-'))
+	const negTs = gate.checkCoverage(gate.loadContext(fixturePkg), { tsFrom: noTs })
+	check(
+		'negative control: typescript unresolvable from a directory without it makes check 1 FAIL, not skipped',
+		negTs.problems.some((p) => p.includes('TypeScript closure cross-check cannot run')) && negTs.summary.includes('cannot run'),
+		negTs.summary,
+	)
 
 	process.stdout.write('[selftest] INFO working-tree package, frozen check (not asserted):\n')
 	const probe = runChecker(ROOT, path.join(base, 'work-probe'))

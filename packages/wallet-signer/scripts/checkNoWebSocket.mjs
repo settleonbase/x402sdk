@@ -260,7 +260,11 @@ if (oraclePresent) {
 
 const packages = ['packages/wallet-signer', ...(oraclePresent ? [ORACLE_PKG] : [])]
 if (!oraclePresent) console.log('SKIPPED oracle_package_scan: packages/conet-oracle-daemon absent')
-const allow = new Set(['noWebSocket.ts', 'noWebSocket.js', 'noWebSocketProbe.mjs', 'noWebSocketEsmProbe.mjs', 'noWebSocketCjsProbe.mjs', 'httpRpcReconnectAcceptance.js', 'httpRpcDisconnectAcceptance.js', '.noWebSocket.probe-compile.cjs'])
+const allow = new Set(['noWebSocket.ts', 'noWebSocket.js', '.noWebSocket.probe-compile.cjs'])
+// Acceptance probes (r2.7 G2) are exempt only where they live: wallet-signer's test/acceptance directory.
+// A file with the same name anywhere else is scanned like business code.
+const ACCEPTANCE_DIR = 'packages/wallet-signer/test/acceptance'
+const acceptanceProbes = new Set(['noWebSocketProbe.mjs', 'noWebSocketEsmProbe.mjs', 'noWebSocketCjsProbe.mjs', 'httpRpcReconnectAcceptance.js', 'httpRpcDisconnectAcceptance.js'])
 const scanned = []
 for (const pkg of packages) {
 	for (const rel of ['src', 'p0', 'test', 'dist']) {
@@ -271,7 +275,8 @@ for (const pkg of packages) {
 			scanned.push(path.relative(worktree, file))
 			const base = path.basename(file)
 			const text = fs.readFileSync(file, 'utf8')
-			if (allow.has(base)) {
+			const inAcceptance = acceptanceProbes.has(base) && path.relative(worktree, path.dirname(file)).split(path.sep).join('/') === ACCEPTANCE_DIR
+				if (allow.has(base) || inAcceptance) {
 				if (/\beval\s*\(|\bnew\s+Function\s*\(/.test(text)) fail(`${file}: enforcement or probe uses eval or new Function`)
 				continue
 			}
@@ -322,7 +327,7 @@ function walkService(dir) {
 }
 walkService(path.join(worktree, 'service'))
 console.log(`scanned_business_files=${scanned.length}`)
-console.log('not_business_use=node_modules/ethers WebSocketProvider export; transitive load of ws; noWebSocket.ts guard; noWebSocketProbe.mjs')
+console.log('not_business_use=node_modules/ethers WebSocketProvider export; transitive load of ws; noWebSocket.ts guard; test/acceptance/noWebSocketProbe.mjs')
 console.log(`covered=wallet-signer main, wsctl, p0Plan, ${oraclePresent ? 'oracle main, conet-oracle-quote.service, run-systemd-fetch-acceptance.sh, ' : ''}wallet-signer.service, wallet-signer-lab.service`)
 console.log(`checks_skipped=${checksSkipped.length ? checksSkipped.join('; ') : 'none'}`)
 console.log('not_covered=rest-of-repository, browsers, chain-nodes, http2')

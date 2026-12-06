@@ -9,7 +9,9 @@
 //   1  closure and marker coverage (gate.cjs check 1) on a copy of the package
 //   2  strip and rescan (gate.cjs check 2) on the copy
 //   3  formal build, service switches and dependency locks (gate.cjs check 3) on the copy
-//   4  negative controls NC1-NC9: each planted defect on its own copy must be reported by the detectors
+//   4  negative controls NC1-NC10: each planted defect on its own copy must be reported by the detectors
+//   Check 1 resolves typescript from the export's package directory (the --work copy has no node_modules). An
+//   unresolvable typescript is a FAIL, never a skip (NC10 plants this case).
 // Exit codes: 0 RESULT PASS, 1 RESULT FAIL, 2 usage error or unreadable input. The last line is always RESULT.
 const fs = require('node:fs')
 const path = require('node:path')
@@ -100,6 +102,19 @@ const SCENARIOS = [
 		plant: (dir) => fs.appendFileSync(path.join(dir, 'release-gate', 'exclusion-list.json'), '\n'),
 		expect: (t) => t.includes('pin mismatch: exclusion-list.json'),
 	},
+	{
+		id: 'NC10',
+		text: 'typescript not resolvable from the export package: check 1 fails, not skipped',
+		// Planted by removing the node_modules link of the fixture. In the in-loop run the cross-check resolves
+		// typescript from an empty directory instead, so the same failure is reached without touching the export.
+		plant: (dir) => fs.rmSync(path.join(dir, 'node_modules'), { force: true }),
+		tsFrom: (dir) => {
+			const empty = path.join(path.dirname(dir), 'nc10-no-typescript')
+			fs.mkdirSync(empty, { recursive: true })
+			return empty
+		},
+		expect: (t) => t.includes('TypeScript closure cross-check cannot run'),
+	},
 ]
 
 function main(argv) {
@@ -140,7 +155,7 @@ function main(argv) {
 		recursive: true,
 		filter: (src) => !/(^|\/)(node_modules|dist)(\/|$)/.test(path.relative(pkg, src).split(path.sep).join('/')),
 	})
-	for (const r of gate.runAll(copy).filter((x) => x.id >= 1)) record(r.id, r.label, r.summary, r.problems)
+	for (const r of gate.runAll(copy, { tsFrom: pkg }).filter((x) => x.id >= 1)) record(r.id, r.label, r.summary, r.problems)
 
 	const ncRows = []
 	for (const sc of SCENARIOS) {
@@ -150,7 +165,7 @@ function main(argv) {
 		let evidence = ''
 		try {
 			sc.plant(dir)
-			const problems = gate.runAll(dir).flatMap((r) => r.problems)
+			const problems = gate.runAll(dir, { tsFrom: sc.tsFrom ? sc.tsFrom(dir) : pkg }).flatMap((r) => r.problems)
 			caught = sc.expect(problems.join('\n'))
 			evidence = problems.find((p) => sc.expect(p)) || ''
 		} catch (e) {

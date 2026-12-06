@@ -126,14 +126,19 @@ export type Config = {
 	scryptN: number
 	/** Wait this long for an idle key before NO_IDLE_KEY. */
 	keyWaitMs: number
+	// @qa-begin
 	/** Allows `wsctl init --unsafe-test-init` (no mnemonic display). Never set in production. */
 	allowUnsafeTestInit?: boolean
+	// @qa-end
 }
 
 /** Top-level keys this loader consumes. Any other key is refused at load time. */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
-	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'clWithdrawBatch', 'alerts', 'scryptN', 'keyWaitMs', 'allowUnsafeTestInit',
+	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'clWithdrawBatch', 'alerts', 'scryptN', 'keyWaitMs',
+	// @qa-begin
+	'allowUnsafeTestInit',
+	// @qa-end
 ])
 
 export function loadConfig(path: string): Config {
@@ -202,7 +207,9 @@ export function loadConfig(path: string): Config {
 		alerts: raw.alerts ?? {},
 		scryptN: raw.scryptN ?? 2 ** 18,
 		keyWaitMs: raw.keyWaitMs ?? 30_000,
+		// @qa-begin
 		allowUnsafeTestInit: raw.allowUnsafeTestInit === true,
+		// @qa-end
 	}
 }
 

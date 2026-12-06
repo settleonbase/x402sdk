@@ -47,15 +47,8 @@
 		"walletCluster.ts",
 		"wsctl.ts"
 	],
-	"srcNonCompiled": [
-		"httpRpcDisconnectAcceptance.js",
-		"httpRpcReconnectAcceptance.js",
-		"noWebSocketCjsProbe.mjs",
-		"noWebSocketEsmProbe.mjs",
-		"noWebSocketProbe.mjs",
-		"wsctlLocalVaultAcceptance.mjs"
-	],
-	"srcNonCompiledNote": "Acceptance probes that sit under src but are not compiled (tsconfig compiles .ts only), so they are not in the formal build. G2 moves them to test/acceptance; until then they stay registered here and are not scanned.",
+	"srcNonCompiled": [],
+	"srcNonCompiledNote": "r2.7 G2 moved the acceptance probes to test/acceptance (outside src). src holds only closure .ts files, so no non-TypeScript file is registered here.",
 	"envWhitelist": [
 		"WALLET_SIGNER_CONFIG"
 	],
