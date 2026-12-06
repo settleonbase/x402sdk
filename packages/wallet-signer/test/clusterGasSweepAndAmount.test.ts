@@ -135,6 +135,20 @@ test('a wallet named by a deferred event still gets its retry when the next even
 	assert.equal(attempts(f.events, B) - before[1]!, 1, 'B is retried by the same sweep')
 })
 
+test('a clock that ran backwards is outside the sweep window: the next event runs its sweep at once, and is not deferred', async (t) => {
+	const f = keeper(t)
+	f.setNow(100_000)
+	void f.gasKeeper.holdClusterWallet(A)
+	await settle()
+	f.gasKeeper.retryClusterHolds()
+	await settle()
+	const before = attempts(f.events, A)
+	f.setNow(40_000)
+	f.gasKeeper.retryClusterHolds()
+	await settle()
+	assert.equal(attempts(f.events, A) - before, 1, 'the difference is negative, so the event is outside the window and runs one sweep')
+})
+
 test('a deferred event that names no wallet makes the next sweep cover every held wallet, including the wallet of that next event', async (t) => {
 	const f = keeper(t)
 	f.setNow(0)

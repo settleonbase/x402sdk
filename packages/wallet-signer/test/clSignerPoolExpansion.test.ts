@@ -251,9 +251,10 @@ test('CL pool growth needs Q_sign strictly above queueAbove for sustainMs', asyn
 	await settle()
 	assert.equal(f.counts.reserve, 0, 'a coalesced event inside the 5 s window starts no pass')
 	f.advance(1)
-	pool.noteQueue()
+	// No queue event arrives after the window. The first status read after it runs the pass that the coalesced event deferred.
+	pool.expansionStatus()
 	await settle()
-	assert.equal(f.counts.reserve, 1, 'pressure sustained above queueAbove starts exactly one wallet')
+	assert.equal(f.counts.reserve, 1, 'pressure sustained above queueAbove starts exactly one wallet, from the deferred pass')
 	pool.stop()
 })
 
@@ -722,7 +723,15 @@ test('event passes are coalesced: a burst costs one pass per 5 s window, so chai
 	assert.ok(afterWindow > afterFirst, 'the first event after the window runs one pass')
 	for (let i = 0; i < 30; i++) pool.noteQueue()
 	await settle()
-	assert.equal(f.reads.rpc, afterWindow, 'the next burst is coalesced again')
+	assert.equal(f.reads.rpc, afterWindow, 'a burst inside the window reads nothing; the pass it leaves is deferred')
+	f.advance(5000)
+	pool.expansionStatus()
+	await settle()
+	const afterDeferred = f.reads.rpc
+	assert.ok(afterDeferred > afterWindow, 'the first status read after the window runs the deferred pass')
+	for (let i = 0; i < 30; i++) pool.noteQueue()
+	await settle()
+	assert.equal(f.reads.rpc, afterDeferred, 'the next burst is coalesced again: the deferred pass ran once')
 	pool.stop()
 })
 
@@ -755,6 +764,7 @@ test('CL pool configuration fails closed: the PM is never a pool array, and only
 	assert.throws(() => normalizeClSignerPoolConfig({ ...base, keyArray: 'PM' }))
 	assert.throws(() => normalizeClSignerPoolConfig({ ...base, expansion: { mode: 'always' } }))
 	assert.throws(() => normalizeClSignerPoolConfig({ ...base, expansion: { targetGasWei: '5' } }), /clSignerPool\.expansion\.targetGasWei is not a known key/)
+	assert.throws(() => normalizeClSignerPoolConfig({ ...base, expansion: { minGasWei: '5' } }), /clSignerPool\.expansion\.minGasWei is not a known key/)
 	const defaults = normalizeClSignerPoolConfig(base)!
 	assert.equal(defaults.maxWallets, 8)
 	assert.deepEqual(defaults.expansion, { mode: 'manual', queueAbove: 2000, sustainMs: 30_000, cooldownMs: 600_000 })

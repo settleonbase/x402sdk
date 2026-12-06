@@ -487,7 +487,7 @@ test('with the cluster top-up switch off no cluster wallet is leased, so a queue
 	assert.equal(leased, false)
 })
 
-test('control:with the cluster top-up switch on the same cluster probe is leased', async (t) => {
+test('control: with the cluster top-up switch on the same cluster probe is leased', async (t) => {
 	const { internals } = await fixture(t)
 	let leased = false
 	void internals.clCluster!.run('withdraw-intake-probe-on', async () => { leased = true })

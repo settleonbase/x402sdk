@@ -25,7 +25,7 @@ integration. Host names, IPs and SSH details live in the private ops notes, not 
 | `src/txManager.ts` | nonce, fees, simulation, broadcast, re-price, idempotency journal |
 | `src/gasKeeper.ts` | PM → oracle owner intersection, with a budget. Off by default |
 | `src/rpcServer.ts` | listeners: behind nginx (trusted identity headers), direct TLS with client certificate, local unix sockets |
-| `p0/p0Plan.ts` | role-replacement plan for every contract role held by an outgoing key, CoNET and Base (plan / unsigned / fork-run) |
+| `p0/p0Plan.ts` | role-replacement plan for every contract role held by an outgoing key, CoNET and Base (plan / unsigned / fork-run). Development tree only: the formal build (`src/**`) does not include it |
 | `deploy/` | systemd unit, nginx front (`nginx-dle.conf`), example config / policy / denied list |
 | `test/` | unit tests, nginx-front integration (`proxy.ts`), end-to-end on an anvil fork |
 | `../../src/walletSigner/remoteSigner.ts` | client: `RemoteSigner` (ethers v6), transport, pool |
@@ -157,6 +157,8 @@ E2E_DIR=$(mktemp -d) FORK_RPC=http://127.0.0.1:18545 X402_BUILD=<x402sdk outDir>
 ```
 
 ## P0 role replacement
+
+Development tree only. The formal build (`tsconfig.release.json`, `src/**`) does not contain `p0/`, so `dist/p0/p0Plan.js` exists only in a development build.
 
 `node dist/p0/p0Plan.js plan --cold <COLD> --epoch-new <epochManagre[0]> --airdrop-new <gbDepinAirdropAdmin[0]>`
 prints every step (signer, contract, call, calldata, gas). `unsigned` writes unsigned txs for

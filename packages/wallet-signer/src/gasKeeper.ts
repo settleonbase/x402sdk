@@ -465,7 +465,10 @@ export class GasKeeper {
 	}
 
 	private inSweepWindow(): boolean {
-		return this.lastSweepAt !== undefined && this.clock() - this.lastSweepAt < CLUSTER_RETRY_MIN_INTERVAL_MS
+		if (this.lastSweepAt === undefined) return false
+		const elapsed = this.clock() - this.lastSweepAt
+		// A clock that ran backwards gives a negative difference. That is outside the window, so the event runs now instead of waiting for the clock to catch up.
+		return elapsed >= 0 && elapsed < CLUSTER_RETRY_MIN_INTERVAL_MS
 	}
 
 	/**

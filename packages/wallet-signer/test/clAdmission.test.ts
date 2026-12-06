@@ -47,9 +47,9 @@ test('mixed-block admission is atomic and cross-client retries preserve the ledg
 		const put = (r: ReturnType<typeof request>) => ledger.admit(r.reservation, clSourceRows(r.data, r.sources))
 		const first = request('claim', [[100, 1, 3n * cnet], [101, 2, 4n * cnet]])
 		assert.equal(put(first), 'queued')
-		// Earlier (was: assert.throws(..., /cap exceeded/)): the signer has no per-block cap, so the request is admitted whole.
+		// The signer has no per-block cap, so the request is admitted whole.
 		assert.equal(put(request('lab', [[102, 3, cnet], [100, 4, cnet + 1n]])), 'queued', 'no signer block cap; the request is admitted whole')
-		// Earlier (was: assert.equal(put(request('lab', [[102, 3, cnet]])), 'queued')): the row admitted above is now reserved.
+		// The row admitted above is now reserved.
 		assert.throws(() => put(request('lab', [[102, 3, cnet]])), /already reserved or paid/)
 		assert.throws(() => put(request('lab', [[100, 1, cnet]])), /already reserved or paid/)
 		assert.equal(put(request('claim', [[99, 1, cnet]])), 'queued', 'a valid unblocked source below the legacy floor is independent of the global baseline')
@@ -60,7 +60,6 @@ test('mixed-block admission is atomic and cross-client retries preserve the ledg
 		assert.equal(ledger.walletHasUncertainClaim(wallet), true)
 		assert.throws(() => ledger.beginSigning(first.reservation, wallet, 1), /already claimed/)
 		assert.equal(put(request('lab', [[100, 5, cnet]])), 'queued')
-		// Earlier (was: assert.throws(..., /cap exceeded/)).
 		assert.equal(put(request('claim', [[100, 6, 1n]])), 'queued', 'no signer block cap')
 		ledger.close()
 	} finally {
@@ -111,7 +110,7 @@ test('independent requests share no signer source-block cap; 3 + 2 CNET and exac
 			const firstRequest = request('claim', [[100, 181, 3n * cnet]])
 			const secondRequest = request('claim', [[100, 182, 2n * cnet]])
 			assert.equal(ledger.admit(firstRequest.reservation, clSourceRows(firstRequest.data, firstRequest.sources)), 'queued')
-			// Earlier (was: throws /cap exceeded/ and state undefined): both requests are admitted.
+			// Both requests are admitted.
 			assert.equal(ledger.admit(secondRequest.reservation, clSourceRows(secondRequest.data, secondRequest.sources)), 'queued')
 			assert.equal(ledger.state(secondRequest.reservation), 'queued')
 		} finally { ledger.close() }
@@ -127,7 +126,7 @@ test('independent requests share no signer source-block cap; 3 + 2 CNET and exac
 			assert.equal(ledger.admit(firstRequest.reservation, clSourceRows(firstRequest.data, firstRequest.sources)), 'queued')
 			assert.equal(ledger.admit(secondRequest.reservation, clSourceRows(secondRequest.data, secondRequest.sources)), 'queued')
 			const over = request('claim', [[100, 185, 1n]])
-			// Earlier (was: throws /cap exceeded/ and state undefined): one wei over exactly 4 CNET is admitted.
+			// One wei over exactly 4 CNET is admitted.
 			assert.equal(ledger.admit(over.reservation, clSourceRows(over.data, over.sources)), 'queued')
 			assert.equal(ledger.state(over.reservation), 'queued')
 		} finally { ledger.close() }
@@ -202,7 +201,7 @@ test('a failed or interrupted preflight survives restart without reserving any e
 		assert.equal(ledger.waiting(r.reservation), 'PREFLIGHT_RETRY')
 		assert.throws(() => ledger.waiting({ ...r.reservation, fingerprint: next.reservation.fingerprint }), /different preflight/)
 		assert.equal(ledger.admit(next.reservation, rows(next)), 'queued', 'preflight does not consume another request’s remaining quota')
-		// Earlier (was: assert.throws(..., /cap exceeded/)): the preflight never reserved quota, and no signer cap refuses it now.
+		// The preflight never reserved quota, and no signer cap refuses it now.
 		assert.equal(ledger.admit(r.reservation, rows(r)), 'queued')
 		ledger.discardPreflight(r.reservation)
 		assert.equal(ledger.waiting(r.reservation), undefined)
@@ -276,7 +275,6 @@ test('gas cap closure fences only the same unsent key across restart and preserv
 		assert.equal(ledger.admit(left.reservation, rows(left)), 'queued')
 		assert.equal(ledger.closeGasCap(left.reservation), false)
 		assert.equal(ledger.admit(right.reservation, rows(right)), 'queued')
-		// Earlier (was: assert.throws(..., /cap exceeded/)).
 		const extra = request('claim', [[100, 22, 1n]])
 		assert.equal(ledger.admit(extra.reservation, rows(extra)), 'queued', 'no signer block cap')
 		ledger.close()
@@ -325,7 +323,6 @@ test('one durable autonomous parent survives restart and owns every internal chi
 			{ eventKey: r.events[1], status: 'HELD', txHash: undefined },
 		] })
 		assert.equal(ledger.nextJobs(5).length,0)
-		// Earlier (was: assert.throws(..., /cap exceeded/)).
 		const extra = request('lab', [[100,32,1n]])
 		assert.equal(ledger.admit(extra.reservation,clSourceRows(extra.data,extra.sources)), 'queued', 'no signer block cap')
 		ledger.close()
@@ -416,7 +413,6 @@ test('guarded ABI binds authenticated recipients and keeps a finalized skipped e
 		const repeated = request('lab',[[100,36,1n]])
 		const excess = request('lab',[[100,37,1n]])
 		assert.throws(() => ledger.admit(repeated.reservation,clSourceRows(repeated.data,repeated.sources)),/already reserved or paid/)
-		// Earlier (was: assert.throws(..., /cap exceeded/)).
 		assert.equal(ledger.admit(excess.reservation,clSourceRows(excess.data,excess.sources)),'queued','no signer block cap')
 		ledger.close()
 	} finally {

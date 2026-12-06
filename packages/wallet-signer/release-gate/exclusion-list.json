@@ -93,6 +93,13 @@
 			"removedLines": 31,
 			"sha256": "9f81912683c8f82b65bff79c8c94d24f598ce7507786b675e6055ce6e1b1adcd",
 			"reason": "QA-only admin CLI options (password from stdin, test vault initialisation) and their readers. Stripped as pure deletion; the formal build refuses the removed options as unknown."
+		},
+		{
+			"file": "txManager.ts",
+			"spans": 2,
+			"removedLines": 8,
+			"sha256": "2be5349b2159a48df4387ad9e73f5eb5cd30aebe55f7a0fc8d7f89b6034e27ae",
+			"reason": "QA-only reward library test sender and test pool terminals: the two constructor option fields and the two assignments that read them, each in a marker range. Stripped as pure deletion; the formal build keeps the fixed reward library sender and the finalized pool terminals."
 		}
 	],
 	"genericPatterns": [
@@ -138,7 +145,7 @@
 		},
 		{
 			"id": "test-only",
-			"regex": "[Tt]est[- ]only|[Tt]est builds?\\b"
+			"regex": "[Tt]est[- ]only|[Tt]est[Oo]nly|[Tt]est builds?\\b"
 		}
 	],
 	"waivers": [
@@ -166,7 +173,7 @@
 			"id": "inject",
 			"line": "Injected by tests; the default is the wall clock.",
 			"count": 1,
-			"sha256": "cba488ef6f2a70d04c849186c28b5bd6d6eb7dcd589d9f86c02be62c3ec4c019",
+			"sha256": "fa85a130638e6a5c41bae5b94412766f9f06528b53d390766a3b2fc6caec68b2",
 			"reason": "生产时钟的依赖注入接缝，不是 QA 分支。重试扫描间隔的时钟是构造参数，默认为墙钟（Date.now），生产构造（service.ts）不传入；命中的 Injected 指该参数可被替换，文件内没有 QA 分支，也没有测试替身符号。与 pmLabInitialGas.ts 的依赖注入接缝相同，属于门禁无法自动证明的已知限制。"
 		}
 	],
@@ -176,56 +183,56 @@
 			"file": "frozen-source-check.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 2,
-			"sha256": "e4e998de316c38291dad1525672ef9ea900fb75a7e29884eccebae2eb9cb8d83",
+			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
 			"reason": "Negative-control plant text only: the NC1 plant line and the NC12 planted src file. Each is written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "unsafe-test-init",
 			"count": 3,
-			"sha256": "e4e998de316c38291dad1525672ef9ea900fb75a7e29884eccebae2eb9cb8d83",
+			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
 			"reason": "Negative-control text only: the NC6 scenario title, the NC6 deployment-file plant and the NC13 release-script plant. Written into copies of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "@qa-",
 			"count": 1,
-			"sha256": "e4e998de316c38291dad1525672ef9ea900fb75a7e29884eccebae2eb9cb8d83",
+			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
 			"reason": "NC2 plant text (an unclosed marker line) written into a copy of the package. Not product code."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "r9.9",
 			"count": 1,
-			"sha256": "e4e998de316c38291dad1525672ef9ea900fb75a7e29884eccebae2eb9cb8d83",
+			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
 			"reason": "Negative-control plant text only: the NC20 planted src comment. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "B9z1",
 			"count": 1,
-			"sha256": "e4e998de316c38291dad1525672ef9ea900fb75a7e29884eccebae2eb9cb8d83",
+			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
 			"reason": "Negative-control plant text only: the NC21 planted test name. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "G9",
 			"count": 1,
-			"sha256": "e4e998de316c38291dad1525672ef9ea900fb75a7e29884eccebae2eb9cb8d83",
+			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
 			"reason": "Negative-control plant text only: the NC22 planted document. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "b9z1",
 			"count": 1,
-			"sha256": "e4e998de316c38291dad1525672ef9ea900fb75a7e29884eccebae2eb9cb8d83",
+			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
 			"reason": "Negative-control plant text only: the NC24 planted test string literal. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "gate.cjs",
 			"literal": "@qa-",
 			"count": 3,
-			"sha256": "e64ed41b0dd2772828fb93f6685d9bd817cb25e11cc657da27fb604a02062a64",
+			"sha256": "a0296fc92cdc878f8f8a03dceb8ee57be12b8a34ca1329310deb05e01c505396",
 			"reason": "Detector text: the malformed-marker guard in scanMarkers and the marker-pair guards in checkCoverage that compare the registry markers with the literal pair. Detector code only; it is not in the product build graph."
 		},
 		{
@@ -248,6 +255,13 @@
 			"count": 8,
 			"sha256": "1b6a73aa5d78f367a24c1f855e0283af8ce7d3dc7d5b258401d001d9829754b3",
 			"reason": "Self-test fixture marker lines and the stripper assertions for nested, unclosed and pure-deletion marker text. Written only into temporary fixtures; never product code."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "b9fix2",
+			"count": 1,
+			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
+			"reason": "Negative-control plant text only: the NC26 planted test string literal. Written into a copy of the package, never into the product."
 		}
 	]
 }

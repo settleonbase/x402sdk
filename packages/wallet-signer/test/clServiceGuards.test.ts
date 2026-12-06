@@ -309,6 +309,59 @@ test('a batch withdraw whose nonce was taken, with a receipt of its own hash vis
 	assert.equal(internals.txm.inflightCount(CHAIN, from), 0)
 })
 
+test('a batch withdraw whose nonce was taken, with a receipt of its own hash that does not match the record, is STUCK and is not resent', async (t) => {
+	const { svc } = await service(t, { pool: false })
+	const internals = internalsOf(svc)
+	const from = internals.activeAddresses(ARRAY)[0]!
+	internals.txm.verifyPreviousTransaction = () => undefined
+	const rec = batchRecord(from, 'receipt-mismatch')
+	internals.txm.records.set(rec.id as string, rec)
+	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)
+	// The receipt of the record's own hash names another sender, so track skips it. Before this check the record stayed sent for ever.
+	const other = '0x000000000000000000000000000000000000bEEF'
+	const receipt = { hash: HASH, from: other, to: CONTRACT, status: 1, blockNumber: 10, blockHash: BLOCK, gasUsed: 21000n, gasPrice: 1n, logs: [] }
+	let broadcasts = 0
+	const provider = {
+		getTransactionCount: async () => 6,
+		getTransaction: async () => null,
+		getTransactionReceipt: async (hash: string) => (hash === HASH ? receipt : null),
+		getBlock: async (tag: unknown) => (tag === 'finalized' ? { number: 20 } : { number: 10, hash: BLOCK }),
+		broadcastTransaction: async () => { broadcasts++; return null },
+	}
+	const alerter = (internals.txm as unknown as { alerter: { send(...args: unknown[]): void } }).alerter
+	const alerts = t.mock.method(alerter, 'send')
+	await internals.txm.trackAfterReceipt({ provider, cfg: { resendAfterMs: 0, maxResends: 3 } }, rec)
+	assert.equal(internals.txm.records.get(rec.id as string)?.status, 'stuck', 'a receipt that fails the track checks does not hold the record in sent')
+	assert.equal(broadcasts, 0, 'the record is not resent')
+	assert.equal(internals.txm.inflightCount(CHAIN, from), 0, 'the wallet no longer waits on this record')
+	assert.ok(alerts.mock.calls.some((call) => call.arguments[0] === 'critical' && String(call.arguments[1]).startsWith('receipt:')), 'a critical alert names the receipt')
+})
+
+test('a batch withdraw that becomes STUCK still announces the in-flight release when the journal write fails', async (t) => {
+	const { svc } = await service(t, { pool: false })
+	const internals = internalsOf(svc)
+	const from = internals.activeAddresses(ARRAY)[0]!
+	internals.txm.verifyPreviousTransaction = () => undefined
+	const rec = batchRecord(from, 'stuck-save-fails')
+	internals.txm.records.set(rec.id as string, rec)
+	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)
+	const provider = {
+		getTransactionCount: async () => 6,
+		getTransaction: async () => null,
+		getTransactionReceipt: async () => null,
+		broadcastTransaction: async () => null,
+	}
+	;(internals.txm as unknown as { save(record: unknown): void }).save = () => { throw new Error('journal write failed') }
+	const completion = (internals as unknown as { clCompletion: { untilIdle(wallet: string): Promise<void> } }).clCompletion
+	let woke = false
+	void completion.untilIdle(from).then(() => { woke = true })
+	await settle()
+	assert.equal(woke, false, 'the record is still in flight, so the completion keeps waiting')
+	await assert.rejects(internals.txm.trackAfterReceipt({ provider, cfg: { resendAfterMs: 0, maxResends: 3 } }, rec), /journal write failed/)
+	await settle()
+	assert.equal(woke, true, 'the in-flight release is announced even though the save threw')
+})
+
 test('a transaction query and a readiness query each hand the gas keeper one read-only event', async (t) => {
 	const { svc } = await service(t, { pool: true })
 	const keeper = (svc as unknown as { gasKeeper: { retryDeferredClusterHolds(): void } }).gasKeeper

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { Interface, JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, keccak256, toUtf8Bytes, type TransactionRequest } from 'ethers'
+import { Interface, JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, keccak256, toUtf8Bytes, type TransactionReceipt, type TransactionRequest } from 'ethers'
 import { randomBytes } from 'node:crypto'
 import { canonicalHash } from './canonical'
 import { CL_SCOPE, scopeOf, type ClScopeStop, type ScopeCoverage, type ScopeWork } from './clScopeStop'
@@ -237,7 +237,15 @@ export class TxManager {
 		private readonly journalPath: string,
 		private readonly keyWaitMs: number,
 		private readonly clStop?: ClScopeStop,
-		rewardLib?: { archive: string; implementationArchive?: string; upgradeArchive?: string; testOnlyFrom?: string; testOnlyPoolTerminals?: PoolTerminals },
+		rewardLib?: {
+			archive: string
+			implementationArchive?: string
+			upgradeArchive?: string
+			// @qa-begin
+			testOnlyFrom?: string
+			testOnlyPoolTerminals?: PoolTerminals
+			// @qa-end
+		},
 	) {
 		const storage = (archive: string): FixedCreateStorage => ({
 			archive, claim: archive + '.claim', reservationUncertain: false, archiveUncertain: false,
@@ -247,10 +255,12 @@ export class TxManager {
 			[PM_VDR_IMPLEMENTATION_OPERATION]: storage(rewardLib?.implementationArchive ?? this.journalPath + '.vdr-implementation-create.signed'),
 			[PM_VDR_UPGRADE_OPERATION]: storage(rewardLib?.upgradeArchive ?? this.journalPath + '.vdr-proxy-upgrade.signed'),
 		}
-		this.rewardLibFrom = rewardLib?.testOnlyFrom ?? PM_REWARD_LIB_FROM
-		this.poolTerminals = (rewardLib?.testOnlyFrom && rewardLib.testOnlyPoolTerminals) || {
-			rewardLib: FINALIZED_REWARD_LIB, implementation: FINALIZED_VDR_IMPLEMENTATION, upgrade: FINALIZED_VDR_UPGRADE,
-		}
+		this.rewardLibFrom = PM_REWARD_LIB_FROM
+		this.poolTerminals = { rewardLib: FINALIZED_REWARD_LIB, implementation: FINALIZED_VDR_IMPLEMENTATION, upgrade: FINALIZED_VDR_UPGRADE }
+		// @qa-begin
+		this.rewardLibFrom = rewardLib?.testOnlyFrom ?? this.rewardLibFrom
+		this.poolTerminals = (rewardLib?.testOnlyFrom && rewardLib.testOnlyPoolTerminals) || this.poolTerminals
+		// @qa-end
 		for (const [idStr, cfg] of Object.entries(chainCfg)) {
 			const chainId = Number(idStr)
 			const url = cfg.rpcUrls[0]
@@ -1173,29 +1183,44 @@ export class TxManager {
 		if (latest <= rec.nonce) return false
 		const who = await this.identifyNonce(ctx, rec)
 		if (who === 'original' || who === 'replacement' || who === 'unknown') return true
-		// A node that is behind, or has pruned its transaction index, can report a mined transaction as absent. Its receipt settles the record, so no STUCK mark is made.
-		if (await this.receiptVisible(ctx, rec)) return true
+		// A node that is behind, or has pruned its transaction index, can report a mined transaction as absent. A receipt that passes the track checks
+		// settles the record, so no STUCK mark is made. A receipt that fails them does not settle it: the record becomes STUCK, and it is never resent.
+		const receipt = await this.ownReceipt(ctx, rec)
+		if (receipt === 'settles') return true
+		const mismatch = receipt === 'mismatch'
 		const updated: TxRecord = { ...rec, status: 'stuck', updatedAt: new Date().toISOString() }
 		this.state(rec.chainId, rec.from).inflight.delete(rec.id)
 		this.state(rec.chainId, rec.from).next = null
-		this.save(updated)
-		// STUCK is not a terminal status, so onTerminal does not hear it. The in-flight count fell, so the completion waiters are told.
-		this.notifyInflightRelease(rec.chainId, rec.from)
-		this.audit.write({ event: 'tx.stuck', client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, nonce: rec.nonce, hash: rec.hash, reason: 'unidentified nonce occupant' })
-		this.alerter.send('critical', `replaced:${rec.id}`, `nonce ${rec.nonce} of ${rec.from} was consumed by a transaction that is not this task`)
+		try {
+			this.save(updated)
+		} finally {
+			// STUCK is not a terminal status, so onTerminal does not hear it. The in-flight count fell, so the completion waiters are told, even when the save throws.
+			this.notifyInflightRelease(rec.chainId, rec.from)
+		}
+		this.audit.write({ event: 'tx.stuck', client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, nonce: rec.nonce, hash: rec.hash, reason: mismatch ? 'receipt does not match the record' : 'unidentified nonce occupant' })
+		if (mismatch) this.alerter.send('critical', `receipt:${rec.id}`, `receipt of ${rec.id} does not match its record (nonce ${rec.nonce} of ${rec.from}); the record is STUCK and is not resent`)
+		else this.alerter.send('critical', `replaced:${rec.id}`, `nonce ${rec.nonce} of ${rec.from} was consumed by a transaction that is not this task`)
 		return true
 	}
 
-	/** Whether a receipt of one of the record's own hashes is visible now. A failed read answers true, so an unknown answer never becomes STUCK. */
-	private async receiptVisible(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
+	/**
+	 * The receipts of the record's own hashes, read as track reads them. 'settles': one passes the track checks. 'mismatch': a receipt exists but fails
+	 * them, so it cannot settle the record. 'none': no receipt. A failed read settles, so an unknown answer never becomes STUCK.
+	 */
+	private async ownReceipt(ctx: ChainCtx, rec: TxRecord): Promise<'settles' | 'mismatch' | 'none'> {
+		let found: 'mismatch' | 'none' = 'none'
 		for (const hash of rec.hashes) {
+			let receipt: TransactionReceipt | null
 			try {
-				if (await ctx.provider.getTransactionReceipt(hash)) return true
+				receipt = await ctx.provider.getTransactionReceipt(hash)
 			} catch {
-				return true
+				return 'settles'
 			}
+			if (!receipt) continue
+			if (receiptPassesChecks(rec, hash, receipt)) return 'settles'
+			found = 'mismatch'
 		}
-		return false
+		return found
 	}
 
 	/** ours: this hash is in the pool or a block. nonce-used: the account nonce moved on. absent: still free. */
@@ -1334,13 +1359,9 @@ export class TxManager {
 		for (const h of rec.hashes) {
 			const r = await ctx.provider.getTransactionReceipt(h)
 			if (!r) continue
-			if (r.status !== 0 && r.status !== 1) continue
-			if (rec.clReservation && (r.hash.toLowerCase() !== h.toLowerCase() || r.from.toLowerCase() !== rec.from.toLowerCase() ||
-				r.to?.toLowerCase() !== rec.to.toLowerCase() || !Number.isSafeInteger(r.blockNumber))) continue
+			if (!receiptPassesChecks(rec, h, r)) continue
 			if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
 				// A batch receipt is terminal only once its canonical block is finalized, so the wallet stays busy until then.
-				if (r.hash.toLowerCase() !== h.toLowerCase() || r.from.toLowerCase() !== rec.from.toLowerCase() ||
-					r.to?.toLowerCase() !== rec.to.toLowerCase() || !Number.isSafeInteger(r.blockNumber)) continue
 				const finalized = await ctx.provider.getBlock('finalized')
 				if (!finalized || r.blockNumber > finalized.number) return
 				const canonical = await ctx.provider.getBlock(r.blockNumber)
@@ -1406,7 +1427,7 @@ export class TxManager {
 		if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
 			// cl.withdrawNativeBatch: only the durable original raw is rebroadcast, under the STOP check. No new nonce, no new price,
 			// and never the generic resend below. Without a trusted journal and an unlocked keyring the record waits. The stuck check runs first
-			//: a nonce that another transaction took makes the record STUCK, and the replay never returns before that.
+			// A nonce that another transaction took makes the record STUCK, and the replay never returns before that.
 			if (await this.markStuckIfNonceTaken(ctx, rec)) return
 			if (!this.keyring.unlocked || !this.clJournalTrusted || !work) return
 			await this.checkClStop(rec)
@@ -1958,6 +1979,20 @@ function assertSameIdempotentRequest(existing: TxRecord, req: SendRequest, finge
 
 function summary(r: TxRecord): SendResult {
 	return { hash: r.hash, from: r.from, nonce: r.nonce, chainId: r.chainId, status: r.status, idempotencyKey: r.idempotencyKey, raw: r.raw }
+}
+
+/**
+ * The checks that track applies to a receipt of the record's own hash before the receipt may settle the record: a final status, and for a CL
+ * reservation or a batch withdraw, the same hash, sender and recipient and a safe block number. The STUCK check uses the same checks, so a receipt
+ * that track would skip never holds the record in sent.
+ */
+function receiptPassesChecks(rec: TxRecord, hash: string, r: TransactionReceipt): boolean {
+	if (r.status !== 0 && r.status !== 1) return false
+	const fieldsMatch = r.hash.toLowerCase() === hash.toLowerCase() && r.from.toLowerCase() === rec.from.toLowerCase() &&
+		r.to?.toLowerCase() === rec.to.toLowerCase() && Number.isSafeInteger(r.blockNumber)
+	if (rec.clReservation && !fieldsMatch) return false
+	if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data) && !fieldsMatch) return false
+	return true
 }
 
 function sleep(ms: number): Promise<void> {
