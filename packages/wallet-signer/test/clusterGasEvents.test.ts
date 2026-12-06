@@ -28,7 +28,7 @@ const CNET_CHAIN = 224422
 const drain = async () => { for (let i = 0; i < 30; i++) await new Promise<void>((resolve) => setImmediate(resolve)) }
 
 function fixture() {
-	const dir = mkdtempSync(join(tmpdir(), 'cl-gas-b4afix2-events-'))
+	const dir = mkdtempSync(join(tmpdir(), 'cluster-gas-events-'))
 	const statePath = join(dir, 'gas-state.json')
 	const balances = new Map<string, bigint>([[PM.toLowerCase(), 10n * ONE_CNET]])
 	const reads = new Map<string, number>()

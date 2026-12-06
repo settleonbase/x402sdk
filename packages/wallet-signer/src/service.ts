@@ -365,7 +365,7 @@ export class SignerService {
 
 	/**
 	 * Local readiness and cluster status: per-role readiness of the active CL wallets, the per-start readiness epoch, the cluster
-	 * membershipVersion and queue counts, and the expansion placeholder (the engine is not implemented yet). Read-only; no socket command yet.
+	 * membershipVersion and queue counts, and the signer pool expansion status (mode, state and cooldown). Read-only; served on the Unix socket by getClReadiness.
 	 */
 	clReadinessStatus(): unknown {
 		const pool = this.clPool

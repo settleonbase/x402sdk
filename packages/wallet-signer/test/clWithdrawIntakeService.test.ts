@@ -33,7 +33,7 @@ const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
 const POOL = '0x32bE583C8e778FFfC5107BF34820c2B225336201'
 const PROJECT = '0x12621b7b90d2a8b1911eEA9B1755C78D7D213464'
 const OUTSIDE = '0x000000000000000000000000000000000000dead'
-const PASSWORD = 'b5b-service-password-123'
+const PASSWORD = 'withdraw-intake-service-password-123'
 const batch = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
 const AUTH = {} as VerifiedClRequest
 const WORK = {} as ScopeWork
@@ -163,7 +163,7 @@ type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?
 /** An unlocked service with the CL cluster attached and the CL STOP fence open. Wallets join the cluster only when `wallets` is true. */
 async function fixture(t: TestContext, opts: Opts = {}) {
 	const { wallets = true, mixed = false, stop = true, withdrawBatch = true, maxItems = 50, price = 0.03, topUp = true } = opts
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5b-')))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'withdraw-intake-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
 	const raws: string[] = []
@@ -482,7 +482,7 @@ test('with the cluster top-up switch off a withdraw is refused at intake as POLI
 test('with the cluster top-up switch off no cluster wallet is leased, so a queued job waits', async (t) => {
 	const { internals } = await fixture(t, { topUp: false })
 	let leased = false
-	void internals.clCluster!.run('b5e-probe-off', async () => { leased = true })
+	void internals.clCluster!.run('withdraw-intake-probe-off', async () => { leased = true })
 	await sleep(300)
 	assert.equal(leased, false)
 })
@@ -490,7 +490,7 @@ test('with the cluster top-up switch off no cluster wallet is leased, so a queue
 test('control:with the cluster top-up switch on the same cluster probe is leased', async (t) => {
 	const { internals } = await fixture(t)
 	let leased = false
-	void internals.clCluster!.run('b5e-probe-on', async () => { leased = true })
+	void internals.clCluster!.run('withdraw-intake-probe-on', async () => { leased = true })
 	await waitUntil(() => leased, 5000)
 })
 
@@ -498,7 +498,7 @@ test('control:with the cluster top-up switch on the same cluster probe is leased
 test('with the gas keeper disabled and the cluster top-up switch on, the cluster still leases (the two switches are independent)', async (t) => {
 	const { internals } = await fixture(t, { topUp: true })
 	let leased = false
-	void internals.clCluster!.run('b5f-probe-independent', async () => { leased = true })
+	void internals.clCluster!.run('withdraw-intake-probe-independent', async () => { leased = true })
 	await waitUntil(() => leased, 5000)
 })
 

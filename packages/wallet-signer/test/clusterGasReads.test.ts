@@ -23,7 +23,7 @@ const ARRAY = 'beamio_vdr_payout'
 const CHAIN = 224422
 const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
 const CLIENT = 'vdr-payout'
-const PASSWORD = 'b4afix2-service-password-123'
+const PASSWORD = 'cluster-gas-reads-service-password-123'
 const FULL = '0x3635c9adc5dea00000' // 1000 CNET: no top-up for any wallet
 const redeemAdmins = new Interface(['function redeemAdmins(address) view returns (bool)'])
 
@@ -46,7 +46,7 @@ function grantRecord(pm: string, wallet: string, status: 'mined' | 'reverted') {
 	const hash = '0x' + 'ab'.repeat(32)
 	const at = '2026-12-06T00:00:00.000Z'
 	return {
-		id: `b4afix3-grant-${status}-${wallet.toLowerCase()}`, client: 'pm-grant-admin', array: 'PM', chainId: CHAIN, from: pm, to: CONTRACT,
+		id: `cluster-gas-reads-grant-${status}-${wallet.toLowerCase()}`, client: 'pm-grant-admin', array: 'PM', chainId: CHAIN, from: pm, to: CONTRACT,
 		data: grantIface.encodeFunctionData('addAdmin', [wallet]), value: '0', nonce: 0, gasLimit: '150000', type: 2,
 		hash, hashes: [hash], raw: '0x', status, resends: 0, createdAt: at, updatedAt: at, lastSentAt: 0,
 		idempotencyKey: `pm-grant:${CHAIN}:${wallet.toLowerCase()}`,
@@ -130,7 +130,7 @@ function sleep(ms: number): Promise<void> {
 
 /** Builds an unlocked service whose cluster exists before unlock, as start() arranges, with three ACTIVE members: two redeemable, one not. */
 async function fixture(t: TestContext) {
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b4afix2-')))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cluster-gas-reads-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
 	const calls: Call[] = []

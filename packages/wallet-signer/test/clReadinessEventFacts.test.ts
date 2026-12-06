@@ -27,7 +27,7 @@ type Roles = { admin: boolean; redeem: boolean; balance: bigint }
 type Opts = { failAdmin?: boolean }
 
 function pool(members: readonly string[], roles: Record<string, Roles>, opts: Opts = {}) {
-	const dir = mkdtempSync(join(tmpdir(), 'cl-ready-b5d-'))
+	const dir = mkdtempSync(join(tmpdir(), 'cl-ready-event-facts-'))
 	const config = normalizeClSignerPoolConfig({
 		client: 'cl-settle', keyArray: ARRAY_NAME, contract: CONTRACT,
 		minWallets: 4, maxWallets: 8, growAtPending: 2,

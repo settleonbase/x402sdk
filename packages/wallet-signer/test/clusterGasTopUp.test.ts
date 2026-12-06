@@ -33,7 +33,7 @@ const drain = async () => { for (let i = 0; i < 30; i++) await new Promise<void>
 type Sent = { to: string; array: string; method: string; value: bigint; gasLimit: bigint; idempotencyKey: string }
 
 function fixture(members: string[] = [W1]) {
-	const dir = mkdtempSync(join(tmpdir(), 'cl-gas-b4a-'))
+	const dir = mkdtempSync(join(tmpdir(), 'cluster-gas-top-up-'))
 	const statePath = join(dir, 'gas-state.json')
 	const balances = new Map<string, bigint>([[PM.toLowerCase(), 10n * ONE_CNET]])
 	const codes = new Map<string, string>()

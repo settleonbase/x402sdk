@@ -9,7 +9,7 @@
 //   1  closure and marker coverage (gate.cjs check 1) on a copy of the package
 //   2  strip and rescan (gate.cjs check 2) on the copy
 //   3  formal build, service switches and dependency locks (gate.cjs check 3) on the copy
-//   4  negative controls NC1-NC23: each planted defect on its own copy must be reported by the detectors
+//   4  negative controls NC1-NC24: each planted defect on its own copy must be reported by the detectors
 //   Check 1 resolves typescript from the export's package directory (the --work copy has no node_modules). An
 //   unresolvable typescript is a FAIL, never a skip (NC10 plants this case).
 // Exit codes: 0 RESULT PASS, 1 RESULT FAIL, 2 usage error or unreadable input. The last line is always RESULT.
@@ -239,6 +239,12 @@ const SCENARIOS = [
 			fs.writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`)
 		},
 		expect: (t) => t.includes('package.json build:release must be'),
+	},
+	{
+		id: 'NC24',
+		text: 'a lowercase internal batch label in a test string literal is reported',
+		plant: (dir) => fs.writeFileSync(path.join(dir, 'test', 'NCPLANT24.test.ts'), "const nc24 = 'b9z1-'\n"),
+		expect: (t) => /NCPLANT24/.test(t) && t.includes('internal number'),
 	},
 ]
 

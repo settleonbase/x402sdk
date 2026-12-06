@@ -26,7 +26,7 @@ const CLIENT = 'vdr-payout'
 const ARRAY = 'beamio_vdr_payout'
 const CHAIN = 224422
 const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
-const PASSWORD = 'b3c-service-password-123'
+const PASSWORD = 'stop-cluster-service-password-123'
 const settle = new Interface(['function settleNodeRewards(uint256[] ids, uint256[] amounts, bytes32[] roots)'])
 type Lease = { occupy(): void }
 type Cluster = {
@@ -119,7 +119,7 @@ async function waitUntil(condition: () => boolean, timeoutMs: number): Promise<v
 
 /** Builds an unlocked service with the CL cluster attached, the CL STOP fence open, and two array wallets in the cluster. */
 async function fixture(t: TestContext) {
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b3c-')))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'stop-cluster-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
 	const raws: string[] = []
@@ -231,7 +231,7 @@ test('a request queued while the CL scope is stopped is not leased, and resumes 
 	const { internals, wallets, setFence } = await fixture(t)
 	setFence('acquired')
 	const leased: string[] = []
-	const job = internals.clCluster!.run('b3c-queued-1', async (wallet) => { leased.push(wallet) })
+	const job = internals.clCluster!.run('stop-cluster-queued-1', async (wallet) => { leased.push(wallet) })
 	await sleep(300)
 	assert.deepEqual(leased, [], 'no wallet may be leased while the CL scope is stopped')
 	setFence('open')

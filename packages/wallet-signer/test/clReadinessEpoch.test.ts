@@ -16,7 +16,7 @@ const [A, B, C] = ['0x' + '41'.repeat(20), '0x' + '42'.repeat(20), '0x' + '43'.r
 type ClusterLike = { addWallet(address: string): boolean; status(): { membershipVersion: number } }
 
 function freshService(): { svc: SignerService; cleanup(): void } {
-	const dir = mkdtempSync(join(tmpdir(), 'cl-epoch-b4afix-'))
+	const dir = mkdtempSync(join(tmpdir(), 'cl-readiness-epoch-'))
 	writeFileSync(join(dir, 'policy.json'), JSON.stringify({ version: 1, clients: {} }))
 	writeFileSync(join(dir, 'compromised.json'), JSON.stringify({ addresses: [] }))
 	writeFileSync(join(dir, 'config.json'), JSON.stringify({

@@ -56,7 +56,7 @@ async function settle(): Promise<void> {
 }
 
 function fixture(t: TestContext, o: Options = {}) {
-	const directory = mkdtempSync(join(tmpdir(), 'cl-pool-b4b2-'))
+	const directory = mkdtempSync(join(tmpdir(), 'cl-pool-expansion-'))
 	const path = join(directory, 'pool.jsonl')
 	const active = o.preActivated ? [FIRST, SECOND, STAGED] : [FIRST, SECOND]
 	const addresses = [FIRST, SECOND, STAGED, NEXT]

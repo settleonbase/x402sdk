@@ -23,7 +23,7 @@ const ARRAY_NAME = 'cl_pool'
 
 /** The chain as the stub answers it. Reads are counted, so a test can prove that a readiness answer reads nothing. */
 function pool(members: readonly string[], roles: Record<string, Roles>) {
-	const dir = mkdtempSync(join(tmpdir(), 'cl-ready-b4a-'))
+	const dir = mkdtempSync(join(tmpdir(), 'cl-ready-'))
 	const config = normalizeClSignerPoolConfig({
 		client: 'cl-settle', keyArray: ARRAY_NAME, contract: CONTRACT,
 		minWallets: 4, maxWallets: 8, growAtPending: 2,

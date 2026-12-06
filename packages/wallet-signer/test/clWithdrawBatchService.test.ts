@@ -33,7 +33,7 @@ const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
 const POOL = '0x32bE583C8e778FFfC5107BF34820c2B225336201'
 const PROJECT = '0x12621b7b90d2a8b1911eEA9B1755C78D7D213464'
 const OUTSIDE = '0x000000000000000000000000000000000000dead'
-const PASSWORD = 'b5c-service-password-123'
+const PASSWORD = 'withdraw-batch-service-password-123'
 const RECEIPT_BLOCK = 16
 const batch = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
 const AUTH = {} as VerifiedClRequest
@@ -167,7 +167,7 @@ const batchRule = {
 /** The gas keeper timer stays off (config.gasKeeper.enabled false). The cluster leases and tops up through clSignerPool.clusterTopUp (the topUp option). */
 async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: boolean; topUp?: boolean } = {}) {
 	const { wallets = true, realFence = false, topUp = true } = opts
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5c-')))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'withdraw-batch-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
 	const raws: string[] = []

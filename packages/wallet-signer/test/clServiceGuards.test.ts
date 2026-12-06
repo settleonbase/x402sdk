@@ -24,7 +24,7 @@ const CLIENT = 'vdr-payout'
 const ARRAY = 'beamio_vdr_payout'
 const CHAIN = 224422
 const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
-const PASSWORD = 'b5g-review-password-123'
+const PASSWORD = 'service-guards-password-123'
 const RECIPIENT = '0x000000000000000000000000000000000000dEaD'
 const HASH = `0x${'9'.repeat(64)}`
 const BLOCK = `0x${'6'.repeat(64)}`
@@ -35,7 +35,7 @@ type ServiceOptions = { pool: boolean; scopeStop?: boolean }
 
 /** A real SignerService, unlocked, with one array of two keys on chain 224422. `pool` adds the CL pool route (which needs the STOP switch on). */
 async function service(t: TestContext, o: ServiceOptions) {
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5g-')))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'service-guards-')))
 	// One hook, in this order: the service writes its audit on stop, so it stops before the directory is removed.
 	let svc: SignerService | undefined
 	t.after(() => {
@@ -156,7 +156,7 @@ test('readiness while locked is a not-ready answer with reason locked and reads 
 	const { svc } = await service(t, { pool: true })
 	const open = svc.clReadinessStatus() as { reasons: string[] }
 	assert.equal(open.reasons.includes('locked'), false)
-	svc.lock('b5g-test')
+	svc.lock('service-guards-lock')
 	const locked = svc.clReadinessStatus() as { withdrawReady: boolean; fullyReady: boolean; reasons: string[]; expansion: unknown }
 	assert.equal(locked.withdrawReady, false)
 	assert.equal(locked.fullyReady, false)
@@ -170,7 +170,7 @@ test('the PM is refused as a cluster member while locked, from the address cache
 	const internals = internalsOf(svc)
 	const cluster = internals.createClCluster(internals.clPool)
 	const pm = internals.registry.pm
-	svc.lock('b5g-test')
+	svc.lock('service-guards-lock')
 	assert.throws(() => cluster.addWallet(pm), { code: ErrorCode.POLICY_DENIED })
 })
 
@@ -182,7 +182,7 @@ test('Q_sign counts a child waiting in the cluster once, as its cluster request'
 	const db = new DatabaseSync(join(dir, 'cl-admission.sqlite'))
 	db.exec('PRAGMA foreign_keys = OFF')
 	for (const childId of ['child-a', 'child-b', 'child-c']) {
-		db.prepare("INSERT INTO children (client, payment_key, child_id, indexes, state) VALUES (?, ?, ?, ?, 'queued')").run(CLIENT, 'pk-b5g', childId, '[0]')
+		db.prepare("INSERT INTO children (client, payment_key, child_id, indexes, state) VALUES (?, ?, ?, ?, 'queued')").run(CLIENT, 'pk-service-guards', childId, '[0]')
 	}
 	db.close()
 	internals.clCluster = internals.createClCluster(internals.clPool)
@@ -190,7 +190,7 @@ test('Q_sign counts a child waiting in the cluster once, as its cluster request'
 	const never = () => false
 	void cluster.run('child-a', async () => undefined, never)
 	void cluster.run('child-b', async () => undefined, never)
-	void cluster.run('withdraw-b5g', async () => undefined, never)
+	void cluster.run('withdraw-service-guards', async () => undefined, never)
 	const answer = svc.clReadinessStatus() as { expansion: { queue: number } }
 	assert.equal(answer.expansion.queue, 4)
 })
@@ -223,8 +223,8 @@ test('a batch withdraw whose nonce another transaction took becomes STUCK and is
 	// on this instance only. The nonce identification and the replay order are the real code.
 	internals.txm.verifyPreviousTransaction = () => undefined
 	const rec: Record<string, unknown> = {
-		id: 'b5g-batch', client: CLIENT, array: ARRAY, chainId: CHAIN, from, to: CONTRACT, data: BATCH_DATA, nonce: 5, hash: HASH, hashes: [HASH],
-		raw: '0x02', status: 'sent', resends: 0, createdAt: 0, updatedAt: 0, lastSentAt: 0, method: 'cl.withdrawNativeBatch', idempotencyKey: 'b5g-key',
+		id: 'service-guards-batch', client: CLIENT, array: ARRAY, chainId: CHAIN, from, to: CONTRACT, data: BATCH_DATA, nonce: 5, hash: HASH, hashes: [HASH],
+		raw: '0x02', status: 'sent', resends: 0, createdAt: 0, updatedAt: 0, lastSentAt: 0, method: 'cl.withdrawNativeBatch', idempotencyKey: 'service-guards-key',
 	}
 	internals.txm.records.set(rec.id as string, rec)
 	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)

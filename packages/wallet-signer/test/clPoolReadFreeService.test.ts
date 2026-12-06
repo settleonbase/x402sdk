@@ -24,7 +24,7 @@ const ARRAY = 'beamio_vdr_payout'
 const CHAIN = 224422
 const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
 const CLIENT = 'vdr-payout'
-const PASSWORD = 'b4b1-service-password-123'
+const PASSWORD = 'pool-read-service-password-123'
 const FULL = '0x3635c9adc5dea00000' // 1000 CNET: synthetic, no top-up for any wallet
 const redeemAdmins = new Interface(['function redeemAdmins(address) view returns (bool)'])
 
@@ -121,7 +121,7 @@ async function waitUntil(check: () => boolean, ms: number): Promise<boolean> {
 
 /** Builds an unlocked service with three ACTIVE members: two redeemable, one not. Mirrors the read-count fixture. */
 async function fixture(t: TestContext) {
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b4b1-')))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pool-read-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
 	const calls: Call[] = []
@@ -246,7 +246,7 @@ test('service:queue pressure Q_sign counts cluster requests that still wait for 
 	const cluster = f.internals.clCluster!
 	assert.equal(f.internals.signQueueDepth(), 0, 'no settlement child and no waiting request yet')
 	// A request that no wallet accepts stays in the cluster queue, waiting for a wallet (not leased).
-	void cluster.run('b4b1-held', async () => undefined, () => false)
+	void cluster.run('pool-read-held', async () => undefined, () => false)
 	assert.equal(cluster.pendingRequests(), 1)
 	assert.equal(f.internals.signQueueDepth(), 1, 'Q_sign includes the cluster request still waiting')
 	assert.equal(f.internals.clPool.status().pendingRequests, 1, 'the pool reports the same Q_sign')

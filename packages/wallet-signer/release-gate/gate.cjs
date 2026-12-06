@@ -231,25 +231,26 @@ function checkTypeScriptClosure(ctx, tsFrom) {
 	return { note: `ran (${reached.size} file(s) reached)`, problems }
 }
 
-// Internal batch numbers. Each pattern names one form of a batch, review or case label. Opaque tokens (Ethereum addresses
-// and integrity hashes) are masked before matching, so hexadecimal and base64 text cannot produce a hit. A label is only
+// Internal batch numbers. Each pattern names one form of a batch, review or case label. The batch, signal, review and fix
+// families match in either letter case. Opaque tokens (Ethereum addresses, integrity hashes and runs of 32 or more
+// hexadecimal digits) are masked before matching, so hexadecimal and base64 text cannot produce a hit. A label is only
 // accepted as a detector literal of a release-gate file, registered below; anywhere else any hit FAILs.
 const INTERNAL_NUMBER_PATTERNS = [
 	/(?<![A-Za-z0-9])r[0-9]+\.[0-9]+(?![0-9])/g,
 	/(?<![A-Za-z0-9])R-[A-Z][A-Z0-9]*[0-9][A-Za-z0-9]*/g,
 	/(?<![A-Za-z0-9])J[0-9]{3,}(?![0-9])/g,
-	/(?<![A-Za-z0-9])B[0-9]+[a-z][0-9]*(?![0-9a-z])/g,
+	/(?<![A-Za-z0-9])B[0-9]+[a-z][0-9]*(?![0-9a-z])/gi,
 	/(?<![A-Za-z0-9])B[0-9]+ [A-Z](?:\.[0-9]+)?(?![A-Za-z0-9])/g,
 	/(?<![A-Za-z0-9])G[0-9]+(?![A-Za-z0-9])/g,
 	/(?<![A-Za-z0-9])S[0-9]-[0-9]+(?![0-9])/g,
 	/(?<![A-Za-z0-9])T[0-9]+-S(?:-[a-z0-9]+)?(?![A-Za-z0-9])/g,
-	/(?<![A-Za-z0-9])SIG[0-9]+/g,
-	/-fix[0-9]+(?![0-9])/g,
+	/(?<![A-Za-z0-9])SIG[0-9]+/gi,
+	/-fix[0-9]+(?![0-9])/gi,
 	/(?<![A-Za-z0-9])CL-[0-9]+[A-Z]?(?![A-Za-z0-9])/g,
-	/(?<![A-Za-z0-9])RV[0-9]+(?![A-Za-z0-9])/g,
+	/(?<![A-Za-z0-9])RV[0-9]+(?![A-Za-z0-9])/gi,
 	/outline v[0-9]/g,
 ]
-const OPAQUE_TOKENS = [/0x[0-9a-fA-F]{40,}/g, /sha(?:256|384|512)-[A-Za-z0-9+/=]+/g]
+const OPAQUE_TOKENS = [/0x[0-9a-fA-F]{40,}/g, /sha(?:256|384|512)-[A-Za-z0-9+/=]+/g, /[0-9a-fA-F]{32,}/g]
 const maskOpaque = (line) => OPAQUE_TOKENS.reduce((s, re) => s.replace(re, (m) => ' '.repeat(m.length)), line)
 // Internal-number literals of a text: literal -> { n, lines }. The masked copy keeps the length of the line.
 function internalNumberOccurrences(text) {
