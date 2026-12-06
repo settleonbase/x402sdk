@@ -44,6 +44,7 @@ const KNOWN_OPTIONS = new Set([
 	'--count',
 	'--chains',
 	'--limit',
+	'--help',
 	// @qa-begin
 	'--password-stdin',
 	'--unsafe-test-init',
@@ -298,7 +299,8 @@ async function main(): Promise<void> {
 	if (refused !== undefined) throw new Error(`unknown option: ${refused}`)
 	const socketOverride = opt('--socket')
 	const sock = () => socketOverride ?? loadConfig(configPath).adminSocket
-	const [cmd, sub, ...rest] = argv
+	// --help anywhere on the command line prints the usage and runs no command: no passphrase is read, no data is written.
+	const [cmd, sub, ...rest] = argv.includes('--help') ? ['--help'] : argv
 	const call = async (c: string, args: Record<string, unknown> = {}) => {
 		const r = await admin(sock(), c, args)
 		if (!r.ok) {
@@ -370,10 +372,12 @@ async function main(): Promise<void> {
 			}
 			throw new Error('pm oneshot-status | oneshot-vdr-gas-0.1 | oneshot-abort-unsent')
 		}
+		case '--help':
 		default:
 			process.stdout.write(
 				[
 					'usage: wsctl [--config path] <command>',
+					'  --help                        print this usage; no command runs and no passphrase is read',
 					'  init [--restore]              create the vault (shows 24 words once)',
 					'  cl-init --confirm-no-prior-cl-obligations --confirm-signer-stopped',
 					'  cl-bind-instance --confirm-signer-stopped (legacy ledger only)',

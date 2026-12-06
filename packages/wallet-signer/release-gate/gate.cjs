@@ -1,19 +1,26 @@
 #!/usr/bin/env node
 'use strict'
-// Release gate for the wallet-signer production closure (CL signer, r2.7 G1).
+// Release gate for the wallet-signer production closure (CL signer).
 // Input: the package directory (packages/wallet-signer). It reads only and never writes.
 // Checks:
-//   0  pins: every release-gate file matches GATE.expected.sha256, and no unpinned file exists
-//   1  closure and marker coverage: src .ts files equal the registered closure; marker structure; excluded
-//      identifiers outside markers; TypeScript API cross-check of the closure (mandatory: typescript must resolve from
-//      tsFrom, default the package directory; an unresolvable typescript FAILs, never skips); detector literals in
-//      release-gate registered per file with exact counts and file sha256 (judgement rule A)
+//   0  pins: every pinned gate and release file matches GATE.expected.sha256 (paths relative to the package root).
+//      Every file under release-gate/ and every file under release/ (except the freeze manifest) must be pinned.
+//   1  closure and marker coverage: src .ts files equal the registered closure; marker structure; excluded identifiers
+//      outside markers; marker segments registered per file (span count, removed line count, file sha256); TypeScript
+//      API cross-check of the closure (mandatory: typescript must resolve from tsFrom and lie inside its node_modules;
+//      otherwise the check FAILs and never skips); detector literals in release-gate registered per file with exact
+//      counts and file sha256
 //   2  after pure-deletion stripping: no excluded identifiers; generic QA hits are waived only by reviewed entries
 //      (file sha256 bound, hit count exact); process.env reads limited to the whitelist; production anchors present;
 //      imports stay inside src and on registered dependencies
 //   3  formal build and service switches: tsconfig.release.json, formal build script, dependency pins and lockfile
-//      sources, deployment files and the release/ build script free of QA switches, KDF floor
-// Usage: node release-gate/gate.cjs <package directory>
+//      sources, the product package.json shape (no scripts, no test or lifecycle entry), deployment files and the
+//      release/ build script free of QA switches, KDF floor
+// Usage:
+//   node release-gate/gate.cjs <package directory>                          run checks 0-3
+//   node release-gate/gate.cjs --emit-product-package-json <package dir>    print the product package.json
+//   node release-gate/gate.cjs --check-product <product directory>         check a built product tree
+//   node release-gate/gate.cjs --check-strip-diff <package dir> <plain dist/src> <stripped dist/src>
 // Exit codes: 0 PASS, 1 FAIL, 2 usage error. frozen-source-check.cjs runs these same functions on export copies.
 const fs = require('node:fs')
 const path = require('node:path')
@@ -21,13 +28,42 @@ const crypto = require('node:crypto')
 const { stripMarked } = require('./strip-marked.cjs')
 
 const PIN_FILE = 'GATE.expected.sha256'
-const PINNED = ['exclusion-list.json', 'gate.cjs', 'strip-marked.cjs', 'frozen-source-check.cjs', 'tests/gate-selftest.cjs']
+// Pinned files, relative to the package root. Changing any of them voids the pin until it is re-registered.
+const PINNED = [
+	'release-gate/exclusion-list.json',
+	'release-gate/gate.cjs',
+	'release-gate/strip-marked.cjs',
+	'release-gate/frozen-source-check.cjs',
+	'release-gate/tests/gate-selftest.cjs',
+	'release/build-release.sh',
+	'release/RELEASE-NOTES.txt',
+	'scripts/checkNoWebSocket.mjs',
+]
+// Written at freeze time by the formal build registration; it is not pinned by this gate.
+const FREEZE_MANIFEST = 'MANIFEST.expected.sha256'
 const RELEASE_TSCONFIG = 'tsconfig.release.json'
 const RELEASE_INCLUDE = ['src/**/*.ts']
 const FORMAL_BUILD = 'tsc -p tsconfig.release.json'
 const REGISTRY_PREFIX = 'https://registry.npmjs.org/'
 const SEMVER_EXACT = /^\d+\.\d+\.\d+$/
 const SEMVER_RANGE = /^[\^~]?\d+\.\d+\.\d+$/
+// The product package.json keeps only these fields, in this order. Scripts are never carried into the product.
+const PRODUCT_KEYS = ['name', 'version', 'main', 'bin', 'engines', 'dependencies', 'devDependencies']
+const LIFECYCLE = [
+	'preinstall',
+	'install',
+	'postinstall',
+	'prepare',
+	'prepublish',
+	'prepublishOnly',
+	'prepack',
+	'postpack',
+	'publish',
+	'postpublish',
+	'preuninstall',
+	'uninstall',
+	'postuninstall',
+]
 // Module specifiers that open a statement or a call. The keyword forms are anchored to the start of the line, and the
 // text between keyword and quote excludes quotes, so a string literal that merely contains "from" or "import" is not a specifier.
 const SPEC_PATTERNS = [
@@ -55,6 +91,13 @@ const canon = (v) =>
 			: val,
 	)
 const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+const realOf = (p) => {
+	try {
+		return fs.realpathSync(p)
+	} catch {
+		return path.resolve(p)
+	}
+}
 
 function walk(dir, base = dir, out = []) {
 	for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort(byName)) {
@@ -117,10 +160,11 @@ function loadContext(pkgDir) {
 	}
 }
 
-// Check 0.
-function checkPins(gateDir) {
+// Check 0. Pin rows name files relative to the package root.
+function checkPins(pkgDir) {
 	const problems = []
 	const pinned = new Map()
+	const gateDir = path.join(pkgDir, 'release-gate')
 	const pinPath = path.join(gateDir, PIN_FILE)
 	if (!fs.existsSync(pinPath)) problems.push(`${PIN_FILE} is missing`)
 	else {
@@ -131,10 +175,12 @@ function checkPins(gateDir) {
 		}
 	}
 	for (const name of PINNED) if (!pinned.has(name)) problems.push(`not pinned: ${name}`)
-	const actual = fs.existsSync(gateDir) ? walk(gateDir).filter((f) => f !== PIN_FILE) : []
-	for (const f of actual) if (!pinned.has(f)) problems.push(`unpinned gate file: ${f}`)
+	const actual = fs.existsSync(gateDir) ? walk(gateDir).filter((f) => f !== PIN_FILE).map((f) => `release-gate/${f}`) : []
+	const releaseDir = path.join(pkgDir, 'release')
+	if (fs.existsSync(releaseDir)) for (const f of walk(releaseDir)) if (f !== FREEZE_MANIFEST) actual.push(`release/${f}`)
+	for (const f of actual) if (!pinned.has(f)) problems.push(`unpinned gate or release file: ${f}`)
 	for (const [name, want] of pinned) {
-		const file = path.join(gateDir, name)
+		const file = path.join(pkgDir, name)
 		if (!fs.existsSync(file)) problems.push(`pinned file missing: ${name}`)
 		else {
 			const got = sha256(file)
@@ -144,8 +190,9 @@ function checkPins(gateDir) {
 	return { id: 0, label: 'release-gate pins', summary: `${pinned.size} file(s) checked against ${PIN_FILE}`, problems }
 }
 
-// The TypeScript API cross-check is mandatory. typescript must resolve from tsFrom (the exported package directory,
-// which carries node_modules). When it does not, the check FAILs; it is never skipped.
+// The TypeScript API cross-check is mandatory. typescript must resolve from tsFrom and lie inside tsFrom/node_modules
+// (a symbolic link to a shared node_modules tree is accepted once resolved). A copy found in an ancestor directory is
+// refused. When it cannot run, the check FAILs; it is never skipped.
 function checkTypeScriptClosure(ctx, tsFrom) {
 	let tsPath
 	try {
@@ -154,19 +201,17 @@ function checkTypeScriptClosure(ctx, tsFrom) {
 		const problem = `TypeScript closure cross-check cannot run: typescript is not resolvable from ${tsFrom}`
 		return { note: `cannot run (typescript is not resolvable from ${tsFrom})`, problems: [problem] }
 	}
+	const nmRoot = path.join(tsFrom, 'node_modules')
+	if (!realOf(tsPath).startsWith(`${realOf(nmRoot)}${path.sep}`)) {
+		const problem = `TypeScript closure cross-check cannot run: typescript resolves to ${tsPath}, outside ${nmRoot}`
+		return { note: `cannot run (typescript resolves outside ${nmRoot})`, problems: [problem] }
+	}
 	const ts = require(tsPath)
 	const cfg = ts.readConfigFile(path.join(ctx.pkgDir, RELEASE_TSCONFIG), ts.sys.readFile)
 	if (cfg.error) return { note: 'failed', problems: [`TypeScript cannot read ${RELEASE_TSCONFIG}`] }
 	const parsed = ts.parseJsonConfigFileContent(cfg.config, ts.sys, ctx.pkgDir)
 	const problems = parsed.errors.map((d) => `TypeScript config error: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`)
 	const program = ts.createProgram({ rootNames: parsed.fileNames, options: parsed.options })
-	const realOf = (p) => {
-		try {
-			return fs.realpathSync(p)
-		} catch {
-			return path.resolve(p)
-		}
-	}
 	const realSrc = realOf(ctx.srcDir)
 	const reached = new Set()
 	for (const sf of program.getSourceFiles()) {
@@ -182,10 +227,10 @@ function checkTypeScriptClosure(ctx, tsFrom) {
 	return { note: `ran (${reached.size} file(s) reached)`, problems }
 }
 
-// Detector literals (judgement rule A): every excluded token written in release-gate code (the detectors and their
-// negative controls) is registered per file with its occurrence count and the file sha256. An unregistered literal,
-// a count that differs, a changed file or a stale entry FAILs. The closure scan is unchanged; this scan covers only
-// release-gate itself. The data files (the registry and the pin file) are not scanned.
+// Detector literals: every excluded token written in release-gate code (the detectors and their negative controls) is
+// registered per file with its occurrence count and the file sha256. An unregistered literal, a count that differs,
+// a changed file or a stale entry FAILs. The closure scan is unchanged; this scan covers only release-gate itself.
+// The data files (the registry and the pin file) are not scanned.
 const DATA_FILES = new Set(['exclusion-list.json', PIN_FILE])
 function checkDetectorLiterals(ctx) {
 	const { reg, pkgDir } = ctx
@@ -263,6 +308,31 @@ function checkCoverage(ctx, opts = {}) {
 			}
 		})
 	}
+	// Marker segments are registered per file: span count, removed line count and file sha256 must equal the registration.
+	const segments = reg.markerSegments || []
+	for (const rel of ts) {
+		let stripped
+		try {
+			stripped = stripMarked(ctx.read(rel), markers)
+		} catch (e) {
+			problems.push(`${rel}: marker structure cannot be verified: ${e.message}`)
+			continue
+		}
+		const entry = segments.find((s) => s.file === rel)
+		if (!entry) {
+			if (stripped.spans > 0) problems.push(`unregistered marker segment: ${rel} holds ${stripped.spans} span(s) removing ${stripped.removedLines} line(s)`)
+			continue
+		}
+		if (stripped.spans === 0) {
+			problems.push(`stale marker segment registration (no span): ${rel}`)
+			continue
+		}
+		const actual = sha256(path.join(ctx.srcDir, rel))
+		if (entry.sha256 !== actual) problems.push(`marker segment registration void: ${rel} registered sha256 ${entry.sha256}, actual ${actual}`)
+		if (entry.spans !== stripped.spans) problems.push(`marker span count mismatch: ${rel} registered ${entry.spans}, found ${stripped.spans}`)
+		if (entry.removedLines !== stripped.removedLines) problems.push(`removed line count mismatch: ${rel} registered ${entry.removedLines}, found ${stripped.removedLines}`)
+	}
+	for (const s of segments) if (!ts.includes(s.file)) problems.push(`stale marker segment registration (no such closure file): ${s.file}`)
 	const tsc = checkTypeScriptClosure(ctx, opts.tsFrom || ctx.pkgDir)
 	problems.push(...tsc.problems)
 	const det = checkDetectorLiterals(ctx)
@@ -424,6 +494,7 @@ function checkSwitches(ctx) {
 				if (!ok) problems.push(`${field} entry is not pinned to a semver version: ${name} ${spec}`)
 			}
 		}
+		problems.push(...checkProductManifest(JSON.parse(productPackageJson(pkg))))
 	}
 	const lock = readJson(path.join(pkgDir, 'package-lock.json'), problems, 'package-lock.json')
 	let lockEntries = 0
@@ -468,6 +539,83 @@ function checkSwitches(ctx) {
 	}
 }
 
+// Formal product package.json: only the fields the installed product needs, in a fixed key order, with sorted
+// dependency maps and a trailing LF. No scripts, so no test entry and no lifecycle hook reaches the product.
+function sortDeep(value) {
+	if (Array.isArray(value)) return value.map(sortDeep)
+	if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map((k) => [k, sortDeep(value[k])]))
+	return value
+}
+function productPackageJson(pkg) {
+	const out = {}
+	for (const key of PRODUCT_KEYS) if (pkg && Object.prototype.hasOwnProperty.call(pkg, key)) out[key] = sortDeep(pkg[key])
+	return `${JSON.stringify(out, null, 2)}\n`
+}
+// Returns the list of problems (empty when the object is an acceptable product package.json).
+function checkProductManifest(obj) {
+	if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return ['product package.json is not an object']
+	const problems = []
+	for (const k of Object.keys(obj)) if (!PRODUCT_KEYS.includes(k)) problems.push(`product package.json carries a key outside the formal set: ${k}`)
+	if (Object.prototype.hasOwnProperty.call(obj, 'scripts')) problems.push('product package.json carries scripts')
+	for (const k of ['name', 'version']) if (typeof obj[k] !== 'string') problems.push(`product package.json ${k} is not a string`)
+	const keysOf = (v, out) => {
+		if (Array.isArray(v)) for (const x of v) keysOf(x, out)
+		else if (v && typeof v === 'object') {
+			for (const k of Object.keys(v)) {
+				out.push(k)
+				keysOf(v[k], out)
+			}
+		}
+		return out
+	}
+	for (const k of keysOf(obj, [])) {
+		if (k.startsWith('test:') || LIFECYCLE.includes(k)) problems.push(`product package.json carries a test or lifecycle entry: ${k}`)
+	}
+	return problems
+}
+
+// Checks a built product tree: the package.json shape, the lock, and the exact file set (dist/src/*.js, package.json,
+// package-lock.json). Any other file, including node_modules, fails.
+function checkProductDir(dir) {
+	const problems = []
+	const obj = readJson(path.join(dir, 'package.json'), problems, 'product package.json')
+	if (obj) problems.push(...checkProductManifest(obj))
+	const files = fs.existsSync(dir) ? walk(dir) : []
+	if (!files.includes('package-lock.json')) problems.push('product package-lock.json is missing')
+	const compiled = files.filter((f) => /^dist\/src\/[^/]+\.js$/.test(f))
+	if (compiled.length === 0) problems.push('product has no compiled files under dist/src')
+	for (const f of files) {
+		if (f === 'package.json' || f === 'package-lock.json' || compiled.includes(f)) continue
+		problems.push(`product carries an unexpected file: ${f}`)
+	}
+	return problems
+}
+
+// Compares the two compiles (plain: before stripping; stripped: after). Only the compiled files of registered marker
+// files may differ. The file sets must be equal.
+function checkStripDiff(pkgDir, plainDir, strippedDir) {
+	const problems = []
+	const reg = readJson(path.join(pkgDir, 'release-gate', 'exclusion-list.json'), problems, 'exclusion-list.json')
+	const registered = new Set(((reg && reg.markerSegments) || []).map((s) => s.file.replace(/\.ts$/, '.js')))
+	for (const [label, dir] of [['plain', plainDir], ['stripped', strippedDir]]) {
+		if (!fs.existsSync(dir)) problems.push(`${label} compile output is missing: ${dir}`)
+	}
+	if (problems.length) return { problems, differing: [] }
+	const plain = walk(plainDir)
+	const stripped = walk(strippedDir)
+	for (const f of plain) if (!stripped.includes(f)) problems.push(`compiled file missing from the stripped build: ${f}`)
+	for (const f of stripped) if (!plain.includes(f)) problems.push(`compiled file missing from the plain build: ${f}`)
+	const differing = []
+	for (const f of plain) {
+		if (!stripped.includes(f)) continue
+		const a = fs.readFileSync(path.join(plainDir, f))
+		const b = fs.readFileSync(path.join(strippedDir, f))
+		if (!a.equals(b)) differing.push(f)
+	}
+	for (const f of differing) if (!registered.has(f)) problems.push(`compiled output differs outside the registered marker files: ${f}`)
+	return { problems, differing }
+}
+
 function runAll(pkgDir, opts = {}) {
 	const results = []
 	const safe = (id, label, fn) => {
@@ -477,7 +625,7 @@ function runAll(pkgDir, opts = {}) {
 			results.push({ id, label, summary: 'internal error', problems: [`internal error: ${e.message}`] })
 		}
 	}
-	safe(0, 'release-gate pins', () => checkPins(path.join(pkgDir, 'release-gate')))
+	safe(0, 'release-gate pins', () => checkPins(pkgDir))
 	const ctx = loadContext(pkgDir)
 	if (ctx.error) {
 		results.push({ id: 1, label: 'QA configuration coverage', summary: 'registry not loaded', problems: ctx.error })
@@ -498,22 +646,65 @@ function printResults(results, prefix) {
 	}
 }
 
-module.exports = { runAll, checkPins, loadContext, checkCoverage, checkStripped, checkSwitches, printResults, scanMarkers, sha256, walk }
+module.exports = {
+	runAll,
+	checkPins,
+	loadContext,
+	checkCoverage,
+	checkStripped,
+	checkSwitches,
+	printResults,
+	scanMarkers,
+	sha256,
+	walk,
+	PINNED,
+	productPackageJson,
+	checkProductManifest,
+	checkProductDir,
+	checkStripDiff,
+}
 
-if (require.main === module) {
-	const arg = process.argv[2]
-	if (!arg) {
-		process.stderr.write('usage: gate.cjs <package directory>\n')
-		process.exit(2)
+function reportProblems(label, problems) {
+	for (const p of problems) process.stdout.write(`    - ${p}\n`)
+	process.stdout.write(`[${label}] RESULT: ${problems.length ? 'FAIL' : 'PASS'}\n`)
+	return problems.length ? 1 : 0
+}
+
+function cli(argv) {
+	const usage = (msg) => {
+		process.stderr.write(`gate: ${msg}\n`)
+		return 2
 	}
-	const pkgDir = path.resolve(arg)
-	if (!fs.existsSync(path.join(pkgDir, 'src'))) {
-		process.stderr.write(`gate: src not found under ${pkgDir}\n`)
-		process.exit(2)
+	const mode = argv[0]
+	if (mode === '--emit-product-package-json') {
+		if (!argv[1]) return usage('usage: gate.cjs --emit-product-package-json <package directory>')
+		const problems = []
+		const pkg = readJson(path.join(path.resolve(argv[1]), 'package.json'), problems, 'package.json')
+		if (!pkg) return reportProblems('product', problems)
+		const text = productPackageJson(pkg)
+		const bad = checkProductManifest(JSON.parse(text))
+		if (bad.length) return reportProblems('product', bad)
+		process.stdout.write(text)
+		return 0
 	}
+	if (mode === '--check-product') {
+		if (!argv[1]) return usage('usage: gate.cjs --check-product <product directory>')
+		return reportProblems('product', checkProductDir(path.resolve(argv[1])))
+	}
+	if (mode === '--check-strip-diff') {
+		if (!argv[1] || !argv[2] || !argv[3]) return usage('usage: gate.cjs --check-strip-diff <package directory> <plain dist/src> <stripped dist/src>')
+		const { problems, differing } = checkStripDiff(path.resolve(argv[1]), path.resolve(argv[2]), path.resolve(argv[3]))
+		process.stdout.write(`[strip-diff] compiled files differing between the two builds: ${differing.length} (${differing.join(', ') || 'none'})\n`)
+		return reportProblems('strip-diff', problems)
+	}
+	if (!mode) return usage('usage: gate.cjs <package directory>')
+	const pkgDir = path.resolve(mode)
+	if (!fs.existsSync(path.join(pkgDir, 'src'))) return usage(`src not found under ${pkgDir}`)
 	const results = runAll(pkgDir)
 	printResults(results, '[gate]')
 	const pass = results.every((r) => r.problems.length === 0)
 	process.stdout.write(`[gate] RESULT: ${pass ? 'PASS' : 'FAIL'}\n`)
-	process.exitCode = pass ? 0 : 1
+	return pass ? 0 : 1
 }
+
+if (require.main === module) process.exitCode = cli(process.argv.slice(2))

@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 'use strict'
-// Self-test for the wallet-signer release gate (r2.7 G1). No arguments; the working directory does not matter.
+// Self-test for the wallet-signer release gate. No arguments; the working directory does not matter.
 // Assertions:
 //   1. Positive: a clean fixture package passes the frozen check (rc 0, last line RESULT: PASS).
-//   2. Negative controls NC1-NC13: each defect planted into a fixture copy fails the check (rc 1), and the
-//      detector output names the planted defect.
+//   2. Negative controls: each defect planted into a fixture copy fails the check (rc 1), and the detector output
+//      names the planted defect.
 //   3. Usage: no arguments, --work inside the export, and a non-empty --work are rejected (rc 2).
 //   4. Stripper: nested and unclosed markers throw; pure deletion keeps every other line verbatim.
-//   5. TypeScript closure cross-check on the fixture, asserted only when typescript resolves from it.
-//   6. checkNoWebSocket (r2.7 G3): source-scan probe exemptions bound to test/acceptance, and the --dist product scan
-//      with its positive and planted negative controls (typescript must resolve from the fixture; never skipped).
+//   5. TypeScript closure cross-check on the fixture, asserted only when typescript resolves from it. A typescript found
+//      outside the package's node_modules, and an unresolvable one, both FAIL.
+//   6. checkNoWebSocket: source-scan exemptions bound to paths, and the --dist product scan with its positive and
+//      planted negative controls (typescript must resolve from the fixture; never skipped).
+//   7. Formal product: package.json generation and shape, product tree check, strip diff between the two compiles,
+//      pins for the build script and the checker.
 // Information only (not asserted): the frozen check and the gate run on this package as it stands in the working tree.
 // Fixtures live in an OS temporary directory and are removed before exit. The last line is always RESULT.
 const fs = require('node:fs')
@@ -105,6 +108,10 @@ function writeFixture(root) {
 	for (const f of ['strip-marked.cjs', 'gate.cjs', 'frozen-source-check.cjs', 'tests/gate-selftest.cjs']) {
 		put(`release-gate/${f}`, fs.readFileSync(path.join(GATE_DIR, f), 'utf8'))
 	}
+	for (const rel of ['release/build-release.sh', 'release/RELEASE-NOTES.txt', 'scripts/checkNoWebSocket.mjs']) {
+		put(rel, fs.readFileSync(path.join(PKG, rel), 'utf8'))
+	}
+	const mainSha = crypto.createHash('sha256').update(FIXTURE_FILES['src/main.ts']).digest('hex')
 	put(
 		'release-gate/exclusion-list.json',
 		json({
@@ -113,10 +120,11 @@ function writeFixture(root) {
 			srcNonCompiled: [],
 			srcNonCompiledNote: 'fixture',
 			productionAnchors: [{ file: 'main.ts', text: 'function main(): void {' }],
+			markerSegments: [{ file: 'main.ts', spans: 1, removedLines: 3, sha256: mainSha, reason: 'fixture marker span' }],
 			waivers: [],
 		}),
 	)
-	const pins = gate.walk(path.join(pkg, 'release-gate')).map((f) => `${sha256(path.join(pkg, 'release-gate', f))}  ${f}`)
+	const pins = gate.PINNED.map((name) => `${sha256(path.join(pkg, name))}  ${name}`)
 	put('release-gate/GATE.expected.sha256', `${pins.join('\n')}\n`)
 	if (fs.existsSync(path.join(PKG, 'node_modules'))) fs.symlinkSync(path.join(PKG, 'node_modules'), path.join(pkg, 'node_modules'), 'dir')
 	return root
@@ -206,7 +214,7 @@ try {
 		negTs.summary,
 	)
 
-	// 6. checkNoWebSocket (r2.7 G3): the source scan with path-bound probe exemptions, and the --dist product scan.
+	// 6. checkNoWebSocket: the source scan with path-bound exemptions, and the --dist product scan.
 	// Each fixture reproduces the repository layout the checker reads; typescript must resolve from the fixture.
 	const WS_FILES = {
 		'src/main.ts': "import './noWebSocket'\nexport {}\n",
@@ -236,6 +244,7 @@ try {
 	}
 	const runNows = (script, args = []) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', timeout: 300000 })
 	const nowsOut = (r) => `${r.stdout || ''}${r.stderr || ''}`
+	const coveredOf = (r) => nowsOut(r).split('\n').find((l) => l.startsWith('covered=')) || ''
 	const wsBase = wsFixture('ws-base', {})
 	const nowsBase = runNows(wsBase)
 	check('checkNoWebSocket source scan: clean fixture layout passes, rc 0', nowsBase.status === 0, `rc=${nowsBase.status} ${nowsOut(nowsBase).slice(-400)}`)
@@ -247,6 +256,20 @@ try {
 	)
 	const nowsAcc = runNows(wsFixture('ws-acc-probe', { 'test/acceptance/noWebSocketProbe.mjs': "export const ws = new WebSocket('ws://127.0.0.1:9')\n" }))
 	check('checkNoWebSocket: the same probe under test/acceptance/ stays exempt, rc 0', nowsAcc.status === 0, `rc=${nowsAcc.status}`)
+	const nowsSub = runNows(wsFixture('ws-sub-name', { 'src/sub/noWebSocket.ts': "export const ws = new WebSocket('ws://127.0.0.1:9')\n" }))
+	check(
+		'checkNoWebSocket path-bound guard: a guard-named file outside the guard path is scanned, rc 1',
+		nowsSub.status === 1 && nowsOut(nowsSub).includes('packages/wallet-signer/src/sub/noWebSocket.ts:'),
+		`rc=${nowsSub.status}`,
+	)
+	const nowsProbeSrc = runNows(wsFixture('ws-probe-src', { 'src/.noWebSocket.probe-compile.cjs': "const ws = new WebSocket('ws://127.0.0.1:9')\n" }))
+	check('checkNoWebSocket path-bound probe artifact: beside the source guard it stays exempt, rc 0', nowsProbeSrc.status === 0, `rc=${nowsProbeSrc.status}`)
+	const nowsProbeElse = runNows(wsFixture('ws-probe-else', { 'src/sub/.noWebSocket.probe-compile.cjs': "const ws = new WebSocket('ws://127.0.0.1:9')\n" }))
+	check(
+		'checkNoWebSocket path-bound probe artifact: the same name in another directory is scanned, rc 1',
+		nowsProbeElse.status === 1 && nowsOut(nowsProbeElse).includes('src/sub/.noWebSocket.probe-compile.cjs:'),
+		`rc=${nowsProbeElse.status}`,
+	)
 	const prodFiles = {
 		'dist/src/main.js': WS_FILES['dist/src/main.js'],
 		'dist/src/wsctl.js': WS_FILES['dist/src/wsctl.js'],
@@ -264,8 +287,160 @@ try {
 		nowsDistPlant.status === 1 && nowsOut(nowsDistPlant).includes('dist/src/extra.js:'),
 		`rc=${nowsDistPlant.status}`,
 	)
+	const prodP0 = path.join(base, 'ws-prod-p0')
+	writeTree(prodP0, { ...prodFiles, 'dist/p0/noWebSocket.js': "const ws = new WebSocket('wss://127.0.0.1:9')\n" })
+	const nowsDistP0 = runNows(wsBase, ['--dist', prodP0])
+	check(
+		'checkNoWebSocket --dist: only dist/src/noWebSocket.js is exempt; the same name under dist/p0 is scanned, rc 1',
+		nowsDistP0.status === 1 && nowsOut(nowsDistP0).includes('dist/p0/noWebSocket.js:'),
+		`rc=${nowsDistP0.status}`,
+	)
+	const prodMap = path.join(base, 'ws-prod-map')
+	writeTree(prodMap, { ...prodFiles, 'dist/src/main.js.map': '{}\n' })
+	const nowsDistMap = runNows(wsBase, ['--dist', prodMap])
+	check(
+		'checkNoWebSocket --dist: a source-map file is refused, rc 1',
+		nowsDistMap.status === 1 && nowsOut(nowsDistMap).includes('not allowed in the formal product'),
+		`rc=${nowsDistMap.status}`,
+	)
+	const prodDts = path.join(base, 'ws-prod-dts')
+	writeTree(prodDts, { ...prodFiles, 'dist/src/types.d.ts': 'export {}\n' })
+	const nowsDistDts = runNows(wsBase, ['--dist', prodDts])
+	check(
+		'checkNoWebSocket --dist: a declaration file is refused, rc 1',
+		nowsDistDts.status === 1 && nowsOut(nowsDistDts).includes('not allowed in the formal product'),
+		`rc=${nowsDistDts.status}`,
+	)
+	const prodNm = path.join(base, 'ws-prod-nm')
+	writeTree(prodNm, { ...prodFiles, 'dist/node_modules/left/index.js': 'module.exports = 1\n' })
+	const nowsDistNm = runNows(wsBase, ['--dist', prodNm])
+	check(
+		'checkNoWebSocket --dist: a node_modules entry is refused, rc 1',
+		nowsDistNm.status === 1 && nowsOut(nowsDistNm).includes('not allowed in the formal product'),
+		`rc=${nowsDistNm.status}`,
+	)
 	const nowsUsage = runNows(wsBase, ['--dist'])
 	check('checkNoWebSocket --dist without a path is rejected, rc 2', nowsUsage.status === 2, `rc=${nowsUsage.status}`)
+	check(
+		'checkNoWebSocket covered line: the source mode lists p0Plan, the formal dist mode does not',
+		coveredOf(nowsBase).includes('p0Plan') && coveredOf(nowsDistOk).startsWith('covered=') && !coveredOf(nowsDistOk).includes('p0Plan'),
+		`${coveredOf(nowsBase)} | ${coveredOf(nowsDistOk)}`,
+	)
+
+	// 7. Formal product: package.json generation and shape, product tree check, strip diff, pins, TypeScript containment.
+	const GATE_CLI = path.join(GATE_DIR, 'gate.cjs')
+	const cliRun = (args) => spawnSync(process.execPath, [GATE_CLI, ...args], { encoding: 'utf8', timeout: 300000 })
+	const srcPkgJson = JSON.parse(fs.readFileSync(path.join(fixturePkg, 'package.json'), 'utf8'))
+	const drafted = {
+		name: 'x',
+		version: '1.0.0',
+		main: 'dist/src/main.js',
+		bin: { wsctl: 'dist/src/wsctl.js' },
+		engines: { node: '>=22.14' },
+		scripts: { 'test:unit': 'node --test', postinstall: 'node x' },
+		dependencies: { z: '1.0.0', a: '2.0.0' },
+		devDependencies: { typescript: '5.8.3' },
+		description: 'dropped',
+	}
+	const productText = gate.productPackageJson(drafted)
+	const productObj = JSON.parse(productText)
+	check(
+		'product package.json: only the formal fields in fixed order, no scripts, sorted maps, LF end',
+		Object.keys(productObj).join(',') === 'name,version,main,bin,engines,dependencies,devDependencies' &&
+			!('scripts' in productObj) &&
+			Object.keys(productObj.dependencies).join(',') === 'a,z' &&
+			productText.endsWith('\n') &&
+			!productText.includes('\r'),
+		productText,
+	)
+	check('product package.json: generation is deterministic', gate.productPackageJson(drafted) === productText, 'two runs differ')
+	check(
+		'product package.json: the fixture source package passes the shape check',
+		gate.checkProductManifest(JSON.parse(gate.productPackageJson(srcPkgJson))).length === 0,
+		gate.checkProductManifest(JSON.parse(gate.productPackageJson(srcPkgJson))).join('; '),
+	)
+	check(
+		'product package.json: a scripts block, a test entry or a lifecycle hook is refused',
+		gate.checkProductManifest({ name: 'x', version: '1.0.0', scripts: { postinstall: 'node x' } }).length > 0 &&
+			gate.checkProductManifest({ name: 'x', version: '1.0.0', 'test:unit': 'node --test' }).length > 0 &&
+			gate.checkProductManifest({ name: 'x', version: '1.0.0', dependencies: {}, devDependencies: {}, postinstall: 'node x' }).length > 0,
+		'a refused shape was accepted',
+	)
+	const productFiles = {
+		'package.json': gate.productPackageJson(srcPkgJson),
+		'package-lock.json': fs.readFileSync(path.join(fixturePkg, 'package-lock.json'), 'utf8'),
+		'dist/src/main.js': "'use strict'\n",
+	}
+	const productOk = path.join(base, 'product-ok')
+	writeTree(productOk, productFiles)
+	check('CLI --check-product: a clean product tree passes, rc 0', cliRun(['--check-product', productOk]).status === 0, 'rc not 0')
+	const productScripts = path.join(base, 'product-scripts')
+	writeTree(productScripts, { ...productFiles, 'package.json': json({ ...srcPkgJson, scripts: { postinstall: 'node x' } }) })
+	check('CLI --check-product: a product package.json carrying scripts is refused, rc 1', cliRun(['--check-product', productScripts]).status === 1, 'rc not 1')
+	const productExtra = path.join(base, 'product-extra')
+	writeTree(productExtra, { ...productFiles, 'node_modules/left/index.js': 'module.exports = 1\n' })
+	check('CLI --check-product: an unexpected file (node_modules) is refused, rc 1', cliRun(['--check-product', productExtra]).status === 1, 'rc not 1')
+	const emitted = cliRun(['--emit-product-package-json', fixturePkg])
+	check(
+		'CLI --emit-product-package-json: prints the generated product package.json, rc 0',
+		emitted.status === 0 && emitted.stdout === gate.productPackageJson(srcPkgJson),
+		`rc=${emitted.status}`,
+	)
+
+	const plainDir = path.join(base, 'strip-plain')
+	const strippedDir = path.join(base, 'strip-stripped')
+	writeTree(plainDir, { 'main.js': 'a\nb\n', 'lib.js': 'x\n' })
+	writeTree(strippedDir, { 'main.js': 'a\n', 'lib.js': 'x\n' })
+	check(
+		'strip diff: a difference only in a registered marker file passes, rc 0',
+		cliRun(['--check-strip-diff', fixturePkg, plainDir, strippedDir]).status === 0,
+		'rc not 0',
+	)
+	const plainBad = path.join(base, 'strip-plain-bad')
+	const strippedBad = path.join(base, 'strip-stripped-bad')
+	writeTree(plainBad, { 'main.js': 'a\nb\n', 'lib.js': 'x\n' })
+	writeTree(strippedBad, { 'main.js': 'a\n', 'lib.js': 'z\n' })
+	check(
+		'strip diff: a difference in an unregistered file is refused, rc 1',
+		cliRun(['--check-strip-diff', fixturePkg, plainBad, strippedBad]).status === 1,
+		'rc not 1',
+	)
+
+	check(
+		'pins: the formal build script and the no-websocket checker are pinned by package-root path',
+		gate.PINNED.includes('release/build-release.sh') && gate.PINNED.includes('scripts/checkNoWebSocket.mjs'),
+		gate.PINNED.join(', '),
+	)
+	const cleanPins = gate.checkPins(fixturePkg)
+	check('pins: the clean fixture matches its pins', cleanPins.problems.length === 0, cleanPins.problems.join('; '))
+	const pinScript = path.join(base, 'pin-script')
+	fs.cpSync(clean, pinScript, { recursive: true })
+	fs.appendFileSync(path.join(pinScript, 'packages', 'wallet-signer', 'scripts', 'checkNoWebSocket.mjs'), '\n')
+	check(
+		'pins: a changed no-websocket checker is a pin mismatch',
+		gate.checkPins(path.join(pinScript, 'packages', 'wallet-signer')).problems.some((p) => p.includes('pin mismatch: scripts/checkNoWebSocket.mjs')),
+		'no pin mismatch reported',
+	)
+	const pinBuild = path.join(base, 'pin-build')
+	fs.cpSync(clean, pinBuild, { recursive: true })
+	fs.appendFileSync(path.join(pinBuild, 'packages', 'wallet-signer', 'release', 'build-release.sh'), '\n')
+	check(
+		'pins: a changed formal build script is a pin mismatch',
+		gate.checkPins(path.join(pinBuild, 'packages', 'wallet-signer')).problems.some((p) => p.includes('pin mismatch: release/build-release.sh')),
+		'no pin mismatch reported',
+	)
+
+	const ancBase = path.join(base, 'ts-ancestor')
+	fs.mkdirSync(path.join(ancBase, 'node_modules'), { recursive: true })
+	fs.symlinkSync(fs.realpathSync(path.join(PKG, 'node_modules', 'typescript')), path.join(ancBase, 'node_modules', 'typescript'), 'dir')
+	const ancChild = path.join(ancBase, 'child')
+	fs.mkdirSync(ancChild, { recursive: true })
+	const ancCov = gate.checkCoverage(gate.loadContext(fixturePkg), { tsFrom: ancChild })
+	check(
+		'TypeScript found in an ancestor directory is refused: check 1 FAILs (cannot run, outside node_modules)',
+		ancCov.problems.some((p) => p.includes('cannot run') && p.includes('outside')),
+		ancCov.summary,
+	)
 
 	process.stdout.write('[selftest] INFO working-tree package, frozen check (not asserted):\n')
 	const probe = runChecker(ROOT, path.join(base, 'work-probe'))

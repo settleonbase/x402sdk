@@ -1,0 +1,15 @@
+wallet-signer formal build: release notes
+
+Read this before registering a build in release/MANIFEST.expected.sha256 or deploying one.
+
+1. Only a build whose BUILD-INFO reads deps=npm-ci may be registered or deployed. Its dependencies were installed by
+   npm ci from package-lock.json inside the build.
+2. A build with deps=nm links a locally installed node_modules. Its typescript and @types/node versions were checked
+   against package-lock.json. It is for local reproduction only.
+3. The manifest comparison covers the body of MANIFEST.sha256 (lines not beginning with #). BUILD-INFO records the
+   toolchain and the source commit and is not compared.
+4. The product package.json is generated from the package: name, version, main, bin, engines, dependencies and
+   devDependencies only, with no scripts. package-lock.json is copied unchanged.
+5. The source commit comes from SOURCE_COMMIT (a full 40-character lowercase commit) or from HEAD of a repository with
+   no uncommitted changes. A build with neither is refused.
+6. A build that fails at any step removes its partial output: the product directory, the manifest and BUILD-INFO.

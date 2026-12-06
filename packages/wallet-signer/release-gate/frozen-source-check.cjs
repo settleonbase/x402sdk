@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 'use strict'
-// Frozen-source check for the wallet-signer formal build (CL signer, r2.7 G1).
+// Frozen-source check for the wallet-signer formal build (CL signer).
 // Run it on a git archive export of the pushed commit. It reads the export and writes only under --work, an empty
 // directory outside the export. Every edit happens on copies.
 // Usage: node packages/wallet-signer/release-gate/frozen-source-check.cjs <exported root> --work <empty directory outside the export>
@@ -9,7 +9,7 @@
 //   1  closure and marker coverage (gate.cjs check 1) on a copy of the package
 //   2  strip and rescan (gate.cjs check 2) on the copy
 //   3  formal build, service switches and dependency locks (gate.cjs check 3) on the copy
-//   4  negative controls NC1-NC13: each planted defect on its own copy must be reported by the detectors
+//   4  negative controls NC1-NC19: each planted defect on its own copy must be reported by the detectors
 //   Check 1 resolves typescript from the export's package directory (the --work copy has no node_modules). An
 //   unresolvable typescript is a FAIL, never a skip (NC10 plants this case).
 // Exit codes: 0 RESULT PASS, 1 RESULT FAIL, 2 usage error or unreadable input. The last line is always RESULT.
@@ -23,6 +23,7 @@ const detail = (line) => process.stdout.write(`    - ${line}\n`)
 const readRegistry = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'release-gate', 'exclusion-list.json'), 'utf8'))
 const firstClosure = (dir) => readRegistry(dir).closure[0]
 const appendToSrc = (dir, rel, line) => fs.appendFileSync(path.join(dir, 'src', rel), `\n${line}\n`)
+const writeLock = (file, lock) => fs.writeFileSync(file, `${JSON.stringify(lock, null, 2)}\n`)
 
 // Wrap the production anchor line in a marker pair: the stripped output then lacks the anchor.
 function wrapAnchor(dir) {
@@ -100,7 +101,7 @@ const SCENARIOS = [
 		id: 'NC9',
 		text: 'a changed manifest in the copy fails pin check 0',
 		plant: (dir) => fs.appendFileSync(path.join(dir, 'release-gate', 'exclusion-list.json'), '\n'),
-		expect: (t) => t.includes('pin mismatch: exclusion-list.json'),
+		expect: (t) => t.includes('pin mismatch: release-gate/exclusion-list.json'),
 	},
 	{
 		id: 'NC10',
@@ -117,7 +118,7 @@ const SCENARIOS = [
 	},
 	{
 		id: 'NC11',
-		text: 'unregistered detector literal in a release-gate file is reported (judgement rule A)',
+		text: 'unregistered detector literal in a release-gate file is reported (detector literal registry)',
 		// The planted token is taken from the registry at run time, so no literal absent from this file's registration
 		// is written into this source. It is the first excluded token that this file does not register.
 		plant: (dir) => {
@@ -142,6 +143,73 @@ const SCENARIOS = [
 			fs.writeFileSync(path.join(dir, 'release', 'NCPLANT13.sh'), '#!/bin/bash\nnode build.js --unsafe-test-init # NCPLANT13\n')
 		},
 		expect: (t) => /NCPLANT13/.test(t) && t.includes('carries a QA switch'),
+	},
+	{
+		id: 'NC14',
+		text: 'a lock entry resolved to a file: path instead of the npm registry is reported',
+		plant: (dir) => {
+			const file = path.join(dir, 'package-lock.json')
+			const lock = JSON.parse(fs.readFileSync(file, 'utf8'))
+			const key = Object.keys(lock.packages).find((k) => k !== '' && lock.packages[k].resolved)
+			lock.packages[key].resolved = 'file:../NCPLANT14'
+			writeLock(file, lock)
+		},
+		expect: (t) => t.includes('NCPLANT14') && t.includes('resolves outside the npm registry'),
+	},
+	{
+		id: 'NC15',
+		text: 'a lock entry without integrity is reported',
+		plant: (dir) => {
+			const file = path.join(dir, 'package-lock.json')
+			const lock = JSON.parse(fs.readFileSync(file, 'utf8'))
+			const key = Object.keys(lock.packages).find((k) => k !== '' && lock.packages[k].integrity)
+			delete lock.packages[key].integrity
+			writeLock(file, lock)
+		},
+		expect: (t) => t.includes('has no integrity hash'),
+	},
+	{
+		id: 'NC16',
+		text: 'a dependency written as a range instead of an exact version is reported',
+		plant: (dir) => {
+			const file = path.join(dir, 'package.json')
+			const pkg = JSON.parse(fs.readFileSync(file, 'utf8'))
+			pkg.dependencies.ethers = '^6.17.0'
+			fs.writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`)
+		},
+		expect: (t) => t.includes('not pinned to a semver version: ethers ^6.17.0'),
+	},
+	{
+		id: 'NC17',
+		text: 'a deployment example with scryptN below the registered floor is reported',
+		plant: (dir) => fs.writeFileSync(path.join(dir, 'deploy', 'NCPLANT17.json'), '{\n  "scryptN": 4096\n}\n'),
+		expect: (t) => /NCPLANT17/.test(t) && t.includes('below 262144'),
+	},
+	{
+		id: 'NC18',
+		text: 'a marker segment added to a closure file without registration is reported',
+		plant: (dir) => {
+			const reg = readRegistry(dir)
+			const file = path.join(dir, 'src', firstClosure(dir))
+			fs.appendFileSync(file, `\n${reg.markers.begin}\nconst nc18 = 1 // NCPLANT18\n${reg.markers.end}\n`)
+		},
+		expect: (t) => /NCPLANT18/.test(t) || t.includes('unregistered marker segment'),
+	},
+	{
+		id: 'NC19',
+		text: 'a registered marker segment holding one more line than registered is reported (file sha re-registered in the copy)',
+		plant: (dir) => {
+			const reg = readRegistry(dir)
+			const target = reg.markerSegments[0].file
+			const file = path.join(dir, 'src', target)
+			const lines = fs.readFileSync(file, 'utf8').split('\n')
+			const end = lines.findIndex((l) => l.trim() === reg.markers.end)
+			lines.splice(end, 0, 'const nc19 = 1 // NCPLANT19')
+			fs.writeFileSync(file, lines.join('\n'))
+			reg.markerSegments[0].sha256 = gate.sha256(file)
+			fs.writeFileSync(path.join(dir, 'release-gate', 'exclusion-list.json'), `${JSON.stringify(reg, null, 2)}\n`)
+		},
+		expect: (t) => t.includes('removed line count mismatch'),
 	},
 ]
 
@@ -175,7 +243,7 @@ function main(argv) {
 		for (const p of problems) detail(p)
 	}
 
-	const pins = gate.checkPins(gateDir)
+	const pins = gate.checkPins(pkg)
 	record(0, pins.label, pins.summary, pins.problems)
 
 	const copy = path.join(work, 'package')

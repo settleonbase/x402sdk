@@ -1,5 +1,5 @@
 {
-	"note": "Registry for the wallet-signer release gate (r2.7 G1). closure lists every src .ts file, the formal build compiles it through tsconfig.release.json; srcNonCompiled lists every other file under src (never compiled into dist). Waivers are file-bound: each carries the file sha256 at registration, and a changed file voids the waiver until re-registered.",
+	"note": "Registry for the wallet-signer release gate. closure lists every src .ts file, the formal build compiles it through tsconfig.release.json; srcNonCompiled lists every other file under src (never compiled into dist). Waivers are file-bound: each carries the file sha256 at registration, and a changed file voids the waiver until re-registered. Marker segments are registered per file (span count, removed line count, file sha256).",
 	"markers": {
 		"begin": "// @qa-begin",
 		"end": "// @qa-end"
@@ -48,7 +48,7 @@
 		"wsctl.ts"
 	],
 	"srcNonCompiled": [],
-	"srcNonCompiledNote": "r2.7 G2 moved the acceptance probes to test/acceptance (outside src). src holds only closure .ts files, so no non-TypeScript file is registered here.",
+	"srcNonCompiledNote": "Acceptance probes live in test/acceptance (outside src). src holds only closure .ts files, so no non-TypeScript file is registered here.",
 	"envWhitelist": [
 		"WALLET_SIGNER_CONFIG"
 	],
@@ -76,6 +76,22 @@
 		{
 			"file": "wsctl.ts",
 			"text": "async function cmdInit(): Promise<void> {"
+		}
+	],
+	"markerSegments": [
+		{
+			"file": "config.ts",
+			"spans": 3,
+			"removedLines": 10,
+			"sha256": "b771f2250f8f69e482474406257c0c2aa552566a04b8f9dd999b315957815412",
+			"reason": "QA-only configuration key: the interface field, its entry in the known-keys list and its parse. Stripped as pure deletion; the formal build refuses the removed key as an unknown configuration key."
+		},
+		{
+			"file": "wsctl.ts",
+			"spans": 7,
+			"removedLines": 31,
+			"sha256": "9f81912683c8f82b65bff79c8c94d24f598ce7507786b675e6055ce6e1b1adcd",
+			"reason": "QA-only admin CLI options (password from stdin, test vault initialisation) and their readers. Stripped as pure deletion; the formal build refuses the removed options as unknown."
 		}
 	],
 	"genericPatterns": [
@@ -144,34 +160,34 @@
 			"reason": "Gate false positive, judged one by one: the word appears in a doc comment on runPmLabInitialGas(deps). Production wiring passes real read and send implementations (service.ts:740). The function has no test branch and no test-double symbol. This is a dependency-injection seam, which the outline lists as a known limit that cannot be proven automatically."
 		}
 	],
-	"detectorLiteralsNote": "Judgement rule A (r2.7 G3). Each excluded token written in release-gate code (detectors and their negative controls) is registered per file with its exact occurrence count and the file sha256. An unregistered literal, a count that differs, a changed file or a stale entry fails check 1. These files are never in the product build graph.",
+	"detectorLiteralsNote": "Detector literal registry. Each excluded token written in release-gate code (detectors and their negative controls) is registered per file with its exact occurrence count and the file sha256. An unregistered literal, a count that differs, a changed file or a stale entry fails check 1. These files are never in the product build graph.",
 	"detectorLiterals": [
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 2,
-			"sha256": "8c48188838048e3fa001c1523d7b376445f90ef52ea025fcb2fc59a2e2b70453",
+			"sha256": "fa9bde93b732eb83cf24d76fd4a477efe776bcaf9f81499d41590fa02ad7f87a",
 			"reason": "Negative-control plant text only: the NC1 plant line and the NC12 planted src file. Each is written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "unsafe-test-init",
 			"count": 3,
-			"sha256": "8c48188838048e3fa001c1523d7b376445f90ef52ea025fcb2fc59a2e2b70453",
+			"sha256": "fa9bde93b732eb83cf24d76fd4a477efe776bcaf9f81499d41590fa02ad7f87a",
 			"reason": "Negative-control text only: the NC6 scenario title, the NC6 deployment-file plant and the NC13 release-script plant. Written into copies of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "@qa-",
 			"count": 1,
-			"sha256": "8c48188838048e3fa001c1523d7b376445f90ef52ea025fcb2fc59a2e2b70453",
+			"sha256": "fa9bde93b732eb83cf24d76fd4a477efe776bcaf9f81499d41590fa02ad7f87a",
 			"reason": "NC2 plant text (an unclosed marker line) written into a copy of the package. Not product code."
 		},
 		{
 			"file": "gate.cjs",
 			"literal": "@qa-",
 			"count": 3,
-			"sha256": "cc8b0df0b97c366d3b3271dd198eb6233aa4e27b99705c847302d761e40fad4c",
+			"sha256": "f432592f50b57ac1ae280a78760ce8818c67b219819d3b3e7133b833e2843542",
 			"reason": "Detector text: the malformed-marker guard in scanMarkers (line 97) and the marker-pair equality guard that compares the registry markers with the literal pair (line 244). Detector code only; it is not in the product build graph."
 		},
 		{
@@ -185,14 +201,14 @@
 			"file": "tests/gate-selftest.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 1,
-			"sha256": "cdefca0137cfd1e0fff9c7a7ed077d55aed6823607e7be2109f0175ac484ce5d",
+			"sha256": "67e40fa7f2b441fa8cf3ef9283149722d969d37dcdd1487fa7b1651eb3112dfd",
 			"reason": "Self-test fixture text (line 54): the QA-variant main.ts written into a temporary fixture that is removed before exit. Never product code."
 		},
 		{
 			"file": "tests/gate-selftest.cjs",
 			"literal": "@qa-",
 			"count": 8,
-			"sha256": "cdefca0137cfd1e0fff9c7a7ed077d55aed6823607e7be2109f0175ac484ce5d",
+			"sha256": "67e40fa7f2b441fa8cf3ef9283149722d969d37dcdd1487fa7b1651eb3112dfd",
 			"reason": "Self-test fixture marker lines (lines 53 and 55) and the stripper assertions for nested, unclosed and pure-deletion marker text (lines 187, 189 and 191). Written only into temporary fixtures; never product code."
 		}
 	]
