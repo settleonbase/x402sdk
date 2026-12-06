@@ -9,7 +9,8 @@
 //      outside markers; marker segments registered per file (span count, removed line count, file sha256); TypeScript
 //      API cross-check of the closure (mandatory: typescript must resolve from tsFrom and lie inside its node_modules;
 //      otherwise the check FAILs and never skips); detector literals in release-gate registered per file with exact
-//      counts and file sha256
+//      counts and file sha256; internal batch numbers absent from every package text file except registered detector
+//      literals of release-gate
 //   2  after pure-deletion stripping: no excluded identifiers; generic QA hits are waived only by reviewed entries
 //      (file sha256 bound, hit count exact); process.env reads limited to the whitelist; production anchors present;
 //      imports stay inside src and on registered dependencies
@@ -99,12 +100,15 @@ const realOf = (p) => {
 	}
 }
 
-function walk(dir, base = dir, out = []) {
+// Lists the files below dir as relative paths. skip(relPath) excludes a file or a whole directory subtree.
+function walk(dir, base = dir, out = [], skip = () => false) {
 	for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort(byName)) {
 		if (entry.name === '.DS_Store') continue
 		const full = path.join(dir, entry.name)
-		if (entry.isDirectory()) walk(full, base, out)
-		else if (entry.isFile()) out.push(path.relative(base, full).split(path.sep).join('/'))
+		const rel = path.relative(base, full).split(path.sep).join('/')
+		if (skip(rel)) continue
+		if (entry.isDirectory()) walk(full, base, out, skip)
+		else if (entry.isFile()) out.push(rel)
 	}
 	return out
 }
@@ -227,10 +231,48 @@ function checkTypeScriptClosure(ctx, tsFrom) {
 	return { note: `ran (${reached.size} file(s) reached)`, problems }
 }
 
-// Detector literals: every excluded token written in release-gate code (the detectors and their negative controls) is
-// registered per file with its occurrence count and the file sha256. An unregistered literal, a count that differs,
-// a changed file or a stale entry FAILs. The closure scan is unchanged; this scan covers only release-gate itself.
-// The data files (the registry and the pin file) are not scanned.
+// Internal batch numbers. Each pattern names one form of a batch, review or case label. Opaque tokens (Ethereum addresses
+// and integrity hashes) are masked before matching, so hexadecimal and base64 text cannot produce a hit. A label is only
+// accepted as a detector literal of a release-gate file, registered below; anywhere else any hit FAILs.
+const INTERNAL_NUMBER_PATTERNS = [
+	/(?<![A-Za-z0-9])r[0-9]+\.[0-9]+(?![0-9])/g,
+	/(?<![A-Za-z0-9])R-[A-Z][A-Z0-9]*[0-9][A-Za-z0-9]*/g,
+	/(?<![A-Za-z0-9])J[0-9]{3,}(?![0-9])/g,
+	/(?<![A-Za-z0-9])B[0-9]+[a-z][0-9]*(?![0-9a-z])/g,
+	/(?<![A-Za-z0-9])B[0-9]+ [A-Z](?:\.[0-9]+)?(?![A-Za-z0-9])/g,
+	/(?<![A-Za-z0-9])G[0-9]+(?![A-Za-z0-9])/g,
+	/(?<![A-Za-z0-9])S[0-9]-[0-9]+(?![0-9])/g,
+	/(?<![A-Za-z0-9])T[0-9]+-S(?:-[a-z0-9]+)?(?![A-Za-z0-9])/g,
+	/(?<![A-Za-z0-9])SIG[0-9]+/g,
+	/-fix[0-9]+(?![0-9])/g,
+	/(?<![A-Za-z0-9])CL-[0-9]+[A-Z]?(?![A-Za-z0-9])/g,
+	/(?<![A-Za-z0-9])RV[0-9]+(?![A-Za-z0-9])/g,
+	/outline v[0-9]/g,
+]
+const OPAQUE_TOKENS = [/0x[0-9a-fA-F]{40,}/g, /sha(?:256|384|512)-[A-Za-z0-9+/=]+/g]
+const maskOpaque = (line) => OPAQUE_TOKENS.reduce((s, re) => s.replace(re, (m) => ' '.repeat(m.length)), line)
+// Internal-number literals of a text: literal -> { n, lines }. The masked copy keeps the length of the line.
+function internalNumberOccurrences(text) {
+	const found = new Map()
+	text.split('\n').forEach((line, i) => {
+		const visible = maskOpaque(line)
+		for (const re of INTERNAL_NUMBER_PATTERNS) {
+			for (const m of visible.matchAll(re)) {
+				const literal = line.slice(m.index, m.index + m[0].length)
+				const o = found.get(literal) || { n: 0, lines: [] }
+				o.n += 1
+				o.lines.push(`${i + 1}: ${line.trim().slice(0, 160)}`)
+				found.set(literal, o)
+			}
+		}
+	})
+	return found
+}
+
+// Detector literals: every excluded token and every internal-number literal written in release-gate code (the detectors and
+// their negative controls) is registered per file with its occurrence count and the file sha256. An unregistered literal, a
+// count that differs, a changed file or a stale entry FAILs. The closure scan is unchanged; this scan covers only release-gate
+// itself. The data files (the registry and the pin file) are not scanned here; checkInternalNumbers covers them.
 const DATA_FILES = new Set(['exclusion-list.json', PIN_FILE])
 function checkDetectorLiterals(ctx) {
 	const { reg, pkgDir } = ctx
@@ -241,29 +283,33 @@ function checkDetectorLiterals(ctx) {
 	const keys = entries.map((e) => `${e.file}\u0000${e.literal}`)
 	if (new Set(keys).size !== keys.length) problems.push('duplicate detector literal entry in exclusion-list.json')
 	const files = walk(gateDir).filter((f) => !DATA_FILES.has(f))
-	const counted = new Map()
+	const counted = new Set()
 	let occurrences = 0
 	for (const rel of files) {
 		const file = path.join(gateDir, rel)
 		const text = fs.readFileSync(file, 'utf8')
 		const lines = text.split('\n')
 		const actual = sha256(file)
+		const found = new Map()
 		for (const token of tokens) {
 			const n = text.split(token).length - 1
 			if (n === 0) continue
-			occurrences += n
-			counted.set(`${rel}\u0000${token}`, n)
-			const where = lines
-				.map((l, i) => (l.includes(token) ? `${i + 1}: ${l.trim().slice(0, 160)}` : null))
-				.filter(Boolean)
-				.join(' | ')
-			const at = `release-gate/${rel} "${token}" x${n} at line ${where}`
-			const entry = entries.find((e) => e.file === rel && e.literal === token)
+			found.set(token, {
+				n,
+				lines: lines.map((l, i) => (l.includes(token) ? `${i + 1}: ${l.trim().slice(0, 160)}` : null)).filter(Boolean),
+			})
+		}
+		for (const [literal, o] of internalNumberOccurrences(text)) if (!found.has(literal)) found.set(literal, o)
+		for (const [literal, o] of found) {
+			occurrences += o.n
+			counted.add(`${rel}\u0000${literal}`)
+			const at = `release-gate/${rel} "${literal}" x${o.n} at line ${o.lines.join(' | ')}`
+			const entry = entries.find((e) => e.file === rel && e.literal === literal)
 			if (!entry) problems.push(`unregistered detector literal: ${at}`)
 			else {
-				if (!entry.reason || !String(entry.reason).trim()) problems.push(`detector literal without reason: release-gate/${rel} "${token}"`)
-				if (entry.sha256 !== actual) problems.push(`detector literal waiver void: release-gate/${rel} "${token}" registered sha256 ${entry.sha256}, actual ${actual}`)
-				if (entry.count !== n) problems.push(`detector literal count mismatch: ${at}; registered ${entry.count}, found ${n}`)
+				if (!entry.reason || !String(entry.reason).trim()) problems.push(`detector literal without reason: release-gate/${rel} "${literal}"`)
+				if (entry.sha256 !== actual) problems.push(`detector literal waiver void: release-gate/${rel} "${literal}" registered sha256 ${entry.sha256}, actual ${actual}`)
+				if (entry.count !== o.n) problems.push(`detector literal count mismatch: ${at}; registered ${entry.count}, found ${o.n}`)
 			}
 		}
 	}
@@ -276,6 +322,28 @@ function checkDetectorLiterals(ctx) {
 		files: files.length,
 		summary: `detector literal occurrences ${occurrences} in ${files.length} release-gate file(s), registered entries ${entries.length}`,
 	}
+}
+
+// Internal numbers across the package: every text file, node_modules and dist excluded. The release-gate files other than the
+// data files are judged by checkDetectorLiterals. The data files are scanned with the literal field of each registry entry
+// masked: those literals are verified against their files by checkDetectorLiterals, and the registry never names its own hash.
+const LITERAL_FIELD = /("literal"\s*:\s*")[^"]*(")/g
+function checkInternalNumbers(ctx) {
+	const { pkgDir } = ctx
+	const problems = []
+	let files = 0
+	let hits = 0
+	for (const rel of walk(pkgDir, pkgDir, [], (r) => /^(node_modules|dist)(\/|$)/.test(r))) {
+		if (rel.startsWith('release-gate/') && !DATA_FILES.has(rel.slice('release-gate/'.length))) continue
+		let text = fs.readFileSync(path.join(pkgDir, rel), 'utf8')
+		if (rel === 'release-gate/exclusion-list.json') text = text.replace(LITERAL_FIELD, '$1$2')
+		files += 1
+		for (const [literal, o] of internalNumberOccurrences(text)) {
+			hits += o.n
+			problems.push(`internal number in ${rel}: "${literal}" x${o.n} at line ${o.lines.join(' | ')}`)
+		}
+	}
+	return { problems, files, hits }
 }
 
 // Check 1.
@@ -337,10 +405,12 @@ function checkCoverage(ctx, opts = {}) {
 	problems.push(...tsc.problems)
 	const det = checkDetectorLiterals(ctx)
 	problems.push(...det.problems)
+	const internal = checkInternalNumbers(ctx)
+	problems.push(...internal.problems)
 	return {
 		id: 1,
 		label: 'QA configuration coverage',
-		summary: `${ts.length} closure .ts file(s), ${spans} marker span(s), excluded identifiers outside markers ${outside}, TypeScript closure cross-check ${tsc.note}; ${det.summary}`,
+		summary: `${ts.length} closure .ts file(s), ${spans} marker span(s), excluded identifiers outside markers ${outside}, TypeScript closure cross-check ${tsc.note}; ${det.summary}; internal number scan ${internal.files} file(s), hits ${internal.hits}`,
 		problems,
 	}
 }

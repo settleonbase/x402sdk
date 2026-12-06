@@ -9,7 +9,7 @@
 //   1  closure and marker coverage (gate.cjs check 1) on a copy of the package
 //   2  strip and rescan (gate.cjs check 2) on the copy
 //   3  formal build, service switches and dependency locks (gate.cjs check 3) on the copy
-//   4  negative controls NC1-NC19: each planted defect on its own copy must be reported by the detectors
+//   4  negative controls NC1-NC23: each planted defect on its own copy must be reported by the detectors
 //   Check 1 resolves typescript from the export's package directory (the --work copy has no node_modules). An
 //   unresolvable typescript is a FAIL, never a skip (NC10 plants this case).
 // Exit codes: 0 RESULT PASS, 1 RESULT FAIL, 2 usage error or unreadable input. The last line is always RESULT.
@@ -211,6 +211,35 @@ const SCENARIOS = [
 		},
 		expect: (t) => t.includes('removed line count mismatch'),
 	},
+	{
+		id: 'NC20',
+		text: 'an internal batch number in a src comment is reported',
+		plant: (dir) => appendToSrc(dir, firstClosure(dir), '// NCPLANT20 r9.9'),
+		expect: (t) => /NCPLANT20/.test(t) && t.includes('internal number'),
+	},
+	{
+		id: 'NC21',
+		text: 'an internal batch number in a test name is reported',
+		plant: (dir) => fs.writeFileSync(path.join(dir, 'test', 'NCPLANT21.test.ts'), "test('NCPLANT21 case B9z1', () => {})\n"),
+		expect: (t) => /NCPLANT21/.test(t) && t.includes('internal number'),
+	},
+	{
+		id: 'NC22',
+		text: 'an internal batch number in a document is reported',
+		plant: (dir) => fs.writeFileSync(path.join(dir, 'NCPLANT22.md'), 'NCPLANT22 batch marker G9\n'),
+		expect: (t) => /NCPLANT22/.test(t) && t.includes('internal number'),
+	},
+	{
+		id: 'NC23',
+		text: 'a changed build:release script in package.json fails check 3',
+		plant: (dir) => {
+			const file = path.join(dir, 'package.json')
+			const pkg = JSON.parse(fs.readFileSync(file, 'utf8'))
+			pkg.scripts['build:release'] = 'tsc -p tsconfig.json'
+			fs.writeFileSync(file, `${JSON.stringify(pkg, null, 2)}\n`)
+		},
+		expect: (t) => t.includes('package.json build:release must be'),
+	},
 ]
 
 function main(argv) {
@@ -233,7 +262,7 @@ function main(argv) {
 
 	say(`export root: ${root}`)
 	for (const f of gate.walk(gateDir)) say(`release-gate file sha256 ${f}: ${gate.sha256(path.join(gateDir, f))}`)
-	say('scan exclusions: release-gate/ (gate tooling, pinned by check 0, not scanned)')
+	say('scan exclusions: node_modules and dist (build products); release-gate files are judged by the detector literal registry')
 	say(`work directory: ${work}`)
 
 	const results = []

@@ -164,9 +164,9 @@ const batchRule = {
 }
 
 /** An unlocked service with the CL cluster attached. The fence is a pass-through that records routes. Wallets join the cluster only when `wallets` is true. */
-/** `keeper` is config.gasKeeper.enabled (default on): the cluster leases and tops up only with the keeper enabled. */
-async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: boolean; keeper?: boolean; topUp?: boolean } = {}) {
-	const { wallets = true, realFence = false, keeper = true, topUp = true } = opts
+/** The gas keeper timer stays off (config.gasKeeper.enabled false). The cluster leases and tops up through clSignerPool.clusterTopUp (the topUp option). */
+async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: boolean; topUp?: boolean } = {}) {
+	const { wallets = true, realFence = false, topUp = true } = opts
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5c-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
@@ -221,7 +221,7 @@ async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: bo
 		policyFile: join(dir, 'policy.json'),
 		rpc: {},
 		chains: { [String(CHAIN)]: { rpcUrls: [rpc.url] } },
-		gasKeeper: keeper ? { enabled: true, refusedOwners: [OUTSIDE], intervalMs: 60000, chains: {} } : { enabled: false, intervalMs: 60000, chains: {} },
+		gasKeeper: { enabled: false, refusedOwners: [OUTSIDE], intervalMs: 60000, chains: {} },
 		clScopeStop: true,
 		clWithdrawBatch: true,
 		clAdmission: { ledgerId, ledgerInstanceId },
@@ -391,7 +391,7 @@ test('a completed wallet is held by the gas keeper before it rejoins the cluster
 	assert.deepEqual(held, [members[0]!.toLowerCase()], 'the completed wallet is checked once for its gas')
 })
 
-// The readiness gate is clSignerPool.clusterTopUp. Earlier: fixture(t, { keeper: false }) and reasons ['gas-keeper-disabled'].
+// The readiness gate is clSignerPool.clusterTopUp.
 test('readiness is withheld without the cluster top-up switch, with a reason (fail closed)', async (t) => {
 	const { svc, internals } = await fixture(t, { topUp: false })
 	// Readiness is event-maintained and synchronous; the stub keeps the same answer shape.

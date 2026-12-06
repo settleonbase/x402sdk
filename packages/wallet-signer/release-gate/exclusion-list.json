@@ -11,6 +11,7 @@
 		"audit.ts",
 		"canonical.ts",
 		"clAdmission.ts",
+		"clCompletionWaiters.ts",
 		"clPaymentIngress.ts",
 		"clScopeStop.ts",
 		"clSignerPool.ts",
@@ -83,7 +84,7 @@
 			"file": "config.ts",
 			"spans": 3,
 			"removedLines": 10,
-			"sha256": "b771f2250f8f69e482474406257c0c2aa552566a04b8f9dd999b315957815412",
+			"sha256": "5a208a3265370b8e0cce3541b0c40b6cf234d81bcabd21366510b20ad08950f0",
 			"reason": "QA-only configuration key: the interface field, its entry in the known-keys list and its parse. Stripped as pure deletion; the formal build refuses the removed key as an unknown configuration key."
 		},
 		{
@@ -158,58 +159,88 @@
 			"count": 1,
 			"sha256": "055f7e25380a3e35ed345243e4c5bd38f927f956d60063db10f31d2c5f281cb9",
 			"reason": "Gate false positive, judged one by one: the word appears in a doc comment on runPmLabInitialGas(deps). Production wiring passes real read and send implementations (service.ts:740). The function has no test branch and no test-double symbol. This is a dependency-injection seam, which the design notes list as a known limit that cannot be proven automatically."
+		},
+		{
+			"kind": "generic",
+			"file": "gasKeeper.ts",
+			"id": "inject",
+			"line": "Injected by tests; the default is the wall clock.",
+			"count": 1,
+			"sha256": "cba488ef6f2a70d04c849186c28b5bd6d6eb7dcd589d9f86c02be62c3ec4c019",
+			"reason": "生产时钟的依赖注入接缝，不是 QA 分支。重试扫描间隔的时钟是构造参数，默认为墙钟（Date.now），生产构造（service.ts）不传入；命中的 Injected 指该参数可被替换，文件内没有 QA 分支，也没有测试替身符号。与 pmLabInitialGas.ts 的依赖注入接缝相同，属于门禁无法自动证明的已知限制。"
 		}
 	],
-	"detectorLiteralsNote": "Detector literal registry. Each excluded token written in release-gate code (detectors and their negative controls) is registered per file with its exact occurrence count and the file sha256. An unregistered literal, a count that differs, a changed file or a stale entry fails check 1. These files are never in the product build graph.",
+	"detectorLiteralsNote": "Detector literal registry. Each excluded token and each internal-number literal written in release-gate code (detectors and their negative controls) is registered per file with its exact occurrence count and the file sha256. An unregistered literal, a count that differs, a changed file or a stale entry fails check 1. These files are never in the product build graph. Literal fields of this registry are verified by check 1 and are not scanned as text.",
 	"detectorLiterals": [
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 2,
-			"sha256": "fa9bde93b732eb83cf24d76fd4a477efe776bcaf9f81499d41590fa02ad7f87a",
+			"sha256": "d76e99906e7b5819a0f9de93d053fe045efe453971bfdd3d30734123982fa0a5",
 			"reason": "Negative-control plant text only: the NC1 plant line and the NC12 planted src file. Each is written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "unsafe-test-init",
 			"count": 3,
-			"sha256": "fa9bde93b732eb83cf24d76fd4a477efe776bcaf9f81499d41590fa02ad7f87a",
+			"sha256": "d76e99906e7b5819a0f9de93d053fe045efe453971bfdd3d30734123982fa0a5",
 			"reason": "Negative-control text only: the NC6 scenario title, the NC6 deployment-file plant and the NC13 release-script plant. Written into copies of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "@qa-",
 			"count": 1,
-			"sha256": "fa9bde93b732eb83cf24d76fd4a477efe776bcaf9f81499d41590fa02ad7f87a",
+			"sha256": "d76e99906e7b5819a0f9de93d053fe045efe453971bfdd3d30734123982fa0a5",
 			"reason": "NC2 plant text (an unclosed marker line) written into a copy of the package. Not product code."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "r9.9",
+			"count": 1,
+			"sha256": "d76e99906e7b5819a0f9de93d053fe045efe453971bfdd3d30734123982fa0a5",
+			"reason": "Negative-control plant text only: the NC20 planted src comment. Written into a copy of the package, never into the product."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "B9z1",
+			"count": 1,
+			"sha256": "d76e99906e7b5819a0f9de93d053fe045efe453971bfdd3d30734123982fa0a5",
+			"reason": "Negative-control plant text only: the NC21 planted test name. Written into a copy of the package, never into the product."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "G9",
+			"count": 1,
+			"sha256": "d76e99906e7b5819a0f9de93d053fe045efe453971bfdd3d30734123982fa0a5",
+			"reason": "Negative-control plant text only: the NC22 planted document. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "gate.cjs",
 			"literal": "@qa-",
 			"count": 3,
-			"sha256": "f432592f50b57ac1ae280a78760ce8818c67b219819d3b3e7133b833e2843542",
-			"reason": "Detector text: the malformed-marker guard in scanMarkers (line 97) and the marker-pair equality guard that compares the registry markers with the literal pair (line 244). Detector code only; it is not in the product build graph."
+			"sha256": "13327c7c812d1f22c4ea44a2e9320fe4de0de5d83058329f22fee61a0d4b3a78",
+			"reason": "Detector text: the malformed-marker guard in scanMarkers and the marker-pair guards in checkCoverage that compare the registry markers with the literal pair. Detector code only; it is not in the product build graph."
 		},
 		{
 			"file": "strip-marked.cjs",
 			"literal": "@qa-",
 			"count": 1,
 			"sha256": "da5679b6627cb7601d562be5b50c17fab7f3ffd170a59fa9a6a2c671d0a0601b",
-			"reason": "Stripper detector text: the malformed-marker guard (line 29). Detector code only; it is not in the product build graph."
+			"reason": "Stripper detector text: the malformed-marker guard. Detector code only; it is not in the product build graph."
 		},
 		{
 			"file": "tests/gate-selftest.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 1,
-			"sha256": "67e40fa7f2b441fa8cf3ef9283149722d969d37dcdd1487fa7b1651eb3112dfd",
-			"reason": "Self-test fixture text (line 54): the QA-variant main.ts written into a temporary fixture that is removed before exit. Never product code."
+			"sha256": "1b6a73aa5d78f367a24c1f855e0283af8ce7d3dc7d5b258401d001d9829754b3",
+			"reason": "Self-test fixture text: the QA-variant main.ts written into a temporary fixture that is removed before exit. Never product code."
 		},
 		{
 			"file": "tests/gate-selftest.cjs",
 			"literal": "@qa-",
 			"count": 8,
-			"sha256": "67e40fa7f2b441fa8cf3ef9283149722d969d37dcdd1487fa7b1651eb3112dfd",
-			"reason": "Self-test fixture marker lines (lines 53 and 55) and the stripper assertions for nested, unclosed and pure-deletion marker text (lines 187, 189 and 191). Written only into temporary fixtures; never product code."
+			"sha256": "1b6a73aa5d78f367a24c1f855e0283af8ce7d3dc7d5b258401d001d9829754b3",
+			"reason": "Self-test fixture marker lines and the stripper assertions for nested, unclosed and pure-deletion marker text. Written only into temporary fixtures; never product code."
 		}
 	]
 }

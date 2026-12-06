@@ -13,6 +13,8 @@
 //      planted negative controls (typescript must resolve from the fixture; never skipped).
 //   7. Formal product: package.json generation and shape, product tree check, strip diff between the two compiles,
 //      pins for the build script and the checker.
+//   8. Formal build with a linked node_modules: a typescript that differs from package-lock.json is refused before any
+//      compile (negative control); the locked version passes that comparison (positive control).
 // Information only (not asserted): the frozen check and the gate run on this package as it stands in the working tree.
 // Fixtures live in an OS temporary directory and are removed before exit. The last line is always RESULT.
 const fs = require('node:fs')
@@ -84,7 +86,17 @@ const FIXTURE_FILES = {
 		requires: true,
 		packages: {
 			'': { name: 'fixture-wallet-signer' },
-			'node_modules/ethers': {
+			'node_modules/typescript': {
+					version: '5.8.3',
+					resolved: 'https://registry.npmjs.org/typescript/-/typescript-5.8.3.tgz',
+					integrity: 'sha512-fixture',
+				},
+				'node_modules/@types/node': {
+					version: '24.9.2',
+					resolved: 'https://registry.npmjs.org/@types/node/-/node-24.9.2.tgz',
+					integrity: 'sha512-fixture',
+				},
+				'node_modules/ethers': {
 				version: '6.17.0',
 				resolved: 'https://registry.npmjs.org/ethers/-/ethers-6.17.0.tgz',
 				integrity: 'sha512-fixture',
@@ -214,7 +226,39 @@ try {
 		negTs.summary,
 	)
 
-	// 6. checkNoWebSocket: the source scan with path-bound exemptions, and the --dist product scan.
+	// Formal build with a linked node_modules: its typescript and @types/node must equal package-lock.json, or the build
+		// is refused before any compile. The fixture lock pins typescript 5.8.3. A tree with 5.9.9 must fail naming both
+		// versions before the frozen-source gate runs. The same tree with the locked version passes the comparison and stops
+		// at the next step, which cannot run in the fixture (its typescript has no compiler), so the failure names that step.
+		const nmBuild = (label, tsVersion) => {
+			const nm = path.join(base, `nm-${label}`)
+			for (const [spec, version] of [['typescript', tsVersion], ['@types/node', '24.9.2']]) {
+				fs.mkdirSync(path.join(nm, spec), { recursive: true })
+				fs.writeFileSync(path.join(nm, spec, 'package.json'), json({ name: spec, version }))
+			}
+			return spawnSync('bash', ['release/build-release.sh'], {
+				cwd: fixturePkg,
+				encoding: 'utf8',
+				timeout: 600000,
+				env: { ...process.env, OUT: path.join(base, `out-${label}`), NM: nm, SOURCE_COMMIT: '0'.repeat(40) },
+			})
+		}
+		const nmBad = nmBuild('ts-mismatch', '5.9.9')
+		const nmBadOut = outputOf(nmBad)
+		check(
+			'negative control: a linked node_modules whose typescript differs from package-lock.json fails the formal build before any compile',
+			nmBad.status === 1 && nmBadOut.includes('NM typescript 5.9.9 differs from package-lock.json 5.8.3') && !nmBadOut.includes('step 1:'),
+			`rc=${nmBad.status} out=${nmBadOut.slice(-300)}`,
+		)
+		const nmOk = nmBuild('ts-match', '5.8.3')
+		const nmOkOut = outputOf(nmOk)
+		check(
+			'positive control: the same linked node_modules with the locked typescript passes the version comparison',
+			!nmOkOut.includes('differs from package-lock.json') && nmOkOut.includes('BUILD FAIL: tsc is not runnable'),
+			`rc=${nmOk.status} out=${nmOkOut.slice(-300)}`,
+		)
+
+		// 6. checkNoWebSocket: the source scan with path-bound exemptions, and the --dist product scan.
 	// Each fixture reproduces the repository layout the checker reads; typescript must resolve from the fixture.
 	const WS_FILES = {
 		'src/main.ts': "import './noWebSocket'\nexport {}\n",

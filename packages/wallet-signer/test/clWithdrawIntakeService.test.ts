@@ -157,12 +157,12 @@ const batchRule = (maxItems = 50) => ({
 })
 const singleRule = { to: CONTRACT, selectors: ['withdrawNative(address,uint256)'], maxValueWei: '0', maxGas: 200000, args: { '0': { in: [POOL, PROJECT] } } }
 
-/** `keeper` is config.gasKeeper.enabled (default on: the withdraw and cluster tests need it). `price` is the chain 224422 fee ceiling of the grant; null omits it. */
-type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean; maxItems?: number; keeper?: boolean; price?: number | null; topUp?: boolean }
+/** The gas keeper timer stays off (config.gasKeeper.enabled false); the cluster switch is the topUp option. `price` is the chain 224422 fee ceiling of the grant; null omits it. */
+type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean; maxItems?: number; price?: number | null; topUp?: boolean }
 
 /** An unlocked service with the CL cluster attached and the CL STOP fence open. Wallets join the cluster only when `wallets` is true. */
 async function fixture(t: TestContext, opts: Opts = {}) {
-	const { wallets = true, mixed = false, stop = true, withdrawBatch = true, maxItems = 50, keeper = true, price = 0.03, topUp = true } = opts
+	const { wallets = true, mixed = false, stop = true, withdrawBatch = true, maxItems = 50, price = 0.03, topUp = true } = opts
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5b-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
@@ -216,7 +216,7 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 		policyFile: join(dir, 'policy.json'),
 		rpc: {},
 		chains: { [String(CHAIN)]: { rpcUrls: [rpc.url] } },
-		gasKeeper: keeper ? { enabled: true, refusedOwners: [OUTSIDE], intervalMs: 60000, chains: {} } : { enabled: false, intervalMs: 60000, chains: {} },
+		gasKeeper: { enabled: false, refusedOwners: [OUTSIDE], intervalMs: 60000, chains: {} },
 		clScopeStop: true,
 		clWithdrawBatch: withdrawBatch,
 		clAdmission: { ledgerId, ledgerInstanceId },
@@ -468,7 +468,6 @@ test('on the STOP projection the batch withdraw key is refused by the real CL ST
 })
 
 // With clSignerPool.clusterTopUp off, no cluster wallet is leased and no withdraw is admitted.
-// Earlier: fixture(t, { keeper: false }) meant config.gasKeeper.enabled false. Now: fixture(t, { topUp: false }) means the switch off.
 test('with the cluster top-up switch off a withdraw is refused at intake as POLICY_DENIED with reason policy, and nothing is queued or signed', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t, { topUp: false })
 	openStopForTest(internals)
@@ -489,7 +488,7 @@ test('with the cluster top-up switch off no cluster wallet is leased, so a queue
 })
 
 test('control:with the cluster top-up switch on the same cluster probe is leased', async (t) => {
-	const { internals } = await fixture(t, { keeper: true })
+	const { internals } = await fixture(t)
 	let leased = false
 	void internals.clCluster!.run('b5e-probe-on', async () => { leased = true })
 	await waitUntil(() => leased, 5000)
@@ -497,7 +496,7 @@ test('control:with the cluster top-up switch on the same cluster probe is leased
 
 // The gate is the switch, not config.gasKeeper.enabled. With the gas keeper disabled (no timer loop) and the switch on, the cluster leases.
 test('with the gas keeper disabled and the cluster top-up switch on, the cluster still leases (the two switches are independent)', async (t) => {
-	const { internals } = await fixture(t, { keeper: false, topUp: true })
+	const { internals } = await fixture(t, { topUp: true })
 	let leased = false
 	void internals.clCluster!.run('b5f-probe-independent', async () => { leased = true })
 	await waitUntil(() => leased, 5000)
