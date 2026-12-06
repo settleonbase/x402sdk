@@ -9,9 +9,15 @@ import { denied } from './errors'
  * A client name is the CN of its mTLS certificate (or the name bound to a unix socket).
  */
 export type ArgRule = {
+	/** Scalar inputs only. Written on an ABI array input, it is refused when the policy is compiled (r2.7 B5a). */
 	eq?: string | number | boolean
-	/** '@denied' = denied-address list; '@registry' = any address the signer derived. */
+	/** '@denied' = denied-address list; '@registry' = any address the signer derived. Scalar inputs only, as eq. */
 	in?: '@denied' | '@compromised' | '@registry' | string[]
+	/**
+	 * Every element of an address[] input must be one of these literal addresses (r2.7 B5a). `in` cannot express this: it compares the
+	 * String() of the whole array. Literal addresses only; no @-lists.
+	 */
+	itemsIn?: string[]
 	/** Inclusive length bounds. Only ABI arrays can satisfy them. */
 	minItems?: number
 	maxItems?: number
@@ -282,16 +288,24 @@ function compileRule(client: string, array: string, r: CallRule): CompiledRule {
 	}
 	if (fragments.size === 0) throw new Error(`policy ${where}: rule for ${r.to} has no selectors`)
 	for (const [idx, ar] of Object.entries(r.args ?? {})) {
-		assertKnown(`${where}.args.${idx}`, ar, ['eq', 'in', 'minItems', 'maxItems'])
+		assertKnown(`${where}.args.${idx}`, ar, ['eq', 'in', 'itemsIn', 'minItems', 'maxItems'])
 		if (!/^\d+$/.test(idx)) throw new Error(`policy ${where}: arg index ${idx} is not an integer`)
 		const n = Number(idx)
 		assertItemBounds(where, idx, ar)
+		if (ar.itemsIn !== undefined) assertItemsIn(where, idx, ar.itemsIn)
 		for (const frag of fragments.values()) {
 			if (n >= frag.inputs.length) {
 				throw new Error(`policy ${where}: arg index ${idx} out of range for ${frag.format('sighash')}`)
 			}
 			if ((ar.minItems !== undefined || ar.maxItems !== undefined) && !isArrayInput(frag, n)) {
 				throw new Error(`policy ${where}: arg ${idx} length rule is not an array in ${frag.format('sighash')}`)
+			}
+			// eq and in compare String(value): on an array that is the joined text, so one element can pass by accident. Refused (r2.7 B5a).
+			if ((ar.eq !== undefined || ar.in !== undefined) && isArrayInput(frag, n)) {
+				throw new Error(`policy ${where}: arg ${idx} is an array in ${frag.format('sighash')}; use itemsIn, eq and in are scalar-only`)
+			}
+			if (ar.itemsIn !== undefined && !isAddressArrayInput(frag, n)) {
+				throw new Error(`policy ${where}: arg ${idx} itemsIn needs an address[] input in ${frag.format('sighash')}`)
 			}
 		}
 	}
@@ -327,6 +341,26 @@ function checkArg(
 		if (rule.minItems !== undefined && count < rule.minItems) throw denied(`${name} length ${count} is below ${rule.minItems}`)
 		if (rule.maxItems !== undefined && count > rule.maxItems) throw denied(`${name} length ${count} is above ${rule.maxItems}`)
 	}
+	if (rule.itemsIn !== undefined) {
+		// Every element, by index, is compared on its own; a refusal names the element that failed (r2.7 B5a).
+		if (!Array.isArray(value)) throw denied(`${name} must be an array`)
+		const allowed = new Set(rule.itemsIn.map((x) => x.toLowerCase()))
+		for (let i = 0; i < value.length; i++) {
+			if (!allowed.has(String(value[i]).toLowerCase())) throw denied(`${name} element ${i} not in allowed list`)
+		}
+	}
+}
+
+function assertItemsIn(where: string, idx: string, list: unknown): void {
+	if (!Array.isArray(list) || list.length === 0) throw new Error(`policy ${where}: arg ${idx} itemsIn must be a non-empty address list`)
+	for (const addr of list) {
+		if (typeof addr !== 'string' || !isAddress(addr)) throw new Error(`policy ${where}: arg ${idx} itemsIn entry is not a literal address`)
+	}
+}
+
+function isAddressArrayInput(frag: FunctionFragment, idx: number): boolean {
+	const input = frag.inputs[idx]
+	return input?.baseType === 'array' && input.arrayChildren?.baseType === 'address'
 }
 
 function arrayItemCount(value: unknown): number | undefined {

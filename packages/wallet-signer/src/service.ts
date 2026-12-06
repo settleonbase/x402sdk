@@ -50,7 +50,7 @@ import { WalletCluster, type ClusterLease } from './walletCluster'
 
 /** A settlement child prepared inside the job scope and ready for a cluster lease (r2.7 B3b). */
 type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint> }
-import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, isClSettlement, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
+import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, clRouteShape, isClSettlement, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
 
@@ -781,14 +781,18 @@ export class SignerService {
 		}
 	}
 
-	private hasGuardedClPolicy(): boolean {
+	/** Shape of the CL route's rules on the settlement contract: guarded settle rules and the canonical batch withdraw rule (r2.7 B5a). */
+	private clPolicyShape(): { guarded: boolean; batch: boolean } {
 		const route = this.config.clSignerPool
-		if (!route) return false
+		const none = { guarded: false, batch: false }
+		if (!route) return none
 		const grant = this.policy.client(route.client)?.arrays[route.keyArray]
-		if (grant?.chains.includes(CL_CHAIN_ID) !== true) return false
-		const rules = grant.allow.filter((rule) => rule.to.toLowerCase() === route.contract.toLowerCase())
-		return rules.length > 0 && rules.every((rule) => (rule.maxGas ?? 0) > 0 &&
-			rule.selectors.length > 0 && rule.selectors.every((signature) => FunctionFragment.from(signature).selector === CL_GUARDED_SELECTOR))
+		if (grant?.chains.includes(CL_CHAIN_ID) !== true) return none
+		return clRouteShape(grant.allow, route.contract)
+	}
+
+	private hasGuardedClPolicy(): boolean {
+		return this.clPolicyShape().guarded
 	}
 
 	private createClCluster(pool: ClSignerPool): WalletCluster {

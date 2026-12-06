@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fsyncSync, linkSync, openSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { AbiCoder, Interface, getAddress, id, keccak256, toUtf8Bytes } from 'ethers'
+import { AbiCoder, FunctionFragment, Interface, getAddress, id, keccak256, toUtf8Bytes } from 'ethers'
 import { ErrorCode, SignerError } from './errors'
 import type { VerifiedClRequest } from './clPaymentIngress'
 
@@ -30,6 +30,85 @@ export const isLegacyLabSettlement = (chainId: number, to: string, data: string)
 export function isUnifiedClTarget(chainId: number, to: string, data: string): boolean {
 	return chainId === CL_CHAIN_ID && to.toLowerCase() === legacyLabTarget &&
 		(isClSettlement(data) || isLegacyLabSettlement(chainId, to, data))
+}
+
+/**
+ * Batch withdraw route (r2.7 B5a, outline v2.1 problem 2): one VDR.withdrawNativeBatch call pays an array of recipients and amounts. The
+ * recipients are the two reviewed fixed addresses (mining pool and project wallet). N_max is the gas-bounded cap of one batch.
+ */
+const batchIface = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
+export const CL_WITHDRAW_BATCH_SIGNATURE = 'withdrawNativeBatch(address[],uint256[])'
+export const CL_WITHDRAW_BATCH_SELECTOR = batchIface.getFunction('withdrawNativeBatch')!.selector
+export const CL_WITHDRAW_RECIPIENTS: readonly string[] = ['0x32bE583C8e778FFfC5107BF34820c2B225336201', '0x12621b7b90d2a8b1911eEA9B1755C78D7D213464']
+export const CL_WITHDRAW_MAX_ITEMS = 50
+
+/** Structural view of one policy rule, as the route shape check reads it. Rules come from the compiled policy. */
+export type ClPolicyRuleShape = {
+	to: string
+	selectors: readonly string[]
+	maxGas?: number
+	maxValueWei?: string
+	args?: Readonly<Record<string, { itemsIn?: readonly string[]; eq?: unknown; in?: unknown; minItems?: number; maxItems?: number }>>
+	equalArrays?: readonly number[]
+}
+export type ClRouteShape = { guarded: boolean; batch: boolean }
+
+function selectorOfSignature(signature: string): string | null {
+	try {
+		return FunctionFragment.from(signature).selector.toLowerCase()
+	} catch {
+		return null
+	}
+}
+
+/** guarded = every selector is the guarded settlement; batch = every selector is the batch withdraw; null = any other shape (fail closed). */
+function ruleFamily(rule: ClPolicyRuleShape): 'guarded' | 'batch' | null {
+	if (rule.selectors.length === 0) return null
+	const selectors = rule.selectors.map(selectorOfSignature)
+	if (selectors.every((s) => s === CL_GUARDED_SELECTOR.toLowerCase())) return 'guarded'
+	if (selectors.every((s) => s === CL_WITHDRAW_BATCH_SELECTOR.toLowerCase())) return 'batch'
+	return null
+}
+
+/** The canonical batch rule: exactly the batch selector, zero value, positive gas, [0,1] equal lengths, the two fixed recipients, bounded items. */
+function isCanonicalBatchRule(rule: ClPolicyRuleShape): boolean {
+	if (rule.selectors.length !== 1 || selectorOfSignature(rule.selectors[0]!) === null) return false
+	let value: bigint
+	try { value = BigInt(rule.maxValueWei ?? '0') } catch { return false }
+	if (value !== 0n) return false
+	if (!(Number.isSafeInteger(rule.maxGas) && rule.maxGas! > 0)) return false
+	if (rule.equalArrays?.length !== 2 || rule.equalArrays[0] !== 0 || rule.equalArrays[1] !== 1) return false
+	const args = rule.args ?? {}
+	if (Object.keys(args).some((key) => key !== '0' && key !== '1')) return false
+	const recipients = args['0']
+	const amounts = args['1']
+	if (!recipients || !amounts) return false
+	if (recipients.eq !== undefined || recipients.in !== undefined || amounts.eq !== undefined || amounts.in !== undefined) return false
+	const want = new Set(CL_WITHDRAW_RECIPIENTS.map((a) => a.toLowerCase()))
+	const got = new Set((recipients.itemsIn ?? []).map((a) => a.toLowerCase()))
+	if (got.size !== want.size || [...want].some((a) => !got.has(a))) return false
+	for (const bound of [recipients, amounts]) {
+		if (!(Number.isSafeInteger(bound.minItems) && bound.minItems! >= 1)) return false
+		if (!(Number.isSafeInteger(bound.maxItems) && bound.maxItems! >= 1 && bound.maxItems! <= CL_WITHDRAW_MAX_ITEMS)) return false
+	}
+	return true
+}
+
+/**
+ * Shape of the CL route's rules on the settlement contract (r2.7 B5a). Every rule must be a guarded settle rule or a batch rule, with a positive
+ * gas cap and no mixed selectors. Any other selector, including a single-recipient withdrawNative rule, fails the whole route closed.
+ * guarded: at least one settle rule. batch: at least one batch rule, all of them canonical.
+ */
+export function clRouteShape(rules: readonly ClPolicyRuleShape[], contract: string): ClRouteShape {
+	const route = rules.filter((rule) => rule.to.toLowerCase() === contract.toLowerCase())
+	const none: ClRouteShape = { guarded: false, batch: false }
+	if (route.length === 0) return none
+	const families = route.map(ruleFamily)
+	if (families.some((family) => family === null)) return none
+	if (route.some((rule) => !(Number.isSafeInteger(rule.maxGas) && rule.maxGas! > 0))) return none
+	const batchRules = route.filter((_, i) => families[i] === 'batch')
+	if (!batchRules.every(isCanonicalBatchRule)) return none
+	return { guarded: families.includes('guarded'), batch: batchRules.length > 0 }
 }
 
 const settledEvent = new Interface(['event NodeRewardSettled(uint256 indexed guardianId,address indexed beneficiary,uint256 amount,bytes32 indexed eventKey)'])
