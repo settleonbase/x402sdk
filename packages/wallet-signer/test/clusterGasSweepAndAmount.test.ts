@@ -79,7 +79,7 @@ function countTimers() {
 	return counter
 }
 
-test('a sweep event inside the window is deferred, and the first read-only request after the window runs one sweep for every held wallet', async (t) => {
+test('a sweep event inside the window is deferred, and the first inbound event after the window runs one sweep for every held wallet', async (t) => {
 	const f = keeper(t)
 	const timers = countTimers()
 	try {
@@ -96,19 +96,31 @@ test('a sweep event inside the window is deferred, and the first read-only reque
 		const before = [attempts(f.events, A), attempts(f.events, B)]
 		f.gasKeeper.retryClusterHolds(A)
 		f.gasKeeper.retryClusterHolds(B)
-		f.gasKeeper.retryDeferredClusterHolds()
 		await settle()
 		assert.deepEqual([attempts(f.events, A), attempts(f.events, B)], before, 'inside the window nothing runs: the events are deferred')
 		f.setNow(1_000 + CLUSTER_RETRY_MIN_INTERVAL_MS)
-		f.gasKeeper.retryDeferredClusterHolds()
+		f.gasKeeper.retryClusterHolds()
 		await settle()
 		assert.deepEqual(
 			[attempts(f.events, A) - before[0]!, attempts(f.events, B) - before[1]!], [1, 1],
 			'one sweep covers both wallets named by the deferred events',
 		)
-		f.gasKeeper.retryDeferredClusterHolds()
+		// Events inside the new window coalesce: none runs until the window has passed, and then one sweep covers them all.
+		const after = [attempts(f.events, A), attempts(f.events, B)]
+		f.setNow(1_000 + CLUSTER_RETRY_MIN_INTERVAL_MS + 1)
+		f.gasKeeper.retryClusterHolds(A)
+		f.gasKeeper.retryClusterHolds(B)
+		f.gasKeeper.retryClusterHolds()
 		await settle()
-		assert.deepEqual([attempts(f.events, A), attempts(f.events, B)], [before[0]! + 1, before[1]! + 1], 'with nothing deferred, a read-only request runs no sweep')
+		assert.deepEqual([attempts(f.events, A), attempts(f.events, B)], after, 'events inside the new window are coalesced: none runs yet')
+		f.setNow(1_000 + 2 * CLUSTER_RETRY_MIN_INTERVAL_MS)
+		f.gasKeeper.retryClusterHolds()
+		await settle()
+		assert.deepEqual(
+			[attempts(f.events, A) - after[0]!, attempts(f.events, B) - after[1]!], [1, 1],
+			'the first event after the window runs one sweep for the coalesced events',
+		)
+		assert.equal(Object.getOwnPropertyNames(GasKeeper.prototype).some((name) => /Deferred/.test(name)), false, 'no deferred-sweep entry point is left on the keeper')
 		assert.equal(timers.count, 0, 'the sweep path arms no timer')
 	} finally {
 		timers.restore()
@@ -147,6 +159,16 @@ test('a clock that ran backwards is outside the sweep window: the next event run
 	f.gasKeeper.retryClusterHolds()
 	await settle()
 	assert.equal(attempts(f.events, A) - before, 1, 'the difference is negative, so the event is outside the window and runs one sweep')
+	// The backward sweep re-anchors the window at its own time, so an event a second later is coalesced until the window has passed.
+	const anchored = attempts(f.events, A)
+	f.setNow(41_000)
+	f.gasKeeper.retryClusterHolds()
+	await settle()
+	assert.equal(attempts(f.events, A), anchored, 'the window is re-anchored at the backward time, so the event a second later is coalesced')
+	f.setNow(40_000 + CLUSTER_RETRY_MIN_INTERVAL_MS)
+	f.gasKeeper.retryClusterHolds()
+	await settle()
+	assert.equal(attempts(f.events, A) - anchored, 1, 'and the coalesced event is covered by one sweep once the window has passed')
 })
 
 test('a deferred event that names no wallet makes the next sweep cover every held wallet, including the wallet of that next event', async (t) => {
@@ -186,4 +208,56 @@ test('an open top-up row is reported with its amount, and a wallet without one r
 	assert.equal(f.gasKeeper.openTopupAmountWei(A), '777', 'a pending row no receipt has settled is reused with its amount')
 	assert.equal(f.gasKeeper.openTopupAmountWei(B), undefined, 'a wallet without an open row reuses none')
 	assert.equal(f.access.provider, 0, 'the open-row lookup reads no chain')
+})
+
+test('a deferred sweep with no later inbound event runs nothing: it arms no timer and reads no chain', async (t) => {
+	const f = keeper(t)
+	const timers = countTimers()
+	try {
+		f.setNow(0)
+		void f.gasKeeper.holdClusterWallet(A)
+		await settle()
+		f.gasKeeper.retryClusterHolds()
+		await settle()
+		const attemptsBefore = attempts(f.events, A)
+		const chainBefore = f.access.provider
+		f.setNow(1_000)
+		f.gasKeeper.retryClusterHolds(A)
+		await settle()
+		f.setNow(10 * CLUSTER_RETRY_MIN_INTERVAL_MS)
+		await settle()
+		assert.equal(attempts(f.events, A), attemptsBefore, 'with no later event the deferred sweep does not run, even well after its window')
+		assert.equal(f.access.provider, chainBefore, 'the deferred sweep reads no chain while it waits')
+		assert.equal(timers.count, 0, 'nothing arms a timer while the deferred sweep waits')
+	} finally {
+		timers.restore()
+	}
+})
+
+test('retryClusterHoldsNow inside the window sweeps every held wallet at once and clears the deferred mark', async (t) => {
+	const f = keeper(t)
+	const timers = countTimers()
+	try {
+		f.setNow(0)
+		void f.gasKeeper.holdClusterWallet(A)
+		void f.gasKeeper.holdClusterWallet(B)
+		await settle()
+		f.gasKeeper.retryClusterHolds()
+		await settle()
+		const before = [attempts(f.events, A), attempts(f.events, B)]
+		f.setNow(1_000)
+		f.gasKeeper.retryClusterHolds(A)
+		await settle()
+		assert.deepEqual([attempts(f.events, A), attempts(f.events, B)], before, 'inside the window the event is deferred')
+		f.gasKeeper.retryClusterHoldsNow()
+		await settle()
+		assert.deepEqual(
+			[attempts(f.events, A) - before[0]!, attempts(f.events, B) - before[1]!], [1, 1],
+			'the operator sweep runs inside the window and covers every held wallet',
+		)
+		assert.equal((f.gasKeeper as unknown as { deferredSweep?: unknown }).deferredSweep, undefined, 'the deferred mark is cleared')
+		assert.equal(timers.count, 0, 'the operator sweep arms no timer')
+	} finally {
+		timers.restore()
+	}
 })

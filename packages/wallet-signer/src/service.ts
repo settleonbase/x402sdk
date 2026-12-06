@@ -957,13 +957,11 @@ export class SignerService {
 
 	/**
 	 * Local cluster readiness over the Unix socket. It answers from the facts the events recorded and reads no chain state. It does not
-	 * depend on cl-withdraw-v1 being enabled: while it is off, withdrawReady is false.
+	 * depend on cl-withdraw-v1 being enabled: while it is off, withdrawReady is false. It triggers no retry sweep, so a read never starts a chain read.
 	 */
 	getClReadiness(client: string, trustedUnix: boolean) {
 		if (!trustedUnix || this.config.clSignerPool?.client !== client) throw denied('CL readiness observation is unavailable', { reason: 'route' })
 		this.authorizeClient(client)
-		// A read-only query is an event: it runs the one sweep deferred inside the window, if any, and reads no chain state otherwise.
-		this.gasKeeper.retryDeferredClusterHolds()
 		return this.clReadinessStatus()
 	}
 
@@ -1088,7 +1086,8 @@ export class SignerService {
 		const pool = this.clPool
 		const cluster = this.clCluster
 		if (!pool || !cluster || this.state !== 'unlocked') return
-		this.gasKeeper.retryClusterHolds()
+		// Unlock is a one-time operator event, so its sweep is never merged into the window of an earlier event.
+		this.gasKeeper.retryClusterHoldsNow()
 		for (const wallet of pool.activeAddresses()) this.admitClWallet(wallet)
 	}
 
@@ -1479,8 +1478,6 @@ export class SignerService {
 	}
 
 	getTransaction(client: string, q: { idempotencyKey?: string; hash?: string }): Partial<TxRecord> | null {
-		// A read-only query is an event: it runs the one sweep deferred inside the window, if any, and reads no chain state otherwise.
-		this.gasKeeper.retryDeferredClusterHolds()
 		const r = this.txm.get({ ...q, client })
 		if (!r || r.client !== client) return null
 		const { raw: _raw, data: _data, ...rest } = r

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { connect } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Interface } from 'ethers'
@@ -17,6 +18,8 @@ import { HdRoot, mnemonicToEntropyBytes, newMnemonic } from '../src/hd'
 import { Keyring } from '../src/keyring'
 import type { GuardedClIngress } from '../src/clPaymentIngress'
 import { addArray, emptyRegistry, saveRegistry, signRegistry } from '../src/registry'
+import { startAdminServer } from '../src/adminServer'
+import { CLUSTER_RETRY_MIN_INTERVAL_MS } from '../src/gasKeeper'
 import { SignerService } from '../src/service'
 import { createVaultJson } from '../src/vault'
 
@@ -28,6 +31,18 @@ const PASSWORD = 'service-guards-password-123'
 const RECIPIENT = '0x000000000000000000000000000000000000dEaD'
 const HASH = `0x${'9'.repeat(64)}`
 const BLOCK = `0x${'6'.repeat(64)}`
+/** A cluster wallet that is held out of the queue: its top-up is refused, so the hold stays parked. */
+const PARKED = '0x00000000000000000000000000000000000000c1'
+/** The gas keeper members the readiness and transaction queries must leave alone. Casts only. */
+type GasKeeperProbe = {
+	lastSweepAt?: number
+	deferredSweep?: { unscoped: boolean; excepts: Set<string> }
+	clusterTopUpEnabled: boolean
+	holdClusterWallet(address: string): Promise<void>
+	retryClusterHolds(except?: string): void
+	runSweep(skip: string | undefined): void
+	attemptClusterHold(address: string): void
+}
 const batch = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
 const BATCH_DATA = batch.encodeFunctionData('withdrawNativeBatch', [[RECIPIENT], [1n]])
 
@@ -362,13 +377,87 @@ test('a batch withdraw that becomes STUCK still announces the in-flight release 
 	assert.equal(woke, true, 'the in-flight release is announced even though the save threw')
 })
 
-test('a transaction query and a readiness query each hand the gas keeper one read-only event', async (t) => {
+test('a transaction query and a readiness query run no sweep and read no chain, even with a deferred sweep and a parked wallet', async (t) => {
 	const { svc } = await service(t, { pool: true })
-	const keeper = (svc as unknown as { gasKeeper: { retryDeferredClusterHolds(): void } }).gasKeeper
-	let events = 0
-	t.mock.method(keeper, 'retryDeferredClusterHolds', () => { events++ })
-	svc.getTransaction(CLIENT, { idempotencyKey: 'no-such-key' })
-	assert.equal(events, 1, 'a transaction query is an inbound read-only event')
+	const keeper = (svc as unknown as { gasKeeper: GasKeeperProbe }).gasKeeper
+	const txm = (svc as unknown as { txm: { provider(chainId: number): unknown } }).txm
+	void keeper.holdClusterWallet(PARKED)
+	await settle()
+	// The window has passed since the last sweep, and one sweep was deferred inside it. A read used to run that sweep.
+	keeper.clusterTopUpEnabled = true
+	keeper.lastSweepAt = Date.now() - CLUSTER_RETRY_MIN_INTERVAL_MS - 1
+	keeper.deferredSweep = { unscoped: true, excepts: new Set<string>() }
+	const sweeps = t.mock.method(keeper, 'runSweep')
+	const attempts = t.mock.method(keeper, 'attemptClusterHold')
+	const chain = t.mock.method(txm, 'provider')
 	svc.getClReadiness(CLIENT, true)
-	assert.equal(events, 2, 'a readiness query is an inbound read-only event')
+	svc.getTransaction(CLIENT, { idempotencyKey: 'no-such-key' })
+	await settle()
+	assert.equal(sweeps.mock.callCount(), 0, 'neither query runs a sweep')
+	assert.equal(attempts.mock.callCount(), 0, 'neither query attempts a parked wallet')
+	assert.equal(chain.mock.callCount(), 0, 'neither query reads the chain')
+	assert.notEqual(keeper.deferredSweep, undefined, 'the deferred sweep waits for the next inbound event')
+})
+
+test('an unlock inside the sweep window still runs its sweep at once, and is not merged into the window', async (t) => {
+	const { svc } = await service(t, { pool: true })
+	const internals = internalsOf(svc)
+	internals.clCluster ??= internals.createClCluster(internals.clPool)
+	const keeper = (svc as unknown as { gasKeeper: GasKeeperProbe }).gasKeeper
+	void keeper.holdClusterWallet(PARKED)
+	await settle()
+	// A sweep has just run, so the window is open when the unlock arrives.
+	keeper.retryClusterHolds()
+	await settle()
+	svc.lock('service-guards-unlock')
+	const sweeps = t.mock.method(keeper, 'runSweep')
+	// Admitting each member reads the chain and is not under test here; its reads would outlive the test.
+	t.mock.method(svc as unknown as { admitClWallet(wallet: string): void }, 'admitClWallet', () => undefined)
+	await svc.unlock(PASSWORD)
+	await settle()
+	assert.equal(sweeps.mock.callCount(), 1, 'the unlock sweep runs at once, although a sweep ran inside the window just before it')
+})
+
+/** One admin request over the admin socket: one JSON line in, one JSON line out. */
+function adminCommand(path: string, cmd: string): Promise<{ ok: boolean; error?: string; result?: unknown }> {
+	return new Promise((resolve, reject) => {
+		const sock = connect(path)
+		let buf = ''
+		sock.setEncoding('utf8')
+		sock.on('data', (chunk: string) => {
+			buf += chunk
+			const nl = buf.indexOf('\n')
+			if (nl < 0) return
+			sock.end()
+			resolve(JSON.parse(buf.slice(0, nl)))
+		})
+		sock.on('error', reject)
+		sock.write(`${JSON.stringify({ cmd })}\n`)
+	})
+}
+
+test('the admin gas run sweeps parked top-ups once inside the window, with the gas keeper disabled and then enabled', async (t) => {
+	const { svc, dir } = await service(t, { pool: true })
+	const keeper = (svc as unknown as { gasKeeper: GasKeeperProbe }).gasKeeper
+	void keeper.holdClusterWallet(PARKED)
+	await settle()
+	keeper.retryClusterHolds()
+	await settle()
+	const sockPath = join(dir, 'gas.sock')
+	const srv = startAdminServer(svc, sockPath, 0o600)
+	await new Promise<void>((resolve) => srv.on('listening', () => resolve()))
+	try {
+		const sweeps = t.mock.method(keeper, 'runSweep')
+		const disabled = await adminCommand(sockPath, 'gas.run')
+		assert.equal(disabled.ok, false, 'a disabled gas keeper still refuses the gas run')
+		assert.match(String(disabled.error), /gas keeper is disabled/)
+		assert.equal(sweeps.mock.callCount(), 1, 'the gas run sweeps inside the window before it refuses a disabled keeper')
+		;(svc.config.gasKeeper as { enabled: boolean }).enabled = true
+		const enabled = await adminCommand(sockPath, 'gas.run')
+		assert.equal(enabled.ok, true, 'with the keeper enabled the gas run succeeds')
+		assert.equal(sweeps.mock.callCount(), 2, 'and it sweeps once more before returning the status')
+		await settle()
+	} finally {
+		await new Promise<void>((resolve) => srv.close(() => resolve()))
+	}
 })

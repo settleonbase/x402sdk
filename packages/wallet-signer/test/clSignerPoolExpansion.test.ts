@@ -777,6 +777,12 @@ test('a clock that ran backwards is outside the kick window, so the event runs a
 	pool.noteQueue()
 	await settle()
 	assert.ok(f.reads.rpc > afterFirst, 'a negative difference from the last pass is outside the window, so the event runs a pass')
+	// The backward pass re-anchors the window at its own time, so an event 100 ms later is coalesced and reads nothing.
+	const afterBackward = f.reads.rpc
+	f.advance(100)
+	pool.noteQueue()
+	await settle()
+	assert.equal(f.reads.rpc, afterBackward, 'the window is re-anchored at the backward time, so an event 100 ms later is coalesced')
 	pool.stop()
 })
 

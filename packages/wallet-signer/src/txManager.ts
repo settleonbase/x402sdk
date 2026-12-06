@@ -1175,8 +1175,8 @@ export class TxManager {
 
 	/**
 	 * The stuck identification of a record whose nonce the account has used. Shared by the batch replay and the generic path, and run before either
-	 * replays. Returns true when the nonce is taken, so the caller must not replay; the record is STUCK only when no known transaction holds the nonce
-	 * and no receipt of its own hashes is visible.
+	 * replays. Returns true when the nonce is taken, so the caller must not replay. When no known transaction holds the nonce, a receipt of the record's
+	 * own hashes that passes the track checks settles it; otherwise the record is STUCK, including when a receipt is visible but does not match the record.
 	 */
 	private async markStuckIfNonceTaken(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
 		const latest = await ctx.provider.getTransactionCount(rec.from, 'latest')

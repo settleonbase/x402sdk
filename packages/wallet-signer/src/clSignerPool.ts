@@ -512,13 +512,12 @@ export class ClSignerPool {
 			return { address, roles: { admin: known?.admin === true, redeemAdmin: known?.redeemAdmin === true }, balance: known?.balance ?? 0n }
 		})
 		const funded = (row: (typeof rows)[number]) => row.balance >= minimum
-		const result = {
+		return {
 			withdrawReady: rows.some((row) => row.roles.admin && funded(row)),
 			fullyReady: registry.addresses.length >= this.config.minWallets && active.length === registry.addresses.length &&
 				rows.every((row) => row.roles.admin && row.roles.redeemAdmin && funded(row)),
 			wallets: rows.map((row) => ({ address: row.address, roles: row.roles, balance: row.balance.toString() })),
 		}
-		return result
 	}
 
 	/**
@@ -641,7 +640,7 @@ export class ClSignerPool {
 		else if (atMax && this.wantsGrowth(now)) state = 'capped'
 		else if (this.config.expansion.mode === 'manual' && this.wantsGrowth(now) && this.growthBlock(now) === undefined) state = 'wouldExpand'
 		const last = this.lastActivatedAt()
-		const status: ClExpansionStatus = {
+		return {
 			mode: this.config.expansion.mode,
 			state,
 			stage: pending?.stage ?? null,
@@ -652,7 +651,6 @@ export class ClSignerPool {
 			nextEligibleAt: last === undefined ? null : last + this.config.expansion.cooldownMs,
 			atMaxWallets: atMax,
 		}
-		return status
 	}
 
 	/**

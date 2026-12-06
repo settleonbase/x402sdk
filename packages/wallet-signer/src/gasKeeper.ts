@@ -428,9 +428,9 @@ export class GasKeeper {
 	}
 
 	/**
-	 * Event-driven retry: an admitted request, another cluster wallet's completion, or an unlock gives every held wallet one attempt. There is no
-	 * timer and no periodic balance read. `except` is the wallet whose own event this is. An event inside the sweep window is deferred, not dropped:
-	 * the next event after the window, or a read-only request (see retryDeferredClusterHolds), runs one sweep that covers it.
+	 * Event-driven retry: an admitted request, or another cluster wallet's completion, gives every held wallet one attempt. There is no timer and no
+	 * periodic balance read. `except` is the wallet whose own event this is. An event inside the sweep window is deferred, not dropped: the next
+	 * inbound event after the window runs one sweep that covers it. With no later event the deferred sweep waits, and nothing reads the chain meanwhile.
 	 */
 	retryClusterHolds(except?: string): void {
 		const skip = except === undefined ? undefined : getAddress(except).toLowerCase()
@@ -444,11 +444,10 @@ export class GasKeeper {
 	}
 
 	/**
-	 * A read-only request runs a sweep only when one was deferred inside the window, and runs that sweep once. With nothing deferred it reads no chain
-	 * state. Inside the window it changes nothing.
+	 * An operator event (an unlock, or the admin `gas run`) runs one sweep over the held wallets at once, even inside the window, and so covers any
+	 * deferred event. It arms no timer.
 	 */
-	retryDeferredClusterHolds(): void {
-		if (this.deferredSweep === undefined || this.inSweepWindow()) return
+	retryClusterHoldsNow(): void {
 		this.runSweep(undefined)
 	}
 
