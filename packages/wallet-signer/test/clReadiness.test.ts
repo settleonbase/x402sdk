@@ -81,7 +81,7 @@ async function seed(p: ClSignerPool, members: readonly string[], roles: Record<s
 	}
 }
 
-test('readiness:withdrawReady needs one funded admin; fullyReady needs every member with both roles and funded Gas', async () => {
+test('readiness: withdrawReady needs one funded admin; fullyReady needs every member with both roles and funded Gas', async () => {
 	const members = [A, B, C, D]
 	const roles = {
 		[A.toLowerCase()]: { admin: true, redeem: true, balance: FUNDED },
@@ -101,7 +101,7 @@ test('readiness:withdrawReady needs one funded admin; fullyReady needs every mem
 	} finally { f.cleanup() }
 })
 
-test('readiness:without any funded admin withdraw is not ready', async () => {
+test('readiness: without any funded admin withdraw is not ready', async () => {
 	const members = [A, B, C, D]
 	const roles = {
 		[A.toLowerCase()]: { admin: false, redeem: true, balance: FUNDED },
@@ -118,7 +118,7 @@ test('readiness:without any funded admin withdraw is not ready', async () => {
 	} finally { f.cleanup() }
 })
 
-test('readiness:fullyReady holds only when every member holds both roles and minimum Gas', async () => {
+test('readiness: fullyReady holds only when every member holds both roles and minimum Gas', async () => {
 	const all: Record<string, Roles> = {}
 	for (const wallet of [A, B, C, D]) all[wallet.toLowerCase()] = { admin: true, redeem: true, balance: FUNDED }
 	const f = pool([A, B, C, D], all)
@@ -131,7 +131,7 @@ test('readiness:fullyReady holds only when every member holds both roles and min
 	} finally { f.cleanup() }
 })
 
-test('readiness:fullyReady needs the configured minimum wallet count', async () => {
+test('readiness: fullyReady needs the configured minimum wallet count', async () => {
 	const all: Record<string, Roles> = {}
 	for (const wallet of [A, B, C]) all[wallet.toLowerCase()] = { admin: true, redeem: true, balance: FUNDED }
 	const f = pool([A, B, C], all)

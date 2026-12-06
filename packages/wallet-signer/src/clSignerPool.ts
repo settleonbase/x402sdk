@@ -371,10 +371,8 @@ export class ClSignerPool {
 	 */
 	private readonly fundPreviews = new Map<string, string>()
 	private journalAvailable = true
-	/** When the last event-driven pass started. */
+	/** When the last event-driven pass started. An event inside the window after it is coalesced. */
 	private lastKickAt?: number
-	/** A pass that a coalesced event left to run. The first event after the window runs it, and starting a pass clears it. */
-	private kickDeferred = false
 
 	constructor(
 		readonly config: ClSignerPoolConfig,
@@ -500,7 +498,7 @@ export class ClSignerPool {
 
 	/**
 	 * Per-role readiness of the ACTIVE registry members (event-maintained). Read-free: it reads the registry, the enrollment rows
-	 * and the facts the events recorded, and never the chain. A pass that a coalesced event deferred may start in the background after the answer is computed, as an event pass does. withdrawReady: some wallet holds admin with at least the minimum Gas. fullyReady: the pool
+	 * and the facts the events recorded, and never the chain, and starts no pass (see requestKick). withdrawReady: some wallet holds admin with at least the minimum Gas. fullyReady: the pool
 	 * has minWallets, every member is active, and every member holds admin and redeemAdmin with at least the minimum Gas. A fact no event has recorded
 	 * counts as false, and a balance no event has recorded counts as zero, so an unknown member is never ready (fail closed).
 	 */
@@ -520,7 +518,6 @@ export class ClSignerPool {
 				rows.every((row) => row.roles.admin && row.roles.redeemAdmin && funded(row)),
 			wallets: rows.map((row) => ({ address: row.address, roles: row.roles, balance: row.balance.toString() })),
 		}
-		this.flushDeferredKick()
 		return result
 	}
 
@@ -537,31 +534,20 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Starts an event-driven pass unless one started within KICK_MIN_INTERVAL_MS. An event inside that window is deferred, not dropped: it
-	 * leaves a mark, and the first event after the window runs one pass for it (see flushDeferredKick). A burst of queue events therefore costs
-	 * at most one pass per window, and the chain reads of a backlog are bounded by the window, not by the event count. No timer is armed.
+	 * Starts an event-driven pass unless one started within KICK_MIN_INTERVAL_MS. An event inside that window is coalesced: it starts nothing, and
+	 * the first queue event after the window runs one pass over the state as it is then, so a burst costs at most one pass per window.
+	 * Read entry points never call this. A read starts no pass and reads no chain state, so a pass that a coalesced event leaves waits for the
+	 * next queue event (noteQueue). No timer is armed. A clock that ran backwards gives a negative difference, which is outside the window,
+	 * so the event runs now.
 	 */
 	private requestKick(): void {
 		const now = this.now()
-		if (this.lastKickAt !== undefined && now - this.lastKickAt < KICK_MIN_INTERVAL_MS) {
-			this.kickDeferred = true
-			return
+		if (this.lastKickAt !== undefined) {
+			const elapsed = now - this.lastKickAt
+			if (elapsed >= 0 && elapsed < KICK_MIN_INTERVAL_MS) return
 		}
-		this.kickDeferred = false
 		this.lastKickAt = now
 		void this.kick()
-	}
-
-	/**
-	 * Runs the pass that a deferred event left, once its window is over. The read entry points call it after they have computed their answer,
-	 * so the first event after the window starts the pass. It runs at most one pass and clears the mark. While a pass is running the mark stays
-	 * for the next event, and nothing starts inside the window.
-	 */
-	private flushDeferredKick(): void {
-		if (!this.kickDeferred || this.managing) return
-		const now = this.now()
-		if (this.lastKickAt !== undefined && now - this.lastKickAt < KICK_MIN_INTERVAL_MS) return
-		this.requestKick()
 	}
 
 	/** Manual preview: the next step in the step preview shape, with its id. It may read the chain to decide the step, and it signs nothing. */
@@ -576,7 +562,6 @@ export class ClSignerPool {
 			return this.describe(next)
 		} finally {
 			this.managing = false
-			this.flushDeferredKick()
 		}
 	}
 
@@ -644,7 +629,7 @@ export class ClSignerPool {
 		}))
 	}
 
-	/** Operator state for the status socket. Read from memory and the registry only; a deferred pass may start in the background after the answer is computed (see flushDeferredKick). */
+	/** Operator state for the status socket. Read from memory and the registry only; it starts no pass (see requestKick). */
 	expansionStatus(): ClExpansionStatus {
 		const now = this.now()
 		const registry = this.registry()
@@ -667,7 +652,6 @@ export class ClSignerPool {
 			nextEligibleAt: last === undefined ? null : last + this.config.expansion.cooldownMs,
 			atMaxWallets: atMax,
 		}
-		this.flushDeferredKick()
 		return status
 	}
 

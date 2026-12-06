@@ -223,7 +223,7 @@ function touches(calls: Call[], wallet: string) {
 	return { balance, role }
 }
 
-test('service:after unlock records the role and Gas of each member, the eligible set is read-free', async (t) => {
+test('service: after unlock records the role and Gas of each member, the eligible set is read-free', async (t) => {
 	const f = await fixture(t)
 	const [w1, w2, w3] = f.members as [string, string, string]
 	// Unlock is the event: wait until both redeemable members are admitted and the third member's role was read once.
@@ -239,7 +239,7 @@ test('service:after unlock records the role and Gas of each member, the eligible
 	assert.equal(f.calls.length - before, 0, 'assessing the eligible set reads no chain state on any request')
 })
 
-test('service:queue pressure Q_sign counts cluster requests that still wait for a wallet', async (t) => {
+test('service: queue pressure Q_sign counts cluster requests that still wait for a wallet', async (t) => {
 	const f = await fixture(t)
 	const [w1, w2] = f.members as [string, string, string]
 	assert.ok(await waitUntil(() => f.internals.clCluster!.hasMember(w1) && f.internals.clCluster!.hasMember(w2), 5_000), 'unlock admits the redeemable members')

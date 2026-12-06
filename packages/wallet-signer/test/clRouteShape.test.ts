@@ -29,75 +29,75 @@ function settle(over: Record<string, unknown> = {}): ClPolicyRuleShape {
 
 const shape = (rules: ClPolicyRuleShape[]) => clRouteShape(rules, CONTRACT)
 
-test('route shape:a settle-only route is guarded and not batch, as before', () => {
+test('route shape: a settle-only route is guarded and not batch, as before', () => {
 	assert.deepEqual(shape([settle()]), { guarded: true, batch: false })
 })
 
-test('route shape:the canonical batch rule alone opens the batch route and not the settle route', () => {
+test('route shape: the canonical batch rule alone opens the batch route and not the settle route', () => {
 	assert.deepEqual(shape([batch()]), { guarded: false, batch: true })
 })
 
-test('route shape:settle and the canonical batch rule together open both', () => {
+test('route shape: settle and the canonical batch rule together open both', () => {
 	assert.deepEqual(shape([settle(), batch()]), { guarded: true, batch: true })
 })
 
-test('route shape:a single-recipient withdrawNative rule closes the whole route (fail closed)', () => {
+test('route shape: a single-recipient withdrawNative rule closes the whole route (fail closed)', () => {
 	const single = { to: CONTRACT, selectors: [WITHDRAW_NATIVE], maxValueWei: '0', maxGas: 150000 } as ClPolicyRuleShape
 	assert.deepEqual(shape([settle(), batch(), single]), { guarded: false, batch: false })
 	assert.deepEqual(shape([batch(), single]), { guarded: false, batch: false })
 })
 
-test('route shape:a third recipient in itemsIn is not canonical and closes the route', () => {
+test('route shape: a third recipient in itemsIn is not canonical and closes the route', () => {
 	const third = batch({ args: { '0': { itemsIn: [POOL, PROJECT, OUTSIDER], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } } })
 	assert.deepEqual(shape([third]), { guarded: false, batch: false })
 	assert.deepEqual(shape([settle(), third]), { guarded: false, batch: false })
 })
 
-test('route shape:a recipient list missing either fixed address is not canonical', () => {
+test('route shape: a recipient list missing either fixed address is not canonical', () => {
 	const onlyPool = batch({ args: { '0': { itemsIn: [POOL], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } } })
 	assert.deepEqual(shape([onlyPool]), { guarded: false, batch: false })
 })
 
-test('route shape:a batch rule without equalArrays [0,1] is not canonical (negative control)', () => {
+test('route shape: a batch rule without equalArrays [0,1] is not canonical (negative control)', () => {
 	assert.deepEqual(shape([batch({ equalArrays: undefined })]), { guarded: false, batch: false })
 	assert.deepEqual(shape([batch({ equalArrays: [1, 0] })]), { guarded: false, batch: false })
 })
 
-test('route shape:a batch rule with a non-zero value cap is not canonical', () => {
+test('route shape: a batch rule with a non-zero value cap is not canonical', () => {
 	assert.deepEqual(shape([batch({ maxValueWei: '1' })]), { guarded: false, batch: false })
 })
 
-test('route shape:a batch rule with no positive gas cap closes the route', () => {
+test('route shape: a batch rule with no positive gas cap closes the route', () => {
 	assert.deepEqual(shape([batch({ maxGas: 0 })]), { guarded: false, batch: false })
 	assert.deepEqual(shape([settle(), batch({ maxGas: undefined })]), { guarded: false, batch: false })
 })
 
-test('route shape:maxItems above the gas-bounded cap of 50, or missing, is not canonical', () => {
+test('route shape: maxItems above the gas-bounded cap of 50, or missing, is not canonical', () => {
 	assert.deepEqual(shape([batch({ args: { '0': { itemsIn: [POOL, PROJECT], minItems: 1, maxItems: 51 }, '1': { minItems: 1, maxItems: 50 } } })]), { guarded: false, batch: false })
 	assert.deepEqual(shape([batch({ args: { '0': { itemsIn: [POOL, PROJECT], minItems: 1 }, '1': { minItems: 1, maxItems: 50 } } })]), { guarded: false, batch: false })
 })
 
-test('route shape:a batch rule that uses in instead of itemsIn is not canonical', () => {
+test('route shape: a batch rule that uses in instead of itemsIn is not canonical', () => {
 	const viaIn = batch({ args: { '0': { in: [POOL, PROJECT], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } } })
 	assert.deepEqual(shape([viaIn]), { guarded: false, batch: false })
 })
 
-test('route shape:a rule that mixes the settle and batch selectors is refused', () => {
+test('route shape: a rule that mixes the settle and batch selectors is refused', () => {
 	const mixed = { to: CONTRACT, selectors: [SETTLE, CL_WITHDRAW_BATCH_SIGNATURE], maxValueWei: '0', maxGas: 1000000 } as ClPolicyRuleShape
 	assert.deepEqual(shape([mixed]), { guarded: false, batch: false })
 })
 
-test('route shape:any other selector on the same contract closes the route', () => {
+test('route shape: any other selector on the same contract closes the route', () => {
 	const other = { to: CONTRACT, selectors: ['foo()'], maxValueWei: '0', maxGas: 1000 } as ClPolicyRuleShape
 	assert.deepEqual(shape([settle(), other]), { guarded: false, batch: false })
 })
 
-test('route shape:rules for other contracts are ignored; no rule on the route gives nothing', () => {
+test('route shape: rules for other contracts are ignored; no rule on the route gives nothing', () => {
 	const elsewhere = { ...batch(), to: '0x648f1a17269627C3d465fEa40b3C229f7CacE5cA' }
 	assert.deepEqual(shape([elsewhere]), { guarded: false, batch: false })
 	assert.deepEqual(shape([]), { guarded: false, batch: false })
 })
 
-test('route shape:a settle rule with no positive gas cap closes the route, as before', () => {
+test('route shape: a settle rule with no positive gas cap closes the route, as before', () => {
 	assert.deepEqual(shape([settle({ maxGas: 0 })]), { guarded: false, batch: false })
 })
