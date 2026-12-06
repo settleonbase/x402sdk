@@ -1,0 +1,154 @@
+{
+	"note": "Registry for the wallet-signer release gate (r2.7 G1). closure lists every src .ts file, the formal build compiles it through tsconfig.release.json; srcNonCompiled lists every other file under src (never compiled into dist). Waivers are file-bound: each carries the file sha256 at registration, and a changed file voids the waiver until re-registered.",
+	"markers": {
+		"begin": "// @qa-begin",
+		"end": "// @qa-end"
+	},
+	"tsconfig": "tsconfig.release.json",
+	"closure": [
+		"adminServer.ts",
+		"alerts.ts",
+		"audit.ts",
+		"canonical.ts",
+		"clAdmission.ts",
+		"clPaymentIngress.ts",
+		"clScopeStop.ts",
+		"clSignerPool.ts",
+		"clWithdrawAdmission.ts",
+		"claimStopObservation.ts",
+		"config.ts",
+		"deriveCandidate.ts",
+		"errors.ts",
+		"gasKeeper.ts",
+		"hd.ts",
+		"keyring.ts",
+		"main.ts",
+		"noWebSocket.ts",
+		"pmGrantAdmin.ts",
+		"pmLabInitialGas.ts",
+		"pmOneShotTopup.ts",
+		"pmRewardLibCreate.ts",
+		"pmVdrUpgrade.ts",
+		"policy.ts",
+		"preflight.ts",
+		"rateLimit.ts",
+		"redact.ts",
+		"registry.ts",
+		"rewardLibInitcode.ts",
+		"rpcServer.ts",
+		"runtimeCode.ts",
+		"service.ts",
+		"txJournal.ts",
+		"txManager.ts",
+		"typedDataReplay.ts",
+		"vault.ts",
+		"vdrImplementationInitcode.ts",
+		"walletAllocation.ts",
+		"walletCluster.ts",
+		"wsctl.ts"
+	],
+	"srcNonCompiled": [
+		"httpRpcDisconnectAcceptance.js",
+		"httpRpcReconnectAcceptance.js",
+		"noWebSocketCjsProbe.mjs",
+		"noWebSocketEsmProbe.mjs",
+		"noWebSocketProbe.mjs",
+		"wsctlLocalVaultAcceptance.mjs"
+	],
+	"srcNonCompiledNote": "Acceptance probes that sit under src but are not compiled (tsconfig compiles .ts only), so they are not in the formal build. G2 moves them to test/acceptance; until then they stay registered here and are not scanned.",
+	"envWhitelist": [
+		"WALLET_SIGNER_CONFIG"
+	],
+	"kdf": {
+		"key": "scryptN",
+		"min": 262144
+	},
+	"excludedTokens": [
+		"allowUnsafeTestInit",
+		"unsafe-test-init",
+		"password-stdin",
+		"passwordStdin",
+		"readStdinLine",
+		"@qa-"
+	],
+	"productionAnchors": [
+		{
+			"file": "main.ts",
+			"text": "function main(): void {"
+		},
+		{
+			"file": "wsctl.ts",
+			"text": "function readHidden(prompt: string): Promise<string> {"
+		},
+		{
+			"file": "wsctl.ts",
+			"text": "async function cmdInit(): Promise<void> {"
+		}
+	],
+	"genericPatterns": [
+		{
+			"id": "mem-store",
+			"regex": "\\bMem[A-Z][A-Za-z]*Store\\b"
+		},
+		{
+			"id": "for-test",
+			"regex": "ForTest\\b"
+		},
+		{
+			"id": "test-hook",
+			"regex": "[Tt]est hooks?\\b"
+		},
+		{
+			"id": "set-failure",
+			"regex": "\\bsetFailure\\b"
+		},
+		{
+			"id": "inject",
+			"regex": "\\b[Ii]nject"
+		},
+		{
+			"id": "stub",
+			"regex": "\\b[Ss]tub"
+		},
+		{
+			"id": "fake",
+			"regex": "\\b[Ff]ake"
+		},
+		{
+			"id": "mock",
+			"regex": "\\b[Mm]ock"
+		},
+		{
+			"id": "harness",
+			"regex": "[Hh]arness"
+		},
+		{
+			"id": "stand-in",
+			"regex": "[Ss]tand-in"
+		},
+		{
+			"id": "test-only",
+			"regex": "[Tt]est[- ]only|[Tt]est builds?\\b"
+		}
+	],
+	"waivers": [
+		{
+			"kind": "generic",
+			"file": "noWebSocket.ts",
+			"id": "stub",
+			"line": "stubSource(",
+			"count": 2,
+			"sha256": "1fd705359eba1b81ad115ab0c4e470dc9fdb08d4485cd318279009569dcb945e",
+			"reason": "Gate false positive, judged one by one: stubSource() builds the replacement module source that the WebSocket guard installs (production security code, lines 263 and 302). The word stub is matched by naming only. It is not a test double, and the file has no QA branch."
+		},
+		{
+			"kind": "generic",
+			"file": "pmLabInitialGas.ts",
+			"id": "inject",
+			"line": "All network and send effects are injected for offline tests.",
+			"count": 1,
+			"sha256": "055f7e25380a3e35ed345243e4c5bd38f927f956d60063db10f31d2c5f281cb9",
+			"reason": "Gate false positive, judged one by one: the word appears in a doc comment on runPmLabInitialGas(deps). Production wiring passes real read and send implementations (service.ts:740). The function has no test branch and no test-double symbol. This is a dependency-injection seam, which the outline lists as a known limit that cannot be proven automatically."
+		}
+	]
+}
