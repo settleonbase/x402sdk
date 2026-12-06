@@ -299,7 +299,7 @@ test('embedded helper returns false when the reporter refuses for an invalid pub
 					CONET_VALIDATOR_CL_REWARD_PAYOUT_WRITER_LEASE_FILE: lease,
 					CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_CHALLENGE_SOCKET: path.join(projDir, 'challenge.sock'),
 					CONET_VALIDATOR_DEPOSIT_RPC_URL: 'http://127.0.0.1:9',
-					CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS: 'https://rpc.conet.network',
+					CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS: 'https://leak-user:leak-pass@rpc.conet.network',
 				},
 				() => {
 					try {
@@ -314,10 +314,12 @@ test('embedded helper returns false when the reporter refuses for an invalid pub
 		}
 		assert.equal(result.thrown, undefined, 'an invalid fallback URL is a marked refusal, not an unexpected throw')
 		assert.equal(result.value, false, 'the helper returns false')
-		assert.ok(
-			lines.some((line) => line.includes('[validatorClRewardPayout] refusing to start') && line.includes('CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS')),
-			'the reporter logs its refusing line for fallback URLs',
-		)
+		const refusal = lines.find((line) => line.includes('[validatorClRewardPayout] refusing to start'))
+		assert.ok(refusal, 'the reporter logs its refusing line for fallback URLs')
+		assert.ok(refusal!.includes('DEPOSIT_RPC_FALLBACK_URL_INVALID'), refusal)
+		assert.equal(refusal!.includes('leak-user'), false, 'refusal log must not embed userinfo')
+		assert.equal(refusal!.includes('leak-pass'), false, 'refusal log must not embed userinfo')
+		assert.equal(refusal!.includes('https://'), false, 'refusal log must not embed URL')
 		assert.equal(existsSync(`${projection}.fence`), false, 'no stop fence is left')
 		assert.deepEqual(readdirSync(dir), [], 'nothing is written')
 	} finally {

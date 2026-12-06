@@ -31,7 +31,7 @@ import { CONET_VALIDATOR_NODE_ONCHAIN_LANE, enqueueOnchainTxWork } from '../onch
 import {
 	CONET_VALIDATOR_DEPOSIT_REDEEM,
 } from '../chainAddresses'
-/** Pure env config (no ../util, no ~/.master.json). Fail closed when missing or not http(s). */
+/** Pure env config (no ../util, no ~/.master.json). Fail closed when missing or not http(s). Never echo the raw URL. */
 function requireClaimRpcUrlEnv(): string {
 	const raw = process.env.CONET_VALIDATOR_DEPOSIT_RPC_URL?.trim() ?? ''
 	if (!raw) throw new Error('CONET_VALIDATOR_DEPOSIT_RPC_URL is required (master.json is not read)')
@@ -47,39 +47,78 @@ export type ClaimRpcEndpoint = { url: string; tag: ClaimRpcEndpointTag }
 /** Process-local endpoint slot: only chainId MISMATCH is permanently dropped; UNKNOWN stays unverified. */
 export type ClaimRpcTrackedEndpoint = ClaimRpcEndpoint & { verified: boolean }
 export type ClaimRpcProbeOutcome = 'ok' | 'mismatch' | 'unknown'
+export type ClaimRpcFallbackRefusalCategory =
+	| 'not_a_url'
+	| 'ws_refused'
+	| 'not_https'
+	| 'userinfo_refused'
+	| 'port_refused'
+	| 'host_not_allowed'
+	| 'path_refused'
+	| 'order'
+	| 'duplicate'
 
-/** Optional public HTTPS fallbacks (comma-separated). Whitelist hosts only; ws/wss, userinfo, non-default ports refused. */
+/** Refusal text carries reason code + segment + category only — never the raw URL / userinfo / path / query. */
+export function claimRpcFallbackRefusalMessage(segment: number, category: ClaimRpcFallbackRefusalCategory): string {
+	return `DEPOSIT_RPC_FALLBACK_URL_INVALID segment ${segment}: ${category}`
+}
+
+function throwClaimRpcFallbackRefusal(segment: number, category: ClaimRpcFallbackRefusalCategory): never {
+	throw new Error(claimRpcFallbackRefusalMessage(segment, category))
+}
+
+/**
+ * Optional public HTTPS fallbacks (comma-separated).
+ * Whitelist hosts only; ws/wss, userinfo, non-default ports, non-root path/query/hash refused.
+ * When both hosts appear, rpc1 must precede publicrpc; each host at most once.
+ * Errors never embed the raw URL.
+ */
 export function parseClaimRpcFallbackUrls(raw: string | undefined): ClaimRpcEndpoint[] {
 	const text = raw?.trim() ?? ''
 	if (!text) return []
 	const parts = text.split(',').map((p) => p.trim()).filter(Boolean)
 	const out: ClaimRpcEndpoint[] = []
+	const seen = new Set<Exclude<ClaimRpcEndpointTag, 'local'>>()
+	let segment = 0
 	for (const part of parts) {
+		segment += 1
 		let parsed: URL
 		try {
 			parsed = new URL(part)
 		} catch {
-			throw new Error(`${CLAIM_RPC_FALLBACK_ENV} entry is not a URL: ${JSON.stringify(part)}`)
+			throwClaimRpcFallbackRefusal(segment, 'not_a_url')
 		}
 		const protocol = parsed.protocol.toLowerCase()
 		if (protocol === 'ws:' || protocol === 'wss:') {
-			throw new Error(`${CLAIM_RPC_FALLBACK_ENV} refuses ws/wss: ${JSON.stringify(part)}`)
+			throwClaimRpcFallbackRefusal(segment, 'ws_refused')
 		}
 		if (protocol !== 'https:') {
-			throw new Error(`${CLAIM_RPC_FALLBACK_ENV} requires https: ${JSON.stringify(part)}`)
+			throwClaimRpcFallbackRefusal(segment, 'not_https')
 		}
 		if (parsed.username !== '' || parsed.password !== '') {
-			throw new Error(`${CLAIM_RPC_FALLBACK_ENV} refuses userinfo: ${JSON.stringify(part)}`)
+			throwClaimRpcFallbackRefusal(segment, 'userinfo_refused')
 		}
 		if (parsed.port !== '' && parsed.port !== '443') {
-			throw new Error(`${CLAIM_RPC_FALLBACK_ENV} refuses non-default port: ${JSON.stringify(part)}`)
+			throwClaimRpcFallbackRefusal(segment, 'port_refused')
+		}
+		const pathOk = parsed.pathname === '' || parsed.pathname === '/'
+		if (!pathOk || parsed.search !== '' || parsed.hash !== '') {
+			throwClaimRpcFallbackRefusal(segment, 'path_refused')
 		}
 		const host = parsed.hostname.toLowerCase()
 		if (host === 'rpc.conet.network' || !CLAIM_RPC_FALLBACK_HOSTS.has(host)) {
-			throw new Error(`${CLAIM_RPC_FALLBACK_ENV} host not allowed: ${JSON.stringify(part)}`)
+			throwClaimRpcFallbackRefusal(segment, 'host_not_allowed')
 		}
-		const tag: ClaimRpcEndpointTag = host === 'rpc1.conet.network' ? 'rpc1' : 'publicrpc'
-		out.push({ url: parsed.href, tag })
+		const tag: Exclude<ClaimRpcEndpointTag, 'local'> = host === 'rpc1.conet.network' ? 'rpc1' : 'publicrpc'
+		if (seen.has(tag)) {
+			throwClaimRpcFallbackRefusal(segment, 'duplicate')
+		}
+		// publicrpc before rpc1 → order refusal (rpc1 must come first when both appear).
+		if (tag === 'rpc1' && seen.has('publicrpc')) {
+			throwClaimRpcFallbackRefusal(segment, 'order')
+		}
+		seen.add(tag)
+		out.push({ url: `https://${host}/`, tag })
 	}
 	return out
 }
@@ -93,7 +132,6 @@ export function resolveClaimRpcEndpointConfig(): { local: ClaimRpcEndpoint; fall
 
 let claimRpcActiveEndpoints: ClaimRpcTrackedEndpoint[] | null = null
 let claimRpcSourceLabel = 'local'
-let claimRpcBootstrapPromise: Promise<ClaimRpcTrackedEndpoint[]> | null = null
 
 /** rpcSource format: verified tag as-is; unverified as `tag?` (e.g. `local?,rpc1,publicrpc`). */
 export function formatClaimRpcSourceLabel(endpoints: readonly ClaimRpcTrackedEndpoint[]): string {
@@ -122,7 +160,6 @@ let claimRpcProbeHook: ((ep: ClaimRpcEndpoint) => Promise<void>) | null = null
 export function __engHarnessResetClaimRpcBootstrap(): void {
 	claimRpcActiveEndpoints = null
 	claimRpcSourceLabel = 'local'
-	claimRpcBootstrapPromise = null
 	claimRpcProbeHook = null
 	// Clear bootstrap-refusal flags so product tests can isolate handleClaimRpcBootstrapFailure.
 	reporterStopping = false
@@ -232,10 +269,13 @@ export async function sendJsonRpcWithClaimFallback(
 				onSourceChange()
 			} else if (outcome === 'mismatch') {
 				logger(Colors.yellow(`[validatorClRewardPayout] dropping Claim RPC endpoint tag=${ep.tag} after lazy chain probe: RPC_CHAIN_ID_MISMATCH`))
-				endpoints.splice(i, 1)
+				// Drop by object identity so concurrent lazy verifies cannot splice the next slot by stale index.
+				const idx = endpoints.indexOf(ep)
+				if (idx >= 0) endpoints.splice(idx, 1)
 				onSourceChange()
 				if (endpoints.length === 0) throw new Error('CLAIM_RPC_ALL_ENDPOINTS_FAILED')
-				if (i < endpoints.length) onFallback(ep.tag, endpoints[i]!.tag, 'chain_mismatch')
+				if (idx < 0) continue
+				if (idx < endpoints.length) onFallback(ep.tag, endpoints[idx]!.tag, 'chain_mismatch')
 				else throw new Error('CLAIM_RPC_ALL_ENDPOINTS_FAILED')
 				continue
 			} else {
@@ -322,20 +362,20 @@ export async function bootstrapClaimRpcEndpoints(config?: { local: ClaimRpcEndpo
 			kept.push({ ...ep, verified: true })
 		} catch (error) {
 			const outcome = classifyClaimRpcProbeError(error)
-			const reason = (error as Error)?.message ?? String(error)
+			const failureClass = classifyClaimRpcFailure(error)
 			if (outcome === 'mismatch') {
 				if (ep.tag === 'local') {
-					logger(Colors.red(`[validatorClRewardPayout] local Claim RPC chain mismatch (${reason}); dropping local for this process`))
+					logger(Colors.red(`[validatorClRewardPayout] local Claim RPC chain mismatch (reason=${failureClass}); dropping local for this process`))
 				} else {
-					logger(Colors.yellow(`[validatorClRewardPayout] dropping Claim RPC endpoint tag=${ep.tag} after chain probe: ${reason}`))
+					logger(Colors.yellow(`[validatorClRewardPayout] dropping Claim RPC endpoint tag=${ep.tag} after chain probe: reason=${failureClass}`))
 				}
 				continue
 			}
 			kept.push({ ...ep, verified: false })
 			if (ep.tag === 'local') {
-				logger(Colors.yellow(`[validatorClRewardPayout] local Claim RPC unverified at startup (${reason}); retaining local-first order for lazy verify`))
+				logger(Colors.yellow(`[validatorClRewardPayout] local Claim RPC unverified at startup (reason=${failureClass}); retaining local-first order for lazy verify`))
 			} else {
-				logger(Colors.yellow(`[validatorClRewardPayout] Claim RPC endpoint tag=${ep.tag} unverified at startup (${reason}); retained for lazy verify`))
+				logger(Colors.yellow(`[validatorClRewardPayout] Claim RPC endpoint tag=${ep.tag} unverified at startup (reason=${failureClass}); retained for lazy verify`))
 			}
 		}
 	}
@@ -343,16 +383,6 @@ export async function bootstrapClaimRpcEndpoints(config?: { local: ClaimRpcEndpo
 	claimRpcActiveEndpoints = kept
 	refreshClaimRpcSourceLabel()
 	return kept
-}
-
-async function ensureClaimRpcBootstrapped(): Promise<ClaimRpcTrackedEndpoint[]> {
-	if (claimRpcActiveEndpoints && claimRpcActiveEndpoints.length > 0) return claimRpcActiveEndpoints
-	if (!claimRpcBootstrapPromise) {
-		claimRpcBootstrapPromise = bootstrapClaimRpcEndpoints().finally(() => {
-			claimRpcBootstrapPromise = null
-		})
-	}
-	return claimRpcBootstrapPromise
 }
 
 function resolveValidatorDepositRedeemAddress(): string | null {
@@ -790,7 +820,12 @@ function makeReadContract(addr: string, provider: ethers.JsonRpcProvider): ether
 	return new ethers.Contract(addr, PAYOUT_ABI, provider)
 }
 
-function createClaimRpcProvider(): ethers.JsonRpcProvider {
+/** True when the Claim path wraps public HTTPS fallbacks (observable for tests without reading URLs). */
+export function isClaimRpcFallbackProvider(provider: ethers.JsonRpcProvider): boolean {
+	return provider instanceof ClaimRpcFallbackProvider
+}
+
+export function createClaimRpcProvider(): ethers.JsonRpcProvider {
 	// @qa-begin
 	if (flushTestHooks.provider) return flushTestHooks.provider as ethers.JsonRpcProvider
 	// @qa-end
@@ -3395,8 +3430,8 @@ async function resolveSubmitGasLimit(
 		}
 		return { ok: true, gasLimit: Number(buffered) }
 	} catch (e: unknown) {
-		const message = (e as Error)?.message ?? String(e)
-		return { ok: false, reason: 'estimate_failed', message: message.slice(0, 240) }
+		// Never embed raw ethers/HTTP error text (often contains URLs); classify for logs/metrics only.
+		return { ok: false, reason: 'estimate_failed', message: classifyClaimRpcFailure(e) }
 	}
 }
 
@@ -4209,7 +4244,7 @@ async function submitPayoutBatchOnchain(
 			}
 			logger(
 				Colors.red(
-					`[validatorClRewardPayout] estimateGas failed (fail-closed, no cap fallback) n=${entries.length}: ${gasResolve.message} — leave pending, do not sign`
+					`[validatorClRewardPayout] estimateGas failed (fail-closed, no cap fallback) n=${entries.length} endpoint=${claimRpcSourceLabel} reason=${gasResolve.message} — leave pending, do not sign`
 				)
 			)
 			return 'estimate_failed'
@@ -5843,11 +5878,28 @@ export function guardianStoreNotReadyAlert(a: GuardianStartAssessment): string |
 
 /** Bootstrap failure after challenge ready: keep STOP + writer lease; do not rethrow (avoids unhandledRejection). */
 export function handleClaimRpcBootstrapFailure(error: unknown): void {
-	const message = (error as Error)?.message ?? String(error)
-	logger(Colors.red(`[validatorClRewardPayout] refusing to start: Claim RPC bootstrap failed: ${message}`))
+	const code = (error as Error)?.message?.startsWith('CLAIM_RPC_')
+		? (error as Error).message
+		: classifyClaimRpcFailure(error)
+	logger(Colors.red(`[validatorClRewardPayout] refusing to start: Claim RPC bootstrap failed: reason=${code}`))
 	reporterStopping = true
 	residentWriterAcceptingMutations = false
 	stateWriteUncertain = new StateWriteUncertainError('Claim RPC bootstrap failed; retaining STOP and writer lease', false, { cause: error })
+}
+
+/**
+ * Production onChallengeReady continuation when public fallbacks are configured.
+ * Tests must exercise this path: removing `.catch` must surface unhandledRejection / fail the suite.
+ */
+export function scheduleClaimRpcBootstrapAfterChallenge(
+	claimRpcConfig: { local: ClaimRpcEndpoint; fallbacks: ClaimRpcEndpoint[] },
+	beginWorkers: () => void,
+): void {
+	void bootstrapClaimRpcEndpoints(claimRpcConfig).then(() => {
+		beginWorkers()
+	}).catch((error) => {
+		handleClaimRpcBootstrapFailure(error)
+	})
 }
 
 export function startValidatorClRewardPayoutReporter(): void {
@@ -5879,7 +5931,7 @@ export function startValidatorClRewardPayoutReporter(): void {
 		logger(Colors.red(`[validatorClRewardPayout] refusing to start: ${message}`))
 		// A marked refusal, so the embedded helper returns false. The stand-alone entry checks the same variable before it loads
 		// this module and exits non-zero, so its exit code does not change.
-		const reason = message.includes(CLAIM_RPC_FALLBACK_ENV)
+		const reason = message.startsWith('DEPOSIT_RPC_FALLBACK_URL_INVALID')
 			? 'DEPOSIT_RPC_FALLBACK_URL_INVALID'
 			: /is required/.test(message)
 				? 'DEPOSIT_RPC_URL_MISSING'
@@ -5887,7 +5939,6 @@ export function startValidatorClRewardPayoutReporter(): void {
 		throw startupRefusalError(`[reason=${reason}] ${message}`)
 	}
 	claimRpcActiveEndpoints = null
-	claimRpcBootstrapPromise = null
 	// @qa-begin
 	__engHarnessResetClaimRpcBootstrap()
 	// @qa-end
@@ -5989,12 +6040,7 @@ export function startValidatorClRewardPayoutReporter(): void {
 			beginWorkers()
 			return
 		}
-		void bootstrapClaimRpcEndpoints(claimRpcConfig).then(() => {
-			beginWorkers()
-		}).catch((error) => {
-			// Same refusal shape as challenge bind failure: STOP + lease retained, no rethrow (no unhandledRejection).
-			handleClaimRpcBootstrapFailure(error)
-		})
+		scheduleClaimRpcBootstrapAfterChallenge(claimRpcConfig, beginWorkers)
 	}
 	try { startClaimChallengeServer(projection, onChallengeReady) } catch (error) {
 		stateWriteUncertain = new StateWriteUncertainError('Claim challenge endpoint startup failed; retaining STOP and writer lease', false, { cause: error })
