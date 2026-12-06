@@ -767,7 +767,8 @@ export class SignerService {
 				try { list.push(getAddress(this.requireUnlocked().pm)) } catch { /* locked: nothing can lease anyway */ }
 				return list
 			},
-			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined,
+			// Queued requests are not leased while the CL scope is stopped. The admission generation is null unless the fence is open (r2.7 B3c).
+			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined && this.clStop.admissionGeneration() !== null,
 			audit: (event) => this.audit.write(event as never),
 			parkMs: 60_000,
 			priceBackoffMs: 1_000,
@@ -804,6 +805,8 @@ export class SignerService {
 
 	private dispatchClJobs(): void {
 		if (!this.guardedClIngress?.isListening() || !this.clWorker || this.state !== 'unlocked' || !this.clPool || !this.clAdmission) return
+		// Re-evaluate the queue on every tick, so requests resume when STOP ends without any new event (r2.7 B3c).
+		this.clCluster?.wake()
 		this.syncClWallets()
 		const parallelism = Math.min(32, Math.max(this.clPool.config.maxWallets, this.clPool.config.growAtPending))
 		if (this.clActiveChildren.size >= parallelism) return
