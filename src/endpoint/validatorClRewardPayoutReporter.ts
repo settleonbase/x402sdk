@@ -521,13 +521,15 @@ import {
 	type StopControlServer,
 } from './claimStopControl'
 import { CL_SOURCE_BLOCK_CAP_WEI } from './clLimits'
-import { getGuardianStoreInstance, type GuardianStatus, type GuardianStore, type Resolution } from './guardianDb'
+import { getGuardianStoreInstance, type GuardianStatus, type GuardianStore, type Resolution, type ValidatorBinding } from './guardianDb'
 import { UnresolvedSidecar, unresolvedSidecarPath } from './unresolvedSidecar'
 import {
 	activeGuardianLibraryFile,
 	defaultProjectPubkeysFile,
 	ethersFinalizedTip,
 	ethersGuardianRpc,
+	GUARDIAN_PROJECT_PUBKEYS_COUNT,
+	GUARDIAN_PROJECT_PUBKEYS_SHA256,
 	guardianLibraryStep,
 	// @qa-begin
 	guardianLibraryStepWithKeysForTest,
@@ -538,11 +540,24 @@ import {
 	// @qa-end
 	type GuardianLibraryConfig,
 } from './clGuardianDriver'
-import { HttpBeaconIndexSource, type ProjectPubkeySource } from './guardianSync'
+import { HttpBeaconIndexSource, loadProjectPubkeys, type ProjectPubkeySource } from './guardianSync'
 import type { UnresolvedRowJson } from './vdrDualCursor'
+import {
+	CL_MINING_POOL_ADDRESS,
+	CL_PROJECT_WALLET_ADDRESS,
+	assertPayQueueThresholds,
+	classifyClPay,
+	miningPoolFromEnvOrCanonical,
+	projectWalletFromEnvOrCanonical,
+	type ClPayChainRead,
+	type ClPayIgnoreReason,
+} from './clPayClassify'
+import { CL_EXCEPTIONS_REFUSE_ROWS } from './clIntervalModel'
+import { IgnoredSidecar, ignoredSidecarPath, type IgnoredRow } from './ignoredSidecar'
 
 const PAYOUT_ABI = [
 	'function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys) external',
+	'function withdrawNative(address to, uint256 amount) external',
 	'function getNodeByValidatorPubkeyHash(bytes32 pubkeyHash) view returns (uint256 guardianId)',
 	'function guardianIdBeneficiary(uint256 guardianId) view returns (address)',
 	'function consumedRewardEventKey(bytes32 key) view returns (bool)',
@@ -603,9 +618,446 @@ export type FlushTestHooks = {
 	onScanCommit?: (rec: { line: ScanLine; from: number; okThrough: number }) => void
 	/** Observe a history skip over a realtime span (test only). */
 	onSpanSkip?: (rec: { from: number; to: number }) => void
+	/** r2.6: inject project-list pubkeyHash set (keccak256 of each pubkey). */
+	projectPubkeyHashes?: Set<string>
+	/** r2.6: override getNodeValidator(...).active for a guardianId (null = read failed). */
+	nodeValidator?: (guardianId: bigint) => ClPayChainRead | null
+	/** r2.6: treat old Lab holds as imported (opens withdrawNative broadcast gate). */
+	oldLabHoldsImported?: boolean
+	/** r2.6: treat withdrawNative as signer-admitted. */
+	withdrawNativeAdmitted?: boolean
+	/** r2.6: stand-in for withdrawNative broadcast (pool / project wallet lanes). */
+	withdrawNativeSend?: (args: {
+		to: string
+		amount: bigint
+		eventKeys: readonly string[]
+		lane: 'pool' | 'project_wallet'
+	}) => Promise<{ hash: string; status?: number }>
 }
 let flushTestHooks: FlushTestHooks = {}
 // @qa-end
+
+/** Memory-only pool / project-wallet lanes (r2.6). Not persisted; unpaid blocks keep watermark B. */
+type LaneQueueRow = {
+	eventKey: string
+	amount: bigint
+	blockNumber: number
+	withdrawalIndex: number
+	validatorIndex: number
+	scanLine: ScanLine
+	enqueuedAtMs: number
+}
+const poolLaneQueue = new Map<string, LaneQueueRow>()
+const projectLaneQueue = new Map<string, LaneQueueRow>()
+let projectPubkeyHashesCache: Set<string> | null = null
+let ignoredSidecarCache: { file: string; sidecar: IgnoredSidecar } | null = null
+/** Gate: no pool/project withdrawNative until old Lab paid keys are imported (the import sets this flag). */
+let oldLabHoldsImported = false
+/** Gate: no pool/project withdrawNative until signer admits admins[signer] for withdrawNative. */
+let withdrawNativeAdmitted = false
+/** Mining-pool gas soft cap: 0.03 Gwei. Above → pause; at 0.03 continue; high ≥300s → force once. */
+const LANE_MAX_GAS_PRICE_WEI = 30_000_000n
+const LANE_HIGH_GAS_FORCE_MS = 300_000
+let laneHighGasSinceMs: number | null = null
+/** PM 2026-12-06 ruling 5: one forced send per continuous high-gas span; cleared when gas returns to 0.03 Gwei or below. */
+let laneHighGasForcedInSpan = false
+let pinnedMiningPoolAddress = CL_MINING_POOL_ADDRESS
+let pinnedProjectWalletAddress = CL_PROJECT_WALLET_ADDRESS
+
+function unpaidLaneBlocks(): number[] {
+	const blocks: number[] = []
+	for (const row of poolLaneQueue.values()) blocks.push(row.blockNumber)
+	for (const row of projectLaneQueue.values()) blocks.push(row.blockNumber)
+	return blocks
+}
+
+function projectPubkeyHashSet(): Set<string> {
+	// @qa-begin
+	if (flushTestHooks.projectPubkeyHashes) return flushTestHooks.projectPubkeyHashes
+	// @qa-end
+	if (projectPubkeyHashesCache) return projectPubkeyHashesCache
+	const file = defaultProjectPubkeysFile()
+	const keys = loadProjectPubkeys(file, GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
+	projectPubkeyHashesCache = new Set(keys.map((pk) => ethers.keccak256(pk).toLowerCase()))
+	return projectPubkeyHashesCache
+}
+
+/**
+ * Startup pins (r2.6 §7 + Peter project-wallet lane): mining pool, project wallet, and 2000 pubkeys.
+ * Env overrides must equal the canonical constants or start is refused.
+ */
+function pinClPayRoutingAtStart(): void {
+	try {
+		pinnedMiningPoolAddress = miningPoolFromEnvOrCanonical(process.env.CONET_CL_MINING_POOL)
+		pinnedProjectWalletAddress = projectWalletFromEnvOrCanonical(process.env.CONET_CL_PROJECT_WALLET)
+		projectPubkeyHashesCache = null
+		projectPubkeyHashSet()
+	} catch (e) {
+		const message = (e as Error).message
+		const reason = /PROJECT_WALLET/.test(message)
+			? message.startsWith('CL_PROJECT_WALLET')
+				? message
+				: 'CL_PROJECT_WALLET_PIN_FAILED'
+			: /MINING_POOL/.test(message)
+				? message.startsWith('CL_MINING_POOL')
+					? message
+					: 'CL_MINING_POOL_PIN_FAILED'
+				: 'CL_PROJECT_PUBKEYS_PIN_FAILED'
+		throw startupRefusalError(`[reason=${reason}] ${message}`)
+	}
+}
+
+function ignoredSidecarForState(): IgnoredSidecar {
+	const file = ignoredSidecarPath(resolveStateFile())
+	if (ignoredSidecarCache?.file === file) return ignoredSidecarCache.sidecar
+	const sidecar = IgnoredSidecar.open(file)
+	ignoredSidecarCache = { file, sidecar }
+	if (sidecar.unavailable) {
+		logger(Colors.red(`[validatorClRewardPayout] ALERT ignored_sidecar_unusable: ${sidecar.unavailable}`))
+	}
+	return sidecar
+}
+
+function isOldLabHoldsImported(): boolean {
+	// @qa-begin
+	if (flushTestHooks.oldLabHoldsImported !== undefined) return flushTestHooks.oldLabHoldsImported
+	// @qa-end
+	return oldLabHoldsImported
+}
+
+function isWithdrawNativeAdmitted(): boolean {
+	// @qa-begin
+	if (flushTestHooks.withdrawNativeAdmitted !== undefined) return flushTestHooks.withdrawNativeAdmitted
+	// @qa-end
+	return withdrawNativeAdmitted
+}
+
+// @qa-begin
+/** Test-only gate setter: marks that old Lab paid-key import completed. No production caller; production stays fail-closed. */
+export function markOldLabHoldsImported(): void {
+	oldLabHoldsImported = true
+}
+// @qa-end
+
+// @qa-begin
+/** Test-only gate setter for signer admission of withdrawNative. No production caller; production stays fail-closed. */
+export function markWithdrawNativeAdmitted(): void {
+	withdrawNativeAdmitted = true
+}
+// @qa-end
+
+// @qa-begin
+/**
+ * Test-only: import of previously paid event keys into explicitHolds.held, then opens the broadcast gate. No production caller
+ * (the production opening mechanism waits for the signer-admission and legacy-key batch). Never embeds real key material.
+ */
+export async function importOldLabPaidEventKeys(eventKeys: readonly string[]): Promise<void> {
+	const keys = [...new Set(eventKeys.map((k) => k.toLowerCase()).filter((k) => /^0x[0-9a-f]{64}$/.test(k)))]
+	if (keys.length) {
+		await mutateState((s) => holdEventKeys(s, keys))
+	}
+	oldLabHoldsImported = true
+}
+// @qa-end
+
+// @qa-begin
+export function __engHarnessPeekLaneQueues(): {
+	pool: LaneQueueRow[]
+	project: LaneQueueRow[]
+	oldLabImported: boolean
+	withdrawNativeAdmitted: boolean
+} {
+	return {
+		pool: [...poolLaneQueue.values()],
+		project: [...projectLaneQueue.values()],
+		oldLabImported: isOldLabHoldsImported(),
+		withdrawNativeAdmitted: isWithdrawNativeAdmitted(),
+	}
+}
+
+export function __engHarnessResetLaneQueuesForTest(): void {
+	poolLaneQueue.clear()
+	projectLaneQueue.clear()
+	projectPubkeyHashesCache = null
+	ignoredSidecarCache = null
+	oldLabHoldsImported = false
+	withdrawNativeAdmitted = false
+	laneHighGasSinceMs = null
+	laneHighGasForcedInSpan = false
+	payQueueCatchupPaused = false
+	payQueueStartGateApplied = false
+	pinnedMiningPoolAddress = CL_MINING_POOL_ADDRESS
+	pinnedProjectWalletAddress = CL_PROJECT_WALLET_ADDRESS
+}
+
+/** Startup pin for mining pool / project wallet / 2000 pubkeys (r2.6). */
+export function __engHarnessPinClPayRoutingAtStart(): void {
+	pinClPayRoutingAtStart()
+}
+
+export function __engHarnessPeekIgnoredSidecar(): { keys: string[]; reasons: Record<string, string> } {
+	const sidecar = ignoredSidecarForState()
+	const keys = sidecar.keys()
+	const reasons: Record<string, string> = {}
+	for (const k of keys) {
+		const r = sidecar.reasonOf(k)
+		if (r) reasons[k] = r
+	}
+	return { keys, reasons }
+}
+
+export function __engHarnessRefreshPayQueueGate(q: number, source: 'historical-scan' | 'realtime' | 'flush' | 'start'): boolean {
+	return refreshPayQueueCatchupGate(q, source)
+}
+
+export function __engHarnessPayQueuePaused(): boolean {
+	return payQueueCatchupPaused
+}
+
+export async function __engHarnessFlushLanesForTest(provider: ethers.JsonRpcProvider, contractAddr: string): Promise<void> {
+	await flushLaneQueues(provider, contractAddr)
+}
+
+export async function __engHarnessReclassifyIgnoredForTest(readContract: ethers.Contract): Promise<void> {
+	await reclassifyIgnoredAboveWatermark(readContract)
+}
+
+export async function __engHarnessScanLineStepForTest(
+	kind: 'historical' | 'realtime',
+	provider: ethers.JsonRpcProvider,
+	readContract: ethers.Contract,
+	proxyAddr: string
+): Promise<void> {
+	await scanLineStep(kind, provider, readContract, proxyAddr)
+}
+
+export function __engHarnessPinnedLaneAddresses(): { miningPool: string; projectWallet: string } {
+	return { miningPool: pinnedMiningPoolAddress, projectWallet: pinnedProjectWalletAddress }
+}
+// @qa-end
+
+/** r2.6 §8.2: Q pause/resume for historical catch-up (memory only; fail-closed at start). */
+const CL_PAY_QUEUE_PAUSE_ROWS = 5000
+const CL_PAY_QUEUE_RESUME_ROWS = 4000
+let payQueueCatchupPaused = false
+
+/**
+ * Count rows that occupy the pay queue Q (r2.6 §8.2).
+ * Includes payment-array pending, pool/project lanes under 1 CNET floor, retry parked, and open settle intents.
+ * Excludes ignore sidecar, explicit holds, and parked exception mirrors (sidecar is the owner).
+ */
+export function countPayQueue(state: DualCursorState = peekLatestState()): number {
+	const held = explicitHoldSets(state).all
+	let n = 0
+	for (const p of state.pending) {
+		if (!held.has(p.eventKey.toLowerCase())) n += 1
+	}
+	for (const row of poolLaneQueue.values()) {
+		if (!held.has(row.eventKey.toLowerCase())) n += 1
+	}
+	for (const row of projectLaneQueue.values()) {
+		if (!held.has(row.eventKey.toLowerCase())) n += 1
+	}
+	const sidecar = (() => {
+		try {
+			return sidecarForState()
+		} catch {
+			return null
+		}
+	})()
+	if (sidecar) {
+		for (const key of sidecar.keys()) {
+			if (!held.has(key.toLowerCase())) n += 1
+		}
+	}
+	for (const intent of state.settleIntents ?? []) {
+		// r2.6 §8.2: every unclosed settle intent counts, review_hold included (PM ruling 7).
+		if (!OPEN_INTENT_STATUSES.has(intent.status)) continue
+		n += 1
+	}
+	return n
+}
+
+function refreshPayQueueCatchupGate(q: number, source: 'historical' | 'historical-scan' | 'realtime' | 'flush' | 'start'): boolean {
+	if (q >= CL_PAY_QUEUE_PAUSE_ROWS) {
+		if (!payQueueCatchupPaused) {
+			payQueueCatchupPaused = true
+			logger(Colors.yellow(`[validatorClRewardPayout] pay_queue catch-up paused Q=${q} >= ${CL_PAY_QUEUE_PAUSE_ROWS}`))
+		}
+		if (source === 'realtime' && q >= CL_PAY_QUEUE_PAUSE_ROWS) {
+			logger(Colors.red(`[validatorClRewardPayout] ALERT pay_queue_realtime_over_cap Q=${q}`))
+		}
+	} else if (q < CL_PAY_QUEUE_RESUME_ROWS) {
+		if (payQueueCatchupPaused) {
+			payQueueCatchupPaused = false
+			logger(Colors.cyan(`[validatorClRewardPayout] pay_queue catch-up resumed Q=${q} < ${CL_PAY_QUEUE_RESUME_ROWS}`))
+		}
+	}
+	return payQueueCatchupPaused
+}
+
+/**
+ * Catch-up gate at process start (PM ruling 6): a queue at or above the resume line starts paused (the conservative side of the
+ * hysteresis); below it, the catch-up starts running. A count that cannot be read fails closed (paused).
+ */
+export function payQueueGateAtStartFor(q: number): boolean {
+	return q >= CL_PAY_QUEUE_RESUME_ROWS
+}
+
+/**
+ * Applied once, on the first historical pass, which already holds the writer lease. Reading the ledger before the lease is taken
+ * would throw, and that throw must not be read as a count failure.
+ */
+let payQueueStartGateApplied = false
+function applyPayQueueStartGateOnce(): void {
+	if (payQueueStartGateApplied) return
+	payQueueStartGateApplied = true
+	try {
+		payQueueCatchupPaused = payQueueGateAtStartFor(countPayQueue())
+	} catch (e) {
+		payQueueCatchupPaused = true
+		logger(Colors.red(`[validatorClRewardPayout] ALERT pay_queue_start_count_failed: ${(e as Error).message}; catch-up starts paused`))
+	}
+	logger(Colors.cyan(`[validatorClRewardPayout] pay_queue gate at start paused=${payQueueCatchupPaused ? 1 : 0}`))
+}
+
+async function readLaneGasPriceWei(provider: ethers.JsonRpcProvider): Promise<bigint> {
+	try {
+		const fee = await provider.getFeeData()
+		if (fee.gasPrice != null && fee.gasPrice > 0n) return fee.gasPrice
+	} catch {
+		/* fall through */
+	}
+	const hex = (await provider.send('eth_gasPrice', [])) as string
+	return BigInt(hex)
+}
+
+async function recordLaneHolds(eventKeys: readonly string[]): Promise<void> {
+	const keys = [...new Set(eventKeys.map((k) => k.toLowerCase()).filter((k) => /^0x[0-9a-f]{64}$/.test(k)))]
+	if (!keys.length) return
+	await mutateState((s) => holdEventKeys(s, keys))
+}
+
+/**
+ * One withdrawNative per lane (pool / project wallet). Shared 0.03 Gwei gas gate with 300s force.
+ * Broadcast only after old-Lab holds import + withdrawNative admission. Holds written only after receipt status==1.
+ */
+async function flushLaneQueues(provider: ethers.JsonRpcProvider, contractAddr: string): Promise<void> {
+	if (!paymentLaneOpen(peekLatestState())) return
+	if (!poolLaneQueue.size && !projectLaneQueue.size) return
+	if (!isOldLabHoldsImported() || !isWithdrawNativeAdmitted()) {
+		logger(
+			Colors.yellow(
+				`[validatorClRewardPayout] lane flush deferred: oldLabImported=${isOldLabHoldsImported() ? 1 : 0} withdrawNativeAdmitted=${isWithdrawNativeAdmitted() ? 1 : 0} pool=${poolLaneQueue.size} project=${projectLaneQueue.size}`
+			)
+		)
+		return
+	}
+
+	let gasPrice: bigint
+	try {
+		gasPrice = await readLaneGasPriceWei(provider)
+	} catch (e) {
+		const category = classifyClaimRpcFailure(e)
+		logger(Colors.red(`[validatorClRewardPayout] lane gasPrice read failed reason=${category}; keep lane queues`))
+		return
+	}
+	const now = Date.now()
+	if (gasPrice > LANE_MAX_GAS_PRICE_WEI) {
+		if (laneHighGasForcedInSpan) {
+			logger(Colors.yellow(`[validatorClRewardPayout] lane flush paused: this high-gas span was already forced once; gasPriceWei=${gasPrice}`))
+			return
+		}
+		if (laneHighGasSinceMs === null) laneHighGasSinceMs = now
+		const waited = now - laneHighGasSinceMs
+		if (waited < LANE_HIGH_GAS_FORCE_MS) {
+			logger(
+				Colors.yellow(
+					`[validatorClRewardPayout] lane flush paused: gasPriceWei=${gasPrice} > ${LANE_MAX_GAS_PRICE_WEI}; waitedMs=${waited}`
+				)
+			)
+			return
+		}
+		// PM 2026-12-06 ruling 5: the forced send resets the high-gas timer and marks this span as forced (once per span).
+		laneHighGasSinceMs = null
+		laneHighGasForcedInSpan = true
+		logger(
+			Colors.yellow(
+				`[validatorClRewardPayout] lane flush force after high gas waitedMs=${waited} gasPriceWei=${gasPrice}`
+			)
+		)
+	} else {
+		laneHighGasSinceMs = null
+		laneHighGasForcedInSpan = false
+	}
+
+	let balance: bigint
+	try {
+		balance = await provider.getBalance(contractAddr)
+	} catch (e) {
+		const category = classifyClaimRpcFailure(e)
+		logger(Colors.red(`[validatorClRewardPayout] lane VDR balance read failed reason=${category}; keep lane queues`))
+		return
+	}
+
+	const lanes: Array<{ lane: 'pool' | 'project_wallet'; to: string; queue: Map<string, LaneQueueRow> }> = [
+		{ lane: 'pool', to: pinnedMiningPoolAddress, queue: poolLaneQueue },
+		{ lane: 'project_wallet', to: pinnedProjectWalletAddress, queue: projectLaneQueue },
+	]
+	const batches = lanes
+		.filter(({ queue }) => queue.size > 0)
+		.map(({ lane, to, queue }) => {
+			const rows = [...queue.values()]
+			return { lane, to, queue, rows, amount: rows.reduce((sum, r) => sum + r.amount, 0n) }
+		})
+	if (!batches.length) return
+	// PM 2026-12-06 ruling 4: the two lanes are judged once, together. Above the VDR balance neither is sent and no holds are written.
+	const total = batches.reduce((sum, b) => sum + b.amount, 0n)
+	if (total > balance) {
+		logger(
+			Colors.yellow(
+				`[validatorClRewardPayout] lanes combined shortfall total=${total} balance=${balance}; neither lane sent, holds not written`
+			)
+		)
+		return
+	}
+
+	for (const { lane, to, queue, rows, amount } of batches) {
+		if (amount === 0n) {
+			for (const r of rows) queue.delete(r.eventKey)
+			continue
+		}
+		const eventKeys = rows.map((r) => r.eventKey)
+		// Typed through the assertion, not by narrowing: with the send removed from the formal build, a plain `= null` would narrow to never.
+		let receipt = null as { hash: string; status?: number } | null
+		// @qa-begin
+		if (flushTestHooks.withdrawNativeSend) {
+			try {
+				receipt = await flushTestHooks.withdrawNativeSend({ to, amount, eventKeys, lane })
+			} catch (e) {
+				logger(Colors.red(`[validatorClRewardPayout] lane ${lane} withdrawNative send failed: ${(e as Error).message}; keep queue`))
+				continue
+			}
+		}
+		// @qa-end
+		if (!receipt) {
+			// Signing-host withdrawNative transport is a separate batch; keep memory queue until wired.
+			logger(
+				Colors.yellow(
+					`[validatorClRewardPayout] lane ${lane} admitted but withdrawNative transport not wired; keep queue n=${rows.length}`
+				)
+			)
+			continue
+		}
+		if (receipt.status !== 1) {
+			logger(Colors.red(`[validatorClRewardPayout] lane ${lane} withdrawNative receipt status!=1 hash=${receipt.hash}; keep queue, holds not written`))
+			continue
+		}
+		await recordLaneHolds(eventKeys)
+		for (const k of eventKeys) queue.delete(k.toLowerCase())
+		logger(Colors.green(`[validatorClRewardPayout] lane ${lane} withdrawNative ok hash=${receipt.hash} n=${eventKeys.length} amount=${amount}`))
+	}
+}
 /**
  * The one writer of the ledger file. Not exported: nothing outside this module can replace the ledger through it.
  */
@@ -2306,7 +2758,8 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 				next = { ...next, signerControl: { ...(next.signerControl ?? {}), stop: true } }
 			}
 			// Framework §3: every mutation folds the watermarks before it is written (a no-op before this run's boundary is set).
-			if (next.version === 3) next = foldStateV3(next)
+			// r2.6: unpaid pool / project-wallet lane blocks also keep watermark B from advancing.
+			if (next.version === 3) next = foldStateV3(next, unpaidLaneBlocks())
 			if (next === base) return base
 			assertHoldsNotShrunk(base, next)
 			// Every ledger write passes here. Counted before the write: a failed write only costs one more reading of a range.
@@ -3470,11 +3923,74 @@ async function resolveGuardianRow(validatorIndex: number, blockNumber: number): 
 	return store.resolve(validatorIndex, blockNumber)
 }
 
+function peekGuardianBinding(validatorIndex: number): ValidatorBinding | null {
+	const store = guardianStoreForResolution()
+	if (!store) return null
+	return store.peekBinding(validatorIndex)
+}
+
 /**
- * Rewards of one block for the pending queue. Every withdrawal to the proxy is resolved on its own.
- * A zero amount is skipped (R5). A bound validator is queued for its guardian. Anything else is parked in
- * `unresolvedOut` (R6): it is not paid, its event key is not consumed, and it does not stop the cursor.
- * validUnbound is parked as suspended (R1′): with no default guardian configured it is never paid.
+ * One fresh getNodeValidator(guardianId) answer for pay-time classification (PM 2026-12-06 ruling 3): the pubkey (as keccak256),
+ * active and withdrawalBeneficiary come from the same read. null = the read failed, and the row retries.
+ */
+async function readNodeChain(contract: ethers.Contract, guardianId: bigint): Promise<ClPayChainRead | null> {
+	// @qa-begin
+	if (flushTestHooks.nodeValidator) {
+		try {
+			return flushTestHooks.nodeValidator(guardianId)
+		} catch {
+			return null
+		}
+	}
+	// @qa-end
+	try {
+		const row = await contract.getNodeValidator!(guardianId)
+		const pubkey = String(row.pubkey ?? row[0])
+		return {
+			pubkeyHash: ethers.keccak256(pubkey).toLowerCase(),
+			active: Boolean(row.active ?? row[4]),
+			beneficiary: String(row.withdrawalBeneficiary ?? row[1]).toLowerCase(),
+		}
+	} catch {
+		return null
+	}
+}
+
+function enqueueLaneRow(
+	lane: 'pool' | 'project_wallet',
+	row: LaneQueueRow
+): void {
+	const map = lane === 'pool' ? poolLaneQueue : projectLaneQueue
+	const key = row.eventKey.toLowerCase()
+	if (map.has(key)) return
+	// Drop from the other lane if a prior classification had parked it there.
+	const other = lane === 'pool' ? projectLaneQueue : poolLaneQueue
+	other.delete(key)
+	map.set(key, { ...row, eventKey: key })
+}
+
+function applyIgnoreMark(row: IgnoredRow): void {
+	try {
+		ignoredSidecarForState().mark([row])
+	} catch (e) {
+		logger(Colors.red(`[validatorClRewardPayout] ALERT ignored_sidecar_mark_failed: ${(e as Error).message}`))
+	}
+	poolLaneQueue.delete(row.eventKey.toLowerCase())
+	projectLaneQueue.delete(row.eventKey.toLowerCase())
+}
+
+function clearIgnoreIfPresent(eventKey: string): void {
+	try {
+		ignoredSidecarForState().clear([eventKey])
+	} catch (e) {
+		logger(Colors.red(`[validatorClRewardPayout] ALERT ignored_sidecar_clear_failed: ${(e as Error).message}`))
+	}
+}
+
+/**
+ * Rewards of one block for the pending / lane queues (r2.6).
+ * Bound active rows enter the guarded payment array. Pool / project-wallet rows enter memory lanes.
+ * Ignore rows go to the ignore sidecar (do not block B). Retry reasons park in unresolvedOut.
  */
 async function collectPayoutEntriesForBlock(
 	contract: ethers.Contract,
@@ -3489,14 +4005,13 @@ async function collectPayoutEntriesForBlock(
 	// @qa-end
 	const entries: PayoutEntry[] = []
 	const nowMs = Date.now()
+	const projectHashes = projectPubkeyHashSet()
 	for (const w of block.withdrawals ?? []) {
 		if (String(w.address ?? '').toLowerCase() !== proxyLower) continue
 		const amountWei = BigInt(String(w.amount ?? '0')) * 1_000_000_000n
 		if (amountWei === 0n) continue
 		const withdrawalIndex = Number(w.index)
 		const validatorIndex = Number(w.validatorIndex)
-		// Without usable indexes the event key cannot be formed: the cursor must not pass this block. The refusal is loud:
-		// a red ALERT names the block, and the count is kept in metrics.
 		if (!Number.isSafeInteger(withdrawalIndex) || withdrawalIndex < 0 || !Number.isSafeInteger(validatorIndex) || validatorIndex < 0) {
 			logger(
 				Colors.red(
@@ -3512,11 +4027,58 @@ async function collectPayoutEntriesForBlock(
 		}
 		const eventKey = withdrawalEventKey(blockNumber, withdrawalIndex).toLowerCase()
 		const resolution = await resolveGuardianRow(validatorIndex, blockNumber)
-		if (resolution.kind === 'bound') {
-			entries.push({ guardianId: resolution.guardianId, amount: amountWei, eventKey, blockNumber, withdrawalIndex, scanLine, enqueuedAtMs: nowMs })
+		const binding = peekGuardianBinding(validatorIndex)
+		const rowPubkeyHash = binding?.pubkeyHash ? binding.pubkeyHash.toLowerCase() : null
+		const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
+		const chain = resolution.kind === 'bound' ? await readNodeChain(contract, resolution.guardianId) : null
+		const lane = classifyClPay({ resolution, rowPubkeyHash, inProjectList, chain, amountWei })
+		if (lane.lane === 'bound') {
+			clearIgnoreIfPresent(eventKey)
+			poolLaneQueue.delete(eventKey)
+			projectLaneQueue.delete(eventKey)
+			entries.push({
+				guardianId: lane.guardianId,
+				amount: amountWei,
+				eventKey,
+				blockNumber,
+				withdrawalIndex,
+				scanLine,
+				enqueuedAtMs: nowMs,
+			})
 			continue
 		}
-		const reason = resolution.kind === 'validUnbound' ? `validUnbound:${resolution.reason}` : resolution.reason
+		if (lane.lane === 'pool' || lane.lane === 'project_wallet') {
+			clearIgnoreIfPresent(eventKey)
+			enqueueLaneRow(lane.lane, {
+				eventKey,
+				amount: amountWei,
+				blockNumber,
+				withdrawalIndex,
+				validatorIndex,
+				scanLine,
+				enqueuedAtMs: nowMs,
+			})
+			continue
+		}
+		if (lane.lane === 'ignore') {
+			applyIgnoreMark({
+				eventKey,
+				blockNumber,
+				withdrawalIndex,
+				validatorIndex,
+				amount: amountWei.toString(),
+				reason: lane.reason,
+				scanLine,
+			})
+			continue
+		}
+		// retry
+		const reason =
+			resolution.kind === 'validUnbound'
+				? `validUnbound:${resolution.reason}`
+				: resolution.kind === 'unknown'
+					? resolution.reason
+					: lane.reason
 		unresolvedOut.push({ eventKey, blockNumber, withdrawalIndex, validatorIndex, amount: amountWei.toString(), scanLine, reason })
 	}
 	return entries
@@ -3755,10 +4317,9 @@ export function unresolvedMetricsStatus(): {
 }
 
 /**
- * Every parked row is asked on every tick, so no row waits behind others. The index is in memory; a pass costs one
- * resolution per parked row and reads only the rows that bound. A row the store now binds moves into pending: the ledger
- * is written first, then the done records (plan A order). A row the chain has already consumed is never queued; its done
- * record is written. A row still unresolved stays in the sidecar. Nothing is deleted except by a done record.
+ * Every parked row is re-classified on every tick (r2.6 §8.7). Bound active → payment array;
+ * pool / project_wallet → memory lanes; ignore → ignore sidecar; retry → stay parked.
+ * Consumed-on-chain rows are tombstoned. No per-tick row cap.
  */
 async function promoteUnresolved(readContract: ethers.Contract): Promise<void> {
 	judgingPass++
@@ -3767,46 +4328,102 @@ async function promoteUnresolved(readContract: ethers.Contract): Promise<void> {
 	if (sidecar.counts().total === 0) return
 	const store = guardianStoreForResolution()
 	if (!store) return
-	const bound = new Map<string, bigint>()
+	const projectHashes = projectPubkeyHashSet()
+	const homes = openHomeKeySet(peekLatestState())
+	const moved: PendingEntryJson[] = []
+	const leavingKeys: string[] = []
+	const consumed: string[] = []
+	const nowMs = Date.now()
 	for (const key of sidecar.keys()) {
 		const loc = sidecar.locator(key)
 		if (!loc || !Number.isSafeInteger(loc.validatorIndex) || loc.validatorIndex < 0) continue
-		const resolution = await store.resolve(loc.validatorIndex, loc.blockNumber)
-		if (resolution.kind === 'bound') bound.set(key, resolution.guardianId)
-	}
-	if (!bound.size) return
-	const homes = openHomeKeySet(peekLatestState())
-	const moved: PendingEntryJson[] = []
-	const consumed: string[] = []
-	for (const [key, guardianId] of bound) {
-		// Pending is memory-only, so a promoted row stays in the sidecar until it reaches a terminal state (consumed on chain).
-		// A row that already has an open home is left alone this pass.
 		if (homes.has(key.toLowerCase())) continue
-		const r = sidecar.readRow(key)
 		let used: unknown
 		try {
 			used = await readContract.consumedRewardEventKey!(key)
 		} catch {
-			continue // unknown: the row stays parked this pass
+			continue
 		}
 		if (typeof used !== 'boolean') continue
 		if (used) {
 			consumed.push(key)
+			leavingKeys.push(key)
 			continue
 		}
-		moved.push({ guardianId: String(guardianId), amount: r.amount, eventKey: key, blockNumber: r.blockNumber, withdrawalIndex: r.withdrawalIndex, scanLine: r.scanLine })
+		const r = sidecar.readRow(key)
+		const amountWei = BigInt(r.amount)
+		const resolution = await store.resolve(loc.validatorIndex, loc.blockNumber)
+		const binding = store.peekBinding(loc.validatorIndex)
+		const rowPubkeyHash = binding?.pubkeyHash ? binding.pubkeyHash.toLowerCase() : null
+		const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
+		const chain = resolution.kind === 'bound' ? await readNodeChain(readContract, resolution.guardianId) : null
+		const lane = classifyClPay({ resolution, rowPubkeyHash, inProjectList, chain, amountWei })
+		if (lane.lane === 'bound') {
+			clearIgnoreIfPresent(key)
+			poolLaneQueue.delete(key.toLowerCase())
+			projectLaneQueue.delete(key.toLowerCase())
+			moved.push({
+				guardianId: String(lane.guardianId),
+				amount: r.amount,
+				eventKey: key,
+				blockNumber: r.blockNumber,
+				withdrawalIndex: r.withdrawalIndex,
+				scanLine: r.scanLine,
+			})
+			leavingKeys.push(key)
+			continue
+		}
+		if (lane.lane === 'pool' || lane.lane === 'project_wallet') {
+			clearIgnoreIfPresent(key)
+			enqueueLaneRow(lane.lane, {
+				eventKey: key,
+				amount: amountWei,
+				blockNumber: r.blockNumber,
+				withdrawalIndex: r.withdrawalIndex,
+				validatorIndex: loc.validatorIndex,
+				scanLine: r.scanLine,
+				enqueuedAtMs: nowMs,
+			})
+			leavingKeys.push(key)
+			continue
+		}
+		if (lane.lane === 'ignore') {
+			applyIgnoreMark({
+				eventKey: key,
+				blockNumber: r.blockNumber,
+				withdrawalIndex: r.withdrawalIndex,
+				validatorIndex: loc.validatorIndex,
+				amount: r.amount,
+				reason: lane.reason,
+				scanLine: r.scanLine,
+			})
+			leavingKeys.push(key)
+			continue
+		}
+		// retry: stay parked
 	}
-	if (moved.length || consumed.length) {
-		// The parked mirror leaves the ledger with its row, in the same mutation: promoted (now pending) or terminal (consumed on chain).
-		const leaving = new Set([...moved.map((m) => m.eventKey.toLowerCase()), ...consumed.map((k) => k.toLowerCase())])
-		await mutateState((s) => {
-			const present = new Set(s.pending.map((p) => p.eventKey.toLowerCase()))
-			const pending = [...s.pending, ...moved.filter((p) => !present.has(p.eventKey))]
-			const exceptions = (s.exceptions ?? []).filter((e) => e.reason !== 'parked' || !leaving.has(e.eventKey.toLowerCase()))
-			return { ...s, pending, exceptions }
-		})
+	if (moved.length || leavingKeys.length) {
+		const leaving = new Set(leavingKeys.map((k) => k.toLowerCase()))
+		if (moved.length) {
+			await mutateState((s) => {
+				const present = new Set(s.pending.map((p) => p.eventKey.toLowerCase()))
+				const pending = [...s.pending, ...moved.filter((p) => !present.has(p.eventKey.toLowerCase()))]
+				const exceptions = (s.exceptions ?? []).filter((e) => e.reason !== 'parked' || !leaving.has(e.eventKey.toLowerCase()))
+				return { ...s, pending, exceptions }
+			})
+		} else if (leaving.size) {
+			await mutateState((s) => {
+				const exceptions = (s.exceptions ?? []).filter((e) => e.reason !== 'parked' || !leaving.has(e.eventKey.toLowerCase()))
+				return exceptions === s.exceptions ? s : { ...s, exceptions }
+			})
+		}
 	}
 	if (moved.length) logger(Colors.cyan(`[validatorClRewardPayout] unresolved rows bound and queued=${moved.length}`))
+	const laneLeft = leavingKeys.filter((k) => !moved.some((m) => m.eventKey.toLowerCase() === k.toLowerCase()) && !consumed.includes(k))
+	if (laneLeft.length) {
+		sidecar.tombstone(laneLeft, 'promoted_to_lane_or_ignore')
+		logger(Colors.cyan(`[validatorClRewardPayout] unresolved rows promoted to lane/ignore=${laneLeft.length}`))
+	}
 	if (consumed.length) {
 		sidecar.tombstone(consumed, 'consumed_on_chain')
 		logger(Colors.yellow(`[validatorClRewardPayout] unresolved rows already consumed on chain, not queued: ${consumed.length}`))
@@ -5070,17 +5687,136 @@ async function guardianStepForFlush(provider: ethers.JsonRpcProvider, vdr: strin
 	}
 }
 
+/**
+ * Ignore marks above the paid prefix B are re-judged on every pass (PM ruling 8). A row whose class changed is routed by its new
+ * class; a row that stays ignored may get a new reason. Rows at or below B are never re-judged. Order (plan A): the destination
+ * (pending or parked sidecar) is written first, the ignore mark is cleared after it.
+ */
+async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract): Promise<void> {
+	const state = peekLatestState()
+	if (state.version !== 3 || !state.catchupPaidThrough) return
+	const paidThrough = state.catchupPaidThrough.block
+	const sidecar = ignoredSidecarForState()
+	const rows = sidecar.rows().filter((row) => row.blockNumber > paidThrough)
+	if (!rows.length) return
+	const store = guardianStoreForResolution()
+	if (!store) return
+	const projectHashes = projectPubkeyHashSet()
+	const moved: PendingEntryJson[] = []
+	const parked: UnresolvedRowJson[] = []
+	const toClear: string[] = []
+	const nowMs = Date.now()
+	for (const row of rows) {
+		const key = row.eventKey.toLowerCase()
+		let used: unknown
+		try {
+			used = await readContract.consumedRewardEventKey!(key)
+		} catch {
+			continue
+		}
+		if (typeof used !== 'boolean') continue
+		if (used) {
+			toClear.push(key)
+			continue
+		}
+		const amountWei = BigInt(row.amount)
+		const resolution = await store.resolve(row.validatorIndex, row.blockNumber)
+		const binding = store.peekBinding(row.validatorIndex)
+		const rowPubkeyHash = binding?.pubkeyHash ? binding.pubkeyHash.toLowerCase() : null
+		const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
+		const chain = resolution.kind === 'bound' ? await readNodeChain(readContract, resolution.guardianId) : null
+		const lane = classifyClPay({ resolution, rowPubkeyHash, inProjectList, chain, amountWei })
+		if (lane.lane === 'ignore') {
+			if (lane.reason !== row.reason) {
+				try {
+					sidecar.remark({ ...row, eventKey: key, reason: lane.reason })
+				} catch (e) {
+					logger(Colors.red(`[validatorClRewardPayout] ALERT ignored_sidecar_remark_failed: ${(e as Error).message}`))
+				}
+			}
+			continue
+		}
+		if (lane.lane === 'bound') {
+			moved.push({
+				guardianId: String(lane.guardianId),
+				amount: row.amount,
+				eventKey: key,
+				blockNumber: row.blockNumber,
+				withdrawalIndex: row.withdrawalIndex,
+				scanLine: row.scanLine,
+			})
+			toClear.push(key)
+			continue
+		}
+		if (lane.lane === 'pool' || lane.lane === 'project_wallet') {
+			enqueueLaneRow(lane.lane, {
+				eventKey: key,
+				amount: amountWei,
+				blockNumber: row.blockNumber,
+				withdrawalIndex: row.withdrawalIndex,
+				validatorIndex: row.validatorIndex,
+				scanLine: row.scanLine,
+				enqueuedAtMs: nowMs,
+			})
+			toClear.push(key)
+			continue
+		}
+		parked.push({
+			eventKey: key,
+			blockNumber: row.blockNumber,
+			withdrawalIndex: row.withdrawalIndex,
+			validatorIndex: row.validatorIndex,
+			amount: row.amount,
+			scanLine: row.scanLine,
+			reason: lane.reason,
+		})
+		toClear.push(key)
+	}
+	if (moved.length) {
+		await mutateState((s) => {
+			const present = new Set(s.pending.map((p) => p.eventKey.toLowerCase()))
+			return { ...s, pending: [...s.pending, ...moved.filter((p) => !present.has(p.eventKey.toLowerCase()))] }
+		})
+		logger(Colors.cyan(`[validatorClRewardPayout] ignored rows above B re-judged into the payment array=${moved.length}`))
+	}
+	if (parked.length) parkRows(parked)
+	const cleared = toClear.filter((k) => ignoredSidecarForState().has(k))
+	if (cleared.length) {
+		try {
+			ignoredSidecarForState().clear(cleared)
+		} catch (e) {
+			logger(Colors.red(`[validatorClRewardPayout] ALERT ignored_sidecar_clear_failed: ${(e as Error).message}`))
+		}
+	}
+}
+
+/**
+ * STOP path (r2.6 §8.1): guardian sync + promote only. Never withdrawNative / settle while closed.
+ */
+async function syncAndPromoteWhileStopped(provider: ethers.JsonRpcProvider, readContract: ethers.Contract, contractAddr: string): Promise<void> {
+	await guardianStepForFlush(provider, contractAddr)
+	await promoteUnresolved(readContract)
+	await reclassifyIgnoredAboveWatermark(readContract)
+	refreshPayQueueCatchupGate(countPayQueue(), 'flush')
+}
+
 async function flushPendingBatches(
 	provider: ethers.JsonRpcProvider,
 	readContract: ethers.Contract,
 	contractAddr: string
 ): Promise<void> {
-	// No payment-lane work (including bookkeeping writes) while the business STOP is closed.
-	if (!paymentLaneOpen(peekLatestState())) return
+	// Guardian sync + promote always run (even while STOP), so parked rows can enter lanes / payment array.
+	if (!paymentLaneOpen(peekLatestState())) {
+		await syncAndPromoteWhileStopped(provider, readContract, contractAddr)
+		return
+	}
 	// The guardian library step comes first, so promotion and judging read a library that is as current as this pass can make it.
 	await guardianStepForFlush(provider, contractAddr)
 	// Promotion is bookkeeping only and pays nothing. It runs before the idle and backoff returns, so parked rows are never stuck.
 	await promoteUnresolved(readContract)
+	await reclassifyIgnoredAboveWatermark(readContract)
+	await flushLaneQueues(provider, contractAddr)
+	refreshPayQueueCatchupGate(countPayQueue(), 'flush')
 	flushRoundStopped = false
 	roundRepeatRefused = false
 	roundSigned = false
@@ -5497,9 +6233,26 @@ async function scanLineStep(
 	// Framework §6 bounds, both checked before any read: a full pending queue stops scanning (it still never pays while STOP is
 	// closed), and the catch-up never runs more than SCAN_LOOKAHEAD_MAX blocks ahead of its paid prefix B.
 	const bounded = peekLatestState()
-	if (bounded.pending.length >= PENDING_SCAN_CAP) {
+	// r2.6 §8.2: the 600 cap stops the historical scan only. The realtime scan ignores it (and the 5000 pause) and never stops;
+	// it only refreshes the queue gate, so that pay_queue_realtime_over_cap can be raised (PM ruling 6).
+	if (kind === 'realtime') {
+		refreshPayQueueCatchupGate(countPayQueue(), 'realtime')
+	} else if (bounded.pending.length >= PENDING_SCAN_CAP) {
 		logger(Colors.yellow(`[validatorClRewardPayout] ${kind} scan paused: pending=${bounded.pending.length} reached cap=${PENDING_SCAN_CAP}`))
 		return
+	}
+	// r2.6 Q pause: historical catch-up pauses when pay-queue ≥5000 and resumes only after ≤4000. The start gate is applied first.
+	if (kind === 'historical') {
+		applyPayQueueStartGateOnce()
+		refreshPayQueueCatchupGate(countPayQueue(), 'historical-scan')
+		if (payQueueCatchupPaused) {
+			logger(
+				Colors.yellow(
+					`[validatorClRewardPayout] historical scan paused: payQueue≥${CL_PAY_QUEUE_PAUSE_ROWS} (resume≤${CL_PAY_QUEUE_RESUME_ROWS})`
+				)
+			)
+			return
+		}
 	}
 	if (kind === 'historical' && bounded.catchupPaidThrough && bounded.historicalCursor - bounded.catchupPaidThrough.block > SCAN_LOOKAHEAD_MAX) {
 		logger(Colors.yellow(`[validatorClRewardPayout] historical scan paused: Sc=${bounded.historicalCursor} is more than ${SCAN_LOOKAHEAD_MAX} ahead of B=${bounded.catchupPaidThrough.block}`))
@@ -5916,6 +6669,22 @@ export function startValidatorClRewardPayoutReporter(): void {
 	// Refuses before any write: a missing or invalid deploy floor, or an inconsistent one-shot fresh-start switch.
 	resolveDeployBlockFloor()
 	freshStartPlanFrom(process.env)
+	// r2.6 + Peter: pin mining pool / project wallet / 2000 pubkeys before any writer lease.
+	try {
+		pinClPayRoutingAtStart()
+	} catch (e) {
+		const message = (e as Error).message
+		logger(Colors.red(`[validatorClRewardPayout] refusing to start: ${message}`))
+		throw e
+	}
+	// r2.6 §8.2 startup assertion: resume strictly below pause, and pause within the exception refuse cap. Violation refuses to start.
+	try {
+		assertPayQueueThresholds(CL_PAY_QUEUE_PAUSE_ROWS, CL_PAY_QUEUE_RESUME_ROWS, CL_EXCEPTIONS_REFUSE_ROWS)
+	} catch (e) {
+		const message = (e as Error).message
+		logger(Colors.red(`[validatorClRewardPayout] refusing to start: ${message}`))
+		throw startupRefusalError(`[reason=PAY_QUEUE_THRESHOLDS_INVALID] ${message}`)
+	}
 	const stateFile = resolveStateFile()
 	const projection = resolveClaimStopProjection(stateFile, true)
 	if (!projection) throw new Error('CLAIM_STOP_PROJECTION_REQUIRED')
@@ -6289,5 +7058,7 @@ export function __engHarnessResetStateCache(): void {
 	bootGen += 1
 	bootFixed = false
 	bootFixing = null
+	// r2.6 lanes / ignore sidecar / pin caches are also process-local.
+	__engHarnessResetLaneQueuesForTest()
 }
 // @qa-end

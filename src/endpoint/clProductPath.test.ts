@@ -30,6 +30,7 @@ import {
 	__engHarnessEnterResidentSession,
 	__engHarnessLeaveResidentSession,
 	__engHarnessResetStateCache,
+	__engHarnessPeekLaneQueues,
 	assertLoadableState,
 	assessGuardianStoreForStart,
 	guardianStoreNotReadyAlert,
@@ -109,6 +110,8 @@ type World = {
 const SETTLED_EVENT = new Interface(['event NodeRewardSettled(uint256 indexed guardianId,address indexed beneficiary,uint256 amount,bytes32 indexed eventKey)'])
 const pkh = (n: number): string => '0x' + n.toString(16).padStart(64, '0')
 const lower = (s: string): string => s.toLowerCase()
+/** The chain's pubkey hash per guardianId, set from the bindings a world commits (the chain answer must match the row's pubkey). */
+const chainPkhByGid = new Map<bigint, string>()
 
 function realBlock(extra: RawWithdrawal[] = []): RawBlock {
 	return {
@@ -165,7 +168,10 @@ async function newWorld(o: { bindings: Binding[]; extra?: RawWithdrawal[]; snaps
 		cursorHash: BLOCK_HASH,
 	})
 	const beneficiary = new Map<bigint, string>()
-	for (const b of o.bindings) beneficiary.set(b.guardianId, b.beneficiary)
+	for (const b of o.bindings) {
+		beneficiary.set(b.guardianId, b.beneficiary)
+		chainPkhByGid.set(b.guardianId, pkh(b.validatorIndex))
+	}
 	return {
 		blocks: new Map<number, RawBlock>([
 			[PARENT, parentBlock()],
@@ -257,7 +263,11 @@ function install(file: string, world: World) {
 			return b ? { number: Number(BigInt(b.number)), hash: b.hash } : null
 		},
 		async getFeeData() {
-			return { gasPrice: 1_000_000_000n, maxFeePerGas: null }
+			// At the 0.03 Gwei soft cap the lane continues; above it the flush pauses.
+			return { gasPrice: 30_000_000n, maxFeePerGas: null }
+		},
+		async getBalance(_addr: string) {
+			return 10n ** 21n
 		},
 		async getTransactionReceipt(hash: string) {
 			return world.receipts.get(hash) ?? null
@@ -272,6 +282,13 @@ function install(file: string, world: World) {
 	const contract = {
 		consumedRewardEventKey: async (k: string) => world.consumed.has(lower(k)),
 		guardianIdBeneficiary: async (gid: bigint) => world.beneficiary.get(gid) ?? ethers.ZeroAddress,
+		getNodeValidator: async (gid: bigint) => ({
+			pubkey: '0x01',
+			withdrawalBeneficiary: world.beneficiary.get(gid) ?? ethers.ZeroAddress,
+			registeredAt: 1n,
+			exitedAt: 0n,
+			active: true,
+		}),
 		settleNodeRewards: { estimateGas: async () => 100000n },
 	}
 	__setFlushTestHooks({
@@ -280,6 +297,14 @@ function install(file: string, world: World) {
 		guardianStore: libraryHook ? undefined : world.store,
 		guardianLibrary: libraryHook ?? undefined,
 		signerConfig: { socketPath: '/nonexistent-test-socket', keyArray: 'test-key-array' },
+		nodeValidator: (gid) => ({
+			pubkeyHash: chainPkhByGid.get(gid) ?? '0x' + '00'.repeat(32),
+			// The library-mode model answers active = !inactive (the same value its getNodeValidator returns); otherwise active.
+			active: libraryChainModel ? !libraryChainModel.inactive : true,
+			beneficiary: world.beneficiary.get(gid) ?? ethers.ZeroAddress,
+		}),
+		oldLabHoldsImported: true,
+		withdrawNativeAdmitted: true,
 		// Guarded CL route: the reporter selects settleNodeRewardsGuarded only through the autonomous transport (clJob).
 		// The stand-in replaces the network send and the read-back; the calldata is decoded and checked here.
 		signerStatus: async () => ({ ready: true, reason: 'test transport stand-in' }),
@@ -405,8 +430,12 @@ afterEach(() => {
 })
 
 /** Each case starts as a new process: per-process holds, caches and signer backoff are cleared. */
+/** The library-mode chain model whose answers the chain hook mirrors (set by libraryWorld, cleared per test). */
+let libraryChainModel: { inactive: boolean } | null = null
+
 function freshFile(): string {
 	__engHarnessResetStateCache()
+	libraryChainModel = null
 	const dir = mkdtempSync(path.join(process.env.VDR_TEST_TMP || tmpdir(), 'clprod-'))
 	fixtureDirs.push(dir)
 	return path.join(dir, 'state.json')
@@ -414,7 +443,7 @@ function freshFile(): string {
 
 const pendingKeys = (): string[] => peekValidatorClRewardPayoutState().pending.map((p) => lower(p.eventKey))
 
-test('T1 scan: block 2199552 yields exactly the target row, queued with its guardian; the other 15 rows are parked as unknown', async () => {
+test('T1 scan: block 2199552 yields exactly the target row for the guarded array; the other 15 unknown rows enter the mining-pool lane', async () => {
 	assert.equal(withdrawalEventKey(BLOCK, IDX_TARGET).toLowerCase(), KEY_TARGET, 'the fixture key is the chain key')
 	const file = freshFile()
 	writeState(file, { historicalCursor: PARENT, realtimeCursor: PARENT })
@@ -435,9 +464,10 @@ test('T1 scan: block 2199552 yields exactly the target row, queued with its guar
 	assert.equal(t.amount, AMT_TARGET)
 	assert.equal(t.blockNumber, BLOCK)
 	assert.equal(t.withdrawalIndex, IDX_TARGET)
-	assert.equal(r.unresolved.length, 15)
-	assert.ok(r.unresolved.every((u) => u.reason === 'validator_pubkey_unknown'), 'unbound validators are parked with their reason')
-	assert.ok(!r.unresolved.some((u) => u.eventKey === KEY_TARGET))
+	assert.equal(r.unresolved.length, 0, 'unknown validators are not parked; they enter the pool lane')
+	const lanes = __engHarnessPeekLaneQueues()
+	assert.equal(lanes.pool.length, 15)
+	assert.ok(!lanes.pool.some((u) => u.eventKey === KEY_TARGET))
 	assert.deepEqual(world.signed, [], 'a scan never signs')
 })
 
@@ -502,11 +532,13 @@ test('R5: a zero-amount withdrawal to the proxy is skipped; it is neither queued
 		__setFlushTestHooks(null)
 	}
 	assert.equal(r.scanned.length, 1)
-	assert.equal(r.unresolved.length, 15, 'the zero row is not parked: 16 rows minus the bound target and the zero row')
-	assert.ok(!r.scanned.some((e) => e.withdrawalIndex === 0x2180900) && !r.unresolved.some((u) => u.withdrawalIndex === 0x2180900))
+	assert.equal(r.unresolved.length, 0, 'the zero row is not parked and unknowns enter the pool lane')
+	assert.equal(__engHarnessPeekLaneQueues().pool.length, 15, '16 proxy rows minus the bound target and the zero row')
+	assert.ok(!r.scanned.some((e) => e.withdrawalIndex === 0x2180900))
+	assert.ok(!__engHarnessPeekLaneQueues().pool.some((u) => u.withdrawalIndex === 0x2180900))
 })
 
-test('unknown and validUnbound rows are parked, never consumed; the history cursor moves in the same state write as the parked rows', async () => {
+test('unknown and validUnbound rows enter the mining-pool lane, never the guarded array; the history cursor still advances', async () => {
 	const file = freshFile()
 	writeState(file, { historicalCursor: PARENT, realtimeCursor: BLOCK + 1 })
 	const world = await newWorld({
@@ -520,15 +552,14 @@ test('unknown and validUnbound rows are parked, never consumed; the history curs
 	const st = peekValidatorClRewardPayoutState()
 	// The history line runs to the boundary the reporter derives (head minus two), so the cursor is at or past the block.
 	assert.ok(st.historicalCursor >= BLOCK, 'the history cursor moved past the block')
-	const parkedRows = peekUnresolvedRows()
-	assert.equal(parkedRows.length, 15)
-	assert.equal(parkedRows.filter((u) => u.reason === 'validUnbound:unregistered_gid0').length, 1)
-	assert.equal(parkedRows.filter((u) => u.reason === 'validator_pubkey_unknown').length, 14)
-	assert.ok(parkedRows.every((u) => !world.consumed.has(lower(u.eventKey))), 'parked keys are not consumed')
+	assert.equal(peekUnresolvedRows().length, 0, 'unknown / validUnbound are not parked in the unresolved sidecar')
+	const pool = __engHarnessPeekLaneQueues().pool
+	assert.equal(pool.length, 15)
+	assert.ok(pool.every((u) => !world.consumed.has(lower(u.eventKey))), 'pool-lane keys are not consumed by settle')
 	await ticksUntilSettled(file, world)
 	assert.equal(world.signed.length, 1, 'the bound target is paid')
 	assert.deepEqual(world.signed[0].keys, [KEY_TARGET])
-	assert.ok(peekUnresolvedRows().every((u) => !world.consumed.has(lower(u.eventKey))))
+	assert.ok(__engHarnessPeekLaneQueues().pool.every((u) => !world.consumed.has(lower(u.eventKey))))
 })
 
 test('STOP closed: a bound parked row is not promoted, not signed and consumes no key; reopening the lane promotes and pays it once', async () => {
@@ -691,7 +722,8 @@ test('starvation: a row parked behind 250 permanent unknowns is promoted on the 
 	const others = Array.from({ length: 250 }, (_, i) => parked(0x3000 + i, 0x2181000 + i, 995220n * GWEI, 'validator_pubkey_unknown'))
 	const target = parked(VAL_TARGET, IDX_TARGET, AMT_TARGET, 'validator_pubkey_unknown')
 	writeState(file, { unresolved: [...others, target], historicalCursor: BLOCK, realtimeCursor: BLOCK })
-	const world = await newWorld({ bindings: [] })
+	// Not yet synced (r2.6 §6, retryable): a validator the snapshot does not yet know waits. Once synced and unknown it is pooled (r2.6 §4).
+	const world = await newWorld({ bindings: [], snapshotComplete: false })
 	for (let i = 0; i < 3; i++) await tick(file, world)
 	assert.equal(peekUnresolvedRows().length, 251, 'nothing is dropped while unbound')
 	assert.deepEqual(pendingKeys(), [])
@@ -703,7 +735,9 @@ test('starvation: a row parked behind 250 permanent unknowns is promoted on the 
 		await tick(file, world)
 		assert.deepEqual(pendingKeys(), [KEY_TARGET], 'promoted to pending on the first tick after the bind')
 		// The promoted copy stays in the sidecar until its payment is terminal: pending is memory-only, so a restart must not lose it.
-		assert.equal(peekUnresolvedRows().length, 251)
+		// The 250 others are now synced and unknown: r2.6 §4 / PM ruling 1 send them to the pool lane, so they leave the sidecar.
+		assert.equal(peekUnresolvedRows().length, 1, 'only the promoted copy stays parked-side')
+		assert.equal(__engHarnessPeekLaneQueues().pool.length, 250, 'the 250 synced-unknown rows are in the pool lane, not starving the target')
 		assert.equal(
 			log.lines.filter((l) => l.includes('unresolved rows bound and queued=1')).length,
 			1,
@@ -723,7 +757,8 @@ test('unresolved rows are counted every tick and alert at the threshold; no row 
 	const file = freshFile()
 	const rows = Array.from({ length: 1000 }, (_, i) => parked(0x4000 + i, 0x2182000 + i, 995220n * GWEI, 'validator_pubkey_unknown'))
 	writeState(file, { unresolved: rows, historicalCursor: BLOCK, realtimeCursor: BLOCK })
-	const world = await newWorld({ bindings: [] })
+	// Not yet synced (r2.6 §6, retryable): the rows stay parked and counted. A synced, unknown validator would be pooled (r2.6 §4).
+	const world = await newWorld({ bindings: [], snapshotComplete: false })
 	const log = captureLog()
 	try {
 		await tick(file, world)
@@ -823,14 +858,13 @@ test('validUnbound rows are counted each tick and do not raise the unknown-class
 	} finally {
 		log.restore()
 	}
-	const status = unresolvedMetricsStatus()
-	assert.equal(status.validUnbound, 1000)
-	assert.equal(status.unknown, 0)
-	assert.equal(status.reasons['validUnbound: awaiting default Guardian G_d (not configured)'], 1000)
-	assert.ok(log.lines.some((l) => l.includes('unresolved total=1000 unknown=0 validUnbound=1000')), 'the class split is logged each tick')
+	// Changed by r2.6 §4 and PM ruling 1: an unregistered guardianId 0 pays the mining pool. There is no default guardian, so the
+	// old "awaiting G_d" parking no longer exists. The rows leave the sidecar and join the pool lane; none is dropped.
+	assert.equal(peekUnresolvedRows().length, 0, 'gid0 rows leave the sidecar (r2.6 §4, ruling 1)')
+	assert.equal(__engHarnessPeekLaneQueues().pool.length, 1000, 'nothing is dropped: all 1000 are in the pool lane')
+	assert.equal(__engHarnessPeekLaneQueues().project.length, 0)
 	assert.ok(!log.lines.some((l) => l.includes('ALERT unresolved_rows_over_threshold')), 'no unknown-class alert for validUnbound rows')
-	assert.ok(!log.lines.some((l) => l.includes('ALERT unresolved_validunbound_over_threshold')), 'no validUnbound alert below its bound')
-	assert.equal(peekUnresolvedRows().length, 1000, 'nothing is dropped')
+	assert.ok(!log.lines.some((l) => l.includes('ALERT unresolved_validunbound_over_threshold')), 'no validUnbound alert: there is no parked validUnbound class')
 })
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -983,6 +1017,9 @@ async function libraryWorld(overrides?: Partial<GuardianLibraryConfig>) {
 	const chain = new ModelGuardianChain()
 	const world = await newWorld({ bindings: [] })
 	world.beneficiary.set(GID_LIB, BEN_284)
+	// The library model's guardian is the one whose pubkey is P_TARGET (its reverse map is keccak256(P_TARGET)).
+	chainPkhByGid.set(GID_LIB, ethers.keccak256(P_TARGET))
+	libraryChainModel = chain
 	const lib = libraryFixture(chain, file, overrides)
 	await tickWithLibrary(file, world, lib)
 	assert.equal(world.signed.length, 0)
@@ -1304,9 +1341,10 @@ test('R7 non-VDR filter, production scan: a row to another address is neither qu
 	const foreign = [NON_VDR_BOUND_IDX, NON_VDR_UNBOUND_IDX].map((i) => withdrawalEventKey(BLOCK, i).toLowerCase())
 	assert.equal(r.scanned.length, 1, 'only the proxy target is queued')
 	assert.equal(r.scanned[0].eventKey, KEY_TARGET)
-	assert.equal(r.unresolved.length, 15, 'only the fifteen proxy rows are parked')
+	assert.equal(r.unresolved.length, 0, 'unknown proxy rows enter the pool lane, not the unresolved sidecar')
+	assert.equal(__engHarnessPeekLaneQueues().pool.length, 15, 'fifteen other proxy rows enter the pool lane')
 	assert.ok(
-		![...r.scanned, ...r.unresolved].some((x) => foreign.includes(x.eventKey.toLowerCase())),
+		![...r.scanned, ...__engHarnessPeekLaneQueues().pool].some((x) => foreign.includes(x.eventKey.toLowerCase())),
 		'no non-proxy row is judged, queued or parked'
 	)
 	assert.deepEqual(world.signed, [])
@@ -1404,7 +1442,8 @@ test('G-2 production readTip: the flush reads the finalized block first and fail
 test('R11 promotion dedupe: a parked row whose key is held gets one home (the exception), no second pending entry, and nothing is signed', async () => {
 	const file = freshFile()
 	writeState(file, { unresolved: [parked(VAL_TARGET, IDX_TARGET, AMT_TARGET, 'validator_pubkey_unknown')], historicalCursor: BLOCK, realtimeCursor: BLOCK })
-	const world = await newWorld({ bindings: [] })
+	// Not yet synced (r2.6 §6, retryable), so the copy waits as before; a synced, unknown validator would be pooled (r2.6 §4).
+	const world = await newWorld({ bindings: [], snapshotComplete: false })
 	// Tick 1 opens the sidecar while the copy is parked and unbound. The opened sidecar is cached, so a later load does not drop the copy.
 	await tick(file, world)
 	assert.equal(peekUnresolvedRows().length, 1, 'the copy stays parked while its validator is unbound')
@@ -1563,9 +1602,9 @@ test('P5 receipt then immediate crash: the restart does not re-read the settled 
 	const world = await newWorld({ bindings: restartT5Bindings() })
 	await tick(file, world) // process 1: the receipt is recorded and the advanced paid prefix is written
 	assert.equal(world.signed.length, 1)
-	// Framework 3: B = min(Sc, minBlock(blocking) - 1). The 15 other rows of block BLOCK are parked as unknown (blocking), so B stops below it.
+	// Framework 3: B = min(Sc, minBlock(blocking) - 1). Unpaid pool-lane rows of BLOCK still block B (withdrawNative not wired here).
 	const settled = peekValidatorClRewardPayoutState().catchupPaidThrough?.block ?? -1
-	assert.equal(settled, BLOCK - 1, 'the paid prefix stops below BLOCK, held by the parked rows of that block')
+	assert.equal(settled, BLOCK - 1, 'the paid prefix stops below BLOCK, held by unpaid pool-lane rows of that block')
 	__engHarnessResetStateCache() // crash at once; process 2 starts from the disk image
 	world.fetched = []
 	for (let i = 0; i < 2; i++) await tick(file, world)
@@ -1625,7 +1664,8 @@ test('5.4 promoted row survives restart: the promoted copy stays in the sidecar 
 	const file = freshFile()
 	const target = parked(VAL_TARGET, IDX_TARGET, AMT_TARGET, 'validator_pubkey_unknown')
 	writeState(file, { unresolved: [target], historicalCursor: BLOCK, realtimeCursor: BLOCK })
-	const world = await newWorld({ bindings: [] })
+	// Not yet synced (r2.6 §6, retryable): the row stays parked until the binding arrives.
+	const world = await newWorld({ bindings: [], snapshotComplete: false })
 	await tick(file, world) // unbound: the row stays parked
 	await world.store.commit({ snapshotComplete: true, changes: [upsert({ validatorIndex: VAL_TARGET, guardianId: 284n, beneficiary: BEN_284 })], cursor: BLOCK, cursorHash: BLOCK_HASH })
 	world.beneficiary.set(284n, BEN_284)

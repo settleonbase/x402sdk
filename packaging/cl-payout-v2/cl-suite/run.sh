@@ -26,6 +26,8 @@ cd "$OUT/suite"
 node node_modules/typescript/bin/tsc -p tsconfig.json
 cp -R src/. .testbuild/
 export CL_TEST_PROJECT_PUBKEYS_FILE="$ROOT/deployments/conet-lab-mining-pool-pubkeys.json"
+# Production pin reads CONET_CL_PROJECT_PUBKEYS_FILE (path only; suite OUT has no deployments/).
+export CONET_CL_PROJECT_PUBKEYS_FILE="$ROOT/deployments/conet-lab-mining-pool-pubkeys.json"
 export CONET_LAB_DENY_LIST_FILE="$HERE/deny-list.synthetic.json"
 sed -e 's#^src/#.testbuild/#' -e 's#\.ts$#.js#' "$HERE/files.txt" > list.txt
 set +e

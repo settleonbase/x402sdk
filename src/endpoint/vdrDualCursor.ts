@@ -1444,7 +1444,7 @@ export function pruneSettledIntents(
  * Fold the watermarks (framework §3). Rows held by explicit holds leave pending for exceptions and no longer block.
  * Returns the same object when nothing persistent changes. Pure.
  */
-export function foldStateV3(state: DualCursorState): DualCursorState {
+export function foldStateV3(state: DualCursorState, extraUnsettledBlocks?: readonly number[]): DualCursorState {
 	if (state.version !== 3 || !state.boundaryH || !state.catchupPaidThrough || !state.followPaidRanges) return state
 	const holds = explicitHoldSets(state)
 	let exceptions = state.exceptions ?? []
@@ -1463,6 +1463,7 @@ export function foldStateV3(state: DualCursorState): DualCursorState {
 		}
 	}
 	const unsettled: number[] = pending.map((p) => p.blockNumber)
+	if (extraUnsettledBlocks?.length) unsettled.push(...extraUnsettledBlocks)
 	for (const intent of state.settleIntents) {
 		if (V3_OPEN_STATUSES.has(intent.status)) unsettled.push(...unsettledIntentBlocks(intent, state.catchupPaidThrough.block))
 	}

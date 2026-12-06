@@ -2,7 +2,7 @@
 'use strict'
 // Release gate for the production closure. build.sh runs it on the copied source before stripping and compiling.
 // Usage: node gate.cjs <production-src root>
-// Checks 1-4 over the 18 closure files, check 5 (generic QA scan over the shipped text, with reviewed waivers),
+// Checks 1-4 over the 20 closure files, check 5 (generic QA scan over the shipped text, with reviewed waivers),
 // then negative controls that must each be caught: NC1-NC3 and M6 (an unregistered test double in a production file).
 const fs = require('node:fs')
 const path = require('node:path')
@@ -40,7 +40,7 @@ function scanMarkers(text) {
 }
 
 const closure = LIST.closure
-if (closure.length !== 18 || new Set(closure).size !== 18) failures.push(`closure list must hold 18 distinct files, has ${closure.length}`)
+if (closure.length !== 20 || new Set(closure).size !== 20) failures.push(`closure list must hold 20 distinct files, has ${closure.length}`)
 let totalSpans = 0
 const stripped = new Map()
 const check1 = []

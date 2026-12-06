@@ -4,11 +4,12 @@
  * admission (the signer is the single authority, R20), and reports the job back through read. The per-block totals, receipts,
  * consumed keys and jobs live in one world object that survives a restart, as the signer and the chain do.
  * Blocks are FIXTURE-SYNTHETIC. The legacy route (signerSend) is guarded: if the reporter selects it, the case fails.
- * Bill amounts are gwei, so the smallest over-cap step here is 1 gwei; the 1 wei step is on the signer side (clBlockCapT7.test.ts).
+ * Bill amounts are gwei. Bound rows above 1 CNET are ignored (Peter 2026-12-06); payable bound rows are ≤1 CNET.
+ * The signer block cap remains 4 CNET across rows of one block.
  *
  * Cases (daemon side):
- * a) a single 3.5 CNET row is paid at its own amount;
- * b) a row alone above the 4 CNET block cap is held before any send, with an exceeds_block_cap alert, and a sibling is paid;
+ * a) a single 0.5 CNET row is paid at its own amount;
+ * b) a bound row above 1 CNET is ignored (bound_over_1cnet); its sibling ≤1 CNET is paid;
  * c) the rows of one block reach exactly 4 CNET; the next gwei is refused by the signer, and the refused row is not consumed;
  * d) a restart after the refusal neither pays the refused row nor loses it, and the signer's per-block total is not reset;
  * e) a restart after an accepted job does not pay it again and does not count it twice;
@@ -51,12 +52,14 @@ const beneficiaryOf = (gid: number): string => ethers.getAddress('0x' + gid.toSt
 /** FIXTURE-SYNTHETIC rows: index, validatorIndex (gid = validatorIndex - 1000), amount in wei (a multiple of 1 gwei). */
 type Row = { index: number; validator: number; wei: bigint }
 const ROWS: Record<number, Row[]> = {
-	100: [{ index: 1, validator: 1101, wei: CAP + GWEI }], // case b: alone above the cap
-	200: [{ index: 1, validator: 1201, wei: (35n * CNET) / 10n }], // case a: 3.5 CNET
+	100: [{ index: 1, validator: 1101, wei: CNET + GWEI }], // case b: bound >1 CNET → ignore
+	200: [{ index: 1, validator: 1201, wei: CNET / 2n }], // case a: 0.5 CNET
 	300: [
-		{ index: 1, validator: 1301, wei: CAP - GWEI }, // case c/e: A
-		{ index: 2, validator: 1302, wei: GWEI }, // case c/e: B
-		{ index: 3, validator: 1303, wei: GWEI }, // case c: C, over the cap by one gwei
+		{ index: 1, validator: 1301, wei: CNET }, // case c/e: A
+		{ index: 2, validator: 1302, wei: CNET }, // case c/e: B
+		{ index: 3, validator: 1303, wei: CNET }, // case c/e: C
+		{ index: 4, validator: 1304, wei: CNET }, // case c/e: D — block total hits 4 CNET
+		{ index: 5, validator: 1305, wei: GWEI }, // case c: E, over the cap by one gwei
 	],
 	400: [{ index: 1, validator: 1401, wei: CNET / 2n }], // case b sibling, case f duplicate
 }
@@ -183,6 +186,12 @@ function install(file: string, world: World): void {
 		guardianStore: world.store,
 		signerConfig: { socketPath: '/nonexistent-test-socket', keyArray: 'test-key-array' },
 		signerStatus: async () => ({ ready: true, reason: 'test transport stand-in' }),
+		// The chain answer for a guardianId is the same pubkey hash the binding carries (validator index → gid is gid = validator − 1000).
+		nodeValidator: (gid) => ({
+			pubkeyHash: '0x' + (Number(gid) + 1000).toString(16).padStart(64, '0'),
+			active: true,
+			beneficiary: world.beneficiary.get(gid) ?? ethers.ZeroAddress,
+		}),
 		// Legacy route guard: selecting the unguarded route reaches here, and the case fails.
 		signerSend: async () => {
 			world.legacySends += 1
@@ -258,20 +267,20 @@ function freshFile(): string {
 const pendingKeys = (): string[] => peekValidatorClRewardPayoutState().pending.map((p) => lower(p.eventKey))
 const paidKeys = (world: World): string[] => world.signed.flatMap((s) => s.keys)
 
-test('T7-D-a: a single 3.5 CNET row is paid at its own amount; the block total is that amount', async () => {
+test('T7-D-a: a single 0.5 CNET row is paid at its own amount; the block total is that amount', async () => {
 	const file = freshFile()
 	writeState(file, [queued(200, 1)])
 	const world = await newWorld([200])
 	await ticks(file, world, 3)
 	assert.equal(world.legacySends, 0, 'the guarded route is taken')
 	assert.equal(world.signed.length, 1)
-	assert.deepEqual(world.signed[0]!.amounts, [(35n * CNET) / 10n])
+	assert.deepEqual(world.signed[0]!.amounts, [CNET / 2n])
 	assert.equal(world.signed[0]!.data.slice(0, 10), '0xe806e977', 'calldata is settleNodeRewardsGuarded')
-	assert.equal(world.totals.get(200), (35n * CNET) / 10n)
+	assert.equal(world.totals.get(200), CNET / 2n)
 	assert.deepEqual(pendingKeys(), [])
 })
 
-test('T7-D-b: a row alone above the 4 CNET block cap is held before any send with exceeds_block_cap; its sibling is paid', async () => {
+test('T7-D-b: a bound row above 1 CNET is ignored; its sibling is paid', async () => {
 	const file = freshFile()
 	writeState(file, [queued(100, 1), queued(400, 1)])
 	const world = await newWorld([100, 400])
@@ -283,19 +292,17 @@ test('T7-D-b: a row alone above the 4 CNET block cap is held before any send wit
 		log.restore()
 	}
 	assert.equal(world.legacySends, 0)
-	// v3: a row above the block cap goes to exceptions with reason overcap (framework 9-1 default), never to pending.
-	assert.ok((peekValidatorClRewardPayoutState().exceptions ?? []).some((e) => e.reason === 'overcap'), 'the over-cap row is recorded in exceptions with reason overcap')
 	assert.deepEqual(paidKeys(world), [keyOf(400, 1)], 'only the sibling is paid')
-	assert.equal(world.refusals.length, 0, 'the over-cap row is never offered to the signer')
-	assert.ok((peekValidatorClRewardPayoutState().exceptions ?? []).some((e) => e.eventKey.toLowerCase() === keyOf(100, 1) && e.reason === 'overcap'), 'the over-cap row stays in exceptions (overcap), not consumed')
+	assert.equal(world.refusals.length, 0, 'the ignored over-1-CNET row is never offered to the signer')
 	assert.equal(world.consumed.has(keyOf(100, 1)), false)
+	assert.equal(peekValidatorClRewardPayoutState().pending.some((p) => lower(p.eventKey) === keyOf(100, 1)), false, 'ignored row is not pending')
 })
 
 test('T7-D-c: the rows of one block reach exactly 4 CNET; the next gwei is refused by the signer and is not consumed', async () => {
 	const file = freshFile()
-	writeState(file, [queued(300, 1), queued(300, 2), queued(300, 3)])
+	writeState(file, [queued(300, 1), queued(300, 2), queued(300, 3), queued(300, 4), queued(300, 5)])
 	const world = await newWorld([300])
-	await ticks(file, world, 4)
+	await ticks(file, world, 8)
 	assert.equal(world.legacySends, 0)
 	assert.equal(world.totals.get(300), CAP, 'the accepted total equals the cap and never passes it')
 	assert.ok(world.refusals.some((r) => r.blocks.includes(300)), 'the signer refuses the request that would pass the cap, and names the block')
@@ -304,14 +311,14 @@ test('T7-D-c: the rows of one block reach exactly 4 CNET; the next gwei is refus
 	assert.equal(BigInt(pending[0]!.amount), GWEI, 'the held row is the one-gwei row that would pass the cap')
 	const held = lower(pending[0]!.eventKey)
 	assert.equal(world.consumed.has(held), false, 'the refused key is not consumed')
-	assert.equal(paidKeys(world).length, 2, 'the two accepted rows are paid')
+	assert.equal(paidKeys(world).length, 4, 'the four accepted 1 CNET rows are paid')
 })
 
 test('T7-D-d: a restart after the refusal neither pays the refused row nor loses it; the signer total is not reset', async () => {
 	const file = freshFile()
-	writeState(file, [queued(300, 1), queued(300, 2), queued(300, 3)])
+	writeState(file, [queued(300, 1), queued(300, 2), queued(300, 3), queued(300, 4), queued(300, 5)])
 	const world = await newWorld([300])
-	await ticks(file, world, 4)
+	await ticks(file, world, 8)
 	const paidBefore = paidKeys(world).length
 	const heldBefore = peekValidatorClRewardPayoutState().pending.map((p) => lower(p.eventKey))
 	// Restart: the daemon reloads the same state file; the signer keeps its totals and the chain keeps its consumed keys.
@@ -325,18 +332,19 @@ test('T7-D-d: a restart after the refusal neither pays the refused row nor loses
 
 test('T7-D-e: a restart after an accepted job does not pay it again and does not count it twice', async () => {
 	const file = freshFile()
-	writeState(file, [queued(300, 1), queued(300, 2)])
+	writeState(file, [queued(300, 1), queued(300, 2), queued(300, 3), queued(300, 4)])
 	const world = await newWorld([300])
-	await tick(file, world)
+	await ticks(file, world, 4)
 	const settled = world.signed.length
-	assert.equal(settled, 1, 'the job is accepted once')
+	assert.ok(settled >= 1, 'at least one job is accepted')
+	assert.equal(world.totals.get(300), CAP, 'the four 1 CNET rows fill the block cap')
 	__engHarnessResetStateCache()
 	await ticks(file, world, 3)
 	assert.equal(world.legacySends, 0)
 	assert.equal(world.signed.length, settled, 'the accepted job is not offered again')
 	assert.equal(world.totals.get(300), CAP, 'the block total counts each accepted row once')
-	// The chain also holds row 3 of block 300 (over the cap by one gwei): the scan derives it, and the full cap keeps it pending.
-	assert.deepEqual(pendingKeys(), [keyOf(300, 3)], 'only the over-cap row is left pending')
+	// Row 5 is the one-gwei over-cap residue: scan may derive it; the full cap keeps it pending.
+	assert.deepEqual(pendingKeys(), [keyOf(300, 5)], 'only the over-cap row is left pending')
 })
 
 test('T7-D-f: a row scanned again while already queued is kept once and paid once; its block total counts it once', async () => {

@@ -551,6 +551,7 @@ test('a window commit writes the bindings and the cursor together, and a crash r
 		let commits = 0
 		const crashing: GuardianStore = {
 			resolve: (v, b) => fileStore.resolve(v, b),
+			peekBinding: (v) => fileStore.peekBinding(v),
 			status: () => fileStore.status(),
 			commit: async (b: GuardianCommit) => {
 				commits++
@@ -950,6 +951,9 @@ class ArmedStore implements GuardianStore {
 	constructor(private readonly inner: GuardianStore) {}
 	resolve(validatorIndex: number, atBlock: number) {
 		return this.inner.resolve(validatorIndex, atBlock)
+	}
+	peekBinding(validatorIndex: number) {
+		return this.inner.peekBinding(validatorIndex)
 	}
 	status() {
 		return this.inner.status()

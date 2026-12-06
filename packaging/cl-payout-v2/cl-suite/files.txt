@@ -10,6 +10,8 @@ src/endpoint/clLedgerMigrateV3.test.ts
 src/endpoint/clLedgerMigrateV3Cli.test.ts
 src/endpoint/clLimits.test.ts
 src/endpoint/clPaidKeyGate.test.ts
+src/endpoint/clPayClassify.test.ts
+src/endpoint/clPayRouting.test.ts
 src/endpoint/clProductPath.test.ts
 src/endpoint/clRewardBill.test.ts
 src/endpoint/guardianDb.test.ts

@@ -177,7 +177,7 @@ fs.copyFileSync(path.join(PKG, 'chainAddresses.build-source.ts'), path.join(copy
 {
 	const c1 = []
 	if (LIST.markers.begin !== '// @qa-begin' || LIST.markers.end !== '// @qa-end') c1.push('marker pair in exclusion-list.json differs from the registered literals')
-	if (LIST.closure.length !== 18 || new Set(LIST.closure).size !== 18) c1.push(`closure must hold 18 distinct files, has ${LIST.closure.length}`)
+	if (LIST.closure.length !== 20 || new Set(LIST.closure).size !== 20) c1.push(`closure must hold 20 distinct files, has ${LIST.closure.length}`)
 	let spans = 0
 	let hooksInside = 0
 	let hooksOutside = 0

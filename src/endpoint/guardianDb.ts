@@ -70,6 +70,11 @@ export interface GuardianCommit {
 
 export interface GuardianStore {
 	resolve(validatorIndex: number, atBlock: number): Promise<Resolution>
+	/**
+	 * Raw binding for a validator index, or null when absent / store failure.
+	 * Used by CL pay classification for in-list membership; does not change resolveIn kinds.
+	 */
+	peekBinding(validatorIndex: number): ValidatorBinding | null
 	status(): GuardianStatus
 	commit(batch: GuardianCommit): Promise<void>
 }
@@ -212,6 +217,12 @@ export class MemGuardianStore implements GuardianStore {
 
 	async resolve(validatorIndex: number, atBlock: number): Promise<Resolution> {
 		return resolveIn(this.state, this.failure, validatorIndex, atBlock)
+	}
+
+	peekBinding(validatorIndex: number): ValidatorBinding | null {
+		if (this.failure !== null) return null
+		const b = this.state.bindings.get(validatorIndex)
+		return b ? { ...b } : null
 	}
 
 	status(): GuardianStatus {
@@ -362,6 +373,12 @@ export class FileGuardianStore implements GuardianStore {
 
 	async resolve(validatorIndex: number, atBlock: number): Promise<Resolution> {
 		return resolveIn(this.state, this.failure, validatorIndex, atBlock)
+	}
+
+	peekBinding(validatorIndex: number): ValidatorBinding | null {
+		if (this.failure !== null) return null
+		const b = this.state.bindings.get(validatorIndex)
+		return b ? { ...b } : null
 	}
 
 	status(): GuardianStatus {
