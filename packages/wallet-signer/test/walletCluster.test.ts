@@ -240,7 +240,7 @@ test('B3b STOP or locked gate: no request is leased until the gate opens, and a 
 test('B3b config: the settlement pool refuses the PM array as its key array', () => {
 	const raw = {
 		client: 'vdr-payout', keyArray: 'PM', contract: '0x' + 'ab'.repeat(20), minWallets: 2, maxWallets: 4,
-		growAtPending: 2, growAfterMs: 0, cooldownMs: 1, minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000',
+		growAtPending: 2, minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000',
 	}
 	assert.throws(() => normalizeClSignerPoolConfig(raw), /dedicated key array/)
 })

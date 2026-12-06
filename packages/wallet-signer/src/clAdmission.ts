@@ -737,6 +737,20 @@ export class ClAdmission {
 		return Number(row?.count)
 	}
 
+	/**
+	 * Queued children whose child id is not in `waiting` (r2.7 B5g, S3-4). A child that already waits in the cluster is one queued child and one cluster
+	 * request; the caller counts it once, as the request. The ids are matched in chunks, so a long queue stays within the statement parameter limit.
+	 */
+	queuedChildCountExcept(waiting: readonly string[]): number {
+		let overlap = 0
+		for (let start = 0; start < waiting.length; start += 500) {
+			const chunk = waiting.slice(start, start + 500)
+			const row = this.db.prepare(`SELECT COUNT(*) AS count FROM children WHERE state='queued' AND child_id IN (${chunk.map(() => '?').join(',')})`).get(...chunk)
+			overlap += Number(row?.count ?? 0)
+		}
+		return this.queuedChildCount() - overlap
+	}
+
 	nextJobs(limit: number, after = 0): { sequence: number; job: ClJobChild }[] {
 		const candidates = this.db.prepare(`SELECT c.rowid AS sequence,c.client,c.payment_key,c.child_id,c.indexes,j.payload,r.fingerprint
 			FROM children c JOIN jobs j USING(client,payment_key) JOIN requests r USING(client,payment_key)

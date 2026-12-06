@@ -26,7 +26,7 @@ function pool(members: readonly string[], roles: Record<string, Roles>) {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-ready-b4a-'))
 	const config = normalizeClSignerPoolConfig({
 		client: 'cl-settle', keyArray: ARRAY_NAME, contract: CONTRACT,
-		minWallets: 4, maxWallets: 8, growAtPending: 2, growAfterMs: 1000, cooldownMs: 1000,
+		minWallets: 4, maxWallets: 8, growAtPending: 2,
 		minGasBalanceWei: FUNDED.toString(), maxGrantGasPriceWei: '30000000',
 	})!
 	const chain = { reads: 0 }

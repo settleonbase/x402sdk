@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { AbiCoder, Interface, getAddress, keccak256, toQuantity, zeroPadValue } from 'ethers'
-import { CL_POOL_CHAIN_ID, ClSignerPool, clStepId, normalizeClSignerPoolConfig, parseNewAdminArgs, type ClSignerPoolDeps } from '../src/clSignerPool'
+import { CL_POOL_CHAIN_ID, ClSignerPool, clStepId, normalizeClSignerPoolConfig, parseNewAdminArgs, type ClSignerPoolDeps, type PreviewStep } from '../src/clSignerPool'
 import { ErrorCode } from '../src/errors'
 import type { SendRequest } from '../src/txManager'
 import { WalletCluster } from '../src/walletCluster'
@@ -194,6 +194,8 @@ function fixture(t: TestContext, o: Options = {}) {
 		confirmAdmin() { adminReceiptIsFinal = true; adminFinal.add(STAGED) },
 		reads,
 		setBalanceDown(value: boolean) { balanceDown = value },
+		/** r2.7 B5g: moves a Gas balance between a preview and a step, to test the fund amount binding. */
+		setBalance(address: string, value: bigint) { balances.set(address, value) },
 	}
 }
 
@@ -530,9 +532,11 @@ test('the step id is keccak256(abi.encode(stage, address, key, calldata)) per B0
 	assert.equal(clStepId(withKind), id, 'kind and amountWei are not part of the id')
 })
 
-test('a fund step is refused by pm.newAdmin step: its id does not bind the amount, so nothing is signed (r2.7 B5f, S2-5)', async (t) => {
-	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
-	// The journal holds STAGED at admin-authorized, so the next step is the local enroll, then the Gas top-up.
+// r2.7 B5g (R-SIG1s option B). Before B5g a fund step was refused outright (`fund-amount-unbound`), because the B0 E.3 id does not carry the amount.
+// Now preview records the amount for the id, and the step signs only when the amount it computes again matches that record, wei for wei.
+
+/** Writes STAGED's journal to admin-authorized, so the next step is the local enroll and then the Gas top-up of STAGED (r2.7 B5g). */
+function writeFundJournal(f: Fixture): void {
 	const route = [CL_POOL_CHAIN_ID, 'vdr-payout', 'cl_test', CONTRACT.toLowerCase()].join(':')
 	const row = { account: 10, index: 2, child: 2, requestId: 'cl:10:2', address: STAGED, pm: PM }
 	const proof = { block: { number: '0xa', hash: BLOCK }, transactionHash: GRANT }
@@ -540,22 +544,111 @@ test('a fund step is refused by pm.newAdmin step: its id does not bind the amoun
 	appendFileSync(f.path, [
 		{ ...row, stage: 'planned' }, { ...row, stage: 'authorized', proof }, { ...row, stage: 'admin-authorized', proof, adminProof },
 	].map((line) => JSON.stringify({ route, row: line })).join('\n') + '\n')
+}
+
+/** The pool at the fund head: the local enroll has run (r2.7 B5g). */
+async function fundHead(f: Fixture): Promise<ClSignerPool> {
+	writeFundJournal(f)
 	const pool = f.create()
 	await seed(pool)
 	const enroll = await pool.preview()
-	assert.equal(enroll.state, 'step')
-	if (enroll.state !== 'step') return
-	assert.equal(enroll.kind, 'enroll')
+	if (enroll.state !== 'step' || enroll.kind !== 'enroll') throw new Error('expected the local enroll step first')
 	await pool.step(enroll.stepId)
+	return pool
+}
+
+async function previewFund(pool: ClSignerPool): Promise<PreviewStep> {
 	const fund = await pool.preview()
-	assert.equal(fund.state, 'step')
-	if (fund.state !== 'step') return
+	if (fund.state !== 'step') throw new Error('expected a step')
 	assert.equal(fund.kind, 'fund')
 	assert.equal(fund.to, STAGED)
 	assert.equal(fund.calldata, null)
-	await assert.rejects(pool.step(fund.stepId), (error: unknown) => (error as { data?: { reason?: unknown } }).data?.reason === 'fund-amount-unbound')
-	assert.equal(f.counts.fund, 0, 'nothing was funded')
+	return fund
+}
+
+const fundRefusedFor = (reason: string) => (error: unknown) => (error as { data?: { reason?: unknown } }).data?.reason === reason
+
+test('a fund step signs once when the balance still gives the previewed amount (r2.7 B5g, R-SIG1s)', async (t) => {
+	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
+	const pool = await fundHead(f)
+	const fund = await previewFund(pool)
+	assert.equal(fund.amountWei, '1000', 'target 1000 minus balance 0')
+	await pool.step(fund.stepId)
+	assert.deepEqual(f.funds, [STAGED])
+	assert.equal(f.counts.fund, 1)
 	pool.stop()
+})
+
+test('a fund step whose balance moved after preview is refused and signs nothing; preview again, then it matches (r2.7 B5g, R-SIG1s)', async (t) => {
+	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
+	const pool = await fundHead(f)
+	const stale = await previewFund(pool)
+	assert.equal(stale.amountWei, '1000')
+	// Still below the threshold of 10, so the step stays a fund step, now for 995.
+	f.setBalance(STAGED, 5n)
+	await assert.rejects(pool.step(stale.stepId), fundRefusedFor('fund-amount-changed'))
+	assert.equal(f.counts.fund, 0, 'nothing was funded or signed for the stale amount')
+	const fresh = await previewFund(pool)
+	assert.equal(fresh.amountWei, '995')
+	await pool.step(fresh.stepId)
+	assert.equal(f.counts.fund, 1)
+	pool.stop()
+})
+
+test('a fund step is refused after a restart: the amount record is memory only, so it must be previewed again (r2.7 B5g, R-SIG1s)', async (t) => {
+	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
+	const before = await fundHead(f)
+	const fund = await previewFund(before)
+	before.stop()
+	const after = f.create()
+	await seed(after)
+	await assert.rejects(after.step(fund.stepId), fundRefusedFor('fund-not-previewed'))
+	assert.equal(f.counts.fund, 0, 'nothing was signed after the restart')
+	after.stop()
+})
+
+test('a replayed fund step id signs nothing the second time (r2.7 B5g, R-SIG1s)', async (t) => {
+	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
+	const pool = await fundHead(f)
+	const fund = await previewFund(pool)
+	await pool.step(fund.stepId)
+	assert.equal(f.counts.fund, 1)
+	await assert.rejects(pool.step(fund.stepId), { code: ErrorCode.POLICY_DENIED })
+	assert.equal(f.counts.fund, 1, 'the replay signed nothing')
+	pool.stop()
+})
+
+test('a local head runs in the step call and no signing step runs: kind none, never a local step reported as executed (r2.7 B5g, S3-9)', async (t) => {
+	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
+	writeFundJournal(f)
+	const pool = f.create()
+	await seed(pool)
+	const enroll = await pool.preview()
+	if (enroll.state !== 'step') throw new Error('expected the enroll step')
+	assert.equal(enroll.kind, 'enroll')
+	// A wrong id runs no local step either: the head is checked before anything executes.
+	await assert.rejects(pool.step('0x' + '0'.repeat(64)), { code: ErrorCode.POLICY_DENIED })
+	assert.equal(f.counts.activate, 0)
+	const result = await pool.step(enroll.stepId)
+	assert.deepEqual(result.localSteps, ['enroll'])
+	if (result.executed.state === 'step') throw new Error('a local step must not be reported as an executed step')
+	assert.equal(result.executed.kind, 'none')
+	assert.equal(result.executed.reason, 'signing-step-next', 'the Gas top-up needs its own approval')
+	assert.equal(f.counts.activate, 1, 'the approved local step ran')
+	assert.deepEqual([f.counts.fund, f.counts.grant, f.counts.admin], [0, 0, 0], 'no signing step ran')
+	const next = await previewFund(pool)
+	assert.equal(next.kind, 'fund')
+	pool.stop()
+})
+
+test('pool config refuses an unknown key by name, at the top level and in expansion, and still accepts the current keys (r2.7 B5g, S3-5)', () => {
+	const base = { client: 'vdr-payout', keyArray: 'cl_test', contract: CONTRACT, minWallets: 2, growAtPending: 2, minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000' }
+	assert.throws(() => normalizeClSignerPoolConfig({ ...base, growAfterMs: 50 }), /clSignerPool\.growAfterMs is not a known key/)
+	assert.throws(() => normalizeClSignerPoolConfig({ ...base, cooldownMs: 100 }), /clSignerPool\.cooldownMs is not a known key/)
+	assert.throws(() => normalizeClSignerPoolConfig({ ...base, expansion: { mode: 'manual', cooldownMsOld: 1 } }), /clSignerPool\.expansion\.cooldownMsOld is not a known key/)
+	const accepted = normalizeClSignerPoolConfig({ ...base, clusterTopUp: true, expansion: { mode: 'auto', cooldownMs: 5 } })!
+	assert.equal(accepted.clusterTopUp, true)
+	assert.equal(accepted.expansion.cooldownMs, 5)
 })
 
 test('a failed Gas read at activation stores nothing: the row stays funded, admits no wallet, and the next pass retries (r2.7 B5f, S2-3)', async (t) => {

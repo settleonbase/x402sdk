@@ -70,11 +70,25 @@ export type ClSignerPoolConfig = {
 	clusterTopUp: boolean
 }
 
+/** The keys the pool config accepts (r2.7 B5g, S3-5). A key outside these is refused at startup, not ignored: a stale key would otherwise fall back to its default silently. */
+const CL_POOL_CONFIG_KEYS: ReadonlySet<string> = new Set([
+	'client', 'keyArray', 'contract', 'minWallets', 'maxWallets', 'growAtPending', 'minGasBalanceWei', 'maxGrantGasPriceWei', 'expansion', 'clusterTopUp',
+])
+const CL_EXPANSION_CONFIG_KEYS: ReadonlySet<string> = new Set(['mode', 'queueAbove', 'sustainMs', 'cooldownMs', 'targetGasWei', 'minGasWei'])
+
+/** Names the first key that is not in `known`, so the startup error points at the stale key (r2.7 B5g, S3-5). */
+function rejectUnknownKeys(object: Record<string, unknown>, known: ReadonlySet<string>, path: string): void {
+	for (const key of Object.keys(object)) {
+		if (!known.has(key)) throw new Error(`config: ${path}.${key} is not a known key`)
+	}
+}
+
 function expansionConfig(raw: unknown): ClExpansionConfig {
 	if (raw !== undefined && (!raw || typeof raw !== 'object' || Array.isArray(raw))) {
 		throw new Error('config: clSignerPool.expansion must be an object')
 	}
 	const e = (raw ?? {}) as Record<string, unknown>
+	rejectUnknownKeys(e, CL_EXPANSION_CONFIG_KEYS, 'clSignerPool.expansion')
 	const mode = e.mode ?? 'manual'
 	if (mode !== 'manual' && mode !== 'auto') throw new Error('config: clSignerPool.expansion.mode must be manual or auto')
 	const integer = (key: string, fallback: number): number => {
@@ -108,6 +122,7 @@ export function normalizeClSignerPoolConfig(raw: unknown): ClSignerPoolConfig | 
 	if (raw === undefined) return undefined
 	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('config: clSignerPool must be an object')
 	const r = raw as Record<string, unknown>
+	rejectUnknownKeys(r, CL_POOL_CONFIG_KEYS, 'clSignerPool')
 	if (typeof r.client !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(r.client) || r.client === GRANT_CLIENT) {
 		throw new Error('config: clSignerPool.client must be a dedicated caller')
 	}
@@ -317,6 +332,12 @@ export type PreviewStep = {
 	amountWei?: string
 }
 
+/** The answer when no signing step ran (r2.7 B5g, S3-9): the same shape as a preview without a step, so `kind` is `none`. */
+export type NoneStep = { state: 'wait' | 'blocked'; mode: 'manual' | 'auto'; kind: 'none'; reason: string }
+
+/** Local steps one `step` call may run ahead of the signing step (r2.7 B5g, S3-9). Each local step moves the stage on, so the bound is small. */
+const LOCAL_STEP_PASSES = 8
+
 /** Minimum spacing of event-driven passes (r2.7 B5f, S2-4). An event inside the window is coalesced: it is not queued, and the first event after the window runs one pass. There is no timer (R-PET26). */
 const KICK_MIN_INTERVAL_MS = 5_000
 
@@ -349,6 +370,11 @@ export class ClSignerPool {
 	private blockedReason?: string
 	private readonly fundPending = new Set<string>()
 	private readonly fundSettled = new Set<string>()
+	/**
+	 * The fund amount that `preview` showed for each fund step, keyed by its step id (r2.7 B5g, R-SIG1s option B). Memory only: a restart empties it, so a
+	 * fund step is then refused until it is previewed again. The step id does not carry the amount, so this record is what binds it.
+	 */
+	private readonly fundPreviews = new Map<string, string>()
 	private journalAvailable = true
 	/** When the last event-driven pass started (r2.7 B5f, S2-4). */
 	private lastKickAt?: number
@@ -523,12 +549,14 @@ export class ClSignerPool {
 	}
 
 	/** Manual preview (r2.7 B4b2, B5f S2-5): the next step in the B0 E.3 shape, with its id. It may read the chain to decide the step, and it signs nothing. */
-	async preview(): Promise<PreviewStep | { state: 'wait' | 'blocked'; mode: 'manual' | 'auto'; kind: 'none'; reason: string }> {
+	async preview(): Promise<PreviewStep | NoneStep> {
 		this.assertIdle()
 		this.managing = true
 		try {
 			const next = await this.operatorStep()
 			if (isWait(next)) return { state: next.kind, mode: this.config.expansion.mode, kind: 'none', reason: next.reason }
+			// The amount shown here is the one the fund step must still match when it is approved (r2.7 B5g, R-SIG1s).
+			if (next.kind === 'fund') this.fundPreviews.set(clStepId(next), next.amountWei!)
 			return this.describe(next)
 		} finally {
 			this.managing = false
@@ -536,11 +564,14 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Manual step (r2.7 B4b2, admin socket). Executes exactly one step, and only when `approvedStepId` equals the id of the step that is next now.
-	 * The id may be `0x` plus 64 hex, or 64 hex. A missing, malformed or different id refuses before any signature. A fund step is refused here
-	 * (r2.7 B5f, S2-5): its amount is not bound by the id, so an approval could match a different amount.
+	 * Manual step (r2.7 B4b2, B5g S3-9, admin socket). `approvedStepId` must equal the id of the step that is next now, or nothing runs. The id may be `0x`
+	 * plus 64 hex, or 64 hex. A missing, malformed or different id refuses before any signature.
+	 * - A signing head runs exactly once, as before. A fund head also needs the amount that preview showed (r2.7 B5g, R-SIG1s): refused with `fund-not-previewed`
+	 *   when there is no such preview (including after a restart), and with `fund-amount-changed` when the balance moved since it. Both refusals sign nothing.
+	 * - A local head (reserve, enroll, ...) and the local steps behind it run in this call; they sign nothing (r2.7 B5g, S3-9). The next signing step then
+	 *   needs its own approval, so this call executes no signing step. It reports `kind: none` and the local steps it ran, never a local step as executed.
 	 */
-	async step(approvedStepId: unknown): Promise<{ executed: PreviewStep }> {
+	async step(approvedStepId: unknown): Promise<{ executed: PreviewStep | NoneStep; localSteps: string[] }> {
 		const approved = normalizeStepId(approvedStepId)
 		if (approved === undefined) throw new SignerError(ErrorCode.INVALID_PARAMS, 'approvedStepId must be 0x plus 64 hex, or 64 hex, from preview')
 		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
@@ -548,16 +579,46 @@ export class ClSignerPool {
 		this.assertIdle()
 		this.managing = true
 		try {
-			const next = await this.operatorStep()
-			if (isWait(next)) throw denied(`no step to execute (${next.reason}); nothing was signed`)
-			if (clStepId(next) !== approved) throw denied('approved step id does not match the next step; nothing was signed')
-			if (next.kind === 'fund') throw denied('fund step is not executed by pm.newAdmin: its step id does not bind the amount; nothing was signed', { reason: 'fund-amount-unbound' })
-			this.deps.audit({ event: 'cl.expand.approved', stepId: approved, kind: operatorKind(next.kind), stage: next.stage, address: next.address })
-			await this.execute(next)
-			return { executed: this.describe(next) }
+			const head = await this.operatorStep()
+			if (isWait(head)) throw denied(`no step to execute (${head.reason}); nothing was signed`)
+			if (clStepId(head) !== approved) throw denied('approved step id does not match the next step; nothing was signed')
+			if (head.signs && head.kind === 'fund') this.checkFundPreview(approved, head)
+			this.deps.audit({ event: 'cl.expand.approved', stepId: approved, kind: operatorKind(head.kind), stage: head.stage, address: head.address })
+			if (head.signs) {
+				await this.execute(head)
+				return { executed: this.describe(head), localSteps: [] }
+			}
+			const localSteps: string[] = []
+			let next: NextStep = head
+			for (let pass = 0; pass < LOCAL_STEP_PASSES && !isWait(next) && !next.signs; pass++) {
+				await this.execute(next)
+				localSteps.push(operatorKind(next.kind))
+				next = await this.operatorStep()
+			}
+			if (isWait(next)) return { executed: { state: next.kind, mode: this.config.expansion.mode, kind: 'none', reason: next.reason }, localSteps }
+			return {
+				executed: { state: 'wait', mode: this.config.expansion.mode, kind: 'none', reason: next.signs ? 'signing-step-next' : 'local-steps-pending' },
+				localSteps,
+			}
 		} finally {
 			this.managing = false
 		}
+	}
+
+	/**
+	 * Refuses a fund step unless `preview` recorded the same amount for this id (r2.7 B5g, R-SIG1s). The record is consumed when it matches, so a replay of the
+	 * same id finds no record and is refused. Runs before any signature.
+	 */
+	private checkFundPreview(approved: string, head: Action): void {
+		const previewed = this.fundPreviews.get(approved)
+		if (previewed === undefined) {
+			throw denied('fund step was not previewed by this process; nothing was signed', { reason: 'fund-not-previewed' })
+		}
+		if (previewed !== head.amountWei) {
+
+			throw denied('fund amount changed since preview; nothing was signed; preview again', { reason: 'fund-amount-changed' })
+		}
+		this.fundPreviews.delete(approved)
 	}
 
 	/** Enrollment stage per pool index for the operator status (r2.7 B4b2). No proofs or transaction data. */

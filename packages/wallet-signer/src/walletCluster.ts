@@ -86,6 +86,11 @@ export class WalletCluster {
 		return this.requests.length
 	}
 
+	/** Keys of the requests that have not yet leased a wallet, in queue order (r2.7 B5g, S3-4). Local only. */
+	pendingKeys(): string[] {
+		return this.requests.map((request) => request.key)
+	}
+
 	/** True when the address is a member in any state (queued, leased, parked or completing). Read-only (r2.7 B4a-fix2). */
 	hasMember(address: string): boolean {
 		return this.members.has(address)

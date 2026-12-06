@@ -1,0 +1,241 @@
+/**
+ * r2.7 B5g: the review items of RV2 S3-1 to S3-7 (outline: B0 H, R-SIG1s, R-PET25, R-PET26). The service here is real and unlocked; it has no RPC server,
+ * no worker and no gas keeper, so no chain read succeeds and no timer runs. Each test names the RV2 item it covers.
+ */
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test, type TestContext } from 'node:test'
+import { Interface } from 'ethers'
+import { ClCompletionWaiters } from '../src/clCompletionWaiters'
+import { initializeClAdmission } from '../src/clAdmission'
+import { loadConfig } from '../src/config'
+import { ErrorCode } from '../src/errors'
+import { HdRoot, mnemonicToEntropyBytes, newMnemonic } from '../src/hd'
+import { Keyring } from '../src/keyring'
+import type { GuardedClIngress } from '../src/clPaymentIngress'
+import { addArray, emptyRegistry, saveRegistry, signRegistry } from '../src/registry'
+import { SignerService } from '../src/service'
+import { createVaultJson } from '../src/vault'
+
+const CLIENT = 'vdr-payout'
+const ARRAY = 'beamio_vdr_payout'
+const CHAIN = 224422
+const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
+const PASSWORD = 'b5g-review-password-123'
+const RECIPIENT = '0x000000000000000000000000000000000000dEaD'
+const HASH = `0x${'9'.repeat(64)}`
+const batch = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
+const BATCH_DATA = batch.encodeFunctionData('withdrawNativeBatch', [[RECIPIENT], [1n]])
+
+type ServiceOptions = { pool: boolean; scopeStop?: boolean }
+
+/** A real SignerService, unlocked, with one array of two keys on chain 224422. `pool` adds the CL pool route (which needs the STOP switch on). */
+async function service(t: TestContext, o: ServiceOptions) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5g-')))
+	// One hook, in this order: the service writes its audit on stop, so it stops before the directory is removed.
+	let svc: SignerService | undefined
+	t.after(() => {
+		svc?.stop()
+		rmSync(dir, { recursive: true, force: true })
+	})
+	const phrase = newMnemonic()
+	const hd = HdRoot.fromEntropy(mnemonicToEntropyBytes(phrase))
+	const keyring = new Keyring()
+	keyring.load(hd, null)
+	const body = addArray(emptyRegistry(keyring.pmAddress, keyring.attestorAddress), hd, ARRAY, 2, [CHAIN])
+	saveRegistry(join(dir, 'registry.json'), signRegistry(keyring, body))
+	keyring.wipe()
+	hd.wipe()
+	writeFileSync(join(dir, 'vault.json'), await createVaultJson(mnemonicToEntropyBytes(phrase), PASSWORD, 2 ** 12), { mode: 0o600 })
+	writeFileSync(join(dir, 'policy.json'), JSON.stringify({ version: 1, clients: { [CLIENT]: { arrays: { [ARRAY]: { chains: [CHAIN], maxInflightPerKey: 8, allow: [] } } } } }))
+	const config: Record<string, unknown> = {
+		dataDir: dir,
+		logDir: dir,
+		adminSocket: join(dir, 'admin.sock'),
+		policyFile: join(dir, 'policy.json'),
+		rpc: {},
+		// A closed local port: a chain read fails at once and is caught where it is made. No RPC server is needed.
+		chains: { [String(CHAIN)]: { rpcUrls: ['http://127.0.0.1:9'] } },
+		gasKeeper: { enabled: false, intervalMs: 60000, chains: {} },
+		clScopeStop: o.scopeStop ?? true,
+	}
+	let ingress: GuardedClIngress | undefined
+	if (o.pool) {
+		const ledgerId = 'ef'.repeat(16)
+		const ledgerInstanceId = initializeClAdmission(dir, { ledgerId })
+		config.clAdmission = { ledgerId, ledgerInstanceId }
+		config.clWithdrawBatch = true
+		config.clSignerPool = {
+			clusterTopUp: false, client: CLIENT, keyArray: ARRAY, contract: CONTRACT, minWallets: 2, maxWallets: 2, growAtPending: 2,
+			minGasBalanceWei: '1', maxGrantGasPriceWei: '20000000',
+		}
+		config.claimStopObservation = {
+			client: CLIENT, array: ARRAY, chainId: CHAIN, projectionFile: join(dir, 'stop.json'), writerLeaseFile: join(dir, 'lease'),
+			challengeSocket: join(dir, 'challenge.sock'), expectedUid: process.getuid!(), expectedGid: process.getgid!(),
+		}
+		ingress = { isListening: () => true } as unknown as GuardedClIngress
+	}
+	writeFileSync(join(dir, 'config.json'), JSON.stringify(config))
+	svc = new SignerService(loadConfig(join(dir, 'config.json')), undefined, ingress)
+	await svc.unlock(PASSWORD)
+	return { svc, dir }
+}
+
+/** The internals the tests read: the pool, the cluster, the registry and the transaction manager. Casts only; no production path changes. */
+type ClusterLike = {
+	addWallet(address: string): boolean
+	run<T>(key: string, run: (wallet: string, lease: { occupy(): void }) => Promise<T>, accepts?: (wallet: string) => boolean): Promise<T>
+}
+type Internals = {
+	registry: { pm: string; arrays: { name: string; addresses?: string[] }[] }
+	clPool: unknown
+	clCluster?: ClusterLike
+	activeAddresses(array: string): string[]
+	createClCluster(pool: unknown): ClusterLike
+	txm: {
+		records: Map<string, Record<string, unknown>>
+		state(chainId: number, address: string): { inflight: Set<string> }
+		trackAfterReceipt(ctx: unknown, rec: Record<string, unknown>, work?: unknown): Promise<void>
+		verifyPreviousTransaction(record: Record<string, unknown>): void
+		inflightCount(chainId: number, address: string): number
+	}
+}
+
+const internalsOf = (svc: SignerService) => svc as unknown as Internals
+
+// S3-2: the waiter re-reads the in-flight count on each event and arms no timer.
+
+/** Counts the timers armed in the window (setTimeout and setInterval). Restores the originals when `restore` is called. */
+function countTimers() {
+	const original = { setTimeout: globalThis.setTimeout, setInterval: globalThis.setInterval }
+	const counter = {
+		count: 0,
+		restore() {
+			globalThis.setTimeout = original.setTimeout
+			globalThis.setInterval = original.setInterval
+		},
+	}
+	globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => { counter.count++; return original.setTimeout(...args) }) as unknown as typeof setTimeout
+	globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => { counter.count++; return original.setInterval(...args) }) as unknown as typeof setInterval
+	return counter
+}
+
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
+
+test('a cluster completion waits on events and arms no timer: an event on a busy wallet does not wake it (r2.7 B5g, S3-2, B0 H)', async () => {
+	const inflight = new Map<string, number>([['0xwallet', 2], ['0xother', 1]])
+	const waiters = new ClCompletionWaiters((wallet) => inflight.get(wallet) ?? 0)
+	const timers = countTimers()
+	try {
+		let done = false
+		const waiting = waiters.untilIdle('0xwallet').then(() => { done = true })
+		for (let i = 0; i < 5; i++) waiters.notify()
+		assert.equal(timers.count, 0, 'no timer was armed while waiting, before the loop turns')
+		await flush()
+		assert.equal(done, false, 'five events while the wallet is busy wake nothing')
+		inflight.set('0xwallet', 1)
+		waiters.notify()
+		await flush()
+		assert.equal(done, false, 'one transaction still in flight')
+		inflight.set('0xwallet', 0)
+		waiters.notify()
+		await waiting
+		assert.equal(waiters.pending, 0)
+		assert.equal(timers.count, 0, 'no timer was armed while waiting')
+	} finally {
+		timers.restore()
+	}
+})
+
+// S3-1: a locked service answers readiness as not ready, with the reason `locked`, and reads no pool state.
+test('readiness while locked is a not-ready answer with reason locked and reads no registry (r2.7 B5g, S3-1)', async (t) => {
+	const { svc } = await service(t, { pool: true })
+	const open = svc.clReadinessStatus() as { reasons: string[] }
+	assert.equal(open.reasons.includes('locked'), false)
+	svc.lock('b5g-test')
+	const locked = svc.clReadinessStatus() as { withdrawReady: boolean; fullyReady: boolean; reasons: string[]; expansion: unknown }
+	assert.equal(locked.withdrawReady, false)
+	assert.equal(locked.fullyReady, false)
+	assert.equal(locked.reasons.includes('locked'), true)
+	assert.equal(locked.expansion, null, 'the expansion block needs the registry, so it is null while locked')
+})
+
+// S3-3: the PM stays excluded from the cluster while locked, including after the lock, as admitClWallet's await can span it.
+test('the PM is refused as a cluster member while locked, from the address cached at unlock (r2.7 B5g, S3-3, R-PET25)', async (t) => {
+	const { svc } = await service(t, { pool: true })
+	const internals = internalsOf(svc)
+	const cluster = internals.createClCluster(internals.clPool)
+	const pm = internals.registry.pm
+	svc.lock('b5g-test')
+	assert.throws(() => cluster.addWallet(pm), { code: ErrorCode.POLICY_DENIED })
+})
+
+// S3-4: a child that waits in the cluster is counted once. Three queued children, two of them waiting in the cluster, and one other cluster request:
+// (3 - 2) queued children plus 3 cluster requests = 4. A naive sum gives 5.
+test('Q_sign counts a child waiting in the cluster once, as its cluster request (r2.7 B5g, S3-4)', async (t) => {
+	const { svc, dir } = await service(t, { pool: true })
+	const internals = internalsOf(svc)
+	const db = new DatabaseSync(join(dir, 'cl-admission.sqlite'))
+	db.exec('PRAGMA foreign_keys = OFF')
+	for (const childId of ['child-a', 'child-b', 'child-c']) {
+		db.prepare("INSERT INTO children (client, payment_key, child_id, indexes, state) VALUES (?, ?, ?, ?, 'queued')").run(CLIENT, 'pk-b5g', childId, '[0]')
+	}
+	db.close()
+	internals.clCluster = internals.createClCluster(internals.clPool)
+	const cluster = internals.clCluster!
+	const never = () => false
+	void cluster.run('child-a', async () => undefined, never)
+	void cluster.run('child-b', async () => undefined, never)
+	void cluster.run('withdraw-b5g', async () => undefined, never)
+	const answer = svc.clReadinessStatus() as { expansion: { queue: number } }
+	assert.equal(answer.expansion.queue, 4)
+})
+
+// S3-7: the batch selector is refused by direct sends and signs, whatever the STOP switch says.
+test('direct sendTransaction and signTransaction refuse the batch withdraw selector whether the STOP switch is on or off (r2.7 B5g, S3-7)', async (t) => {
+	for (const scopeStop of [false, true]) {
+		const { svc } = await service(t, { pool: false, scopeStop })
+		const member = internalsOf(svc).activeAddresses(ARRAY)[0]!
+		// The refusal texts are the existing ones (B5c pins the sendTransaction text): the batch selector gets the same refusal as the switched-on path.
+		await assert.rejects(
+			svc.sendTransaction(CLIENT, { keyArray: ARRAY, chainId: String(CHAIN), to: CONTRACT, data: BATCH_DATA, value: '0' } as never),
+			(error: unknown) => /authenticated guarded admission/.test((error as Error).message),
+			`sendTransaction with clScopeStop ${scopeStop}`,
+		)
+		await assert.rejects(
+			svc.signTransaction(CLIENT, { from: member, to: CONTRACT, data: BATCH_DATA, chainId: CHAIN, nonce: 0, gasLimit: 100000, value: 0, type: 2, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n }),
+			(error: unknown) => /durable admission/.test((error as Error).message),
+			`signTransaction with clScopeStop ${scopeStop}`,
+		)
+	}
+})
+
+// S3-6: a batch record whose nonce another transaction took is STUCK, and it is not replayed. The replay used to return first.
+test('a batch withdraw whose nonce another transaction took becomes STUCK and is not replayed (r2.7 B5g, S3-6)', async (t) => {
+	const { svc } = await service(t, { pool: false })
+	const internals = internalsOf(svc)
+	const from = internals.activeAddresses(ARRAY)[0]!
+	// The journal check needs the wallet's own signed bytes, which this fixture does not hold. The check is not what this test is about, so it is stubbed
+	// on this instance only. The nonce identification and the replay order are the real code.
+	internals.txm.verifyPreviousTransaction = () => undefined
+	const rec: Record<string, unknown> = {
+		id: 'b5g-batch', client: CLIENT, array: ARRAY, chainId: CHAIN, from, to: CONTRACT, data: BATCH_DATA, nonce: 5, hash: HASH, hashes: [HASH],
+		raw: '0x02', status: 'sent', resends: 0, createdAt: 0, updatedAt: 0, lastSentAt: 0, method: 'cl.withdrawNativeBatch', idempotencyKey: 'b5g-key',
+	}
+	internals.txm.records.set(rec.id as string, rec)
+	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)
+	let broadcasts = 0
+	const provider = {
+		getTransactionCount: async () => 6,
+		getTransaction: async () => null,
+		broadcastTransaction: async () => { broadcasts++; return null },
+	}
+	// No work scope is passed: the old replay branch returned on that before any stuck check.
+	await internals.txm.trackAfterReceipt({ provider, cfg: { resendAfterMs: 0, maxResends: 3 } }, rec)
+	assert.equal(internals.txm.records.get(rec.id as string)?.status, 'stuck')
+	assert.equal(broadcasts, 0, 'the taken nonce is not replayed')
+	assert.equal(internals.txm.inflightCount(CHAIN, from), 0, 'the wallet no longer waits on this record')
+})

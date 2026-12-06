@@ -227,6 +227,7 @@ export class TxManager {
 	private postSignHook?: (client: string, address: string, internal: boolean) => Promise<void>
 	/** Terminal-save listeners (r2.7 B4a-fix3). In memory only: no timer, no chain read. */
 	private readonly terminalListeners = new Set<(rec: TxRecord) => void>()
+	private readonly inflightReleaseListeners = new Set<(chainId: number, address: string) => void>()
 
 	constructor(
 		chainCfg: Record<string, ChainConfig>,
@@ -341,6 +342,21 @@ export class TxManager {
 	onTerminal(listener: (rec: TxRecord) => void): () => void {
 		this.terminalListeners.add(listener)
 		return () => { this.terminalListeners.delete(listener) }
+	}
+
+	/**
+	 * Subscribes to the release of a pre-signature reservation (r2.7 B5g, S3-2). A reservation that ends before it signs lowers the in-flight count of its
+	 * wallet without any terminal save, so onTerminal alone cannot announce it. The listener runs inside doSend and must only read memory. No timer.
+	 */
+	onInflightRelease(listener: (chainId: number, address: string) => void): () => void {
+		this.inflightReleaseListeners.add(listener)
+		return () => { this.inflightReleaseListeners.delete(listener) }
+	}
+
+	private notifyInflightRelease(chainId: number, address: string): void {
+		for (const listener of [...this.inflightReleaseListeners]) {
+			try { listener(chainId, address) } catch { /* isolated: the reservation is already released */ }
+		}
 	}
 
 	spentToday(chainId: number, address: string): bigint {
@@ -1038,7 +1054,7 @@ export class TxManager {
 						try {
 							this.save(signed)
 						} catch (err) {
-							st.inflight.delete(signed.id)
+							st.inflight.delete(signed.id); this.notifyInflightRelease(req.chainId, from)
 							if (!req.clReservation && !attempt) st.next = nonce
 							throw err
 						}
@@ -1071,7 +1087,7 @@ export class TxManager {
 				if (budgetHeld !== 0n) this.releaseSpend(req.chainId, from, budgetHeld)
 			}
 		} finally {
-			if (reserved) st.inflight.delete(reservation)
+			if (reserved) { st.inflight.delete(reservation); this.notifyInflightRelease(req.chainId, from) }
 		}
 	}
 
@@ -1145,6 +1161,24 @@ export class TxManager {
 			}
 		}
 		return missing === rec.hashes.length ? 'other' : 'unknown'
+	}
+
+	/**
+	 * The stuck identification of a record whose nonce the account has used (r2.7 B5g, S3-6). Shared by the batch replay and the generic path, and run
+	 * before either replays. Returns true when the nonce is taken, so the caller must not replay; the record is STUCK when no known transaction holds it.
+	 */
+	private async markStuckIfNonceTaken(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
+		const latest = await ctx.provider.getTransactionCount(rec.from, 'latest')
+		if (latest <= rec.nonce) return false
+		const who = await this.identifyNonce(ctx, rec)
+		if (who === 'original' || who === 'replacement' || who === 'unknown') return true
+		const updated: TxRecord = { ...rec, status: 'stuck', updatedAt: new Date().toISOString() }
+		this.state(rec.chainId, rec.from).inflight.delete(rec.id)
+		this.state(rec.chainId, rec.from).next = null
+		this.save(updated)
+		this.audit.write({ event: 'tx.stuck', client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, nonce: rec.nonce, hash: rec.hash, reason: 'unidentified nonce occupant' })
+		this.alerter.send('critical', `replaced:${rec.id}`, `nonce ${rec.nonce} of ${rec.from} was consumed by a transaction that is not this task`)
+		return true
 	}
 
 	/** ours: this hash is in the pool or a block. nonce-used: the account nonce moved on. absent: still free. */
@@ -1354,7 +1388,9 @@ export class TxManager {
 		}
 		if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
 			// cl.withdrawNativeBatch (r2.7 B5c): only the durable original raw is rebroadcast, under the STOP check. No new nonce, no new price,
-			// and never the generic resend below. Without a trusted journal and an unlocked keyring the record waits.
+			// and never the generic resend below. Without a trusted journal and an unlocked keyring the record waits. The stuck check runs first
+			// (r2.7 B5g, S3-6): a nonce that another transaction took makes the record STUCK, and the replay never returns before that.
+			if (await this.markStuckIfNonceTaken(ctx, rec)) return
 			if (!this.keyring.unlocked || !this.clJournalTrusted || !work) return
 			await this.checkClStop(rec)
 			await rebroadcast(rec.raw)
@@ -1376,18 +1412,7 @@ export class TxManager {
 			await rebroadcast(rec.raw)
 			return
 		}
-		const latest = await ctx.provider.getTransactionCount(rec.from, 'latest')
-		if (latest > rec.nonce) {
-			const who = await this.identifyNonce(ctx, rec)
-			if (who === 'original' || who === 'replacement' || who === 'unknown') return
-			const updated: TxRecord = { ...rec, status: 'stuck', updatedAt: new Date().toISOString() }
-			this.state(rec.chainId, rec.from).inflight.delete(rec.id)
-			this.state(rec.chainId, rec.from).next = null
-			this.save(updated)
-			this.audit.write({ event: 'tx.stuck', client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, nonce: rec.nonce, hash: rec.hash, reason: 'unidentified nonce occupant' })
-			this.alerter.send('critical', `replaced:${rec.id}`, `nonce ${rec.nonce} of ${rec.from} was consumed by a transaction that is not this task`)
-			return
-		}
+		if (await this.markStuckIfNonceTaken(ctx, rec)) return
 		if (!this.keyring.unlocked) {
 			// Receipt reads above are allowed while locked. Do not rebroadcast or reprice.
 			if (age > ctx.cfg.resendAfterMs * (ctx.cfg.maxResends + 2)) {

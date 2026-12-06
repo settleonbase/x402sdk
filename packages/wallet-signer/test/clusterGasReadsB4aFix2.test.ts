@@ -206,7 +206,7 @@ async function fixture(t: TestContext) {
 		clAdmission: { ledgerId, ledgerInstanceId },
 		clSignerPool: { clusterTopUp: true,
 			client: CLIENT, keyArray: ARRAY, contract: CONTRACT, minWallets: 3, maxWallets: 3, growAtPending: 3,
-			growAfterMs: 50, cooldownMs: 100, minGasBalanceWei: '1', maxGrantGasPriceWei: '20000000',
+			minGasBalanceWei: '1', maxGrantGasPriceWei: '20000000',
 		},
 		claimStopObservation: {
 			client: CLIENT, array: ARRAY, chainId: CHAIN, projectionFile: projection, writerLeaseFile: lease,
