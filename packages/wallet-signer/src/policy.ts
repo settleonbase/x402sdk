@@ -9,12 +9,12 @@ import { denied } from './errors'
  * A client name is the CN of its mTLS certificate (or the name bound to a unix socket).
  */
 export type ArgRule = {
-	/** Scalar inputs only. Written on an ABI array input, it is refused when the policy is compiled (r2.7 B5a). */
+	/** Scalar inputs only. Written on an ABI array input, it is refused when the policy is compiled. */
 	eq?: string | number | boolean
 	/** '@denied' = denied-address list; '@registry' = any address the signer derived. Scalar inputs only, as eq. */
 	in?: '@denied' | '@compromised' | '@registry' | string[]
 	/**
-	 * Every element of an address[] input must be one of these literal addresses (r2.7 B5a). `in` cannot express this: it compares the
+	 * Every element of an address[] input must be one of these literal addresses. `in` cannot express this: it compares the
 	 * String() of the whole array. Literal addresses only; no @-lists.
 	 */
 	itemsIn?: string[]
@@ -300,7 +300,7 @@ function compileRule(client: string, array: string, r: CallRule): CompiledRule {
 			if ((ar.minItems !== undefined || ar.maxItems !== undefined) && !isArrayInput(frag, n)) {
 				throw new Error(`policy ${where}: arg ${idx} length rule is not an array in ${frag.format('sighash')}`)
 			}
-			// eq and in compare String(value): on an array that is the joined text, so one element can pass by accident. Refused (r2.7 B5a).
+			// eq and in compare String(value): on an array that is the joined text, so one element can pass by accident. Refused.
 			if ((ar.eq !== undefined || ar.in !== undefined) && isArrayInput(frag, n)) {
 				throw new Error(`policy ${where}: arg ${idx} is an array in ${frag.format('sighash')}; use itemsIn, eq and in are scalar-only`)
 			}
@@ -342,7 +342,7 @@ function checkArg(
 		if (rule.maxItems !== undefined && count > rule.maxItems) throw denied(`${name} length ${count} is above ${rule.maxItems}`)
 	}
 	if (rule.itemsIn !== undefined) {
-		// Every element, by index, is compared on its own; a refusal names the element that failed (r2.7 B5a).
+		// Every element, by index, is compared on its own; a refusal names the element that failed.
 		if (!Array.isArray(value)) throw denied(`${name} must be an array`)
 		const allowed = new Set(rule.itemsIn.map((x) => x.toLowerCase()))
 		for (let i = 0; i < value.length; i++) {

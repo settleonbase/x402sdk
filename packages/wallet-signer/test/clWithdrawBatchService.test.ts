@@ -1,5 +1,5 @@
 /**
- * r2.7 B5c service-level coverage for the batch withdraw under CL STOP: the broadcast-time STOP check, the replay of the original raw, the CL scope,
+ * Service-level coverage for the batch withdraw under CL STOP: the broadcast-time STOP check, the replay of the original raw, the CL scope,
  * the finalized gate for MINED, the local status socket, the readiness gate and the gas keeper wiring. darwin has no /usr/bin/flock, so the scope
  * fence (clStop.withWork) is replaced on the instance by a pass-through that records each route. Where a test expects a refusal, the STOP observation
  * is the real one (its projection branch runs on darwin). The transaction manager, keyring and cluster are real. Every keyring signature goes through
@@ -76,7 +76,7 @@ function answer(method: string, params: unknown[], chain: Chain): unknown {
 			return '0x' + RECEIPT_BLOCK.toString(16)
 		case 'eth_gasPrice':
 		case 'eth_maxPriorityFeePerGas':
-			// 0.01 Gwei, under the 0.03 Gwei batch fee ceiling the canonical rule now requires (r2.7 B5e, S2-6). Was 1 Gwei (0x3b9aca00).
+			// 0.01 Gwei, under the 0.03 Gwei batch fee ceiling the canonical rule now requires. Was 1 Gwei (0x3b9aca00).
 			return '0x989680'
 		case 'eth_getBalance':
 			return '0x3635c9adc5dea00000'
@@ -164,7 +164,7 @@ const batchRule = {
 }
 
 /** An unlocked service with the CL cluster attached. The fence is a pass-through that records routes. Wallets join the cluster only when `wallets` is true. */
-/** `keeper` is config.gasKeeper.enabled (default on, B5e S2-1): the cluster leases and tops up only with the keeper enabled. */
+/** `keeper` is config.gasKeeper.enabled (default on): the cluster leases and tops up only with the keeper enabled. */
 async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: boolean; keeper?: boolean; topUp?: boolean } = {}) {
 	const { wallets = true, realFence = false, keeper = true, topUp = true } = opts
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5c-')))
@@ -238,7 +238,7 @@ async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: bo
 	svc = new SignerService(loadConfig(join(dir, 'config.json')), undefined, ingress)
 	await svc.unlock(PASSWORD)
 	// The cluster leases only while the CL fence is open. darwin cannot take the flock, so the open phase is written in the product's durable format
-	// (a 0600 temp file, then rename), as B5b does.
+	// (a 0600 temp file, then rename), as the intake fixture does.
 	const generation = randomUUID()
 	const temp = join(dir, 'cl-scope-stop', `state-${randomUUID()}.tmp`)
 	writeFileSync(temp, JSON.stringify({ generation, phase: 'open' }), { mode: 0o600 })
@@ -263,7 +263,7 @@ async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: bo
 	return { svc, internals, members, raws, routes, chain, dir, signatures: countSignatures(t) }
 }
 
-/** Every observation is an open lease. Positive tests use it, as B5b does. */
+/** Every observation is an open lease. Positive tests use it, as the intake fixture does. */
 function openStopForTest(internals: Internals): void {
 	internals.openClStop = () => ({ recheck: async () => {}, close: () => {} })
 }
@@ -309,7 +309,7 @@ async function parkedBatch(t: TestContext, opts: { realFence?: boolean } = {}) {
 	return { ...f, request, observed, record }
 }
 
-test('B5c: a batch that meets STOP after it is queued and signed is never broadcast (broadcast-time STOP check)', async (t) => {
+test('a batch that meets STOP after it is queued and signed is never broadcast (broadcast-time STOP check)', async (t) => {
 	const { raws, signatures, observed, record } = await parkedBatch(t)
 	assert.equal(raws.length, 0, 'zero broadcasts after STOP')
 	assert.equal(signatures.count, 1, 'the signing check passed before STOP, so the one signature is the durable original')
@@ -317,9 +317,9 @@ test('B5c: a batch that meets STOP after it is queued and signed is never broadc
 	assert.equal(record.status, 'sent', 'the signed record waits for the replay and is not abandoned')
 })
 
-// Linux only: the real CL fence needs /usr/bin/flock, which darwin lacks. Evidence stays pending on a Linux host (r2.7 B5c).
-test('B5c: on Linux the real CL fence refuses the broadcast and the replay of a batch while STOP holds',
-	{ skip: process.platform === 'linux' ? false : 'needs /usr/bin/flock; pending Linux evidence (r2.7 B5c)' }, async (t) => {
+// Linux only: the real CL fence needs /usr/bin/flock, which darwin lacks. Evidence stays pending on a Linux host.
+test('on Linux the real CL fence refuses the broadcast and the replay of a batch while STOP holds',
+	{ skip: process.platform === 'linux' ? false : 'needs /usr/bin/flock; pending Linux evidence' }, async (t) => {
 	const { svc, raws, signatures, request } = await parkedBatch(t, { realFence: true })
 	const tx = svc.txm as unknown as Internals['txm']
 	const record = svc.txm.clWithdrawRecord(CLIENT, request.idempotencyKey).record!
@@ -330,7 +330,7 @@ test('B5c: on Linux the real CL fence refuses the broadcast and the replay of a 
 	assert.equal(signatures.count, 1)
 })
 
-test('B5c: a parked batch is not replayed while STOP holds', async (t) => {
+test('a parked batch is not replayed while STOP holds', async (t) => {
 	const { svc, raws, signatures, request } = await parkedBatch(t)
 	const tx = svc.txm as unknown as Internals['txm']
 	const record = svc.txm.clWithdrawRecord(CLIENT, request.idempotencyKey).record!
@@ -341,7 +341,7 @@ test('B5c: a parked batch is not replayed while STOP holds', async (t) => {
 	assert.equal(signatures.count, 1, 'no new signature')
 })
 
-test('B5c: once STOP is open a parked batch is rebroadcast only as its original raw, with the same nonce and hash', async (t) => {
+test('once STOP is open a parked batch is rebroadcast only as its original raw, with the same nonce and hash', async (t) => {
 	const { internals, svc, raws, signatures, request } = await parkedBatch(t)
 	openStopForTest(internals)
 	const tx = svc.txm as unknown as Internals['txm']
@@ -357,7 +357,7 @@ test('B5c: once STOP is open a parked batch is rebroadcast only as its original 
 	assert.equal(after.hash, record.hash)
 })
 
-test('B5c: an accepted batch is fenced on the CL scope object itself, whatever client or array it came with', async (t) => {
+test('an accepted batch is fenced on the CL scope object itself, whatever client or array it came with', async (t) => {
 	const { svc, internals, routes, signatures } = await fixture(t)
 	openStopForTest(internals)
 	await svc.acceptClPayment(CLIENT, requestFor([rowAt(1), rowAt(2)]) as never, AUTH, {} as ScopeWork)
@@ -365,7 +365,7 @@ test('B5c: an accepted batch is fenced on the CL scope object itself, whatever c
 	assert.ok(routes.some((route) => route === CL_SCOPE), 'the send is fenced on the CL scope object')
 })
 
-test('B5c: a plain sendTransaction of the batch selector is refused before any signing', async (t) => {
+test('a plain sendTransaction of the batch selector is refused before any signing', async (t) => {
 	const { svc, signatures } = await fixture(t)
 	const request = requestFor([rowAt(1), rowAt(2)])
 	await assert.rejects(svc.sendTransaction(CLIENT, { keyArray: ARRAY, chainId: CHAIN, to: CONTRACT, data: request.data, value: '0' } as never), (error: unknown) =>
@@ -373,7 +373,7 @@ test('B5c: a plain sendTransaction of the batch selector is refused before any s
 	assert.equal(signatures.count, 0)
 })
 
-test('B5c: an accepted withdraw request retries parked top-ups through the gas keeper (acceptClPayment → retryClusterHolds)', async (t) => {
+test('an accepted withdraw request retries parked top-ups through the gas keeper (acceptClPayment → retryClusterHolds)', async (t) => {
 	const { svc, internals, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const retries: unknown[] = []
@@ -383,7 +383,7 @@ test('B5c: an accepted withdraw request retries parked top-ups through the gas k
 	await waitUntil(() => signatures.count === 1, 5000)
 })
 
-test('B5c: a completed wallet is held by the gas keeper before it rejoins the cluster (clWalletCompletion → holdClusterWallet)', async (t) => {
+test('a completed wallet is held by the gas keeper before it rejoins the cluster (clWalletCompletion → holdClusterWallet)', async (t) => {
 	const { internals, members } = await fixture(t, { wallets: false })
 	const held: string[] = []
 	internals.gasKeeper.holdClusterWallet = async (address: string) => { held.push(address.toLowerCase()) }
@@ -391,10 +391,10 @@ test('B5c: a completed wallet is held by the gas keeper before it rejoins the cl
 	assert.deepEqual(held, [members[0]!.toLowerCase()], 'the completed wallet is checked once for its gas')
 })
 
-// Switch per B5f (R-SIG1r): the readiness gate is clSignerPool.clusterTopUp. Old: fixture(t, { keeper: false }) and reasons ['gas-keeper-disabled'].
-test('B5c: readiness is withheld without the cluster top-up switch, with a reason (fail closed)', async (t) => {
+// The readiness gate is clSignerPool.clusterTopUp. Earlier: fixture(t, { keeper: false }) and reasons ['gas-keeper-disabled'].
+test('readiness is withheld without the cluster top-up switch, with a reason (fail closed)', async (t) => {
 	const { svc, internals } = await fixture(t, { topUp: false })
-	// Readiness is event-maintained and synchronous since r2.7 B5d; the stub keeps the same answer shape.
+	// Readiness is event-maintained and synchronous; the stub keeps the same answer shape.
 	internals.clPool.readiness = () => ({ withdrawReady: true, fullyReady: true, wallets: [] })
 	const status = await svc.clReadinessStatus() as { withdrawReady: boolean; fullyReady: boolean; reasons: string[] }
 	assert.equal(status.withdrawReady, false)
@@ -402,7 +402,7 @@ test('B5c: readiness is withheld without the cluster top-up switch, with a reaso
 	assert.deepEqual(status.reasons, ['cluster-topup-disabled'])
 })
 
-test('B5c: status is QUEUED for an accepted key with no wallet, and UNKNOWN for an unknown key', async (t) => {
+test('status is QUEUED for an accepted key with no wallet, and UNKNOWN for an unknown key', async (t) => {
 	const { svc, internals } = await fixture(t, { wallets: false })
 	openStopForTest(internals)
 	const request = requestFor([rowAt(3), rowAt(4)])
@@ -415,7 +415,7 @@ test('B5c: status is QUEUED for an accepted key with no wallet, and UNKNOWN for 
 	assert.equal(unknown.status, 'UNKNOWN')
 })
 
-test('B5c: status is UNKNOWN_UNTRUSTED when the journal is not trusted, and only a local Unix caller may read it', async (t) => {
+test('status is UNKNOWN_UNTRUSTED when the journal is not trusted, and only a local Unix caller may read it', async (t) => {
 	const { svc, internals } = await fixture(t)
 	internals.txm.clJournalTrusted = false
 	const status = svc.getClWithdraw(CLIENT, { paymentKey: 'vdr-withdraw:0x' + '22'.repeat(32) }, true) as { status: string; epoch: string }
@@ -425,7 +425,7 @@ test('B5c: status is UNKNOWN_UNTRUSTED when the journal is not trusted, and only
 		error instanceof SignerError && error.code === ErrorCode.POLICY_DENIED)
 })
 
-test('B5c: MINED is reported only after the receipt block is finalized; before that the batch stays SENT', async (t) => {
+test('MINED is reported only after the receipt block is finalized; before that the batch stays SENT', async (t) => {
 	const { svc, internals, chain, raws, signatures, request } = await parkedBatch(t)
 	openStopForTest(internals)
 	const tx = svc.txm as unknown as Internals['txm']
@@ -474,7 +474,7 @@ function grantDeps(statePath: string, member: string, pm: string, adminsWord: st
 	} as never
 }
 
-test('B5c: a pmReconcile that confirms a grant admits the wallet at once (pmReconcile confirmed → admitClWallet)', async (t) => {
+test('a pmReconcile that confirms a grant admits the wallet at once (pmReconcile confirmed → admitClWallet)', async (t) => {
 	const { svc, internals, members, dir } = await fixture(t)
 	const member = members[0]!
 	const pm = (svc as unknown as { requireUnlocked(): { pm: string } }).requireUnlocked().pm
@@ -488,7 +488,7 @@ test('B5c: a pmReconcile that confirms a grant admits the wallet at once (pmReco
 	assert.deepEqual(admitted, [member.toLowerCase()], 'the confirmed wallet is admitted once')
 })
 
-test('B5c: a pmReconcile that does not confirm the grant admits nothing', async (t) => {
+test('a pmReconcile that does not confirm the grant admits nothing', async (t) => {
 	const { svc, internals, members, dir } = await fixture(t)
 	const member = members[0]!
 	const pm = (svc as unknown as { requireUnlocked(): { pm: string } }).requireUnlocked().pm

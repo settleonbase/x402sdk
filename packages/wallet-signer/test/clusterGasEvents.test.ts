@@ -1,5 +1,5 @@
 /**
- * r2.7 B4a-fix2 (R-PET26): cluster wallet balances are read only on events. These tests drive the keeper with stubs only: no network, no RPC.
+ * Cluster wallet balances are read only on events. These tests drive the keeper with stubs only: no network, no RPC.
  * Read counts are kept per address, so a timer that reads a cluster wallet shows up as a count above zero.
  */
 import assert from 'node:assert/strict'
@@ -38,7 +38,7 @@ function fixture() {
 	const sends: { idempotencyKey: string; value: bigint; to: string }[] = []
 	const audits: Record<string, unknown>[] = []
 	const lookups = { count: 0 }
-	// r2.7 B5f S2-4: retries inside one CLUSTER_RETRY_MIN_INTERVAL_MS window are coalesced; the clock is injected so tests choose when a window ends.
+	// Retries inside one CLUSTER_RETRY_MIN_INTERVAL_MS window are coalesced; the clock is injected so tests choose when a window ends.
 	let now = 1_000_000
 	const clock = () => now
 	const registry = {
@@ -69,7 +69,7 @@ function fixture() {
 			return { status: 'sent', hash, duplicate: false }
 		},
 		inflightCount: () => 0,
-		// Mirrors TxManager.onTerminal: a terminal save reaches every listener synchronously (r2.7 B4a-fix3).
+		// Mirrors TxManager.onTerminal: a terminal save reaches every listener synchronously.
 		onTerminal: (listener: (rec: unknown) => void) => {
 			terminalListeners.add(listener)
 			return () => { terminalListeners.delete(listener) }
@@ -101,7 +101,7 @@ function fixture() {
 	}
 }
 
-test('B4a-fix2 no tick: a periodic keeper pass reads no cluster balance and sends nothing, however long it runs', async (t) => {
+test('no tick: a periodic keeper pass reads no cluster balance and sends nothing, however long it runs', async (t) => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), LOW)
@@ -117,7 +117,7 @@ test('B4a-fix2 no tick: a periodic keeper pass reads no cluster balance and send
 	} finally { f.cleanup() }
 })
 
-test('B4a-fix2 completion: a sufficient balance is read once and releases the wallet at once', async () => {
+test('completion: a sufficient balance is read once and releases the wallet at once', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
@@ -131,7 +131,7 @@ test('B4a-fix2 completion: a sufficient balance is read once and releases the wa
 	} finally { f.cleanup() }
 })
 
-test('B4a-fix2 top-up: the balance is read before the top-up and once more after its confirmation, and the receipt alone is watched between', async (t) => {
+test('top-up: the balance is read before the top-up and once more after its confirmation, and the receipt alone is watched between', async (t) => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), LOW)
@@ -146,7 +146,7 @@ test('B4a-fix2 top-up: the balance is read before the top-up and once more after
 		t.mock.timers.tick(5_000)
 		await drain()
 		assert.equal(f.readsOf(W1), 1, 'no balance is read while the broadcast top-up is unconfirmed')
-		assert.equal(f.lookups.count, lookupsBefore, 'no timer polls the record: the wait is a terminal listener (r2.7 B4a-fix3)')
+		assert.equal(f.lookups.count, lookupsBefore, 'no timer polls the record: the wait is a terminal listener')
 		assert.equal(f.listenerCount(), 1, 'exactly one terminal listener waits for the broadcast top-up')
 		assert.equal(released, false)
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
@@ -159,7 +159,7 @@ test('B4a-fix2 top-up: the balance is read before the top-up and once more after
 	} finally { f.cleanup() }
 })
 
-test('B4a-fix2 failure parks: a parked wallet is retried by an event only, never by a timer', async (t) => {
+test('failure parks: a parked wallet is retried by an event only, never by a timer', async (t) => {
 	const f = fixture()
 	try {
 		f.balances.set(PM.toLowerCase(), 0n)
@@ -188,7 +188,7 @@ test('B4a-fix2 failure parks: a parked wallet is retried by an event only, never
 	} finally { f.cleanup() }
 })
 
-test('B4a-fix2 own completion: a wallet is not retried by its own event, but another wallet event retries it once', async () => {
+test('own completion: a wallet is not retried by its own event, but another wallet event retries it once', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(PM.toLowerCase(), 0n)
@@ -206,7 +206,7 @@ test('B4a-fix2 own completion: a wallet is not retried by its own event, but ano
 	} finally { f.cleanup() }
 })
 
-test('B4a-fix2 coalescing: events that arrive during a running attempt become one follow-up attempt', async () => {
+test('coalescing: events that arrive during a running attempt become one follow-up attempt', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(PM.toLowerCase(), 0n)
@@ -224,7 +224,7 @@ test('B4a-fix2 coalescing: events that arrive during a running attempt become on
 	} finally { f.cleanup() }
 })
 
-test('B4a-fix3 no deadline: a top-up confirmed long after the former 300 s bound still returns the wallet to the queue', async (t) => {
+test('no deadline: a top-up confirmed long after the former 300 s bound still returns the wallet to the queue', async (t) => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), LOW)
@@ -253,7 +253,7 @@ test('B4a-fix3 no deadline: a top-up confirmed long after the former 300 s bound
 	} finally { f.cleanup() }
 })
 
-test('B4a-fix2 threshold constant: a balance exactly at the threshold is never topped up by an event', async () => {
+test('threshold constant: a balance exactly at the threshold is never topped up by an event', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_THRESHOLD_WEI)

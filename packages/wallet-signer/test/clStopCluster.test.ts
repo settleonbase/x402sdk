@@ -1,5 +1,5 @@
 /**
- * r2.7 B3c service-level coverage for the CL cluster under STOP. The local RPC is a fake that answers eth_* only.
+ * Service-level coverage for the CL cluster under STOP. The local RPC is a fake that answers eth_* only.
  * The Claim STOP observation is a real file-based observation. Its open path needs a live Linux reporter, so these
  * tests use a stop projection, which the real observation refuses before any challenge (runs on darwin too).
  * The cluster worker is attached the way start() attaches it, but the pool's own enrollment loop is not started.
@@ -227,7 +227,7 @@ async function fixture(t: TestContext) {
 	return { svc, internals, wallets, raws, setFence: (phase: 'open' | 'acquired') => writeFence(phase, generation) }
 }
 
-test('B3c: a request queued while the CL scope is stopped is not leased, and resumes after STOP with no new event', async (t) => {
+test('a request queued while the CL scope is stopped is not leased, and resumes after STOP with no new event', async (t) => {
 	const { internals, wallets, setFence } = await fixture(t)
 	setFence('acquired')
 	const leased: string[] = []
@@ -241,7 +241,7 @@ test('B3c: a request queued while the CL scope is stopped is not leased, and res
 	assert.ok(wallets.includes(leased[0]!))
 })
 
-test('B3c: while the Claim STOP observation is active, cluster sends never reach the transaction manager', async (t) => {
+test('while the Claim STOP observation is active, cluster sends never reach the transaction manager', async (t) => {
 	const { internals, wallets } = await fixture(t)
 	const sends: unknown[] = []
 	internals.txm.send = async (request: unknown) => { sends.push(request); return {} }

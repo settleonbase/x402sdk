@@ -49,13 +49,13 @@ export const LAB_POSTSIGN_TARGET_WEI = 100_000_000_000_000_000n
  */
 export const LAB_POSTSIGN_MAX_FEE_WEI = 30_000_000n
 /**
- * CL signing-wallet cluster top-up (r2.7 B4a, R-PET23). Separate from the Lab post-sign constants above, which are not changed.
+ * CL signing-wallet cluster top-up. Separate from the Lab post-sign constants above, which are not changed.
  * A wallet below 0.001 CNET is topped up to 0.1 CNET, at no more than 0.03 Gwei, from the PM balance only.
  */
 export const CL_CLUSTER_CHAIN_ID = GAS_KEEPER_CHAIN_ID
 export const CL_CLUSTER_GAS_THRESHOLD_WEI = 1_000_000_000_000_000n
 export const CL_CLUSTER_GAS_TARGET_WEI = 100_000_000_000_000_000n
-/** Minimum spacing of event-driven cluster retry sweeps (r2.7 B5f, S2-4). Inside it a sweep is coalesced away; there is no timer (R-PET26). */
+/** Minimum spacing of event-driven cluster retry sweeps. Inside it a sweep is coalesced away; there is no timer. */
 export const CLUSTER_RETRY_MIN_INTERVAL_MS = 5_000
 export const CL_CLUSTER_GAS_MAX_FEE_WEI = 30_000_000n
 
@@ -263,7 +263,7 @@ export function activeArrayAddresses(registry: RegistryBody, chainId: number, ar
 }
 
 /**
- * Eligibility of a CL cluster signing wallet for a top-up (r2.7 B4a). It is deliberately not `isPostSignArrayTarget`: the wallet must be an
+ * Eligibility of a CL cluster signing wallet for a top-up. It is deliberately not `isPostSignArrayTarget`: the wallet must be an
  * ACTIVE member of the named CL array, not the PM, not denied, and a plain account. The PM is refused even if it is in the array.
  */
 export async function isClusterArrayTarget(
@@ -301,7 +301,7 @@ export type SpendRow = {
 type KeeperState = { version: 2; spend: SpendRow[] }
 
 type TopupReceipt = { hash?: string; status?: string; duplicate?: boolean }
-/** Statuses that settle a top-up row (settleOpenRow returns 'clear' for them); matches the txManager terminal statuses (r2.7 B4a-fix3). */
+/** Statuses that settle a top-up row (settleOpenRow returns 'clear' for them); matches the txManager terminal statuses. */
 const TERMINAL_TOPUP_STATUSES: ReadonlySet<string> = new Set(['mined', 'reverted', 'rejected'])
 
 /**
@@ -319,11 +319,11 @@ export class GasKeeper {
 	private queue: Promise<void> = Promise.resolve()
 	private postSignActive = new Map<string, Promise<void>>()
 	private clusterArray?: string
-	/** Receives each post-use balance of a cluster wallet (r2.7 B4b1). Set by enableClusterGas; it only observes. */
+	/** Receives each post-use balance of a cluster wallet. Set by enableClusterGas; it only observes. */
 	private clusterBalance?: (address: string, balanceWei: bigint) => void
 	/**
-	 * The cluster top-up switch (config.clSignerPool.clusterTopUp), given by enableClusterGas. False means no cluster top-up is attempted at all (r2.7 B5e,
-	 * S2-1). It is independent of config.gasKeeper.enabled and starts no timer (r2.7 B5f, R-SIG1r).
+	 * The cluster top-up switch (config.clSignerPool.clusterTopUp), given by enableClusterGas. False means no cluster top-up is attempted at all.
+	 * It is independent of config.gasKeeper.enabled and starts no timer.
 	 */
 	private clusterTopUpEnabled = false
 	/** When the last event-driven retry sweep started. */
@@ -335,7 +335,7 @@ export class GasKeeper {
 	private deferredSweep?: { unscoped: boolean; excepts: Set<string> }
 	/**
 	 * Wallets held out of the cluster queue until their top-up is confirmed. `busy` = an attempt is queued or running; `again` = an event
-	 * arrived meanwhile, so one more attempt follows (events are coalesced, never stacked). `watch` = the unsubscribe of the terminal-record listener that waits for a broadcast top-up (r2.7 B4a-fix3).
+	 * arrived meanwhile, so one more attempt follows (events are coalesced, never stacked). `watch` = the unsubscribe of the terminal-record listener that waits for a broadcast top-up.
 	 */
 	private readonly clusterHolds = new Map<string, { promise: Promise<void>; resolve: () => void; busy: boolean; again: boolean; watch?: () => void }>()
 
@@ -350,7 +350,7 @@ export class GasKeeper {
 		private readonly audit: AuditLog,
 		private readonly statePath: string,
 		private readonly postSignEnabled = false,
-		/** Clock of the retry-sweep spacing (r2.7 B5f, S2-4). Injected by tests; the default is the wall clock. */
+		/** Clock of the retry-sweep spacing. Injected by tests; the default is the wall clock. */
 		private readonly clock: () => number = Date.now,
 	) {}
 
@@ -372,7 +372,7 @@ export class GasKeeper {
 		this.stopped = true
 		if (this.timer !== undefined) clearTimeout(this.timer)
 		this.timer = undefined
-		// The bounded receipt watches of held cluster wallets end with the keeper; the next unlock requests a fresh attempt (r2.7 B4a-fix2).
+		// The bounded receipt watches of held cluster wallets end with the keeper; the next unlock requests a fresh attempt.
 		for (const hold of this.clusterHolds.values()) this.cancelTopupWatch(hold)
 	}
 
@@ -396,10 +396,10 @@ export class GasKeeper {
 	}
 
 	/**
-	 * Names the CL registry array whose ACTIVE members are cluster signing wallets (r2.7 B4a). Without it, no cluster top-up runs.
-	 * `observeBalance` gets every balance this keeper reads for a cluster wallet, which is the post-use check (r2.7 B4b1, R-PET26).
-	 * `topUpEnabled` is config.clSignerPool.clusterTopUp (r2.7 B5f, R-SIG1r; it was config.gasKeeper.enabled in B5e). It defaults to false: while it is false
-	 * every cluster top-up attempt defers and funds nothing (r2.7 B5e, S2-1). Enabling it starts no timer.
+	 * Names the CL registry array whose ACTIVE members are cluster signing wallets. Without it, no cluster top-up runs.
+	 * `observeBalance` gets every balance this keeper reads for a cluster wallet, which is the post-use check.
+	 * `topUpEnabled` is config.clSignerPool.clusterTopUp. It defaults to false: while it is false
+	 * every cluster top-up attempt defers and funds nothing. Enabling it starts no timer.
 	 */
 	enableClusterGas(arrayName: string, observeBalance?: (address: string, balanceWei: bigint) => void, topUpEnabled = false): void {
 		this.clusterArray = arrayName
@@ -408,9 +408,9 @@ export class GasKeeper {
 	}
 
 	/**
-	 * Holds a cluster wallet out of the queue until its top-up is confirmed (R-PET23, B4a). Resolves when the balance is at least
+	 * Holds a cluster wallet out of the queue until its top-up is confirmed. Resolves when the balance is at least
 	 * CL_CLUSTER_GAS_THRESHOLD_WEI after confirmation. A failed or unconfirmed attempt keeps the hold: the wallet never returns early.
-	 * Each call requests one attempt (r2.7 B4a-fix2): the caller is an event (completion, unlock or a request), never a timer. One open row
+	 * Each call requests one attempt: the caller is an event (completion, unlock or a request), never a timer. One open row
 	 * per wallet, so a repeated call never sends twice.
 	 */
 	holdClusterWallet(rawAddress: string): Promise<void> {
@@ -523,7 +523,7 @@ export class GasKeeper {
 	}
 
 	/**
-	 * Waits for the txManager to save the top-up record in a terminal status (r2.7 B4a-fix3). There is no deadline and no timer: the txManager
+	 * Waits for the txManager to save the top-up record in a terminal status. There is no deadline and no timer: the txManager
 	 * announces each terminal save from its own receipt handling, and that announcement gives one attempt. The wait reads no chain state and no
 	 * balance. A top-up whose record never turns terminal keeps its wallet held until a later event (completion, unlock or an admitted request).
 	 */
@@ -559,7 +559,7 @@ export class GasKeeper {
 		try {
 			const reg = this.registry()
 			const arrayName = this.clusterArray
-			// A disabled keeper tops up no cluster wallet, so the PM funds nothing here (r2.7 B5e, S2-1).
+			// A disabled keeper tops up no cluster wallet, so the PM funds nothing here.
 			if (!this.clusterTopUpEnabled) return defer('cluster-topup-disabled')
 			if (!arrayName || !reg || !this.keyring.pmAddress) return defer('registry-or-pm-unavailable')
 			if (!this.keyring.unlocked) return defer('signer-locked')
@@ -573,7 +573,7 @@ export class GasKeeper {
 			}
 			const state = this.loadState()
 			if (!state) return false
-			// The durable row is settled first. A busy row is watched by receipt only and reads no balance (r2.7 B4a-fix2, R-PET26).
+			// The durable row is settled first. A busy row is watched by receipt only and reads no balance.
 			let row = openRow(state, chainKey, lower)
 			let resumable = false
 			if (row) {
@@ -587,7 +587,7 @@ export class GasKeeper {
 				if (gate === 'resume') resumable = true
 				else row = undefined
 			}
-			// Exactly one balance read per attempt, after the row is settled: a confirmed top-up is read once more here (r2.7 B4a-fix2).
+			// Exactly one balance read per attempt, after the row is settled: a confirmed top-up is read once more here.
 			const balance = await this.readBalance(provider, address)
 			this.observeClusterBalance(address, balance)
 			if (!clusterTopUpNeeded(balance)) {
@@ -620,7 +620,7 @@ export class GasKeeper {
 			if (!sent) return defer('broadcast-failed', { idempotencyKey: row.idempotencyKey })
 			this.audit.write({ event: 'cl.cluster.gas.topup', chainId, address: lower, amountWei: row.amountWei, idempotencyKey: row.idempotencyKey })
 			if (row.status !== 'settled') {
-				// Broadcast but unconfirmed: the receipt alone is watched, bounded. No balance is read until it is confirmed (R-PET26).
+				// Broadcast but unconfirmed: the receipt alone is watched, bounded. No balance is read until it is confirmed.
 				this.watchTopupReceipt(lower, row)
 				return defer('topup-unconfirmed', { idempotencyKey: row.idempotencyKey })
 			}
@@ -634,7 +634,7 @@ export class GasKeeper {
 		}
 	}
 
-	/** Hands one post-use balance of a cluster wallet to its observer (r2.7 B4b1). Observation only; it never changes the top-up outcome. */
+	/** Hands one post-use balance of a cluster wallet to its observer. Observation only; it never changes the top-up outcome. */
 	private observeClusterBalance(address: string, balanceWei: bigint): void {
 		this.clusterBalance?.(address, balanceWei)
 	}
@@ -819,7 +819,7 @@ export class GasKeeper {
 		// Post-sign-only wallets (config `postSignArray`) are not periodic targets: keep them out of the oracle-owner selection so the periodic
 		// keeper neither funds them nor writes a refusal audit and a warn alert for them every cycle.
 		const postSignOnly = activeArrayAddresses(reg, chainId, cfg.postSignArray)
-		// CL cluster wallets (r2.7 B4a) have their own top-up path: outside the periodic targets and the shared caps, as the post-sign array is.
+		// CL cluster wallets have their own top-up path: outside the periodic targets and the shared caps, as the post-sign array is.
 		const clusterOnly = this.clusterArray ? activeArrayAddresses(reg, chainId, this.clusterArray) : new Set<string>()
 		const periodicWallets = wallets.filter((w) => !postSignOnly.has(w.toLowerCase()) && !clusterOnly.has(w.toLowerCase()))
 		const picked = await selectOracleOwnerRecipients(chainId, periodicWallets, reg, bad, p)

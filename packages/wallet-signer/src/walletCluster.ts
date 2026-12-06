@@ -1,7 +1,7 @@
 import { ErrorCode, SignerError, denied } from './errors'
 
 /**
- * CL signing-wallet cluster (r2.7 B3b). Requests and wallets are each served first in, first out.
+ * CL signing-wallet cluster. Requests and wallets are each served first in, first out.
  * - A request leases the first idle wallet, in queue order, that it accepts. Skipped wallets keep their place.
  * - A pre-signing failure tagged with that wallet (preSignWallet) parks only that wallet, and the request returns to the head.
  * - GAS_PRICE_TOO_HIGH is a wait: the wallet returns at once and the request retries at the head after a jittered backoff.
@@ -26,7 +26,7 @@ export type WalletClusterDeps = {
 	priceBackoffMs?: number
 	completionRetryMs?: number
 	random?(): number
-	/** Called after the request queue changes, on enqueue and on lease (r2.7 B4b2). Q_sign is evaluated on these events only; no timer. */
+	/** Called after the request queue changes, on enqueue and on lease. Q_sign is evaluated on these events only; no timer. */
 	queueChanged?(): void
 }
 
@@ -53,7 +53,7 @@ export class WalletCluster {
 	private readonly members = new Set<string>()
 	private readonly parked = new Set<string>()
 	private readonly completing = new Set<string>()
-	/** Membership changes (adds and forbidden removals). Exposed as membershipVersion; it is not the readiness epoch (r2.7 B4a-fix). */
+	/** Membership changes (adds and forbidden removals). Exposed as membershipVersion; it is not the readiness epoch. */
 	private membershipVersion = 0
 	private wakeTimer?: { cancel(): void }
 	private pumping = false
@@ -86,12 +86,12 @@ export class WalletCluster {
 		return this.requests.length
 	}
 
-	/** Keys of the requests that have not yet leased a wallet, in queue order (r2.7 B5g, S3-4). Local only. */
+	/** Keys of the requests that have not yet leased a wallet, in queue order. Local only. */
 	pendingKeys(): string[] {
 		return this.requests.map((request) => request.key)
 	}
 
-	/** True when the address is a member in any state (queued, leased, parked or completing). Read-only (r2.7 B4a-fix2). */
+	/** True when the address is a member in any state (queued, leased, parked or completing). Read-only. */
 	hasMember(address: string): boolean {
 		return this.members.has(address)
 	}

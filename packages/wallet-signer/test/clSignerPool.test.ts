@@ -29,7 +29,7 @@ function receiptFor(hash: string, event: 'RedeemAdminAdded' | 'AdminAdded', targ
 }
 
 /**
- * Fixture for the enrollment engine (r2.7 B4b2). Queue pressure is set by the test and reported with `noteQueue()`; the pool has no timer.
+ * Fixture for the enrollment engine. Queue pressure is set by the test and reported with `noteQueue()`; the pool has no timer.
  * `mode` is the expansion mode under test. Growth uses queueAbove 1 and sustainMs 0 so that a queue of 2 or 3 counts as pressure here.
  */
 function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
@@ -50,7 +50,7 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 	const audit: string[] = []
 	const calls: string[] = []
 	let sign = 0
-	let clock = Date.now() // r2.7 B5f S2-4: the kick window reads this clock through deps.now; the test advances it
+	let clock = Date.now() // the kick window reads this clock through deps.now; the test advances it
 	let grant: ReturnType<ClSignerPoolDeps['getGrant']>
 	let adminGrant: ReturnType<ClSignerPoolDeps['getGrant']>
 	let receiptIsFinal = false
@@ -162,7 +162,7 @@ function waitFor(check: () => boolean): Promise<void> {
 	})
 }
 
-/** What unlock does for each ACTIVE member: one redeem-role read, then the post-use Gas (r2.7 B4b1). */
+/** What unlock does for each ACTIVE member: one redeem-role read, then the post-use Gas. */
 async function seed(pool: ClSignerPool, addresses: string[] = [FIRST, SECOND]): Promise<void> {
 	for (const address of addresses) {
 		await pool.isRedeemAdmin(address)
@@ -177,7 +177,7 @@ test('CL pool stages one grant, reconciles a lost response after restart, and ad
 	f.setSign(3)
 	first.noteQueue()
 	await waitFor(() => f.grants.length === 1 && f.audit.includes('cl.pool.paused'))
-	// Old assertion (withCandidates observed [FIRST, SECOND] per request) is replaced by: the set is read with no chain access (r2.7 B4b1).
+	// Old assertion (withCandidates observed [FIRST, SECOND] per request) is replaced by: the set is read with no chain access.
 	const reads = f.calls.length
 	assert.deepEqual(await first.eligibleWallets(), [FIRST, SECOND])
 	assert.equal(f.calls.length, reads, 'eligibility reads no chain state')
@@ -197,25 +197,25 @@ test('CL pool stages one grant, reconciles a lost response after restart, and ad
 	assert.deepEqual(f.active, [FIRST, SECOND], 'a wrong grant log is refused before the array entry')
 	f.confirm()
 	const pauses = f.audit.filter((event) => event === 'cl.pool.paused').length
-	f.advance(5000) // r2.7 B5f S2-4: 5 s after the last kick on this pool
+	f.advance(5000) // 5 s after the last kick on this pool
 	resumed.noteQueue()
 	await waitFor(() => f.audit.filter((event) => event === 'cl.pool.paused').length > pauses)
 	assert.deepEqual(f.active, [FIRST, SECOND], 'a granted wallet cannot enter the array under STOP')
 	assert.equal(f.adminGrants.length, 0, 'no addAdmin under STOP')
 	assert.equal(f.grants.length, 1)
 	f.setStop(false)
-	f.advance(5000) // r2.7 B5f S2-4: 5 s after the last kick on this pool
+	f.advance(5000) // 5 s after the last kick on this pool
 	resumed.noteQueue()
 	await waitFor(() => f.adminGrants.length === 1)
-	// Old assertion (the wallet joined the array only after readback) is replaced: the array entry now precedes addAdmin (r2.7 B4b2, R-SIG1o).
+	// Old assertion (the wallet joined the array only after readback) is replaced: the array entry now precedes addAdmin.
 	assert.deepEqual(f.active, [FIRST, SECOND, STAGED])
 	assert.deepEqual(f.adminGrants, [STAGED])
 	f.confirmAdmin()
-	f.advance(5000) // r2.7 B5f S2-4: 5 s after the last kick on this pool
+	f.advance(5000) // 5 s after the last kick on this pool
 	resumed.noteQueue()
 	await waitFor(() => f.audit.includes('cl.pool.active'))
 	assert.deepEqual(f.activated, [STAGED])
-	// Old assertion (withCandidates returned [FIRST, SECOND, STAGED]) is kept; activation records the new member's redeem role and Gas (r2.7 B4b1).
+	// Old assertion (withCandidates returned [FIRST, SECOND, STAGED]) is kept; activation records the new member's redeem role and Gas.
 	assert.deepEqual(await resumed.eligibleWallets(), [FIRST, SECOND, STAGED])
 	assert.equal(f.grants.length, 1)
 	assert.equal(f.adminGrants.length, 1)
@@ -284,7 +284,7 @@ test('CL pool creates no wallet from queue pressure in the default manual mode',
 	await seed(pool)
 	f.setSign(5)
 	pool.noteQueue()
-	// Several queue events: a growth branch that ignored the mode would have planned and granted by now (R-PET22, r2.7 B4b1).
+	// Several queue events: a growth branch that ignored the mode would have planned and granted by now.
 	await new Promise((resolve) => setTimeout(resolve, 400))
 	assert.equal(f.audit.includes('cl.pool.planned'), false)
 	assert.equal(f.grants.length, 0)

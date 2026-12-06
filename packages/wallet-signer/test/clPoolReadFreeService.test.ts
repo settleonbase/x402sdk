@@ -1,7 +1,7 @@
 /**
- * r2.7 B4b1 service-level checks: the settlement eligibility is read-free once unlock has recorded each member's role and Gas, and the queue
+ * Service-level checks: the settlement eligibility is read-free once unlock has recorded each member's role and Gas, and the queue
  * pressure (Q_sign) counts cluster requests that still wait for a wallet. The local RPC is a fake that answers eth_* only and records every
- * call. Synthetic fixtures only: no network, no real account. The fixture mirrors clusterGasReadsB4aFix2.test.ts.
+ * call. Synthetic fixtures only: no network, no real account. The fixture mirrors clusterGasReads.test.ts.
  */
 import assert from 'node:assert/strict'
 import { chmodSync, chownSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -119,7 +119,7 @@ async function waitUntil(check: () => boolean, ms: number): Promise<boolean> {
 	return check()
 }
 
-/** Builds an unlocked service with three ACTIVE members: two redeemable, one not. Mirrors the B4a-fix2 fixture. */
+/** Builds an unlocked service with three ACTIVE members: two redeemable, one not. Mirrors the read-count fixture. */
 async function fixture(t: TestContext) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b4b1-')))
 	const uid = process.getuid!()
@@ -223,7 +223,7 @@ function touches(calls: Call[], wallet: string) {
 	return { balance, role }
 }
 
-test('B4b1 service: after unlock records the role and Gas of each member, the eligible set is read-free', async (t) => {
+test('service:after unlock records the role and Gas of each member, the eligible set is read-free', async (t) => {
 	const f = await fixture(t)
 	const [w1, w2, w3] = f.members as [string, string, string]
 	// Unlock is the event: wait until both redeemable members are admitted and the third member's role was read once.
@@ -239,7 +239,7 @@ test('B4b1 service: after unlock records the role and Gas of each member, the el
 	assert.equal(f.calls.length - before, 0, 'assessing the eligible set reads no chain state on any request')
 })
 
-test('B4b1 service: queue pressure Q_sign counts cluster requests that still wait for a wallet', async (t) => {
+test('service:queue pressure Q_sign counts cluster requests that still wait for a wallet', async (t) => {
 	const f = await fixture(t)
 	const [w1, w2] = f.members as [string, string, string]
 	assert.ok(await waitUntil(() => f.internals.clCluster!.hasMember(w1) && f.internals.clCluster!.hasMember(w2), 5_000), 'unlock admits the redeemable members')

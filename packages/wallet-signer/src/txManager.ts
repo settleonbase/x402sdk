@@ -106,7 +106,7 @@ export type SendRequest = {
 }
 
 export type TxStatus = 'sent' | 'mined' | 'reverted' | 'stuck' | 'rejected'
-/** Statuses that end a transaction's life in the journal: the listeners of onTerminal hear every save into one of them (r2.7 B4a-fix3). */
+/** Statuses that end a transaction's life in the journal: the listeners of onTerminal hear every save into one of them. */
 const TERMINAL_TX_STATUSES: ReadonlySet<TxStatus> = new Set<TxStatus>(['mined', 'reverted', 'rejected'])
 
 export type TxRecord = {
@@ -181,7 +181,7 @@ type ClTicketEvent = {
 	attempt?: number
 }
 function clTxScope(route: Pick<TxRecord, 'client' | 'array' | 'chainId' | 'to' | 'method' | 'data'>) {
-	// cl-withdraw-v1 batches are inside the CL STOP scope whatever client or array carried them (r2.7 B5c).
+	// cl-withdraw-v1 batches are inside the CL STOP scope whatever client or array carried them.
 	if (isClWithdrawBatchCall(route.chainId, route.to, route.data)) return CL_SCOPE
 	return route.client === 'cl-pool-redeem-admin' && route.array === 'PM' && route.chainId === CL_SCOPE.chainId &&
 		route.method === 'clPool.addRedeemAdmin' && route.to.toLowerCase() === '0xc71e246dd78b37c2fabc905d340932f28f503433'
@@ -225,7 +225,7 @@ export class TxManager {
 	private ownsWallet?: (array:string,address:string,recovery:boolean) => boolean
 	private walletSigning?: <T>(array:string,address:string,sign:()=>T) => T
 	private postSignHook?: (client: string, address: string, internal: boolean) => Promise<void>
-	/** Terminal-save listeners (r2.7 B4a-fix3). In memory only: no timer, no chain read. */
+	/** Terminal-save listeners. In memory only: no timer, no chain read. */
 	private readonly terminalListeners = new Set<(rec: TxRecord) => void>()
 	private readonly inflightReleaseListeners = new Set<(chainId: number, address: string) => void>()
 
@@ -330,14 +330,14 @@ export class TxManager {
 		return this.state(chainId, address).inflight.size
 	}
 
-	/** Journal trust and the record of one idempotency key for a client. Read-only; used by the CL withdraw status socket (r2.7 B5c). */
+	/** Journal trust and the record of one idempotency key for a client. Read-only; used by the CL withdraw status socket. */
 	clWithdrawRecord(client: string, key: string): { trusted: boolean; record?: TxRecord } {
 		return { trusted: this.clJournalTrusted, record: this.get({ idempotencyKey: key, client }) }
 	}
 
 	/**
 	 * Subscribes to every save of a record into a terminal status (mined, reverted or rejected). The listener runs inside save(), after the
-	 * record is in memory, so it must only read memory and must not await. Returns the unsubscribe function. No timer is involved (r2.7 B4a-fix3).
+	 * record is in memory, so it must only read memory and must not await. Returns the unsubscribe function. No timer is involved.
 	 */
 	onTerminal(listener: (rec: TxRecord) => void): () => void {
 		this.terminalListeners.add(listener)
@@ -345,7 +345,7 @@ export class TxManager {
 	}
 
 	/**
-	 * Subscribes to the release of a pre-signature reservation (r2.7 B5g, S3-2). A reservation that ends before it signs lowers the in-flight count of its
+	 * Subscribes to the release of a pre-signature reservation. A reservation that ends before it signs lowers the in-flight count of its
 	 * wallet without any terminal save, so onTerminal alone cannot announce it. The listener runs inside doSend and must only read memory. No timer.
 	 */
 	onInflightRelease(listener: (chainId: number, address: string) => void): () => void {
@@ -1115,7 +1115,7 @@ export class TxManager {
 	}
 
 	private async checkClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method' | 'clReservation' | 'data'>): Promise<void> {
-		// A batch withdraw is checked at signing and again at broadcast, like a settlement (r2.7 B5c, R-PET23 STOP scope).
+		// A batch withdraw is checked at signing and again at broadcast, like a settlement.
 		if (!request.clReservation && request.method !== 'clPool.addRedeemAdmin' && !isClWithdrawBatchCall(request.chainId, request.to, request.data)) return
 		if (!this.openClStop) throw new SignerError(ErrorCode.POLICY_DENIED, 'CL STOP observation unavailable')
 		const lease = this.openClStop(request)
@@ -1338,7 +1338,7 @@ export class TxManager {
 			if (rec.clReservation && (r.hash.toLowerCase() !== h.toLowerCase() || r.from.toLowerCase() !== rec.from.toLowerCase() ||
 				r.to?.toLowerCase() !== rec.to.toLowerCase() || !Number.isSafeInteger(r.blockNumber))) continue
 			if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
-				// A batch receipt is terminal only once its canonical block is finalized, so the wallet stays busy until then (r2.7 B5c, outline v2 problem 3).
+				// A batch receipt is terminal only once its canonical block is finalized, so the wallet stays busy until then.
 				if (r.hash.toLowerCase() !== h.toLowerCase() || r.from.toLowerCase() !== rec.from.toLowerCase() ||
 					r.to?.toLowerCase() !== rec.to.toLowerCase() || !Number.isSafeInteger(r.blockNumber)) continue
 				const finalized = await ctx.provider.getBlock('finalized')
@@ -1404,9 +1404,9 @@ export class TxManager {
 			this.verifyPreviousTransaction(rec)
 		}
 		if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
-			// cl.withdrawNativeBatch (r2.7 B5c): only the durable original raw is rebroadcast, under the STOP check. No new nonce, no new price,
+			// cl.withdrawNativeBatch: only the durable original raw is rebroadcast, under the STOP check. No new nonce, no new price,
 			// and never the generic resend below. Without a trusted journal and an unlocked keyring the record waits. The stuck check runs first
-			// (r2.7 B5g, S3-6): a nonce that another transaction took makes the record STUCK, and the replay never returns before that.
+			//: a nonce that another transaction took makes the record STUCK, and the replay never returns before that.
 			if (await this.markStuckIfNonceTaken(ctx, rec)) return
 			if (!this.keyring.unlocked || !this.clJournalTrusted || !work) return
 			await this.checkClStop(rec)

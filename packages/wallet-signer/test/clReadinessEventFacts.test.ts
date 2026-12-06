@@ -1,6 +1,6 @@
 /**
- * r2.7 B5d pool-level coverage: the readiness answer is event-maintained and reads no chain state (B0 D.3, R-PET26); a chain change is seen only at its
- * event; a failed admin read is recorded as not admin (fail closed); and the withdraw item bound of the canonical batch rule (B0 D.2, withdrawMaxItems).
+ * Pool-level coverage: the readiness answer is event-maintained and reads no chain state; a chain change is seen only at its
+ * event; a failed admin read is recorded as not admin (fail closed); and the withdraw item bound of the canonical batch rule (withdrawMaxItems).
  * Synthetic fixtures only. The provider is a stub: read-only, no RPC, no transaction.
  */
 import assert from 'node:assert/strict'
@@ -74,7 +74,7 @@ function pool(members: readonly string[], roles: Record<string, Roles>, opts: Op
 	}
 }
 
-/** The events that carry the facts (r2.7 B5d): admission reads the redeem role, a grant or admission reads the admin role, a Gas check records Gas. */
+/** The events that carry the facts: admission reads the redeem role, a grant or admission reads the admin role, a Gas check records Gas. */
 async function seed(p: ClSignerPool, members: readonly string[], roles: Record<string, Roles>): Promise<void> {
 	for (const member of members) {
 		await p.isRedeemAdmin(member)
@@ -85,7 +85,7 @@ async function seed(p: ClSignerPool, members: readonly string[], roles: Record<s
 
 const ALL_FUNDED: Record<string, Roles> = Object.fromEntries([A, B, C, D].map((w) => [w.toLowerCase(), { admin: true, redeem: true, balance: FUNDED }]))
 
-test('B5d readiness reads no chain state: repeated answers leave the provider untouched (R-PET26)', async () => {
+test('readiness reads no chain state: repeated answers leave the provider untouched', async () => {
 	const f = pool([A, B, C, D], ALL_FUNDED)
 	try {
 		await seed(f.pool, [A, B, C, D], ALL_FUNDED)
@@ -95,7 +95,7 @@ test('B5d readiness reads no chain state: repeated answers leave the provider un
 	} finally { f.cleanup() }
 })
 
-test('B5d a chain change is seen only at its event: readiness holds the recorded fact until readAdmin runs', async () => {
+test('a chain change is seen only at its event: readiness holds the recorded fact until readAdmin runs', async () => {
 	const roles: Record<string, Roles> = { ...ALL_FUNDED, [A.toLowerCase()]: { admin: false, redeem: true, balance: FUNDED } }
 	const f = pool([A, B, C, D], roles)
 	try {
@@ -104,13 +104,13 @@ test('B5d a chain change is seen only at its event: readiness holds the recorded
 		// The grant happens on chain; no event has read it yet, so the answer does not change.
 		roles[A.toLowerCase()] = { admin: true, redeem: true, balance: FUNDED }
 		assert.equal(f.pool.readiness().wallets[0]!.roles.admin, false, 'no read between events')
-		// The admin read is the grant event (r2.7 B5d).
+		// The admin read is the grant event.
 		assert.equal(await f.pool.readAdmin(A), true)
 		assert.equal(f.pool.readiness().wallets[0]!.roles.admin, true)
 	} finally { f.cleanup() }
 })
 
-test('B5d a member no event has recorded is not ready and reports zero Gas (fail closed)', async () => {
+test('a member no event has recorded is not ready and reports zero Gas (fail closed)', async () => {
 	const f = pool([A, B, C, D], ALL_FUNDED)
 	try {
 		const status = f.pool.readiness()
@@ -121,7 +121,7 @@ test('B5d a member no event has recorded is not ready and reports zero Gas (fail
 	} finally { f.cleanup() }
 })
 
-test('B5d a failed admin read records the member as not admin (fail closed)', async () => {
+test('a failed admin read records the member as not admin (fail closed)', async () => {
 	const opts = { failAdmin: false }
 	const f = pool([A, B, C, D], ALL_FUNDED, opts)
 	try {
@@ -149,7 +149,7 @@ const batchRule = (maxItems: [number, number], extra: Partial<ClPolicyRuleShape>
 	...extra,
 })
 
-test('B5d withdrawMaxItems: the route bound is the smaller of the two canonical maxItems, and 0 without a canonical batch rule', () => {
+test('withdrawMaxItems: the route bound is the smaller of the two canonical maxItems, and 0 without a canonical batch rule', () => {
 	assert.equal(clBatchMaxItems([batchRule([20, 50])], CONTRACT), 20, 'the recipient bound binds')
 	assert.equal(clBatchMaxItems([batchRule([50, 30])], CONTRACT), 30, 'the amount bound binds')
 	assert.equal(clBatchMaxItems([batchRule([12, 50]), batchRule([40, 40])], CONTRACT), 12, 'the smallest across batch rules')

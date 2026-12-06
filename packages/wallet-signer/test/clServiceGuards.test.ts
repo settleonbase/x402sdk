@@ -1,6 +1,6 @@
 /**
- * r2.7 B5g: the review items of RV2 S3-1 to S3-7 (outline: B0 H, R-SIG1s, R-PET25, R-PET26). The service here is real and unlocked; it has no RPC server,
- * no worker and no gas keeper, so no chain read succeeds and no timer runs. Each test names the RV2 item it covers.
+ * Guards on the event-driven cluster paths and the locked, PM and batch paths. The service here is real and unlocked; it has no RPC server,
+ * no worker and no gas keeper, so no chain read succeeds and no timer runs. Each test names the guard it covers.
  */
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
@@ -107,7 +107,7 @@ type Internals = {
 
 const internalsOf = (svc: SignerService) => svc as unknown as Internals
 
-// S3-2: the waiter re-reads the in-flight count on each event and arms no timer.
+// The waiter re-reads the in-flight count on each event and arms no timer.
 
 /** Counts the timers armed in the window (setTimeout and setInterval). Restores the originals when `restore` is called. */
 function countTimers() {
@@ -126,7 +126,7 @@ function countTimers() {
 
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-test('a cluster completion waits on events and arms no timer: an event on a busy wallet does not wake it (r2.7 B5g, S3-2, B0 H)', async () => {
+test('a cluster completion waits on events and arms no timer: an event on a busy wallet does not wake it', async () => {
 	const inflight = new Map<string, number>([['0xwallet', 2], ['0xother', 1]])
 	const waiters = new ClCompletionWaiters((wallet) => inflight.get(wallet) ?? 0)
 	const timers = countTimers()
@@ -151,8 +151,8 @@ test('a cluster completion waits on events and arms no timer: an event on a busy
 	}
 })
 
-// S3-1: a locked service answers readiness as not ready, with the reason `locked`, and reads no pool state.
-test('readiness while locked is a not-ready answer with reason locked and reads no registry (r2.7 B5g, S3-1)', async (t) => {
+// A locked service answers readiness as not ready, with the reason `locked`, and reads no pool state.
+test('readiness while locked is a not-ready answer with reason locked and reads no registry', async (t) => {
 	const { svc } = await service(t, { pool: true })
 	const open = svc.clReadinessStatus() as { reasons: string[] }
 	assert.equal(open.reasons.includes('locked'), false)
@@ -164,8 +164,8 @@ test('readiness while locked is a not-ready answer with reason locked and reads 
 	assert.equal(locked.expansion, null, 'the expansion block needs the registry, so it is null while locked')
 })
 
-// S3-3: the PM stays excluded from the cluster while locked, including after the lock, as admitClWallet's await can span it.
-test('the PM is refused as a cluster member while locked, from the address cached at unlock (r2.7 B5g, S3-3, R-PET25)', async (t) => {
+// The PM stays excluded from the cluster while locked, including after the lock, as admitClWallet's await can span it.
+test('the PM is refused as a cluster member while locked, from the address cached at unlock', async (t) => {
 	const { svc } = await service(t, { pool: true })
 	const internals = internalsOf(svc)
 	const cluster = internals.createClCluster(internals.clPool)
@@ -174,9 +174,9 @@ test('the PM is refused as a cluster member while locked, from the address cache
 	assert.throws(() => cluster.addWallet(pm), { code: ErrorCode.POLICY_DENIED })
 })
 
-// S3-4: a child that waits in the cluster is counted once. Three queued children, two of them waiting in the cluster, and one other cluster request:
+// A child that waits in the cluster is counted once. Three queued children, two of them waiting in the cluster, and one other cluster request:
 // (3 - 2) queued children plus 3 cluster requests = 4. A naive sum gives 5.
-test('Q_sign counts a child waiting in the cluster once, as its cluster request (r2.7 B5g, S3-4)', async (t) => {
+test('Q_sign counts a child waiting in the cluster once, as its cluster request', async (t) => {
 	const { svc, dir } = await service(t, { pool: true })
 	const internals = internalsOf(svc)
 	const db = new DatabaseSync(join(dir, 'cl-admission.sqlite'))
@@ -195,12 +195,12 @@ test('Q_sign counts a child waiting in the cluster once, as its cluster request 
 	assert.equal(answer.expansion.queue, 4)
 })
 
-// S3-7: the batch selector is refused by direct sends and signs, whatever the STOP switch says.
-test('direct sendTransaction and signTransaction refuse the batch withdraw selector whether the STOP switch is on or off (r2.7 B5g, S3-7)', async (t) => {
+// The batch selector is refused by direct sends and signs, whatever the STOP switch says.
+test('direct sendTransaction and signTransaction refuse the batch withdraw selector whether the STOP switch is on or off', async (t) => {
 	for (const scopeStop of [false, true]) {
 		const { svc } = await service(t, { pool: false, scopeStop })
 		const member = internalsOf(svc).activeAddresses(ARRAY)[0]!
-		// The refusal texts are the existing ones (B5c pins the sendTransaction text): the batch selector gets the same refusal as the switched-on path.
+		// The refusal texts are the existing ones (a test pins the sendTransaction text): the batch selector gets the same refusal as the switched-on path.
 		await assert.rejects(
 			svc.sendTransaction(CLIENT, { keyArray: ARRAY, chainId: String(CHAIN), to: CONTRACT, data: BATCH_DATA, value: '0' } as never),
 			(error: unknown) => /authenticated guarded admission/.test((error as Error).message),
@@ -214,8 +214,8 @@ test('direct sendTransaction and signTransaction refuse the batch withdraw selec
 	}
 })
 
-// S3-6: a batch record whose nonce another transaction took is STUCK, and it is not replayed. The replay used to return first.
-test('a batch withdraw whose nonce another transaction took becomes STUCK and is not replayed (r2.7 B5g, S3-6)', async (t) => {
+// A batch record whose nonce another transaction took is STUCK, and it is not replayed. The replay used to return first.
+test('a batch withdraw whose nonce another transaction took becomes STUCK and is not replayed', async (t) => {
 	const { svc } = await service(t, { pool: false })
 	const internals = internalsOf(svc)
 	const from = internals.activeAddresses(ARRAY)[0]!

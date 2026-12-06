@@ -44,9 +44,9 @@ function fixture(members: string[] = [W1]) {
 	const alerts: { level: string; code: string }[] = []
 	const audits: Record<string, unknown>[] = []
 	const flags = { failSend: false }
-	/** Balance reads of the provider (r2.7 B5f S2-4: a retry burst must read nothing inside its window). */
+	/** Balance reads of the provider (a retry burst must read nothing inside its window). */
 	const reads = { balance: 0 }
-	// Each retry sweep asks the clock once, so every call here is a new 5 s event window: the existing cases keep their one-sweep-per-call meaning (r2.7 B5f).
+	// Each retry sweep asks the clock once, so every call here is a new 5 s event window: the existing cases keep their one-sweep-per-call meaning.
 	let advancingTime = 1_000_000
 	const advancingClock = () => (advancingTime += CLUSTER_RETRY_MIN_INTERVAL_MS)
 	const keyring = { unlocked: true, pmAddress: PM }
@@ -71,7 +71,7 @@ function fixture(members: string[] = [W1]) {
 			return { status: 'sent', hash, duplicate: false }
 		},
 		inflightCount: () => 0,
-		// Mirrors TxManager.onTerminal: markMined announces the saved terminal record to every listener (r2.7 B4a-fix3).
+		// Mirrors TxManager.onTerminal: markMined announces the saved terminal record to every listener.
 		onTerminal: (listener: (rec: unknown) => void) => {
 			terminalListeners.add(listener)
 			return () => { terminalListeners.delete(listener) }
@@ -95,13 +95,13 @@ function fixture(members: string[] = [W1]) {
 			rec.status = 'mined'
 			for (const listener of [...terminalListeners]) listener({ client: GAS_KEEPER_CLIENT, idempotencyKey: key, status: 'mined', hash: rec.hash })
 		},
-		// Stops every keeper first, so no bounded receipt watch outlives the directory (r2.7 B4a-fix2).
+		// Stops every keeper first, so no bounded receipt watch outlives the directory.
 		cleanup: () => { for (const keeper of keepers) keeper.stop(); rmSync(dir, { recursive: true, force: true }) },
 	}
 }
 
-// B5e S2-1 (switch per B5f, R-SIG1r): the old title read "with the gas keeper disabled ... deferred as gas-keeper-disabled". The gate is now the cluster top-up switch.
-test('B5e S2-1: with the cluster top-up switch off a cluster wallet is deferred as cluster-topup-disabled, and no top-up is sent', async () => {
+// The old title read "with the gas keeper disabled ... deferred as gas-keeper-disabled". The gate is now the cluster top-up switch.
+test('with the cluster top-up switch off a cluster wallet is deferred as cluster-topup-disabled, and no top-up is sent', async () => {
 	const f = fixture()
 	try {
 		const disabled = f.build(false)
@@ -117,9 +117,9 @@ test('B5e S2-1: with the cluster top-up switch off a cluster wallet is deferred 
 	}
 })
 
-// r2.7 B5f S2-1 (R-SIG1r): the cluster top-up switch is on while the gas keeper is never started (no periodic loop). The post-use top-up runs with no timer.
+// The cluster top-up switch is on while the gas keeper is never started (no periodic loop). The post-use top-up runs with no timer.
 // Negative control: a switch that also starts the keeper loop turns this test red, because a timer is then created.
-test('B5f S2-1: with the cluster top-up switch on and the gas keeper never started, a post-use top-up runs with zero timers (R-SIG1r)', async () => {
+test('with the cluster top-up switch on and the gas keeper never started, a post-use top-up runs with zero timers', async () => {
 	const f = fixture()
 	const realSetTimeout = globalThis.setTimeout
 	const realSetInterval = globalThis.setInterval
@@ -148,8 +148,8 @@ test('B5f S2-1: with the cluster top-up switch on and the gas keeper never start
 	}
 })
 
-// r2.7 B5f S2-4: retry sweeps are coalesced by a 5 s window and read the chain only when a sweep runs. No timer is involved.
-test('B5f S2-4: a burst of retry events inside one 5 s window reads nothing; the first event after the window runs one sweep', async () => {
+// Retry sweeps are coalesced by a 5 s window and read the chain only when a sweep runs. No timer is involved.
+test('a burst of retry events inside one 5 s window reads nothing; the first event after the window runs one sweep', async () => {
 	const f = fixture()
 	try {
 		let now = 1_000_000
@@ -180,7 +180,7 @@ test('B5f S2-4: a burst of retry events inside one 5 s window reads nothing; the
 	}
 })
 
-test('B4a top-up: a wallet below 0.001 CNET is topped up to 0.1 and released only after the top-up is confirmed', async () => {
+test('top-up: a wallet below 0.001 CNET is topped up to 0.1 and released only after the top-up is confirmed', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), LOW)
@@ -209,7 +209,7 @@ test('B4a top-up: a wallet below 0.001 CNET is topped up to 0.1 and released onl
 	} finally { f.cleanup() }
 })
 
-test('B4a failure parks: PM short means no broadcast and a critical alert; a later event tops up once the PM is funded', async () => {
+test('failure parks: PM short means no broadcast and a critical alert; a later event tops up once the PM is funded', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(PM.toLowerCase(), 0n)
@@ -236,7 +236,7 @@ test('B4a failure parks: PM short means no broadcast and a critical alert; a lat
 	} finally { f.cleanup() }
 })
 
-test('B4a failure parks: a refused broadcast releases its row, and the next event uses a new attempt key', async () => {
+test('failure parks: a refused broadcast releases its row, and the next event uses a new attempt key', async () => {
 	const f = fixture()
 	try {
 		f.flags.failSend = true
@@ -260,7 +260,7 @@ test('B4a failure parks: a refused broadcast releases its row, and the next even
 	} finally { f.cleanup() }
 })
 
-test('B4a one open row per wallet: a repeated hold and repeated events while pending never send twice', async () => {
+test('one open row per wallet: a repeated hold and repeated events while pending never send twice', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), 0n)
@@ -275,7 +275,7 @@ test('B4a one open row per wallet: a repeated hold and repeated events while pen
 	} finally { f.cleanup() }
 })
 
-test('B4a fee cap: above 0.03 Gwei no row is written and nothing is sent; at the cap the top-up proceeds', async () => {
+test('fee cap: above 0.03 Gwei no row is written and nothing is sent; at the cap the top-up proceeds', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), 0n)
@@ -297,7 +297,7 @@ test('B4a fee cap: above 0.03 Gwei no row is written and nothing is sent; at the
 	} finally { f.cleanup() }
 })
 
-test('B4a threshold: exactly 0.001 CNET needs no top-up, and one wei less does', async () => {
+test('threshold: exactly 0.001 CNET needs no top-up, and one wei less does', async () => {
 	const f = fixture([W1, W2])
 	try {
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_THRESHOLD_WEI)
@@ -315,11 +315,11 @@ test('B4a threshold: exactly 0.001 CNET needs no top-up, and one wei less does',
 	} finally { f.cleanup() }
 })
 
-test('B4a eligibility: the PM, a denied address, a contract and a non-member are refused with no broadcast', async () => {
+test('eligibility: the PM, a denied address, a contract and a non-member are refused with no broadcast', async () => {
 	const f = fixture([W1, DENIED, PM, CONTRACT])
 	try {
 		f.codes.set(CONTRACT.toLowerCase(), '0x6080604052')
-		// W1 is an eligible member and funded. Only held addresses are attempted (event-driven, r2.7 B4a-fix2); W1 is never held here.
+		// W1 is an eligible member and funded. Only held addresses are attempted (event-driven); W1 is never held here.
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
 		for (const wallet of [PM, DENIED, CONTRACT, OUTSIDER]) void f.gk.holdClusterWallet(wallet)
 		await drain()
@@ -334,7 +334,7 @@ test('B4a eligibility: the PM, a denied address, a contract and a non-member are
 	} finally { f.cleanup() }
 })
 
-test('B4a restart: a pending row survives a new keeper instance and is resumed by its key, never re-sent', async () => {
+test('restart: a pending row survives a new keeper instance and is resumed by its key, never re-sent', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), 0n)
@@ -356,7 +356,7 @@ test('B4a restart: a pending row survives a new keeper instance and is resumed b
 	} finally { f.cleanup() }
 })
 
-test('B4a crash before broadcast: a saved but unsent row is resumed with its own key and amount', async () => {
+test('crash before broadcast: a saved but unsent row is resumed with its own key and amount', async () => {
 	const f = fixture()
 	try {
 		const key = gasKeeperTopupIdempotencyKey(CNET_CHAIN, W1, 1)
@@ -374,7 +374,7 @@ test('B4a crash before broadcast: a saved but unsent row is resumed with its own
 	} finally { f.cleanup() }
 })
 
-test('B4a locked signer: the hold waits without sending, and resumes after unlock', async () => {
+test('locked signer: the hold waits without sending, and resumes after unlock', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), 0n)
@@ -397,7 +397,7 @@ test('B4a locked signer: the hold waits without sending, and resumes after unloc
 	} finally { f.cleanup() }
 })
 
-test('B4a composition: a cluster wallet stays out of the queue until its top-up is confirmed, then rejoins at the tail', async () => {
+test('composition: a cluster wallet stays out of the queue until its top-up is confirmed, then rejoins at the tail', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), 0n)
@@ -424,7 +424,7 @@ test('B4a composition: a cluster wallet stays out of the queue until its top-up 
 	} finally { f.cleanup() }
 })
 
-test('B4a constants: the Lab post-sign constants are unchanged and the cluster constants are separate', () => {
+test('constants: the Lab post-sign constants are unchanged and the cluster constants are separate', () => {
 	assert.equal(LAB_POSTSIGN_THRESHOLD_WEI, 10n ** 16n)
 	assert.equal(LAB_POSTSIGN_TARGET_WEI, 10n ** 17n)
 	assert.equal(LAB_POSTSIGN_MAX_FEE_WEI, 30_000_000n)

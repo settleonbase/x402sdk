@@ -1,5 +1,5 @@
 /**
- * r2.7 B5b service-level coverage for cl-withdraw-v1 intake. The local RPC answers eth_* only, and every broadcast is recorded. Every keyring
+ * Service-level coverage for cl-withdraw-v1 intake. The local RPC answers eth_* only, and every broadcast is recorded. Every keyring
  * signature goes through Keyring.prototype.signDigest, so a counter on that method is the signing count. The CL STOP observation is the real one
  * where a test says so. Positive tests replace only the instance's openClStop with an open lease, because the real observation needs a live
  * challenge reporter (Linux only). The transaction manager is real in every test.
@@ -26,7 +26,7 @@ import { createVaultJson } from '../src/vault'
 import type { ScopeWork } from '../src/clScopeStop'
 
 const CLIENT = 'vdr-payout'
-// The configuration check requires the durable CL scope names (CL_SCOPE), as the B3c fixture uses.
+// The configuration check requires the durable CL scope names (CL_SCOPE), as the stop-cluster fixture uses.
 const ARRAY = 'beamio_vdr_payout'
 const CHAIN = 224422
 const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
@@ -54,7 +54,7 @@ type Internals = {
 	activeAddresses(array: string): string[]
 	openClStop(request: unknown, forSigning?: boolean): { recheck(): Promise<void>; close(): void }
 	txm: { send(request: unknown): Promise<unknown> }
-	// r2.7 B5d: the refusal map and the queue of accepted keys, read or seeded by the B5d tests.
+	// The refusal map and the queue of accepted keys, read or seeded by the refusal tests.
 	clWithdrawRefusals: Map<string, { code: number; reason: string }>
 	clWithdrawQueued: Map<string, { fingerprint: string; phase: string }>
 	noteWithdrawRefusal(client: string, paymentKey: string, error: unknown): void
@@ -62,14 +62,14 @@ type Internals = {
 
 function answer(method: string, params: unknown[]): unknown {
 	switch (method) {
-		// Chain 224422 is 0x36ca6. The checkChain path reads this value (r2.7 B4a-fix2 notes).
+		// Chain 224422 is 0x36ca6. The checkChain path reads this value.
 		case 'eth_chainId':
 			return '0x36ca6'
 		case 'eth_blockNumber':
 			return '0x10'
 		case 'eth_gasPrice':
 		case 'eth_maxPriorityFeePerGas':
-			return '0x989680' // 0.01 Gwei, under the 0.03 Gwei batch fee ceiling (r2.7 B5e, S2-6). Was 1 Gwei (0x3b9aca00).
+			return '0x989680' // 0.01 Gwei, under the 0.03 Gwei batch fee ceiling. Was 1 Gwei (0x3b9aca00).
 		case 'eth_getBalance':
 			return '0x3635c9adc5dea00000'
 		case 'eth_getTransactionCount':
@@ -146,7 +146,7 @@ function countSignatures(t: TestContext): { count: number } {
 	return counter
 }
 
-/** The canonical batch rule. `maxItems` bounds both arrays; the default 50 is the policy bound (r2.7 B5d withdrawMaxItems tests use a smaller one). */
+/** The canonical batch rule. `maxItems` bounds both arrays; the default 50 is the policy bound (the withdrawMaxItems tests use a smaller one). */
 const batchRule = (maxItems = 50) => ({
 	to: CONTRACT,
 	selectors: ['withdrawNativeBatch(address[],uint256[])'],
@@ -157,7 +157,7 @@ const batchRule = (maxItems = 50) => ({
 })
 const singleRule = { to: CONTRACT, selectors: ['withdrawNative(address,uint256)'], maxValueWei: '0', maxGas: 200000, args: { '0': { in: [POOL, PROJECT] } } }
 
-/** `keeper` is config.gasKeeper.enabled (default on: the withdraw and cluster tests need it, B5e S2-1). `price` is the chain 224422 fee ceiling of the grant (B5e S2-6); null omits it. */
+/** `keeper` is config.gasKeeper.enabled (default on: the withdraw and cluster tests need it). `price` is the chain 224422 fee ceiling of the grant; null omits it. */
 type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean; maxItems?: number; keeper?: boolean; price?: number | null; topUp?: boolean }
 
 /** An unlocked service with the CL cluster attached and the CL STOP fence open. Wallets join the cluster only when `wallets` is true. */
@@ -285,7 +285,7 @@ function refusal(code: number) {
 	return (error: unknown) => error instanceof SignerError && error.code === code
 }
 
-test('B5b: an accepted batch is queued, leased to one cluster wallet, and handed to the transaction manager once in canonical form', async (t) => {
+test('an accepted batch is queued, leased to one cluster wallet, and handed to the transaction manager once in canonical form', async (t) => {
 	const { svc, internals, members } = await fixture(t)
 	openStopForTest(internals)
 	const sends = recordSends(internals)
@@ -308,8 +308,8 @@ test('B5b: an accepted batch is queued, leased to one cluster wallet, and handed
 })
 
 // Linux only: the real transaction manager needs /usr/bin/flock for the scope fence, which darwin lacks. Evidence stays pending on a Linux host.
-test('B5b: on Linux the real transaction manager signs once and broadcasts the canonical batch once',
-	{ skip: process.platform === 'linux' ? false : 'needs /usr/bin/flock; pending Linux evidence (r2.7 B5b)' }, async (t) => {
+test('on Linux the real transaction manager signs once and broadcasts the canonical batch once',
+	{ skip: process.platform === 'linux' ? false : 'needs /usr/bin/flock; pending Linux evidence' }, async (t) => {
 	const { svc, internals, members, raws, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const request = requestFor([rowAt(1), rowAt(2)])
@@ -325,7 +325,7 @@ test('B5b: on Linux the real transaction manager signs once and broadcasts the c
 	assert.equal(internals.clWithdrawPending, 0)
 })
 
-test('B5b: a duplicate of a queued key is answered ACCEPTED and is not queued or handed over twice', async (t) => {
+test('a duplicate of a queued key is answered ACCEPTED and is not queued or handed over twice', async (t) => {
 	const { svc, internals, members } = await fixture(t, { wallets: false })
 	openStopForTest(internals)
 	const sends = recordSends(internals)
@@ -344,7 +344,7 @@ test('B5b: a duplicate of a queued key is answered ACCEPTED and is not queued or
 	assert.equal(sends.length, 1, 'one hand-off for the key')
 })
 
-test('B5b: a price wait returns the request to the head and it counts as waiting again until it is handed over', async (t) => {
+test('a price wait returns the request to the head and it counts as waiting again until it is handed over', async (t) => {
 	const { svc, internals, members } = await fixture(t)
 	openStopForTest(internals)
 	const sends: unknown[] = []
@@ -368,7 +368,7 @@ test('B5b: a price wait returns the request to the head and it counts as waiting
 	assert.equal(members.length, 2)
 })
 
-test('B5b: waiting requests above the limit are refused with QUEUE_FULL and nothing is signed', async (t) => {
+test('waiting requests above the limit are refused with QUEUE_FULL and nothing is signed', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t, { wallets: false })
 	openStopForTest(internals)
 	for (let i = 0; i < CL_WITHDRAW_PENDING_MAX; i++) {
@@ -381,7 +381,7 @@ test('B5b: waiting requests above the limit are refused with QUEUE_FULL and noth
 	assert.equal(signatures.count, 0, 'no keyring signature for a queue-full refusal')
 })
 
-test('B5b: an array element outside the reviewed set is refused before any signature', async (t) => {
+test('an array element outside the reviewed set is refused before any signature', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const rows = [rowAt(20), rowAt(21)]
@@ -391,7 +391,7 @@ test('B5b: an array element outside the reviewed set is refused before any signa
 	assert.equal(internals.clWithdrawPending, 0)
 })
 
-test('B5b: an array whose length differs from its rows is refused before any signature', async (t) => {
+test('an array whose length differs from its rows is refused before any signature', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const rows = [rowAt(30), rowAt(31)]
@@ -401,7 +401,7 @@ test('B5b: an array whose length differs from its rows is refused before any sig
 	assert.equal(internals.clWithdrawPending, 0)
 })
 
-test('B5b: a route with a single-recipient withdrawNative rule beside the batch rule is refused before any signature', async (t) => {
+test('a route with a single-recipient withdrawNative rule beside the batch rule is refused before any signature', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t, { mixed: true })
 	openStopForTest(internals)
 	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(40)]) as never, AUTH, WORK), refusal(ErrorCode.POLICY_DENIED))
@@ -420,10 +420,10 @@ const withdrawRequest = () => ({
 	data: batch.encodeFunctionData('withdrawNativeBatch', [[POOL], [1n]]),
 })
 
-test('B5b: while the CL STOP observation reports STOP, a batch is refused at intake and nothing is queued', linuxOnly, async (t) => {
+test('while the CL STOP observation reports STOP, a batch is refused at intake and nothing is queued', linuxOnly, async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t, { stop: true })
 	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(50)]) as never, AUTH, WORK), (error: unknown) => {
-		// B5e S1-1: tightened from /STOP/, which the former binding-unknown refusal also satisfied. The reason is the STOP observation's (B5d).
+		// Tightened from /STOP/, which the former binding-unknown refusal also satisfied. The reason is the STOP observation's.
 		assert.match((error as Error).message, /Claim STOP is active/)
 		assert.equal((error as { data?: { reason?: unknown } }).data?.reason, 'stop')
 		return true
@@ -434,8 +434,8 @@ test('B5b: while the CL STOP observation reports STOP, a batch is refused at int
 	assert.equal(raws.length, 0)
 })
 
-// B5e S1-1 (r2.7). The withdraw key has no identity of its own on the pool observation; the batch call maps to the pool STOP identity.
-test('B5e S1-1: the batch withdraw maps to the pool STOP identity; every other request keeps its own identity', () => {
+// The withdraw key has no identity of its own on the pool observation; the batch call maps to the pool STOP identity.
+test('the batch withdraw maps to the pool STOP identity; every other request keeps its own identity', () => {
 	const pool = { client: CLIENT, keyArray: ARRAY, contract: CONTRACT }
 	const request = withdrawRequest()
 	assert.deepEqual(clWithdrawStopIdentity(request, pool), { client: CLIENT, array: ARRAY, chainId: CHAIN, idempotencyKey: 'vdr-settle:cl-pool-stop-check' })
@@ -448,28 +448,28 @@ test('B5e S1-1: the batch withdraw maps to the pool STOP identity; every other r
 	assert.equal(clWithdrawStopIdentity({ ...request, chainId: 1 }, pool), undefined, 'another chain is not mapped')
 })
 
-test('B5e S1-1: the withdraw key no longer fails on the binding; only the observation itself can refuse it', async (t) => {
+test('the withdraw key no longer fails on the binding; only the observation itself can refuse it', async (t) => {
 	const { internals } = await fixture(t, { stop: false })
 	let message = ''
 	try { internals.openClStop(withdrawRequest(), false).close() } catch (error) { message = (error as Error).message }
 	assert.doesNotMatch(message, /binding unknown/)
 })
 
-test('B5e S1-1: on the open projection the batch withdraw key opens the real CL STOP observation (Linux)', linuxOnly, async (t) => {
+test('on the open projection the batch withdraw key opens the real CL STOP observation (Linux)', linuxOnly, async (t) => {
 	const { internals } = await fixture(t, { stop: false })
 	const lease = internals.openClStop(withdrawRequest(), false)
 	await lease.recheck()
 	lease.close()
 })
 
-test('B5e S1-1: on the STOP projection the batch withdraw key is refused by the real CL STOP observation (Linux)', linuxOnly, async (t) => {
+test('on the STOP projection the batch withdraw key is refused by the real CL STOP observation (Linux)', linuxOnly, async (t) => {
 	const { internals } = await fixture(t, { stop: true })
 	assert.throws(() => internals.openClStop(withdrawRequest(), false), (error: unknown) => /Claim STOP is active/.test((error as Error).message))
 })
 
-// B5e S2-1 (r2.7). Switch per B5f (R-SIG1r): with clSignerPool.clusterTopUp off, no cluster wallet is leased and no withdraw is admitted.
-// Old (B5e): fixture(t, { keeper: false }) meant config.gasKeeper.enabled false. New (B5f): fixture(t, { topUp: false }) means the switch off.
-test('B5e S2-1: with the cluster top-up switch off a withdraw is refused at intake as POLICY_DENIED with reason policy, and nothing is queued or signed', async (t) => {
+// With clSignerPool.clusterTopUp off, no cluster wallet is leased and no withdraw is admitted.
+// Earlier: fixture(t, { keeper: false }) meant config.gasKeeper.enabled false. Now: fixture(t, { topUp: false }) means the switch off.
+test('with the cluster top-up switch off a withdraw is refused at intake as POLICY_DENIED with reason policy, and nothing is queued or signed', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t, { topUp: false })
 	openStopForTest(internals)
 	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(90)]) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'policy'))
@@ -477,10 +477,10 @@ test('B5e S2-1: with the cluster top-up switch off a withdraw is refused at inta
 	assert.equal(internals.clCluster!.pendingRequests(), 0)
 	assert.equal(signatures.count, 0)
 	assert.equal(raws.length, 0)
-	assert.ok((svc.clReadinessStatus() as { reasons: string[] }).reasons.includes('cluster-topup-disabled'), 'the readiness reason is the switch (B5f; was gas-keeper-disabled in B5e)')
+	assert.ok((svc.clReadinessStatus() as { reasons: string[] }).reasons.includes('cluster-topup-disabled'), 'the readiness reason is the switch')
 })
 
-test('B5e S2-1: with the cluster top-up switch off no cluster wallet is leased, so a queued job waits', async (t) => {
+test('with the cluster top-up switch off no cluster wallet is leased, so a queued job waits', async (t) => {
 	const { internals } = await fixture(t, { topUp: false })
 	let leased = false
 	void internals.clCluster!.run('b5e-probe-off', async () => { leased = true })
@@ -488,23 +488,23 @@ test('B5e S2-1: with the cluster top-up switch off no cluster wallet is leased, 
 	assert.equal(leased, false)
 })
 
-test('B5e S2-1 control: with the cluster top-up switch on the same cluster probe is leased', async (t) => {
+test('control:with the cluster top-up switch on the same cluster probe is leased', async (t) => {
 	const { internals } = await fixture(t, { keeper: true })
 	let leased = false
 	void internals.clCluster!.run('b5e-probe-on', async () => { leased = true })
 	await waitUntil(() => leased, 5000)
 })
 
-// B5f S2-1 (R-SIG1r): the gate is the switch, not config.gasKeeper.enabled. With the gas keeper disabled (no timer loop) and the switch on, the cluster leases.
-test('B5f S2-1: with the gas keeper disabled and the cluster top-up switch on, the cluster still leases (the two switches are independent)', async (t) => {
+// The gate is the switch, not config.gasKeeper.enabled. With the gas keeper disabled (no timer loop) and the switch on, the cluster leases.
+test('with the gas keeper disabled and the cluster top-up switch on, the cluster still leases (the two switches are independent)', async (t) => {
 	const { internals } = await fixture(t, { keeper: false, topUp: true })
 	let leased = false
 	void internals.clCluster!.run('b5f-probe-independent', async () => { leased = true })
 	await waitUntil(() => leased, 5000)
 })
 
-// B5e S2-6 (r2.7): the canonical batch rule needs the 0.03 Gwei fee ceiling on chain 224422, or batch is not canonical.
-test('B5e S2-6: without a fee ceiling on chain 224422 the batch rule is not canonical: withdraw is refused as policy and readiness says so', async (t) => {
+// The canonical batch rule needs the 0.03 Gwei fee ceiling on chain 224422, or batch is not canonical.
+test('without a fee ceiling on chain 224422 the batch rule is not canonical: withdraw is refused as policy and readiness says so', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t, { price: null })
 	openStopForTest(internals)
 	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(91)]) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'policy'))
@@ -517,7 +517,7 @@ test('B5e S2-6: without a fee ceiling on chain 224422 the batch rule is not cano
 	assert.ok(readiness.reasons.includes('batch-policy-not-canonical'))
 })
 
-test('B5e S2-6: a fee ceiling above 0.03 Gwei, or of zero, does not make the batch rule canonical', async (t) => {
+test('a fee ceiling above 0.03 Gwei, or of zero, does not make the batch rule canonical', async (t) => {
 	for (const price of [0.031, 0]) {
 		const { svc, internals, signatures } = await fixture(t, { price })
 		openStopForTest(internals)
@@ -527,7 +527,7 @@ test('B5e S2-6: a fee ceiling above 0.03 Gwei, or of zero, does not make the bat
 	}
 })
 
-test('B5b: an intake whose STOP recheck reports STOP is refused, so the recheck is consulted at intake and nothing is queued', async (t) => {
+test('an intake whose STOP recheck reports STOP is refused, so the recheck is consulted at intake and nothing is queued', async (t) => {
 	// The real open path refuses first when the projection says STOP. This replaces only the lease's recheck, so the intake check itself is isolated.
 	const { svc, internals, raws, signatures } = await fixture(t, { stop: false })
 	let rechecks = 0
@@ -543,7 +543,7 @@ test('B5b: an intake whose STOP recheck reports STOP is refused, so the recheck 
 	assert.equal(raws.length, 0)
 })
 
-test('B5b: clWithdrawBatch is off by default, so every batch is refused before any signature', async (t) => {
+test('clWithdrawBatch is off by default, so every batch is refused before any signature', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t, { withdrawBatch: false })
 	openStopForTest(internals)
 	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(60)]) as never, AUTH, WORK), refusal(ErrorCode.POLICY_DENIED))
@@ -552,12 +552,12 @@ test('B5b: clWithdrawBatch is off by default, so every batch is refused before a
 	assert.equal(raws.length, 0)
 })
 
-/** The reason of a POLICY_DENIED answer (r2.7 B5d): the code and the data.reason both match. */
+/** The reason of a POLICY_DENIED answer: the code and the data.reason both match. */
 function reasonOf(code: number, reason: string) {
 	return (error: unknown) => error instanceof SignerError && error.code === code && (error.data as { reason?: unknown } | undefined)?.reason === reason
 }
 
-test('B5d: a batch refused by the STOP observation at entry is POLICY_DENIED with reason stop, and nothing is signed', async (t) => {
+test('a batch refused by the STOP observation at entry is POLICY_DENIED with reason stop, and nothing is signed', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t, { stop: true })
 	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(50)]) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'stop'))
 	assert.equal(internals.clWithdrawPending, 0)
@@ -565,7 +565,7 @@ test('B5d: a batch refused by the STOP observation at entry is POLICY_DENIED wit
 	assert.equal(raws.length, 0)
 })
 
-test('B5d: a request on another chain is POLICY_DENIED with reason route, and nothing is signed', async (t) => {
+test('a request on another chain is POLICY_DENIED with reason route, and nothing is signed', async (t) => {
 	const { svc, internals, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const rows = [rowAt(51)]
@@ -576,7 +576,7 @@ test('B5d: a request on another chain is POLICY_DENIED with reason route, and no
 	assert.equal(internals.clWithdrawPending, 0)
 })
 
-test('B5d: a request whose target is not the configured VDR is POLICY_DENIED with reason route, and nothing is signed', async (t) => {
+test('a request whose target is not the configured VDR is POLICY_DENIED with reason route, and nothing is signed', async (t) => {
 	const { svc, internals, signatures } = await fixture(t)
 	openStopForTest(internals)
 	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(52)], { to: OUTSIDE }) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'route'))
@@ -584,7 +584,7 @@ test('B5d: a request whose target is not the configured VDR is POLICY_DENIED wit
 	assert.equal(internals.clWithdrawPending, 0)
 })
 
-test('B5d: an array element outside the reviewed set is POLICY_DENIED with reason policy, and nothing is signed', async (t) => {
+test('an array element outside the reviewed set is POLICY_DENIED with reason policy, and nothing is signed', async (t) => {
 	const { svc, internals, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const rows = [rowAt(20), rowAt(21)]
@@ -593,7 +593,7 @@ test('B5d: an array element outside the reviewed set is POLICY_DENIED with reaso
 	assert.equal(internals.clWithdrawPending, 0)
 })
 
-test('B5d: a key already queued under another fingerprint is POLICY_DENIED with reason key_conflict', async (t) => {
+test('a key already queued under another fingerprint is POLICY_DENIED with reason key_conflict', async (t) => {
 	const { svc, internals, signatures } = await fixture(t, { wallets: false })
 	openStopForTest(internals)
 	const request = requestFor([rowAt(60)])
@@ -603,7 +603,7 @@ test('B5d: a key already queued under another fingerprint is POLICY_DENIED with 
 	assert.equal(signatures.count, 0)
 })
 
-test('B5d: a send refused by the STOP observation is UNKNOWN with refusal reason stop, and nothing is signed', async (t) => {
+test('a send refused by the STOP observation is UNKNOWN with refusal reason stop, and nothing is signed', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t)
 	// The entry observation (forSigning false) passes. Every observation made for the send is refused as STOP.
 	internals.openClStop = (_request: unknown, forSigning?: boolean) => {
@@ -620,7 +620,7 @@ test('B5d: a send refused by the STOP observation is UNKNOWN with refusal reason
 	assert.equal(raws.length, 0)
 })
 
-test('B5d: a send that fails before signing is UNKNOWN with its failure code and message as the refusal', async (t) => {
+test('a send that fails before signing is UNKNOWN with its failure code and message as the refusal', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t)
 	openStopForTest(internals)
 	internals.txm.send = async () => { throw new SignerError(ErrorCode.UPSTREAM, 'send refused by test') }
@@ -634,7 +634,7 @@ test('B5d: a send that fails before signing is UNKNOWN with its failure code and
 	assert.equal(signatures.count, 0)
 })
 
-test('B5d: the refusal map holds at most CL_WITHDRAW_REFUSAL_MAX keys and drops the oldest first', async (t) => {
+test('the refusal map holds at most CL_WITHDRAW_REFUSAL_MAX keys and drops the oldest first', async (t) => {
 	const { internals } = await fixture(t, { wallets: false })
 	const key = (i: number) => 'vdr-withdraw:0x' + i.toString(16).padStart(64, '0')
 	const last = CL_WITHDRAW_REFUSAL_MAX + 2
@@ -645,7 +645,7 @@ test('B5d: the refusal map holds at most CL_WITHDRAW_REFUSAL_MAX keys and drops 
 	assert.deepEqual(internals.clWithdrawRefusals.get(CLIENT + '\n' + key(last)), { code: ErrorCode.UPSTREAM, reason: 'refused ' + last })
 })
 
-test('B5d: local readiness answers its fields to the local Unix caller only; any other route is POLICY_DENIED with reason route', async (t) => {
+test('local readiness answers its fields to the local Unix caller only; any other route is POLICY_DENIED with reason route', async (t) => {
 	const { svc } = await fixture(t)
 	const status = svc.getClReadiness(CLIENT, true) as Record<string, unknown>
 	assert.deepEqual(Object.keys(status).sort(), ['cluster', 'epoch', 'expansion', 'fullyReady', 'reasons', 'wallets', 'withdrawMaxItems', 'withdrawReady'])
@@ -654,7 +654,7 @@ test('B5d: local readiness answers its fields to the local Unix caller only; any
 	assert.throws(() => svc.getClReadiness('other-client', true), reasonOf(ErrorCode.POLICY_DENIED, 'route'))
 })
 
-test('B5d: withdrawMaxItems follows the canonical batch rule of the route: a maxItems 20 policy answers 20', async (t) => {
+test('withdrawMaxItems follows the canonical batch rule of the route: a maxItems 20 policy answers 20', async (t) => {
 	const { svc } = await fixture(t, { maxItems: 20 })
 	assert.equal((svc.getClReadiness(CLIENT, true) as { withdrawMaxItems: number }).withdrawMaxItems, 20)
 })

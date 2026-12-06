@@ -1,5 +1,5 @@
 /**
- * r2.7 B4a-fix2 service-level read counts (R-PET26). The local RPC is a fake that answers eth_* only and records every call. Synthetic
+ * Service-level read counts. The local RPC is a fake that answers eth_* only and records every call. Synthetic
  * fixtures only: no network, no real account. The cluster worker is attached the way start() attaches it.
  */
 import assert from 'node:assert/strict'
@@ -233,7 +233,7 @@ function touches(calls: Call[], wallet: string) {
 	return { balance, role }
 }
 
-test('B4a-fix2 service: unlock reads each ACTIVE member once, and later dispatch ticks and keeper passes read no cluster balance', async (t) => {
+test('service:unlock reads each ACTIVE member once, and later dispatch ticks and keeper passes read no cluster balance', async (t) => {
 	const f = await fixture(t)
 	const [w1, w2, w3] = f.members as [string, string, string]
 	assert.equal(f.internals.activeAddresses(ARRAY).length, 3)
@@ -295,7 +295,7 @@ test('unlock, admission, a mined grant and a Gas check arm no timer from product
 	}
 })
 
-test('B4a-fix3 service: a wallet is admitted when its PM grant is mined, never before, and never by a timer', async (t) => {
+test('service:a wallet is admitted when its PM grant is mined, never before, and never by a timer', async (t) => {
 	const f = await fixture(t)
 	const [w1, w2, w3] = f.members as [string, string, string]
 	const cluster = () => f.internals.clCluster!

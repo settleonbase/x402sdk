@@ -215,9 +215,9 @@ test('reconcile: receipt status 0x0 marks failed; admin already true marks confi
 	} finally { h.cleanup() }
 })
 
-// r2.7 B5f S2-2: pm.reconcile on a registered derived target passes its enrollment facts. Before B5f the service passed none, so this target was refused
+// pm.reconcile on a registered derived target passes its enrollment facts. Earlier the service passed none, so this target was refused
 // as "not on the allowlist" and could never leave uncertain. Negative control: reconcile that ignores `facts` refuses here and the test turns red.
-test('B5f S2-2: a registered derived target uncertain with no journal record is reconciled to aborted, and may be sent again', async () => {
+test('a registered derived target uncertain with no journal record is reconciled to aborted, and may be sent again', async () => {
 	const DERIVED = getAddress('0x' + '5a'.repeat(20))
 	const h = harness({ sendThrows: true })
 	try {

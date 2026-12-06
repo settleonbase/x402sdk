@@ -21,7 +21,7 @@ type Roles = { admin: boolean; redeem: boolean; balance: bigint }
 
 const ARRAY_NAME = 'cl_pool'
 
-/** The chain as the stub answers it. Reads are counted, so a test can prove that a readiness answer reads nothing (r2.7 B5d). */
+/** The chain as the stub answers it. Reads are counted, so a test can prove that a readiness answer reads nothing. */
 function pool(members: readonly string[], roles: Record<string, Roles>) {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-ready-b4a-'))
 	const config = normalizeClSignerPoolConfig({
@@ -69,7 +69,7 @@ function pool(members: readonly string[], roles: Record<string, Roles>) {
 }
 
 /**
- * Records the facts through the events that carry them (r2.7 B5d): admission reads the redeem role, a grant or admission reads the admin role, and a
+ * Records the facts through the events that carry them: admission reads the redeem role, a grant or admission reads the admin role, and a
  * Gas check records the balance. Nothing else is read.
  */
 async function seed(p: ClSignerPool, members: readonly string[], roles: Record<string, Roles>): Promise<void> {
@@ -81,7 +81,7 @@ async function seed(p: ClSignerPool, members: readonly string[], roles: Record<s
 	}
 }
 
-test('B4a readiness: withdrawReady needs one funded admin; fullyReady needs every member with both roles and funded Gas', async () => {
+test('readiness:withdrawReady needs one funded admin; fullyReady needs every member with both roles and funded Gas', async () => {
 	const members = [A, B, C, D]
 	const roles = {
 		[A.toLowerCase()]: { admin: true, redeem: true, balance: FUNDED },
@@ -101,7 +101,7 @@ test('B4a readiness: withdrawReady needs one funded admin; fullyReady needs ever
 	} finally { f.cleanup() }
 })
 
-test('B4a readiness: without any funded admin withdraw is not ready', async () => {
+test('readiness:without any funded admin withdraw is not ready', async () => {
 	const members = [A, B, C, D]
 	const roles = {
 		[A.toLowerCase()]: { admin: false, redeem: true, balance: FUNDED },
@@ -118,20 +118,20 @@ test('B4a readiness: without any funded admin withdraw is not ready', async () =
 	} finally { f.cleanup() }
 })
 
-test('B4a readiness: fullyReady holds only when every member holds both roles and minimum Gas', async () => {
+test('readiness:fullyReady holds only when every member holds both roles and minimum Gas', async () => {
 	const all: Record<string, Roles> = {}
 	for (const wallet of [A, B, C, D]) all[wallet.toLowerCase()] = { admin: true, redeem: true, balance: FUNDED }
 	const f = pool([A, B, C, D], all)
 	try {
 		await seed(f.pool, [A, B, C, D], all)
 		assert.equal((await f.pool.readiness()).fullyReady, true)
-		// A post-use Gas check is the event that records the lower balance (R-PET26).
+		// A post-use Gas check is the event that records the lower balance.
 		f.pool.noteBalance(D, FUNDED - 1n)
 		assert.equal((await f.pool.readiness()).fullyReady, false, 'one wei under the minimum breaks full readiness')
 	} finally { f.cleanup() }
 })
 
-test('B4a readiness: fullyReady needs the configured minimum wallet count', async () => {
+test('readiness:fullyReady needs the configured minimum wallet count', async () => {
 	const all: Record<string, Roles> = {}
 	for (const wallet of [A, B, C]) all[wallet.toLowerCase()] = { admin: true, redeem: true, balance: FUNDED }
 	const f = pool([A, B, C], all)

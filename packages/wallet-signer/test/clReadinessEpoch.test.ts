@@ -1,5 +1,5 @@
 /**
- * r2.7 B4a-fix: the readiness epoch is a random id drawn once per service start. It is not derived from cluster membership.
+ * The readiness epoch is a random id drawn once per service start. It is not derived from cluster membership.
  * Fixtures are synthetic. The service is constructed but never unlocked; no RPC, no signing, no transaction.
  */
 import assert from 'node:assert/strict'
@@ -41,7 +41,7 @@ function clusterOf(svc: SignerService): ClusterLike {
 	return internals.clCluster
 }
 
-test('B4a-fix: each service start draws its own 128-bit hex readiness epoch', () => {
+test('each service start draws its own 128-bit hex readiness epoch', () => {
 	const first = freshService()
 	const second = freshService()
 	try {
@@ -54,7 +54,7 @@ test('B4a-fix: each service start draws its own 128-bit hex readiness epoch', ()
 	}
 })
 
-test('B4a-fix: membership additions on the same instance leave the epoch unchanged and move membershipVersion', () => {
+test('membership additions on the same instance leave the epoch unchanged and move membershipVersion', () => {
 	const f = freshService()
 	try {
 		const epoch = f.svc.readinessEpoch

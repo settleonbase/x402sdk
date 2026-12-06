@@ -119,7 +119,7 @@ export type Config = {
 	pmVdrProxyUpgrade?: boolean
 	/** Enables the fixed, persistent CL stop control. New control stores start stopped. */
 	clScopeStop?: boolean
-	/** Enables the cl-withdraw-v1 batch intake (r2.7 B5b). Off by default; needs clScopeStop and clSignerPool. */
+	/** Enables the cl-withdraw-v1 batch intake. Off by default; needs clScopeStop and clSignerPool. */
 	clWithdrawBatch?: boolean
 	alerts: { webhookUrl?: string; host?: string }
 	/** Fresh vaults use this scrypt N. 2^18 in production. */

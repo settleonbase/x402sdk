@@ -11,7 +11,7 @@ import type { SendRequest, TxRecord } from './txManager'
 
 export const CL_POOL_CHAIN_ID = 224422
 const GRANT_CLIENT = 'cl-pool-redeem-admin'
-/** The PM grant client of pmGrantAdmin.ts (r2.7 B4b2). Kept as a literal so this module does not import the grant path. */
+/** The PM grant client of pmGrantAdmin.ts. Kept as a literal so this module does not import the grant path. */
 const PM_GRANT_CLIENT = 'pm-grant-admin'
 const GRANT_METHOD = 'clPool.addRedeemAdmin'
 const GRANT_GAS_CAP = 150_000n
@@ -21,7 +21,7 @@ const VDR = new Interface([
 	'function admins(address) view returns (bool)',
 	'function redeemAdmins(address) view returns (bool)',
 	'event RedeemAdminAdded(address indexed account)',
-	// Signature per outline v2.1 problem 3 (VDR :259). Not verifiable from this worktree; the PM checks it against the deployed source.
+	// Signature as in the VDR source (line 259). Not verifiable from this worktree; the PM checks it against the deployed source.
 	'event AdminAdded(address indexed account)',
 ])
 const PM_ADD_ADMIN = new Interface(['function addAdmin(address account)'])
@@ -40,10 +40,10 @@ export function isFixedClPoolGrant(request: SendRequest, pm: string, contract: s
 		!request.skipSimulation && request.fixedEip1559Fees === undefined && request.expectedNonce === undefined
 }
 
-/** Expansion engine settings (outline v2.1 problem 3, r2.7 B4b2). manual is the default; auto is an explicit configuration switch. */
+/** Expansion engine settings. manual is the default; auto is an explicit configuration switch. */
 export type ClExpansionConfig = {
 	mode: 'manual' | 'auto'
-	/** Q_sign must be strictly above this count to trigger (r2.7 B4b2). */
+	/** Q_sign must be strictly above this count to trigger. */
 	queueAbove: number
 	/** Q_sign must stay above queueAbove for this long, by timestamp. */
 	sustainMs: number
@@ -57,25 +57,25 @@ export type ClSignerPoolConfig = {
 	contract: string
 	minWallets: number
 	maxWallets: number
-	/** Dispatch parallelism floor only (the growth trigger is expansion.queueAbove, r2.7 B4b2). */
+	/** Dispatch parallelism floor only (the growth trigger is expansion.queueAbove). */
 	growAtPending: number
 	minGasBalanceWei: string
 	maxGrantGasPriceWei: string
 	expansion: ClExpansionConfig
 	/**
-	 * The cluster post-use Gas top-up switch (r2.7 B5f, R-SIG1r). Off by default: while it is off no cluster wallet is leased, admitted or topped up.
+	 * The cluster post-use Gas top-up switch. Off by default: while it is off no cluster wallet is leased, admitted or topped up.
 	 * It is independent of config.gasKeeper.enabled and starts no timer.
 	 */
 	clusterTopUp: boolean
 }
 
-/** The keys the pool config accepts (r2.7 B5g, S3-5). A key outside these is refused at startup, not ignored: a stale key would otherwise fall back to its default silently. */
+/** The keys the pool config accepts. A key outside these is refused at startup, not ignored: a stale key would otherwise fall back to its default silently. */
 const CL_POOL_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'client', 'keyArray', 'contract', 'minWallets', 'maxWallets', 'growAtPending', 'minGasBalanceWei', 'maxGrantGasPriceWei', 'expansion', 'clusterTopUp',
 ])
 const CL_EXPANSION_CONFIG_KEYS: ReadonlySet<string> = new Set(['mode', 'queueAbove', 'sustainMs', 'cooldownMs'])
 
-/** Names the first key that is not in `known`, so the startup error points at the stale key (r2.7 B5g, S3-5). */
+/** Names the first key that is not in `known`, so the startup error points at the stale key. */
 function rejectUnknownKeys(object: Record<string, unknown>, known: ReadonlySet<string>, path: string): void {
 	for (const key of Object.keys(object)) {
 		if (!known.has(key)) throw new Error(`config: ${path}.${key} is not a known key`)
@@ -159,7 +159,7 @@ type Enrollment = ClPoolWallet & {
 	pm: string
 	stage: Stage
 	proof?: GrantProof
-	/** The addAdmin transaction hash, once the PM has signed it (r2.7 B4b2). */
+	/** The addAdmin transaction hash, once the PM has signed it. */
 	adminTx?: string
 	adminProof?: GrantProof
 	activatedAt?: number
@@ -168,7 +168,7 @@ type GrantRecord = Pick<TxRecord, 'hash' | 'from' | 'to' | 'data' | 'value' | 'c
 type PoolProvider = Pick<JsonRpcProvider, 'send' | 'estimateGas' | 'getTransactionReceipt'>
 
 export type ClSignerPoolDeps = {
-	/** `children` is the HD child of each member (same order as `addresses`); it lets an existing member be re-derived (r2.7 B4b2). */
+	/** `children` is the HD child of each member (same order as `addresses`); it lets an existing member be re-derived. */
 	registry(): { account: number; addresses: string[]; children?: number[] }
 	derive(account: number, child: number): string
 	reserve(account: number, position: number, legacyAddress?: string): Promise<{ child: number; address: string; requestId: string }>
@@ -179,18 +179,18 @@ export type ClSignerPoolDeps = {
 	/** Undefined means the trusted TxManager journal has no transaction for this key. A journal failure throws. */
 	getGrant(client: string, key: string): GrantRecord | undefined
 	sendGrant(request: SendRequest): Promise<unknown>
-	/** Signs addAdmin for a registered derived target through the PM grant path (r2.7 B4b2). `enrollment` is the pool's own fact for it. */
+	/** Signs addAdmin for a registered derived target through the PM grant path. `enrollment` is the pool's own fact for it. */
 	grantAdmin(address: string, enrollment: DerivedEnrollmentFact): Promise<{ hash: string | null; status: string }>
-	/** Starts a gas top-up of one cluster wallet. Resolves when the gas keeper reports it funded; it may never resolve while held (r2.7 B4b2). */
+	/** Starts a gas top-up of one cluster wallet. Resolves when the gas keeper reports it funded; it may never resolve while held. */
 	fund(address: string): Promise<void>
 	/**
 	 * The amount an open top-up row of this wallet would be reused for, or undefined when no row is reused. Memory and the keeper state file only, no chain
 	 * read. The preview of a fund step uses it, so the shown amount is the amount the keeper transfers.
 	 */
 	fundOpenAmountWei?(address: string): string | undefined
-	/** Admits an ACTIVE wallet to the cluster, the way a grant admits it (r2.7 B4b2). */
+	/** Admits an ACTIVE wallet to the cluster, the way a grant admits it. */
 	onActive(address: string): void
-	/** Q_sign (r2.7 B4b1): children queued for a signing wallet plus cluster requests still waiting for one. Read locally, never from the chain. */
+	/** Q_sign: children queued for a signing wallet plus cluster requests still waiting for one. Read locally, never from the chain. */
 	signQueue(): number
 	checkEnrollment?(): Promise<void>
 	canManage(): boolean
@@ -227,7 +227,7 @@ function assertUsableEnrollment(row: Enrollment): void {
 	}
 }
 
-/** One step the engine may take next (r2.7 B4b2). `kind` says whether it signs; `stage` is the stage it leads to. */
+/** One step the engine may take next. `kind` says whether it signs; `stage` is the stage it leads to. */
 type Action = {
 	kind: 'reserve' | 'redeem' | 'authorize-redeem' | 'enroll' | 'admin' | 'authorize-admin' | 'fund' | 'funded' | 'activate'
 	stage: Stage
@@ -257,8 +257,8 @@ function isWait(step: NextStep): step is Wait {
 }
 
 /**
- * Step identity (r2.7 B4b2; B0 E.3 algorithm, r2.7 B5f S2-5): keccak256(abi.encode(string stage, address address, string key, bytes calldata)). A local
- * step has no calldata and hashes as `0x`. `kind` and `amountWei` are not part of it (B0 E.3 names exactly these four fields).
+ * Step identity (step id rule): keccak256(abi.encode(string stage, address address, string key, bytes calldata)). A local
+ * step has no calldata and hashes as `0x`. `kind` and `amountWei` are not part of it (the step id rule names exactly these four fields).
  */
 export function clStepId(step: { stage: Stage; address: string; key: string; calldata: string | null }): string {
 	return keccak256(AbiCoder.defaultAbiCoder().encode(
@@ -273,7 +273,7 @@ function normalizeStepId(value: unknown): string | undefined {
 	return hex ? `0x${hex[1]!.toLowerCase()}` : undefined
 }
 
-/** The operator-facing kind of a step (B0 E.3). Local steps keep their internal names: B0 lists only the signing kinds (open item, see the receipt). */
+/** The operator-facing kind of a step. Local steps keep their internal names; the step id rule lists only the signing kinds. */
 function operatorKind(kind: Action['kind']): string {
 	switch (kind) {
 		case 'redeem': return 'addRedeemAdmin'
@@ -282,7 +282,7 @@ function operatorKind(kind: Action['kind']): string {
 	}
 }
 
-/** The three `pm.newAdmin` actions (r2.7 B4b2, B0 E.2). Any other key, a `target`, or a missing `approvedStepId` is refused before anything runs. */
+/** The three `pm.newAdmin` actions. Any other key, a `target`, or a missing `approvedStepId` is refused before anything runs. */
 export type NewAdminCommand = { action: 'preview' } | { action: 'step'; approvedStepId: unknown } | { action: 'status' }
 export function parseNewAdminArgs(args: unknown): NewAdminCommand {
 	if (!args || typeof args !== 'object' || Array.isArray(args)) {
@@ -306,7 +306,7 @@ export function parseNewAdminArgs(args: unknown): NewAdminCommand {
 }
 
 /**
- * The `pm.newAdmin` preview of one step, in the B0 E.3 shape (r2.7 B5f). `to`, `calldata`, `gasCap` and `maxGasPriceWei` are null where the step has none.
+ * The `pm.newAdmin` preview of one step, in the step preview shape. `to`, `calldata`, `gasCap` and `maxGasPriceWei` are null where the step has none.
  * `amountWei` is shown for a fund step only, and is not part of `stepId`.
  */
 export type PreviewStep = {
@@ -324,16 +324,16 @@ export type PreviewStep = {
 	amountWei?: string
 }
 
-/** The answer when no signing step ran (r2.7 B5g, S3-9): the same shape as a preview without a step, so `kind` is `none`. */
+/** The answer when no signing step ran: the same shape as a preview without a step, so `kind` is `none`. */
 export type NoneStep = { state: 'wait' | 'blocked'; mode: 'manual' | 'auto'; kind: 'none'; reason: string }
 
 /** One local step that a step call ran: its kind, the wallet it concerns and the step id it was run under. */
 export type LocalStepReport = { kind: string; address: string; stepId: string }
 
-/** Local steps one `step` call may run ahead of the signing step (r2.7 B5g, S3-9). Each local step moves the stage on, so the bound is small. */
+/** Local steps one `step` call may run ahead of the signing step. Each local step moves the stage on, so the bound is small. */
 const LOCAL_STEP_PASSES = 8
 
-/** Minimum spacing of event-driven passes (r2.7 B5f, S2-4). An event inside the window is coalesced: it is not queued, and the first event after the window runs one pass. There is no timer (R-PET26). */
+/** Minimum spacing of event-driven passes. An event inside the window is coalesced: it is not queued, and the first event after the window runs one pass. There is no timer. */
 const KICK_MIN_INTERVAL_MS = 5_000
 
 export type ClExpansionState = 'idle' | 'wouldExpand' | 'in-progress' | 'blocked' | 'capped'
@@ -352,26 +352,26 @@ export type ClExpansionStatus = {
 export class ClSignerPool {
 	private readonly route: string
 	/**
-	 * Known facts per member, keyed by lowercase address (r2.7 B4b1, B5d): the admin and redeem roles from an unlock, grant or activation event, and the
-	 * Gas from the last event read or post-use check. The readiness answer reads only these facts, never the chain (r2.7 B5d, R-PET26).
+	 * Known facts per member, keyed by lowercase address: the admin and redeem roles from an unlock, grant or activation event, and the
+	 * Gas from the last event read or post-use check. The readiness answer reads only these facts, never the chain.
 	 */
 	private readonly known = new Map<string, { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }>()
 	private readonly enrollments = new Map<number, Enrollment>()
 	private managing = false
 	private running = false
-	/** When Q_sign first went above queueAbove, by timestamp. Cleared the moment it does not (r2.7 B4b2). */
+	/** When Q_sign first went above queueAbove, by timestamp. Cleared the moment it does not. */
 	private pressureSince?: number
 	/** Set when a step reported a refusal that needs an operator (revert, or Gas still below target after a top-up). Recomputed from state. */
 	private blockedReason?: string
 	private readonly fundPending = new Set<string>()
 	private readonly fundSettled = new Set<string>()
 	/**
-	 * The fund amount that `preview` showed for each fund step, keyed by its step id (r2.7 B5g, R-SIG1s option B). Memory only: a restart empties it, so a
+	 * The fund amount that `preview` showed for each fund step, keyed by its step id. Memory only: a restart empties it, so a
 	 * fund step is then refused until it is previewed again. The step id does not carry the amount, so this record is what binds it.
 	 */
 	private readonly fundPreviews = new Map<string, string>()
 	private journalAvailable = true
-	/** When the last event-driven pass started (r2.7 B5f, S2-4). */
+	/** When the last event-driven pass started. */
 	private lastKickAt?: number
 
 	constructor(
@@ -397,7 +397,7 @@ export class ClSignerPool {
 			chainId === CL_POOL_CHAIN_ID && getAddress(to) === this.config.contract
 	}
 
-	/** Enables event handling and runs one pass. There is no timer: each step follows an event (R-PET26, r2.7 B4b2). */
+	/** Enables event handling and runs one pass. There is no timer: each step follows an event. */
 	start(): void {
 		if (this.running) return
 		this.running = true
@@ -424,7 +424,7 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * ACTIVE registry members, the set `assessWallets` reads (r2.7 B4a-fix2). Synchronous and read-free: it only inspects the registry and the
+	 * ACTIVE registry members, the set `assessWallets` reads. Synchronous and read-free: it only inspects the registry and the
 	 * enrollment rows.
 	 */
 	activeAddresses(): string[] {
@@ -436,8 +436,8 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Reads the redeem role of one member at the latest block (r2.7 B4a-fix2). Read on unlock, admission and grant events only, never on a timer.
-	 * The result is recorded for `assessWallets` (r2.7 B4b1).
+	 * Reads the redeem role of one member at the latest block. Read on unlock, admission and grant events only, never on a timer.
+	 * The result is recorded for `assessWallets`.
 	 */
 	async isRedeemAdmin(address: string): Promise<boolean> {
 		await this.checkChain()
@@ -446,13 +446,13 @@ export class ClSignerPool {
 		return redeemAdmin
 	}
 
-	/** Records the Gas balance of one member after its use (r2.7 B4b1). The gas keeper reports each post-use read here; this reads nothing. */
+	/** Records the Gas balance of one member after its use. The gas keeper reports each post-use read here; this reads nothing. */
 	noteBalance(address: string, balanceWei: bigint): void {
 		this.known.set(address.toLowerCase(), { ...this.known.get(address.toLowerCase()), balance: balanceWei })
 	}
 
 	/**
-	 * Signing wallets for one settlement estimate (r2.7 B4b1). Read-free: the redeem role comes from the unlock or grant event and the Gas from
+	 * Signing wallets for one settlement estimate. Read-free: the redeem role comes from the unlock or grant event and the Gas from
 	 * the last post-use check, both already recorded. Only the estimate itself reads the chain. `complete` means every ACTIVE member has both facts,
 	 * so a split is decided only on a full picture.
 	 */
@@ -474,9 +474,9 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Reads the admin role of one member at the latest block and records it (r2.7 B5d). It runs on admission and grant events only, for a member that
+	 * Reads the admin role of one member at the latest block and records it. It runs on admission and grant events only, for a member that
 	 * holds the redeem role or is already in the cluster. A failed read records the member as not admin (fail closed). The Gas balance is not read here:
-	 * the cluster completion path reads it once (R-PET26).
+	 * the cluster completion path reads it once.
 	 */
 	async readAdmin(address: string): Promise<boolean> {
 		try {
@@ -490,14 +490,14 @@ export class ClSignerPool {
 		}
 	}
 
-	/** Records facts that an event has just proved, such as a finalized grant event (r2.7 B5d). Reads nothing. */
+	/** Records facts that an event has just proved, such as a finalized grant event. Reads nothing. */
 	private noteFacts(address: string, facts: { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }): void {
 		const lower = address.toLowerCase()
 		this.known.set(lower, { ...this.known.get(lower), ...facts })
 	}
 
 	/**
-	 * Per-role readiness of the ACTIVE registry members (r2.7 B4a; event-maintained since r2.7 B5d). Read-free: it reads the registry, the enrollment rows
+	 * Per-role readiness of the ACTIVE registry members (event-maintained). Read-free: it reads the registry, the enrollment rows
 	 * and the facts the events recorded, and never the chain. withdrawReady: some wallet holds admin with at least the minimum Gas. fullyReady: the pool
 	 * has minWallets, every member is active, and every member holds admin and redeemAdmin with at least the minimum Gas. A fact no event has recorded
 	 * counts as false, and a balance no event has recorded counts as zero, so an unknown member is never ready (fail closed).
@@ -521,7 +521,7 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Queue event (r2.7 B4b2): Q_sign moved. Only timestamps and local counts; no chain read happens here. A sustained crossing above queueAbove
+	 * Queue event: Q_sign moved. Only timestamps and local counts; no chain read happens here. A sustained crossing above queueAbove
 	 * is what starts growth in auto mode.
 	 */
 	noteQueue(): void {
@@ -533,7 +533,7 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Starts an event-driven pass unless one started within KICK_MIN_INTERVAL_MS (r2.7 B5f, S2-4). A coalesced event is not queued, so a burst of queue
+	 * Starts an event-driven pass unless one started within KICK_MIN_INTERVAL_MS. A coalesced event is not queued, so a burst of queue
 	 * events costs at most one pass per window, and the chain reads of a backlog are bounded by the window, not by the event count.
 	 */
 	private requestKick(): void {
@@ -543,14 +543,14 @@ export class ClSignerPool {
 		void this.kick()
 	}
 
-	/** Manual preview (r2.7 B4b2, B5f S2-5): the next step in the B0 E.3 shape, with its id. It may read the chain to decide the step, and it signs nothing. */
+	/** Manual preview: the next step in the step preview shape, with its id. It may read the chain to decide the step, and it signs nothing. */
 	async preview(): Promise<PreviewStep | NoneStep> {
 		this.assertIdle()
 		this.managing = true
 		try {
 			const next = await this.operatorStep()
 			if (isWait(next)) return { state: next.kind, mode: this.config.expansion.mode, kind: 'none', reason: next.reason }
-			// The amount shown here is the one the fund step must still match when it is approved (r2.7 B5g, R-SIG1s).
+			// The amount shown here is the one the fund step must still match when it is approved.
 			if (next.kind === 'fund') this.fundPreviews.set(clStepId(next), next.amountWei!)
 			return this.describe(next)
 		} finally {
@@ -559,11 +559,11 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Manual step (r2.7 B4b2, B5g S3-9, admin socket). `approvedStepId` must equal the id of the step that is next now, or nothing runs. The id may be `0x`
+	 * Manual step (admin socket). `approvedStepId` must equal the id of the step that is next now, or nothing runs. The id may be `0x`
 	 * plus 64 hex, or 64 hex. A missing, malformed or different id refuses before any signature.
-	 * - A signing head runs exactly once, as before. A fund head also needs the amount that preview showed (r2.7 B5g, R-SIG1s): refused with `fund-not-previewed`
+	 * - A signing head runs exactly once, as before. A fund head also needs the amount that preview showed: refused with `fund-not-previewed`
 	 *   when there is no such preview (including after a restart), and with `fund-amount-changed` when the balance moved since it. Both refusals sign nothing.
-	 * - A local head (reserve, enroll, ...) and the local steps behind it run in this call; they sign nothing (r2.7 B5g, S3-9). The next signing step then
+	 * - A local head (reserve, enroll, ...) and the local steps behind it run in this call; they sign nothing. The next signing step then
 	 *   needs its own approval, so this call executes no signing step. It reports `kind: none` and the local steps it ran, never a local step as executed.
 	 */
 	async step(approvedStepId: unknown): Promise<{ executed: PreviewStep | NoneStep; localSteps: LocalStepReport[] }> {
@@ -601,7 +601,7 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Refuses a fund step unless `preview` recorded the same amount for this id (r2.7 B5g, R-SIG1s). The record is consumed when it matches, so a replay of the
+	 * Refuses a fund step unless `preview` recorded the same amount for this id. The record is consumed when it matches, so a replay of the
 	 * same id finds no record and is refused. Runs before any signature.
 	 */
 	private checkFundPreview(approved: string, head: Action): void {
@@ -615,14 +615,14 @@ export class ClSignerPool {
 		this.fundPreviews.delete(approved)
 	}
 
-	/** Enrollment stage per pool index for the operator status (r2.7 B4b2). No proofs or transaction data. */
+	/** Enrollment stage per pool index for the operator status. No proofs or transaction data. */
 	stages(): { index: number; address: string; stage: Stage; activatedAt?: number }[] {
 		return [...this.enrollments.values()].map(({ index, address, stage, activatedAt }) => ({
 			index, address, stage, ...(activatedAt === undefined ? {} : { activatedAt }),
 		}))
 	}
 
-	/** Operator state for the status socket (r2.7 B4b2). Read from memory and the registry only. */
+	/** Operator state for the status socket. Read from memory and the registry only. */
 	expansionStatus(): ClExpansionStatus {
 		const now = this.now()
 		const registry = this.registry()
@@ -648,7 +648,7 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * One event pass (r2.7 B4b2). Auto mode advances an in-flight enrollment and starts growth when the trigger holds. Manual mode signs nothing here.
+	 * One event pass. Auto mode advances an in-flight enrollment and starts growth when the trigger holds. Manual mode signs nothing here.
 	 * At most one wallet is in flight; a pass ends at the first wait, block or refusal.
 	 */
 	async kick(): Promise<void> {
@@ -688,7 +688,7 @@ export class ClSignerPool {
 		return this.nextStep(undefined)
 	}
 
-	/** Existing members that lack the admin role (r2.7 B4b2 ensureRoles): only addAdmin, through the same registered-target path. */
+	/** Existing members that lack the admin role: only addAdmin, through the same registered-target path. */
 	private async ensureStep(): Promise<NextStep | undefined> {
 		const registry = this.registry()
 		const pm = getAddress(this.deps.pm())
@@ -722,7 +722,7 @@ export class ClSignerPool {
 			if ([pm, this.config.contract, ...registry.addresses].includes(address) || BigInt(address) === 0n) {
 				throw denied('invalid derived CL signing wallet')
 			}
-			// The PM must hold the funds for the whole wallet: the target Gas plus three grant transactions at the price cap (r2.7 B4b2).
+			// The PM must hold the funds for the whole wallet: the target Gas plus three grant transactions at the price cap.
 			const required = CL_CLUSTER_GAS_TARGET_WEI + 3n * GRANT_GAS_CAP * BigInt(this.config.maxGrantGasPriceWei)
 			if (await this.balance(pm) < required) return { kind: 'wait', reason: 'pm-short' }
 			return {
@@ -765,7 +765,7 @@ export class ClSignerPool {
 			return this.action('redeem', 'armed', row, key, data, true, { data, gasLimit })
 		}
 		// Array registration precedes addAdmin: the registered-target check needs the derived key in the keyring, which only a registry load gives
-		// (r2.7 B4b2, PM R-SIG1o). It signs nothing and does not change the stage; a crash after it is resumed by the length check.
+		// It signs nothing and does not change the stage; a crash after it is resumed by the length check.
 		if (registry.addresses.length === row.index) {
 			return this.action('enroll', row.stage, row, `cl-enroll:${registry.account}:${row.index}`, null, false)
 		}
@@ -814,7 +814,7 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * The enrollment fact of a registry member of this pool (r2.7 B5f, S2-2): the same fact the pool's own grant step passes to the grant path. It is the
+	 * The enrollment fact of a registry member of this pool: the same fact the pool's own grant step passes to the grant path. It is the
 	 * enrollment row when one exists, otherwise the registry coordinate of an existing member. Undefined when the address is not a registry member. Reads nothing.
 	 */
 	registeredFact(address: string): DerivedEnrollmentFact | undefined {
@@ -831,7 +831,7 @@ export class ClSignerPool {
 		}
 	}
 
-	/** The B0 E.3 preview of one step. The id is the one the operator approves; target, calldata and caps are the ones the step signs (r2.7 B5f, S2-5). */
+	/** The step preview of one step. The id is the one the operator approves; target, calldata and caps are the ones the step signs. */
 	private describe(step: Action): PreviewStep {
 		const grant = step.kind === 'redeem' || step.kind === 'admin'
 		return {
@@ -889,12 +889,12 @@ export class ClSignerPool {
 			}
 			case 'authorize-redeem':
 				this.store({ ...step.row!, stage: 'authorized', proof: step.proof })
-				// The finalized RedeemAdminAdded event is the grant confirmation (r2.7 B5d).
+				// The finalized RedeemAdminAdded event is the grant confirmation.
 				this.noteFacts(step.row!.address, { redeemAdmin: true })
 				return
 			case 'enroll': {
 				// Local step: the wallet enters the pool array (allocation active, keyring reloaded). The stage does not change; `activate` is the
-				// admission to the cluster (r2.7 B4b2). The walletAllocator call is idempotent for an already-active allocation.
+				// admission to the cluster. The walletAllocator call is idempotent for an already-active allocation.
 				const row = step.row!
 				await this.deps.checkEnrollment?.()
 				if (this.registry().addresses.length !== row.index) throw denied('CL pool enrollment is out of order with the registry')
@@ -920,7 +920,7 @@ export class ClSignerPool {
 			}
 			case 'authorize-admin':
 				this.store({ ...step.row!, stage: 'admin-authorized', adminProof: step.adminProof })
-				// The finalized AdminAdded event is the grant confirmation (r2.7 B5d).
+				// The finalized AdminAdded event is the grant confirmation.
 				this.noteFacts(step.row!.address, { admin: true })
 				return
 			case 'admin': {
@@ -953,11 +953,11 @@ export class ClSignerPool {
 			case 'activate': {
 				const row = step.row!
 				await this.deps.checkEnrollment?.()
-				// The array entry came first (the `enroll` step). Admission to the cluster follows the readback, and only now (r2.7 B4b2).
+				// The array entry came first (the `enroll` step). Admission to the cluster follows the readback, and only now.
 				if (this.registry().addresses[row.index]?.toLowerCase() !== row.address.toLowerCase()) {
 					throw denied('CL pool activation precedes its array entry')
 				}
-				// The Gas balance is read before anything is stored (r2.7 B5f, S2-3). A failed read stores nothing: the row stays `funded`, and the next pass retries.
+				// The Gas balance is read before anything is stored. A failed read stores nothing: the row stays `funded`, and the next pass retries.
 				const balance = await this.balance(row.address)
 				const activatedAt = row.activatedAt ?? this.now()
 				this.store({ ...row, stage: 'active', activatedAt })
@@ -978,7 +978,7 @@ export class ClSignerPool {
 		return this.wantsGrowth(now) && this.growthBlock(now) === undefined
 	}
 
-	/** The trigger (r2.7 B4b2): registry below minWallets, or Q_sign sustained above queueAbove for sustainMs. */
+	/** The trigger: registry below minWallets, or Q_sign sustained above queueAbove for sustainMs. */
 	private wantsGrowth(now: number): boolean {
 		const below = this.registry().addresses.length < this.config.minWallets
 		const sustained = this.pressureSince !== undefined && now - this.pressureSince >= this.config.expansion.sustainMs &&

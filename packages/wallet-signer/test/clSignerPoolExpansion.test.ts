@@ -10,7 +10,7 @@ import { ErrorCode } from '../src/errors'
 import type { SendRequest } from '../src/txManager'
 import { WalletCluster } from '../src/walletCluster'
 
-// r2.7 B4b2: expansion engine on the enrollment pool (outline v2.1 problems 3-5, B0 E). Fixtures only; no chain, no network, no timers.
+// Expansion engine on the enrollment pool. Fixtures only; no chain, no network, no timers.
 const VDR = new Interface([
 	'function redeemAdmins(address) view returns (bool)',
 	'function admins(address) view returns (bool)',
@@ -39,7 +39,7 @@ type Options = {
 	/** STAGED is already ACTIVE in the journal (pool index 2) with its activation time set to the clock. */
 	preActivated?: boolean
 	derive?: (account: number, index: number) => string
-	/** r2.7 B5f S2-3: the Gas read of the first ACTIVATE after the row is stored `funded` fails once. */
+	/** The Gas read of the first ACTIVATE after the row is stored `funded` fails once. */
 	activateBalanceFailure?: boolean
 	/** The amount an open top-up row of the staged wallet would be reused for; absent when no row is reused. */
 	openAmount?: string
@@ -81,7 +81,7 @@ function fixture(t: TestContext, o: Options = {}) {
 	let adminReceiptIsFinal = false
 	let balanceDown = false
 	let armedFail = false
-	/** Every RPC the pool makes through this fixture (r2.7 B5f S2-4: bounded chain reads). */
+	/** Every RPC the pool makes through this fixture (bounded chain reads). */
 	const reads = { rpc: 0 }
 	const config = normalizeClSignerPoolConfig({
 		client: 'vdr-payout', keyArray: 'cl_test', contract: CONTRACT,
@@ -170,7 +170,7 @@ function fixture(t: TestContext, o: Options = {}) {
 			activated.push(address)
 		},
 		signQueue: () => sign,
-		// r2.7 B5f S2-3: the check that runs right before the ACTIVATE step arms a one-time Gas read failure.
+		// The check that runs right before the ACTIVATE step arms a one-time Gas read failure.
 		checkEnrollment: async () => { if (armedFail) { armedFail = false; balanceDown = true } },
 		canManage: () => true,
 		audit: (event) => {
@@ -198,14 +198,14 @@ function fixture(t: TestContext, o: Options = {}) {
 		confirmAdmin() { adminReceiptIsFinal = true; adminFinal.add(STAGED) },
 		reads,
 		setBalanceDown(value: boolean) { balanceDown = value },
-		/** r2.7 B5g: moves a Gas balance between a preview and a step, to test the fund amount binding. */
+		/** Moves a Gas balance between a preview and a step, to test the fund amount binding. */
 		setBalance(address: string, value: bigint) { balances.set(address, value) },
 	}
 }
 
 type Fixture = ReturnType<typeof fixture>
 
-/** What unlock does for each ACTIVE member: one redeem-role read, then the post-use Gas (r2.7 B4b1). */
+/** What unlock does for each ACTIVE member: one redeem-role read, then the post-use Gas. */
 async function seed(pool: ClSignerPool, addresses: string[] = [FIRST, SECOND]): Promise<void> {
 	for (const address of addresses) {
 		await pool.isRedeemAdmin(address)
@@ -231,8 +231,8 @@ async function enrollToAdmin(t: TestContext, f: Fixture): Promise<ClSignerPool> 
 	return resumed
 }
 
-// r2.7 B4b2 sustain rule, with the pass pacing of r2.7 B5f (S2-4): a pass starts only 5 s after the last one, so the sustain checks sit on 5 s steps.
-test('CL pool growth needs Q_sign strictly above queueAbove for sustainMs (r2.7 B4b2; passes paced by B5f S2-4)', async (t) => {
+// Sustain rule, with the pass pacing: a pass starts only 5 s after the last one, so the sustain checks sit on 5 s steps.
+test('CL pool growth needs Q_sign strictly above queueAbove for sustainMs', async (t) => {
 	const f = fixture(t, { queueAbove: 2000, sustainMs: 1000 })
 	const pool = f.create()
 	await seed(pool)
@@ -257,7 +257,7 @@ test('CL pool growth needs Q_sign strictly above queueAbove for sustainMs (r2.7 
 	pool.stop()
 })
 
-test('CL pool a dip below queueAbove restarts the sustain clock (r2.7 B4b2; passes paced by B5f S2-4)', async (t) => {
+test('CL pool a dip below queueAbove restarts the sustain clock', async (t) => {
 	const f = fixture(t, { queueAbove: 2000, sustainMs: 1000 })
 	const pool = f.create()
 	await seed(pool)
@@ -284,7 +284,7 @@ test('CL pool a dip below queueAbove restarts the sustain clock (r2.7 B4b2; pass
 	pool.stop()
 })
 
-test('CL pool in manual mode reports wouldExpand, signs nothing on pressure, and runs exactly the approved step (r2.7 B4b2)', async (t) => {
+test('CL pool in manual mode reports wouldExpand, signs nothing on pressure, and runs exactly the approved step', async (t) => {
 	const f = fixture(t, { mode: 'manual', queueAbove: 1 })
 	const pool = f.create()
 	await seed(pool)
@@ -309,7 +309,7 @@ test('CL pool in manual mode reports wouldExpand, signs nothing on pressure, and
 	pool.stop()
 })
 
-test('CL pool refuses a stale, wrong or malformed step id before any signature (r2.7 B4b2, B0 E.2)', async (t) => {
+test('CL pool refuses a stale, wrong or malformed step id before any signature', async (t) => {
 	const f = fixture(t, { mode: 'manual', queueAbove: 1 })
 	const pool = f.create()
 	await seed(pool)
@@ -321,7 +321,7 @@ test('CL pool refuses a stale, wrong or malformed step id before any signature (
 	if (first.state !== 'step') return
 	await assert.rejects(pool.step('0'.repeat(64)), { code: ErrorCode.POLICY_DENIED })
 	await assert.rejects(pool.step('a'.repeat(63)), { code: ErrorCode.INVALID_PARAMS })
-	// r2.7 B5f S2-5: the `0x` form is accepted as well as the bare form; a malformed `0x` id is refused as INVALID_PARAMS, a well-formed wrong one as POLICY_DENIED.
+	// The `0x` form is accepted as well as the bare form; a malformed `0x` id is refused as INVALID_PARAMS, a well-formed wrong one as POLICY_DENIED.
 	await assert.rejects(pool.step('0x' + '0'.repeat(64)), { code: ErrorCode.POLICY_DENIED })
 	await assert.rejects(pool.step('0x' + 'a'.repeat(63)), { code: ErrorCode.INVALID_PARAMS })
 	assert.equal(f.counts.reserve, 0, 'nothing ran for the refused ids')
@@ -335,7 +335,7 @@ test('CL pool refuses a stale, wrong or malformed step id before any signature (
 	pool.stop()
 })
 
-test('CL pool caps growth at maxWallets (r2.7 B4b2)', async (t) => {
+test('CL pool caps growth at maxWallets', async (t) => {
 	// The cooldown is off here, so the cap is the only refusal (a cooldown would hide a missing cap check).
 	const f = fixture(t, { preActivated: true, maxWallets: 3, queueAbove: 1, cooldownMs: 0 })
 	const pool = f.create()
@@ -350,7 +350,7 @@ test('CL pool caps growth at maxWallets (r2.7 B4b2)', async (t) => {
 	pool.stop()
 })
 
-test('CL pool holds the cooldown after an activation and starts the next wallet only when it ends (r2.7 B4b2)', async (t) => {
+test('CL pool holds the cooldown after an activation and starts the next wallet only when it ends', async (t) => {
 	const f = fixture(t, { preActivated: true, maxWallets: 4, cooldownMs: 1000, queueAbove: 1 })
 	const pool = f.create()
 	assert.equal((pool.status() as { journalAvailable: boolean }).journalAvailable, true, 'the pre-activated journal loads')
@@ -361,7 +361,7 @@ test('CL pool holds the cooldown after an activation and starts the next wallet 
 	await settle()
 	assert.equal(f.counts.reserve, 0, 'no reservation inside the cooldown')
 	assert.equal(pool.expansionStatus().nextEligibleAt, CLOCK + 1000)
-	// r2.7 B5f S2-4: the first pass ran at +500; the next pass needs 5 s after it, which also clears the 1 s cooldown.
+	// The first pass ran at +500; the next pass needs 5 s after it, which also clears the 1 s cooldown.
 	f.advance(5000)
 	pool.noteQueue()
 	await settle()
@@ -369,7 +369,7 @@ test('CL pool holds the cooldown after an activation and starts the next wallet 
 	pool.stop()
 })
 
-test('CL pool keeps one wallet in flight: pressure during an in-flight enrollment starts no second wallet (r2.7 B4b2)', async (t) => {
+test('CL pool keeps one wallet in flight: pressure during an in-flight enrollment starts no second wallet', async (t) => {
 	const f = fixture(t, { queueAbove: 1 })
 	const pool = await enrollToAdmin(t, f)
 	f.setSign(5)
@@ -383,7 +383,7 @@ test('CL pool keeps one wallet in flight: pressure during an in-flight enrollmen
 	pool.stop()
 })
 
-test('CL pool does not admit a wallet to the cluster before its array entry and readback, and enrolls before addAdmin (r2.7 B4b2, R-SIG1o)', async (t) => {
+test('CL pool does not admit a wallet to the cluster before its array entry and readback, and enrolls before addAdmin', async (t) => {
 	const f = fixture(t, { queueAbove: 1 })
 	const pool = await enrollToAdmin(t, f)
 	f.setSign(0)
@@ -393,7 +393,7 @@ test('CL pool does not admit a wallet to the cluster before its array entry and 
 	assert.equal(pool.activeAddresses().includes(STAGED), false, 'an enrolled wallet is not an ACTIVE member')
 	assert.deepEqual(f.activated, [], 'no cluster admission before the active stage')
 	f.confirmAdmin()
-	// r2.7 B5f S2-4: enrollToAdmin's pass is the last one; this event is 5 s after it.
+	// enrollToAdmin's pass is the last one; this event is 5 s after it.
 	f.advance(5000)
 	pool.noteQueue()
 	await settle()
@@ -402,11 +402,11 @@ test('CL pool does not admit a wallet to the cluster before its array entry and 
 	pool.stop()
 })
 
-test('CL pool tops up a wallet only below the cluster threshold, and a wallet holding 0.001–0.1 is funded without a top-up (r2.7 B4b2)', async (t) => {
+test('CL pool tops up a wallet only below the cluster threshold, and a wallet holding 0.001–0.1 is funded without a top-up', async (t) => {
 	const f = fixture(t, { queueAbove: 1, startBalance: 5n * 10n ** 16n })
 	const pool = await enrollToAdmin(t, f)
 	f.confirmAdmin()
-	f.advance(5000) // r2.7 B5f S2-4: 5 s after the last pass
+	f.advance(5000) // 5 s after the last pass
 	pool.noteQueue()
 	await settle()
 	assert.equal(f.counts.fund, 0, 'a balance between the threshold and the target is not topped up')
@@ -414,11 +414,11 @@ test('CL pool tops up a wallet only below the cluster threshold, and a wallet ho
 	pool.stop()
 })
 
-test('CL pool tops up a wallet below the threshold once, then admits it after readback (r2.7 B4b2)', async (t) => {
+test('CL pool tops up a wallet below the threshold once, then admits it after readback', async (t) => {
 	const f = fixture(t, { queueAbove: 1, startBalance: 0n })
 	const pool = await enrollToAdmin(t, f)
 	f.confirmAdmin()
-	f.advance(5000) // r2.7 B5f S2-4: 5 s after the last pass
+	f.advance(5000) // 5 s after the last pass
 	pool.noteQueue()
 	await settle()
 	assert.equal(f.counts.fund, 1)
@@ -427,7 +427,7 @@ test('CL pool tops up a wallet below the threshold once, then admits it after re
 	pool.stop()
 })
 
-test('CL pool refuses a derived address equal to the PM before any reservation or grant (r2.7 B4b2, R-PET25)', async (t) => {
+test('CL pool refuses a derived address equal to the PM before any reservation or grant', async (t) => {
 	const f = fixture(t, { queueAbove: 1, derive: (_account, index) => (index === 2 ? PM : [FIRST, SECOND, STAGED, NEXT][index]!) })
 	const pool = f.create()
 	await seed(pool)
@@ -441,7 +441,7 @@ test('CL pool refuses a derived address equal to the PM before any reservation o
 	pool.stop()
 })
 
-test('CL pool refuses to start growth when the PM lacks the funds for the whole wallet (r2.7 B4b2)', async (t) => {
+test('CL pool refuses to start growth when the PM lacks the funds for the whole wallet', async (t) => {
 	const f = fixture(t, { mode: 'manual', queueAbove: 1, pmBalance: 1n })
 	const pool = f.create()
 	await seed(pool)
@@ -453,7 +453,7 @@ test('CL pool refuses to start growth when the PM lacks the funds for the whole 
 	pool.stop()
 })
 
-test('CL pool halts on a reverted grant with a critical alert and sends nothing more (r2.7 B4b2)', async (t) => {
+test('CL pool halts on a reverted grant with a critical alert and sends nothing more', async (t) => {
 	const f = fixture(t, { queueAbove: 1 })
 	f.setReverted(true)
 	const pool = f.create()
@@ -467,7 +467,7 @@ test('CL pool halts on a reverted grant with a critical alert and sends nothing 
 	pool.stop()
 })
 
-test('CL pool resumes each crash point without a second reservation, array entry, admin grant or top-up (r2.7 B4b2)', async (t) => {
+test('CL pool resumes each crash point without a second reservation, array entry, admin grant or top-up', async (t) => {
 	const f = fixture(t, { queueAbove: 1, startBalance: 0n })
 	// Crash after the reservation and the redeem send: the restart must not reserve again.
 	const a = f.create()
@@ -502,7 +502,7 @@ test('CL pool resumes each crash point without a second reservation, array entry
 	d.stop()
 })
 
-test('CL pool ensureRoles adds only addAdmin to an existing member, one approved step at a time (r2.7 B4b2)', async (t) => {
+test('CL pool ensureRoles adds only addAdmin to an existing member, one approved step at a time', async (t) => {
 	const f = fixture(t, { mode: 'manual', noAdminFirst: true })
 	const pool = f.create()
 	await seed(pool)
@@ -519,14 +519,14 @@ test('CL pool ensureRoles adds only addAdmin to an existing member, one approved
 	pool.stop()
 })
 
-// r2.7 B5f S2-5 (B0 E.3). Old assertions before B5f: the id was sha256 of JSON with `kind` and `amountWei` inside, `assert.match(id, /^[0-9a-f]{64}$/)` and
-// `assert.notEqual(clStepId({ ...base, kind: 'redeem' }), id)`. The B0 E.3 id is keccak256(abi.encode(stage, address, key, calldata)): kind is not in it, so
+// Earlier assertions: the id was sha256 of JSON with `kind` and `amountWei` inside, `assert.match(id, /^[0-9a-f]{64}$/)` and
+// `assert.notEqual(clStepId({ ...base, kind: 'redeem' }), id)`. The step id is keccak256(abi.encode(stage, address, key, calldata)): kind is not in it, so
 // the kind change now leaves the id equal, and the id carries the `0x` prefix.
-test('the step id is keccak256(abi.encode(stage, address, key, calldata)) per B0 E.3: kind and amount are not in it (r2.7 B5f, S2-5)', () => {
+test('the step id is keccak256(abi.encode(stage, address, key, calldata)) per the step id rule: kind and amount are not in it', () => {
 	const base = { stage: 'authorized' as const, address: FIRST, key: 'pm-grant:224422:x', calldata: '0x01' }
 	const id = clStepId(base)
 	assert.match(id, /^0x[0-9a-f]{64}$/)
-	assert.equal(id, keccak256(AbiCoder.defaultAbiCoder().encode(['string', 'address', 'string', 'bytes'], [base.stage, FIRST, base.key, '0x01'])), 'the B0 E.3 reference encoding')
+	assert.equal(id, keccak256(AbiCoder.defaultAbiCoder().encode(['string', 'address', 'string', 'bytes'], [base.stage, FIRST, base.key, '0x01'])), 'the step id reference encoding')
 	assert.notEqual(clStepId({ ...base, calldata: '0x02' }), id)
 	assert.notEqual(clStepId({ ...base, stage: 'armed' }), id)
 	assert.notEqual(clStepId({ ...base, key: 'pm-grant:224422:y' }), id)
@@ -536,10 +536,10 @@ test('the step id is keccak256(abi.encode(stage, address, key, calldata)) per B0
 	assert.equal(clStepId(withKind), id, 'kind and amountWei are not part of the id')
 })
 
-// r2.7 B5g (R-SIG1s option B). Before B5g a fund step was refused outright (`fund-amount-unbound`), because the B0 E.3 id does not carry the amount.
+// Before the amount binding, a fund step was refused outright (`fund-amount-unbound`), because the step id does not carry the amount.
 // Now preview records the amount for the id, and the step signs only when the amount it computes again matches that record, wei for wei.
 
-/** Writes STAGED's journal to admin-authorized, so the next step is the local enroll and then the Gas top-up of STAGED (r2.7 B5g). */
+/** Writes STAGED's journal to admin-authorized, so the next step is the local enroll and then the Gas top-up of STAGED. */
 function writeFundJournal(f: Fixture): void {
 	const route = [CL_POOL_CHAIN_ID, 'vdr-payout', 'cl_test', CONTRACT.toLowerCase()].join(':')
 	const row = { account: 10, index: 2, child: 2, requestId: 'cl:10:2', address: STAGED, pm: PM }
@@ -550,7 +550,7 @@ function writeFundJournal(f: Fixture): void {
 	].map((line) => JSON.stringify({ route, row: line })).join('\n') + '\n')
 }
 
-/** The pool at the fund head: the local enroll has run (r2.7 B5g). */
+/** The pool at the fund head: the local enroll has run. */
 async function fundHead(f: Fixture): Promise<ClSignerPool> {
 	writeFundJournal(f)
 	const pool = f.create()
@@ -583,7 +583,7 @@ test('a preview shows the amount of an open top-up row when that row is reused, 
 	freshPool.stop()
 })
 
-test('a fund step signs once when the balance still gives the previewed amount (r2.7 B5g, R-SIG1s)', async (t) => {
+test('a fund step signs once when the balance still gives the previewed amount', async (t) => {
 	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
 	const pool = await fundHead(f)
 	const fund = await previewFund(pool)
@@ -594,7 +594,7 @@ test('a fund step signs once when the balance still gives the previewed amount (
 	pool.stop()
 })
 
-test('a fund step whose balance moved after preview is refused and signs nothing; preview again, then it matches (r2.7 B5g, R-SIG1s)', async (t) => {
+test('a fund step whose balance moved after preview is refused and signs nothing; preview again, then it matches', async (t) => {
 	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
 	const pool = await fundHead(f)
 	const stale = await previewFund(pool)
@@ -610,7 +610,7 @@ test('a fund step whose balance moved after preview is refused and signs nothing
 	pool.stop()
 })
 
-test('a fund step is refused after a restart: the amount record is memory only, so it must be previewed again (r2.7 B5g, R-SIG1s)', async (t) => {
+test('a fund step is refused after a restart: the amount record is memory only, so it must be previewed again', async (t) => {
 	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
 	const before = await fundHead(f)
 	const fund = await previewFund(before)
@@ -622,7 +622,7 @@ test('a fund step is refused after a restart: the amount record is memory only, 
 	after.stop()
 })
 
-test('a replayed fund step id signs nothing the second time (r2.7 B5g, R-SIG1s)', async (t) => {
+test('a replayed fund step id signs nothing the second time', async (t) => {
 	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
 	const pool = await fundHead(f)
 	const fund = await previewFund(pool)
@@ -633,7 +633,7 @@ test('a replayed fund step id signs nothing the second time (r2.7 B5g, R-SIG1s)'
 	pool.stop()
 })
 
-test('a local head runs in the step call and no signing step runs: kind none, never a local step reported as executed (r2.7 B5g, S3-9)', async (t) => {
+test('a local head runs in the step call and no signing step runs: kind none, never a local step reported as executed', async (t) => {
 	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
 	writeFundJournal(f)
 	const pool = f.create()
@@ -657,7 +657,7 @@ test('a local head runs in the step call and no signing step runs: kind none, ne
 	pool.stop()
 })
 
-test('pool config refuses an unknown key by name, at the top level and in expansion, and still accepts the current keys (r2.7 B5g, S3-5)', () => {
+test('pool config refuses an unknown key by name, at the top level and in expansion, and still accepts the current keys', () => {
 	const base = { client: 'vdr-payout', keyArray: 'cl_test', contract: CONTRACT, minWallets: 2, growAtPending: 2, minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000' }
 	assert.throws(() => normalizeClSignerPoolConfig({ ...base, growAfterMs: 50 }), /clSignerPool\.growAfterMs is not a known key/)
 	assert.throws(() => normalizeClSignerPoolConfig({ ...base, cooldownMs: 100 }), /clSignerPool\.cooldownMs is not a known key/)
@@ -667,7 +667,7 @@ test('pool config refuses an unknown key by name, at the top level and in expans
 	assert.equal(accepted.expansion.cooldownMs, 5)
 })
 
-test('a failed Gas read at activation stores nothing: the row stays funded, admits no wallet, and the next pass retries (r2.7 B5f, S2-3)', async (t) => {
+test('a failed Gas read at activation stores nothing: the row stays funded, admits no wallet, and the next pass retries', async (t) => {
 	const f = fixture(t, { queueAbove: 1, startBalance: 0n, activateBalanceFailure: true })
 	const a = f.create()
 	await seed(a)
@@ -703,7 +703,7 @@ test('a failed Gas read at activation stores nothing: the row stays funded, admi
 	d.stop()
 })
 
-test('event passes are coalesced: a burst costs one pass per 5 s window, so chain reads are bounded (r2.7 B5f, S2-4)', async (t) => {
+test('event passes are coalesced: a burst costs one pass per 5 s window, so chain reads are bounded', async (t) => {
 	const f = fixture(t, { queueAbove: 1 })
 	const pool = f.create()
 	await seed(pool)
@@ -726,7 +726,7 @@ test('event passes are coalesced: a burst costs one pass per 5 s window, so chai
 	pool.stop()
 })
 
-test('the cluster reports every enqueue and lease to the pool, so Q_sign is read on queue events only (r2.7 B4b2)', async () => {
+test('the cluster reports every enqueue and lease to the pool, so Q_sign is read on queue events only', async () => {
 	let changes = 0
 	const cluster = new WalletCluster({ completion: async () => undefined, queueChanged: () => { changes++ } })
 	const pending = cluster.run('request-1', async () => 'done')
@@ -738,7 +738,7 @@ test('the cluster reports every enqueue and lease to the pool, so Q_sign is read
 	assert.equal(await pending, 'done')
 })
 
-test('pm.newAdmin takes exactly preview, step with approvedStepId, or status, and refuses any target (r2.7 B4b2, B0 E.2)', () => {
+test('pm.newAdmin takes exactly preview, step with approvedStepId, or status, and refuses any target', () => {
 	assert.deepEqual(parseNewAdminArgs({ action: 'preview' }), { action: 'preview' })
 	assert.deepEqual(parseNewAdminArgs({ action: 'status' }), { action: 'status' })
 	assert.deepEqual(parseNewAdminArgs({ action: 'step', approvedStepId: '0x' + 'a'.repeat(64) }), { action: 'step', approvedStepId: '0x' + 'a'.repeat(64) })

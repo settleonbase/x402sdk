@@ -49,7 +49,7 @@ import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { WalletCluster, type ClusterLease } from './walletCluster'
 import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, clWithdrawRequeues, clWithdrawStopIdentity, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
 
-/** A settlement child prepared inside the job scope and ready for a cluster lease (r2.7 B3b). */
+/** A settlement child prepared inside the job scope and ready for a cluster lease. */
 type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint> }
 import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 import { ClCompletionWaiters } from './clCompletionWaiters'
@@ -96,27 +96,27 @@ export class SignerService {
 	private clWorker?: ReturnType<typeof setInterval>
 	private clWorkerCursor = 0
 	private readonly clActiveChildren = new Set<string>()
-	/** r2.7 B3b: FIFO lease of settlement wallets. Completion is watched in the cluster, not inside the job scope. */
+	/** FIFO lease of settlement wallets. Completion is watched in the cluster, not inside the job scope. */
 	private clCluster?: WalletCluster
-	/** r2.7 B5b: cl-withdraw-v1 requests not yet finished, by (client, key). Dedupes queued and sending requests; an entry leaves when its run ends. */
-	/** Queued cl-withdraw-v1 requests by client and key. phase is 'signing' once a wallet is leased (r2.7 B5c status). */
+	/**cl-withdraw-v1 requests not yet finished, by (client, key). Dedupes queued and sending requests; an entry leaves when its run ends. */
+	/** Queued cl-withdraw-v1 requests by client and key. phase is 'signing' once a wallet is leased. */
 	private readonly clWithdrawQueued = new Map<string, { fingerprint: string; phase: 'queued' | 'signing' }>()
-	/** r2.7 B5b: cl-withdraw-v1 requests waiting for a wallet (not yet leased). Intake answers QUEUE_FULL at CL_WITHDRAW_PENDING_MAX. */
+	/**cl-withdraw-v1 requests waiting for a wallet (not yet leased). Intake answers QUEUE_FULL at CL_WITHDRAW_PENDING_MAX. */
 	private clWithdrawPending = 0
 	/**
-	 * The PM address, cached at unlock (r2.7 B5g, S3-3). The cluster excludes it even while locked, so a wallet admitted across a lock cannot be the PM (R-PET25).
+	 * The PM address, cached at unlock. The cluster excludes it even while locked, so a wallet admitted across a lock cannot be the PM.
 	 * It is a public address from the registry, and it is never cleared.
 	 */
 	private pmAddress?: string
-	/** Cluster wallets waiting for their in-flight transactions to end (r2.7 B5g, S3-2). Woken by txManager events, not by a timer. */
+	/** Cluster wallets waiting for their in-flight transactions to end. Woken by txManager events, not by a timer. */
 	private readonly clCompletion = new ClCompletionWaiters((wallet) => this.txm.inflightCount(CL_CHAIN_ID, wallet))
-	/** Last failure per withdraw key before a transaction record exists, shown as `refusal` on UNKNOWN (r2.7 B5d). Bounded by CL_WITHDRAW_REFUSAL_MAX. */
+	/** Last failure per withdraw key before a transaction record exists, shown as `refusal` on UNKNOWN. Bounded by CL_WITHDRAW_REFUSAL_MAX. */
 	private readonly clWithdrawRefusals = new Map<string, { code: number; reason: string }>()
 	private readonly p: ReturnType<typeof paths>
 	private readonly clStop: ClScopeStop
 	private readonly walletAllocator: WalletAllocator
 	/**
-	 * r2.7 B4a-fix: one random id per service start (128 bits from the crypto source). The daemon resends UNKNOWN requests only when this
+	 * One random id per service start (128 bits from the crypto source). The daemon resends UNKNOWN requests only when this
 	 * changes. Cluster membership changes do not change it; they are exposed separately as membershipVersion.
 	 */
 	readonly readinessEpoch: string = randomBytes(16).toString('hex')
@@ -199,7 +199,7 @@ export class SignerService {
 				getGrant: (client, key) => this.txm.getTrustedTransaction(client, key),
 				sendGrant: (request) => this.txm.send(request),
 				signQueue: () => this.signQueueDepth(),
-				// addAdmin for a registered derived target, through the PM grant path (r2.7 B4b2). The facts are the pool's enrollment row and local keyring
+				// addAdmin for a registered derived target, through the PM grant path. The facts are the pool's enrollment row and local keyring
 				// facts only; no chain read here, and the grant path keeps its own checks.
 				grantAdmin: async (address, enrollment) => {
 					const result = await runRegisteredPmGrantAdmin(this.pmGrantDeps(), address, () => ({
@@ -210,11 +210,11 @@ export class SignerService {
 					}))
 					return { hash: result.hash, status: result.status }
 				},
-				// The gas keeper's cluster top-up (R-PET23). It resolves once the wallet holds at least the cluster threshold.
+				// The gas keeper's cluster top-up. It resolves once the wallet holds at least the cluster threshold.
 				fund: (address) => this.gasKeeper.holdClusterWallet(address),
 				// The amount an open top-up row would be reused for, so the preview shows the amount the keeper transfers (no chain read).
 				fundOpenAmountWei: (address) => this.gasKeeper.openTopupAmountWei(address),
-				// Admission of an ACTIVE wallet, the way a grant admits it (r2.7 B4b2). It reads the redeem role once and tops up before queueing.
+				// Admission of an ACTIVE wallet, the way a grant admits it. It reads the redeem role once and tops up before queueing.
 				onActive: (address) => this.admitClWallet(address),
 				checkEnrollment,
 				canManage: () => {
@@ -244,13 +244,13 @@ export class SignerService {
 			this.p.gasState,
 			config.gasKeeper.postSignEnabled === true,
 		)
-		// CL cluster wallets are the ACTIVE members of the CL pool array. Their top-up is separate from the Lab post-sign path (r2.7 B4a).
-		// Every post-use Gas read of a cluster wallet feeds the pool's recorded balance (r2.7 B4b1). The pool reads nothing per request.
-		// The cluster top-up switch gates every cluster top-up attempt (r2.7 B5e, S2-1; the switch is clSignerPool.clusterTopUp since B5f, R-SIG1r). Off means no
+		// CL cluster wallets are the ACTIVE members of the CL pool array. Their top-up is separate from the Lab post-sign path.
+		// Every post-use Gas read of a cluster wallet feeds the pool's recorded balance. The pool reads nothing per request.
+		// The cluster top-up switch gates every cluster top-up attempt (the switch is clSignerPool.clusterTopUp). Off means no
 		// wallet is funded from the PM. The switch is independent of gasKeeper.enabled and starts no timer.
 		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => this.clPool?.noteBalance(address, balance), config.clSignerPool.clusterTopUp === true)
-		// A PM grant mined on chain admits its wallet at once, as an unlock would (r2.7 B4a-fix3). Memory-only listener: no timer, no chain read here.
-		// Both events are memory-only (r2.7 B5g, S3-2): a terminal save, or a pre-signature release, may end a cluster wallet's in-flight transactions.
+		// A PM grant mined on chain admits its wallet at once, as an unlock would. Memory-only listener: no timer, no chain read here.
+		// Both events are memory-only: a terminal save, or a pre-signature release, may end a cluster wallet's in-flight transactions.
 		this.txm.onTerminal((rec) => { this.onPmGrantTerminal(rec); this.clCompletion.notify() })
 		this.txm.onInflightRelease(() => this.clCompletion.notify())
 		this.txm.setPostSignHook(async (_client, address, internal) => {
@@ -343,7 +343,7 @@ export class SignerService {
 		this.audit.write({ event: 'unlock.ok', pm: reg.pm, registryHash: canonicalHash(reg) })
 		this.alerter.send('info', 'unlocked', `wallet-signer unlocked (PM ${reg.pm})`)
 		if (this.config.gasKeeper.enabled) this.gasKeeper.start()
-		// Unlock is a one-time event for the cluster: each member is read once and parked holds get one attempt (r2.7 B4a-fix2).
+		// Unlock is a one-time event for the cluster: each member is read once and parked holds get one attempt.
 		this.syncClWallets()
 		return this.fingerprint()
 	}
@@ -364,18 +364,18 @@ export class SignerService {
 	clPoolStatus(): unknown { return this.clPool?.status() ?? { enabled: false } }
 
 	/**
-	 * Local readiness and cluster status (r2.7 B4a): per-role readiness of the active CL wallets, the per-start readiness epoch, the cluster
-	 * membershipVersion and queue counts, and the expansion placeholder (the engine is not implemented yet; B4b fills it). Read-only; no socket command yet (B5c).
+	 * Local readiness and cluster status: per-role readiness of the active CL wallets, the per-start readiness epoch, the cluster
+	 * membershipVersion and queue counts, and the expansion placeholder (the engine is not implemented yet). Read-only; no socket command yet.
 	 */
 	clReadinessStatus(): unknown {
 		const pool = this.clPool
 		if (!pool) return { enabled: false }
-		// Locked (r2.7 B5g, S3-1): the pool reads its registry, which is refused while locked. The answer is then not ready, carries the reason `locked`,
+		// Locked: the pool reads its registry, which is refused while locked. The answer is then not ready, carries the reason `locked`,
 		// and reads no pool state, so the locked answer never throws. The expansion block is null, since it also needs the registry.
 		const locked = this.state !== 'unlocked'
 		const readiness = locked ? { withdrawReady: false, fullyReady: false, wallets: [] } : pool.readiness()
 		const cluster = this.clCluster?.status()
-		// Without the gas keeper no cluster wallet is ever topped up, so neither readiness level holds (r2.7 B5c, fail closed).
+		// Without the gas keeper no cluster wallet is ever topped up, so neither readiness level holds (fail closed).
 		const reasons: string[] = []
 		if (locked) reasons.push('locked')
 		if (this.config.clSignerPool?.clusterTopUp !== true) reasons.push('cluster-topup-disabled')
@@ -691,7 +691,7 @@ export class SignerService {
 	}
 
 	/**
-	 * Admin-socket only (r2.7 B4b2): `pm.newAdmin`. `preview` and `status` take no other key; `step` takes `approvedStepId` only. Any `target` or other
+	 * Admin-socket only: `pm.newAdmin`. `preview` and `status` take no other key; `step` takes `approvedStepId` only. Any `target` or other
 	 * key is refused. Needs the unlocked signer. A step is signed only when its id matches the next step (see ClSignerPool.step).
 	 */
 	async pmNewAdmin(args: unknown): Promise<unknown> {
@@ -775,7 +775,7 @@ export class SignerService {
 	}
 
 	/**
-	 * The facts a registered derived target is checked against (r2.7 B5f, S2-2): the pool's enrollment fact and the local keyring and HD facts. Read locally
+	 * The facts a registered derived target is checked against: the pool's enrollment fact and the local keyring and HD facts. Read locally
 	 * only; no chain read here.
 	 */
 	private derivedTargetFacts(enrollment: DerivedEnrollmentFact | undefined, keyArray: string): DerivedTargetFacts {
@@ -789,13 +789,13 @@ export class SignerService {
 
 	/** Admin-socket only. Reads chain state for a target and never signs. */
 	async pmReconcile(target: unknown): Promise<{ target: string; status: string }> {
-		// A registered derived member of the pool is reconciled with the same enrollment fact the grant step uses (r2.7 B5f, S2-2). Any other target keeps
+		// A registered derived member of the pool is reconciled with the same enrollment fact the grant step uses. Any other target keeps
 		// the reviewed allowlist, as before.
 		const pool = this.clPool
 		const fact = pool !== undefined && typeof target === 'string' && isAddress(target) ? pool.registeredFact(target) : undefined
 		const facts = pool !== undefined && fact !== undefined ? () => this.derivedTargetFacts(fact, pool.config.keyArray) : undefined
 		const result = await reconcilePmGrant(this.pmGrantDeps(), target, facts)
-		// A grant the chain now shows as confirmed admits its wallet, as a mined grant does (r2.7 B4a-fix3).
+		// A grant the chain now shows as confirmed admits its wallet, as a mined grant does.
 		if (result.status === 'confirmed') this.admitClWallet(result.target)
 		return result
 	}
@@ -809,7 +809,7 @@ export class SignerService {
 		const identity = request.method === 'clPool.addRedeemAdmin' && request.client === 'cl-pool-redeem-admin' && request.array === 'PM' &&
 			request.chainId === CL_CHAIN_ID && request.to.toLowerCase() === pool.contract.toLowerCase()
 			? { client: pool.client, array: pool.keyArray, chainId: CL_CHAIN_ID, idempotencyKey: 'vdr-settle:cl-pool-stop-check' }
-			// The batch withdraw reads the same pool STOP observation at intake, before each send, before signing and before broadcast (r2.7 B5e, S1-1).
+			// The batch withdraw reads the same pool STOP observation at intake, before each send, before signing and before broadcast.
 			: clWithdrawStopIdentity(request, pool) ?? request
 		const lease = openClaimStopObservation(identity, observation)
 		if (!lease) throw denied('CL STOP state binding is unknown')
@@ -849,13 +849,13 @@ export class SignerService {
 			}
 		})
 		if (refusal) throw refusal
-		// A newly admitted signing request is an event: parked cluster top-ups get one retry each (r2.7 B4a-fix2, R-PET26).
+		// A newly admitted signing request is an event: parked cluster top-ups get one retry each.
 		this.gasKeeper.retryClusterHolds()
 		return { admissionVersion: CL_JOB_VERSION, paymentKey: reservation.paymentKey, requestFingerprint: reservation.fingerprint, status: 'ACCEPTED' }
 	}
 
 	/**
-	 * cl-withdraw-v1 batch intake (r2.7 B5b, outline v2.1 problem 2). Every refusal happens before a wallet is leased: the stateless request check,
+	 * cl-withdraw-v1 batch intake. Every refusal happens before a wallet is leased: the stateless request check,
 	 * the batch route shape, the policy (itemsIn, equalArrays, maxItems), then the CL STOP observation. A request whose (client, key) is already
 	 * queued or sending gets the same ACCEPTED answer and is not queued twice. Above CL_WITHDRAW_PENDING_MAX waiting requests the answer is
 	 * QUEUE_FULL and nothing is queued. An accepted request joins the cluster FIFO with the settlement work.
@@ -865,8 +865,8 @@ export class SignerService {
 		if (!authentication || !this.guardedClIngress || !work || !this.clPool || !cluster || this.config.clWithdrawBatch !== true || this.config.clScopeStop !== true) {
 			throw denied('CL withdraw admission is unavailable', { reason: 'policy' })
 		}
-		// Without the cluster top-up switch no cluster wallet is topped up, so a withdraw could never be paid. Refused before any other step (r2.7 B5e, S2-1;
-		// the switch is clSignerPool.clusterTopUp since B5f, R-SIG1r).
+		// Without the cluster top-up switch no cluster wallet is topped up, so a withdraw could never be paid. Refused before any other step (the switch is
+		// clSignerPool.clusterTopUp).
 		if (this.config.clSignerPool?.clusterTopUp !== true) throw denied('CL withdraw requires the cluster top-up switch', { reason: 'policy' })
 		this.authorizeClient(client)
 		const chainId = p.chainId === undefined ? CL_CHAIN_ID : Number(p.chainId)
@@ -927,13 +927,13 @@ export class SignerService {
 			this.noteWithdrawRefusal(client, identity.key, error)
 			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: (error as Error).message } as never)
 		})
-		// A new signing request arriving is an event: parked top-ups get one retry each (r2.7 B4a-fix2, R-PET26). No timer is involved.
+		// A new signing request arriving is an event: parked top-ups get one retry each. No timer is involved.
 		this.gasKeeper.retryClusterHolds()
 		return answer
 	}
 
 	/**
-	 * Local status of one cl-withdraw-v1 key (r2.7 B5c, outline v2 problem 3). Read-only; a local Unix socket caller only. MINED is reported only
+	 * Local status of one cl-withdraw-v1 key. Read-only; a local Unix socket caller only. MINED is reported only
 	 * after the receipt is finalized, because the transaction manager saves a batch receipt as terminal only at that point.
 	 */
 	getClWithdraw(client: string, p: { paymentKey: unknown }, trustedUnix: boolean) {
@@ -956,7 +956,7 @@ export class SignerService {
 	}
 
 	/**
-	 * Local cluster readiness over the Unix socket (r2.7 B5d, B0 D.1). It answers from the facts the events recorded and reads no chain state. It does not
+	 * Local cluster readiness over the Unix socket. It answers from the facts the events recorded and reads no chain state. It does not
 	 * depend on cl-withdraw-v1 being enabled: while it is off, withdrawReady is false.
 	 */
 	getClReadiness(client: string, trustedUnix: boolean) {
@@ -967,14 +967,14 @@ export class SignerService {
 		return this.clReadinessStatus()
 	}
 
-	/** The `refusal` field of an UNKNOWN status, when the key has a recorded failure before send (r2.7 B5d). */
+	/** The `refusal` field of an UNKNOWN status, when the key has a recorded failure before send. */
 	private withdrawRefusalField(client: string, paymentKey: string): { refusal?: { code: number; reason: string } } {
 		const refusal = this.clWithdrawRefusals.get(client + '\n' + paymentKey)
 		return refusal === undefined ? {} : { refusal: { ...refusal } }
 	}
 
 	/**
-	 * Keeps the last failure of a withdraw key that ended without a transaction record (r2.7 B5d). The map is bounded by CL_WITHDRAW_REFUSAL_MAX: the
+	 * Keeps the last failure of a withdraw key that ended without a transaction record. The map is bounded by CL_WITHDRAW_REFUSAL_MAX: the
 	 * oldest key is dropped first. The reason is the POLICY_DENIED reason when there is one, otherwise the error message.
 	 */
 	private noteWithdrawRefusal(client: string, paymentKey: string, error: unknown): void {
@@ -987,23 +987,23 @@ export class SignerService {
 		while (this.clWithdrawRefusals.size > CL_WITHDRAW_REFUSAL_MAX) this.clWithdrawRefusals.delete(this.clWithdrawRefusals.keys().next().value!)
 	}
 
-	/** Runs one STOP-observation step of cl-withdraw-v1; a failure is refused as POLICY_DENIED with reason stop (r2.7 B5d). */
+	/** Runs one STOP-observation step of cl-withdraw-v1; a failure is refused as POLICY_DENIED with reason stop. */
 	private withdrawStop<T>(step: () => T): T {
 		try { return step() } catch (error) { throw withdrawDenied('stop', error) }
 	}
 
-	/** Runs the policy check of cl-withdraw-v1; a failure is refused as POLICY_DENIED with reason policy (r2.7 B5d). */
+	/** Runs the policy check of cl-withdraw-v1; a failure is refused as POLICY_DENIED with reason policy. */
 	private withdrawPolicy<T>(check: () => T): T {
 		try { return check() } catch (error) { throw withdrawDenied('policy', error) }
 	}
 
-	/** withdrawMaxItems (r2.7 B5d, B0 D.2): the canonical batch bound of the route, capped at CL_WITHDRAW_MAX_ITEMS. 0 when the rule is not canonical. */
+	/** withdrawMaxItems: the canonical batch bound of the route, capped at CL_WITHDRAW_MAX_ITEMS. 0 when the rule is not canonical. */
 	private clWithdrawMaxItems(): number {
 		const route = this.config.clSignerPool
 		if (!route) return 0
 		const grant = this.policy.client(route.client)?.arrays[route.keyArray]
 		if (grant?.chains.includes(CL_CHAIN_ID) !== true) return 0
-		// A route that does not offer the canonical batch (including a missing fee ceiling, B5e S2-6) has no bound to report.
+		// A route that does not offer the canonical batch (including a missing fee ceiling) has no bound to report.
 		if (!this.clPolicyShape().batch) return 0
 		return Math.min(CL_WITHDRAW_MAX_ITEMS, clBatchMaxItems(grant.allow, route.contract))
 	}
@@ -1023,7 +1023,7 @@ export class SignerService {
 		}
 	}
 
-	/** Shape of the CL route's rules on the settlement contract: guarded settle rules and the canonical batch withdraw rule (r2.7 B5a). */
+	/** Shape of the CL route's rules on the settlement contract: guarded settle rules and the canonical batch withdraw rule. */
 	private clPolicyShape(): { guarded: boolean; batch: boolean } {
 		const route = this.config.clSignerPool
 		const none = { guarded: false, batch: false }
@@ -1031,7 +1031,7 @@ export class SignerService {
 		const grant = this.policy.client(route.client)?.arrays[route.keyArray]
 		if (grant?.chains.includes(CL_CHAIN_ID) !== true) return none
 		const shape = clRouteShape(grant.allow, route.contract)
-		// The batch rule also needs the 0.03 Gwei fee ceiling on chain 224422 (r2.7 B5e, S2-6). Without it batch is false and withdraw is not offered.
+		// The batch rule also needs the 0.03 Gwei fee ceiling on chain 224422. Without it batch is false and withdraw is not offered.
 		return { guarded: shape.guarded, batch: shape.batch && clBatchPriceCapOk(grant.maxGasPriceGwei) }
 	}
 
@@ -1039,9 +1039,9 @@ export class SignerService {
 		return this.clPolicyShape().guarded
 	}
 
-	/** Q_sign (r2.7 B4b1): children queued for a signing wallet plus cluster requests still waiting for one. Local counts only; no chain read. */
+	/** Q_sign: children queued for a signing wallet plus cluster requests still waiting for one. Local counts only; no chain read. */
 	private signQueueDepth(): number {
-		// A child that waits in the cluster is still `queued` in the admission ledger until it signs. It is counted once, as the cluster request (r2.7 B5g, S3-4).
+		// A child that waits in the cluster is still `queued` in the admission ledger until it signs. It is counted once, as the cluster request.
 		const waiting = this.clCluster?.pendingKeys() ?? []
 		return (this.clAdmission?.queuedChildCountExcept(waiting) ?? 0) + waiting.length
 	}
@@ -1049,18 +1049,18 @@ export class SignerService {
 	private createClCluster(pool: ClSignerPool): WalletCluster {
 		return new WalletCluster({
 			completion: (wallet) => this.clWalletCompletion(wallet),
-			// The PM, the settlement contract and denied addresses are never signing wallets (r2.7 B3b).
+			// The PM, the settlement contract and denied addresses are never signing wallets.
 			forbidden: () => {
 				const list = [pool.config.contract, ...this.denied]
-				// The PM comes from the cache taken at unlock (r2.7 B5g, S3-3): it stays excluded while locked, including across the await in admitClWallet.
+				// The PM comes from the cache taken at unlock: it stays excluded while locked, including across the await in admitClWallet.
 				if (this.pmAddress !== undefined) list.push(this.pmAddress)
 				return list
 			},
-			// Queued requests are not leased while the CL scope is stopped. The admission generation is null unless the fence is open (r2.7 B3c).
-			// No wallet is leased while the cluster top-up switch is off, since no cluster wallet could be topped up (r2.7 B5e, S2-1; switch per B5f).
+			// Queued requests are not leased while the CL scope is stopped. The admission generation is null unless the fence is open.
+			// No wallet is leased while the cluster top-up switch is off, since no cluster wallet could be topped up.
 			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined && this.clStop.admissionGeneration() !== null && this.config.clSignerPool?.clusterTopUp === true,
 			audit: (event) => this.audit.write(event as never),
-			// Q_sign is evaluated on queue events only (r2.7 B4b2): every enqueue and lease of a cluster request reports here.
+			// Q_sign is evaluated on queue events only: every enqueue and lease of a cluster request reports here.
 			queueChanged: () => pool.noteQueue(),
 			parkMs: 60_000,
 			priceBackoffMs: 1_000,
@@ -1069,18 +1069,18 @@ export class SignerService {
 
 	/**
 	 * Resolves once the wallet has no unfinished signed transaction (the txManager record is terminal and the receipt finalized), and then its
-	 * gas is confirmed: a balance below 0.001 CNET is topped up to 0.1 first. The wallet stays out of the queue until then (R-PET23, r2.7 B4a).
+	 * gas is confirmed: a balance below 0.001 CNET is topped up to 0.1 first. The wallet stays out of the queue until then.
 	 */
 	private async clWalletCompletion(wallet: string): Promise<void> {
-		// Event-driven (r2.7 B5g, S3-2, B0 H): no timer. A terminal save or a pre-signature release re-reads the wallet's in-flight count.
+		// Event-driven: no timer. A terminal save or a pre-signature release re-reads the wallet's in-flight count.
 		await this.clCompletion.untilIdle(wallet)
-		// Another wallet's completion is an event: parked top-ups get one retry each (r2.7 B4a-fix2, R-PET26).
+		// Another wallet's completion is an event: parked top-ups get one retry each.
 		this.gasKeeper.retryClusterHolds(wallet)
 		await this.gasKeeper.holdClusterWallet(wallet)
 	}
 
 	/**
-	 * Admits ACTIVE settlement wallets to the cluster. It runs once per unlock (r2.7 B4a-fix2, R-PET26), never on a timer: a member not yet
+	 * Admits ACTIVE settlement wallets to the cluster. It runs once per unlock, never on a timer: a member not yet
 	 * in the cluster is checked once for its redeem role, then its balance is read once through the completion path. A low balance is
 	 * topped up first, and the wallet joins the queue only after that. A wallet with an open signed transaction joins after its completion.
 	 */
@@ -1092,7 +1092,7 @@ export class SignerService {
 		for (const wallet of pool.activeAddresses()) this.admitClWallet(wallet)
 	}
 
-	/** Reads one member's admin fact after an admission or grant event (r2.7 B5d). A failed read is audited and records the member as not admin. */
+	/** Reads one member's admin fact after an admission or grant event. A failed read is audited and records the member as not admin. */
 	private noteClAdmin(pool: ClSignerPool, wallet: string): void {
 		pool.readAdmin(wallet).catch((error: unknown) => {
 			this.audit.write({ event: 'cl.pool.admin_read_failed', reason: (error as Error).message } as never)
@@ -1100,7 +1100,7 @@ export class SignerService {
 	}
 
 	/**
-	 * Admits one ACTIVE pool member to the cluster, the way the unlock sync does (r2.7 B4a-fix3): a member not yet in the cluster is checked once
+	 * Admits one ACTIVE pool member to the cluster, the way the unlock sync does: a member not yet in the cluster is checked once
 	 * for its redeem role; if it has the role, its balance is read once through the completion path, topped up when low, and only then joins the
 	 * queue. Other addresses, and members already in the cluster, are ignored. It runs on an event (unlock or a mined grant), never on a timer.
 	 */
@@ -1109,14 +1109,14 @@ export class SignerService {
 		const cluster = this.clCluster
 		if (!pool || !cluster || this.state !== 'unlocked') return
 		if (!pool.activeAddresses().some((member) => member.toLowerCase() === wallet.toLowerCase())) return
-		// A grant on a member already in the cluster changes its admin fact only (r2.7 B5d).
+		// A grant on a member already in the cluster changes its admin fact only.
 		if (cluster.hasMember(wallet)) {
 			this.noteClAdmin(pool, wallet)
 			return
 		}
 		void pool.isRedeemAdmin(wallet).then((redeemable) => {
 			if (!redeemable) return undefined
-			// The admin fact is read once the wallet holds the redeem role (r2.7 B5d).
+			// The admin fact is read once the wallet holds the redeem role.
 			this.noteClAdmin(pool, wallet)
 			return this.clWalletCompletion(wallet).then(() => cluster.addWallet(wallet))
 		}).catch((error: unknown) => {
@@ -1125,7 +1125,7 @@ export class SignerService {
 	}
 
 	/**
-	 * A PM grant of addAdmin(wallet) to the VDR, mined successfully and signed by the PM, admits the wallet at once (r2.7 B4a-fix3). Records of any
+	 * A PM grant of addAdmin(wallet) to the VDR, mined successfully and signed by the PM, admits the wallet at once. Records of any
 	 * other client, status, target or selector are ignored. The PM itself is never admitted: it is not an ACTIVE pool member.
 	 */
 	private onPmGrantTerminal(rec: TxRecord): void {
@@ -1141,13 +1141,13 @@ export class SignerService {
 
 	private dispatchClJobs(): void {
 		if (!this.guardedClIngress?.isListening() || !this.clWorker || this.state !== 'unlocked' || !this.clPool || !this.clAdmission) return
-		// Re-evaluate the queue on every tick, so requests resume when STOP ends without any new event (r2.7 B3c).
+		// Re-evaluate the queue on every tick, so requests resume when STOP ends without any new event.
 		this.clCluster?.wake()
 		const parallelism = Math.min(32, Math.max(this.clPool.config.maxWallets, this.clPool.config.growAtPending))
 		if (this.clActiveChildren.size >= parallelism) return
 		try {
 			const jobs = this.clAdmission.nextJobs(parallelism,this.clWorkerCursor)
-			// Settlement children leave the admission queue here: a queue event for Q_sign (r2.7 B4b2).
+			// Settlement children leave the admission queue here: a queue event for Q_sign.
 			if (jobs.length > 0) this.clPool.noteQueue()
 			if (jobs.length === 0) this.clWorkerCursor = 0
 			for (const { sequence, job } of jobs) {
@@ -1155,7 +1155,7 @@ export class SignerService {
 				this.clWorkerCursor = sequence
 				if (this.clActiveChildren.has(job.childId)) continue
 				this.clActiveChildren.add(job.childId)
-				// The job scope covers preparation only. Waiting for a wallet and sending run outside it (r2.7 B3b).
+				// The job scope covers preparation only. Waiting for a wallet and sending run outside it.
 				void this.clStop.withWork(CL_SCOPE, async (work) => {
 					if (!work) throw denied('CL background work requires the durable stop scope')
 					return this.runClChild(job, work)
@@ -1224,7 +1224,7 @@ export class SignerService {
 					this.clAdmission!.partitionChild(job, byState('same'), byState('unknown'), byState('changed')))
 				return
 			}
-			// The estimate covers the eligible set; the cluster then leases one wallet from the estimated set (r2.7 B3b).
+			// The estimate covers the eligible set; the cluster then leases one wallet from the estimated set.
 			const eligible = await this.clPool!.assessWallets()
 			const { limits, allOverCap } = await this.txm.estimateClGas(request,eligible.wallets)
 			if (!limits.size) {
@@ -1241,7 +1241,7 @@ export class SignerService {
 
 	/**
 	 * Sends one settlement child on a wallet leased from the cluster. The STOP lease covers only this send. The cluster
-	 * returns the wallet after the signed transaction completes (r2.7 B3b).
+	 * returns the wallet after the signed transaction completes.
 	 */
 	private async sendClChild(job: ClJobChild, plan: ClSendPlan): Promise<void> {
 		await this.clCluster!.run(job.childId, async (wallet: string, lease: ClusterLease) => {
@@ -1260,8 +1260,8 @@ export class SignerService {
 		const value = BigInt(p.value ?? '0')
 		const gasLimit = p.gasLimit !== undefined ? BigInt(p.gasLimit) : undefined
 		if (typeof p.keyArray !== 'string' || typeof p.to !== 'string' || typeof p.data !== 'string') throw new SignerError(ErrorCode.INVALID_PARAMS, 'keyArray, to, data required')
-		// The batch withdraw selector is refused whatever the STOP switch says (r2.7 B5g, S3-7). The other settlement targets keep the switch, as before.
-		// The refusal text is the existing one (B5c pins it), so the batch refusal reads the same as the switched-on refusal.
+		// The batch withdraw selector is refused whatever the STOP switch says. The other settlement targets keep the switch, as before.
+		// The refusal text is the existing one (a test pins it), so the batch refusal reads the same as the switched-on refusal.
 		if (isClWithdrawBatchCall(chainId, p.to, p.data) || (this.config?.clScopeStop === true && isUnifiedClTarget(chainId, p.to, p.data))) throw denied('CL payment requires authenticated guarded admission; query legacy transactions by their original key')
 		if (p.idempotencyKey !== undefined && (typeof p.idempotencyKey !== 'string' || p.idempotencyKey.length > 200)) throw new SignerError(ErrorCode.INVALID_PARAMS, 'bad idempotencyKey')
 		let decision
@@ -1340,7 +1340,7 @@ export class SignerService {
 		if (this.clPool?.managesArray(info.array)) throw denied('CL wallet pool only signs admitted settlement transactions')
 		const tx = Transaction.from({ ...(txReq as object), from: undefined } as never)
 		const chainId = Number(tx.chainId)
-		// The batch withdraw selector is refused whatever the STOP switch says (r2.7 B5g, S3-7), as in sendTransaction. The text is the existing one.
+		// The batch withdraw selector is refused whatever the STOP switch says, as in sendTransaction. The text is the existing one.
 		if ((tx.to && isClWithdrawBatchCall(chainId, tx.to, tx.data)) || (this.config?.clScopeStop === true && tx.to && isUnifiedClTarget(chainId, tx.to, tx.data))) throw denied('CL settlement requires durable admission')
 		const g = this.policy.grant(client, info.array, chainId)
 		if (!g.allowSignOnly) throw denied('sign-only transactions are not enabled for this array')

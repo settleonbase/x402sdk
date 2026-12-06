@@ -22,7 +22,7 @@ export const PM_GRANT_ARRAY = 'PM'
 const IFACE = new Interface(['function addAdmin(address account)', 'function admins(address) view returns (bool)'])
 
 /**
- * Target of a recorded addAdmin(address) call, or null when the calldata is anything else (r2.7 B4a-fix3). Used to admit a granted wallet
+ * Target of a recorded addAdmin(address) call, or null when the calldata is anything else. Used to admit a granted wallet
  * when its grant is mined. Decoding only: it signs nothing and reads nothing.
  */
 export function grantedAdminTarget(data: string): string | null {
@@ -135,7 +135,7 @@ function writeState(path: string, s: Record<string, PmGrantRecord>): void {
 const keyFor = (target: string) => `pm-grant:${PM_GRANT_CHAIN_ID}:${target.toLowerCase()}`
 
 /**
- * Registered derived-target variant (B6). Used for a wallet that the CL enrollment engine derived itself.
+ * Registered derived-target variant. Used for a wallet that the CL enrollment engine derived itself.
  * It does not read `targets`. Every condition below must hold, otherwise the call is refused before any signing:
  * 1) enabled, deny list non-empty, target not denied, not VDR, not PM, not zero;
  * 2) target is the address of this PM's enrollment row, and that row has reached `authorized`;
@@ -148,7 +148,7 @@ export type DerivedTargetFacts = {
 	keyRole(address: string): string | undefined
 	inPoolArray(address: string): boolean
 }
-/** Stage order of the CL enrollment state machine. The engine owns the vocabulary; B4b appends the admin and funding stages. */
+/** Stage order of the CL enrollment state machine. The engine owns the vocabulary; the admin and funding stages are appended. */
 const ENROLLMENT_STAGE_ORDER = ['planned', 'armed', 'authorized', 'admin-armed', 'admin-authorized', 'funded', 'active'] as const
 function reachedAuthorized(stage: string): boolean {
 	const at = ENROLLMENT_STAGE_ORDER.indexOf(stage as typeof ENROLLMENT_STAGE_ORDER[number])
@@ -190,7 +190,7 @@ export function runPmGrantAdmin(deps: PmGrantDeps, targetIn: unknown): Promise<G
 	return grantSerialized(deps, () => checkPmGrantTarget(targetIn, deps.pmAddress, deps.cfg))
 }
 
-/** Grant a registered derived target (B6 variant). Same one-shot key and state file as the manual path. */
+/** Grant a registered derived target. Same one-shot key and state file as the manual path. */
 export function runRegisteredPmGrantAdmin(deps: PmGrantDeps, targetIn: unknown, facts: () => DerivedTargetFacts): Promise<GrantResult> {
 	return grantSerialized(deps, () => checkRegisteredDerivedTarget(targetIn, deps.pmAddress, deps.cfg, facts()))
 }
@@ -277,7 +277,7 @@ function grantSerialized(deps: PmGrantDeps, resolveTarget: () => string): Promis
 
 /**
  * Reconcile a target that is pending, sent or uncertain. Reads chain state and the trusted journal; never signs.
- * B6: when the trusted journal holds no transaction for the key (undefined) and the chain shows no admin,
+ * When the trusted journal holds no transaction for the key (undefined) and the chain shows no admin,
  * nothing was broadcast and the PM nonce was not consumed, so the record becomes `aborted` and the same key may be re-sent.
  */
 export function reconcilePmGrant(deps: PmGrantDeps, targetIn: unknown, facts?: () => DerivedTargetFacts): Promise<{ target: string; status: PmGrantStatus }> {

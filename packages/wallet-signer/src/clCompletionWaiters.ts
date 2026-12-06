@@ -1,5 +1,5 @@
 /**
- * Waits until a cluster wallet has no in-flight transaction, woken by events instead of a timer (r2.7 B5g, S3-2, B0 H).
+ * Waits until a cluster wallet has no in-flight transaction, woken by events instead of a timer.
  *
  * The transaction manager announces each terminal save (onTerminal) and each release of a pre-signature reservation (onInflightRelease). Either one
  * calls `notify`, and every waiter then re-reads the in-flight count of its own wallet. Nothing here arms a timer, and nothing polls.

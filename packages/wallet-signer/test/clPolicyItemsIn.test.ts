@@ -1,5 +1,5 @@
 /**
- * r2.7 B5a (outline v2.1 problem 2): itemsIn checks every element of an address[] input, and eq or in written on an array input is refused when the
+ * itemsIn checks every element of an address[] input, and eq or in written on an array input is refused when the
  * policy is compiled. Synthetic addresses only. The policy gate runs before any signing: a refused call throws here and never reaches the keyring.
  */
 import assert from 'node:assert/strict'
@@ -39,41 +39,41 @@ function policyWithArgs(args: Record<string, unknown>): Policy {
 const canonicalArgs = () => ({ '0': { itemsIn: [POOL, PROJECT], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } })
 const batchData = (recipients: string[], amounts: bigint[]) => iface.encodeFunctionData('withdrawNativeBatch', [recipients, amounts])
 
-test('B5a itemsIn: a batch whose every element is a listed address passes, and reports the batch selector', () => {
+test('itemsIn: a batch whose every element is a listed address passes, and reports the batch selector', () => {
 	const p = policyWithArgs(canonicalArgs())
 	const decision = p.checkCall({ ...base, data: batchData([POOL, PROJECT, POOL], [1n, 2n, 3n]) }, lists)
 	assert.equal(decision.method, 'withdrawNativeBatch(address[],uint256[])')
 })
 
-test('B5a itemsIn: one outsider element refuses the whole batch, wherever it sits, and names the element', () => {
+test('itemsIn: one outsider element refuses the whole batch, wherever it sits, and names the element', () => {
 	const p = policyWithArgs(canonicalArgs())
 	assert.throws(() => p.checkCall({ ...base, data: batchData([POOL, OUTSIDER], [1n, 2n]) }, lists), /element 1 not in allowed list/)
 	assert.throws(() => p.checkCall({ ...base, data: batchData([OUTSIDER, PROJECT], [1n, 2n]) }, lists), /element 0 not in allowed list/)
 })
 
-test('B5a equalArrays: a recipient list and an amount list of different lengths are refused', () => {
+test('equalArrays: a recipient list and an amount list of different lengths are refused', () => {
 	const p = policyWithArgs(canonicalArgs())
 	assert.throws(() => p.checkCall({ ...base, data: batchData([POOL, PROJECT], [1n]) }, lists), /same length/)
 })
 
-test('B5a compile: eq written on an array input is refused when the policy is built', () => {
+test('compile: eq written on an array input is refused when the policy is built', () => {
 	assert.throws(() => policyWithArgs({ '0': { eq: POOL }, '1': { minItems: 1, maxItems: 50 } }), /use itemsIn, eq and in are scalar-only/)
 })
 
-test('B5a compile: in written on an array input is refused when the policy is built', () => {
+test('compile: in written on an array input is refused when the policy is built', () => {
 	assert.throws(() => policyWithArgs({ '0': { in: [POOL] }, '1': { minItems: 1, maxItems: 50 } }), /use itemsIn, eq and in are scalar-only/)
 })
 
-test('B5a compile: itemsIn on a non-address input is refused', () => {
+test('compile: itemsIn on a non-address input is refused', () => {
 	assert.throws(() => policyWithArgs({ '0': { itemsIn: [POOL], minItems: 1, maxItems: 50 }, '1': { itemsIn: [POOL] } }), /itemsIn needs an address\[\] input/)
 })
 
-test('B5a compile: itemsIn must be a non-empty list of literal addresses (no @-lists)', () => {
+test('compile: itemsIn must be a non-empty list of literal addresses (no @-lists)', () => {
 	assert.throws(() => policyWithArgs({ '0': { itemsIn: [] }, '1': { minItems: 1, maxItems: 50 } }), /non-empty address list/)
 	assert.throws(() => policyWithArgs({ '0': { itemsIn: ['@denied'] }, '1': { minItems: 1, maxItems: 50 } }), /not a literal address/)
 })
 
-test('B5a scalar rules are unchanged: eq and in still compile and check on a bool and an address input', () => {
+test('scalar rules are unchanged: eq and in still compile and check on a bool and an address input', () => {
 	const epoch = '0x648f1a17269627C3d465fEa40b3C229f7CacE5cA'
 	const changeIface = new Interface(['function changeAddressInAdminlist(address,bool)'])
 	const denied = '0x5a1ab0000000000000000000000000000000f4f4'

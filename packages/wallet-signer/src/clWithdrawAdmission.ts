@@ -3,17 +3,17 @@ import { ErrorCode, SignerError, denied } from './errors'
 import { CL_CHAIN_ID, CL_WITHDRAW_BATCH_SELECTOR, CL_WITHDRAW_MAX_ITEMS, CL_WITHDRAW_RECIPIENTS, isClWithdrawBatchCall } from './clAdmission'
 
 /**
- * cl-withdraw-v1 batch intake (r2.7 B5b, outline v2.1 problem 2). One request pays one VDR.withdrawNativeBatch call. recipients[i] and
+ * cl-withdraw-v1 batch intake. One request pays one VDR.withdrawNativeBatch call. recipients[i] and
  * amounts[i] are row i, and rows are strictly ascending by (blockNumber, withdrawalIndex). Every check in this file is stateless. The checks bind
- * the request to its business key and audit it. They are not an amount ledger: no per-row, per-block or daily amount limit applies (R-PET21, R-PET23).
+ * the request to its business key and audit it. They are not an amount ledger: no per-row, per-block or daily amount limit applies.
  */
 export const CL_WITHDRAW_VERSION = 'cl-withdraw-v1'
-/** Withdraw requests waiting for a wallet. Above this count, intake answers QUEUE_FULL (outline v2.1 problem 5). */
+/** Withdraw requests waiting for a wallet. Above this count, intake answers QUEUE_FULL. */
 export const CL_WITHDRAW_PENDING_MAX = 512
-/** Last failure per withdraw key kept in memory for signer_getClWithdraw (r2.7 B5d). The oldest key is dropped first. */
+/** Last failure per withdraw key kept in memory for signer_getClWithdraw. The oldest key is dropped first. */
 export const CL_WITHDRAW_REFUSAL_MAX = 512
 /**
- * Reason of a POLICY_DENIED answer on cl-withdraw-v1 (r2.7 B5d, B0 B.3). `stop` is the STOP observation (including an unknown STOP state); `route`
+ * Reason of a POLICY_DENIED answer on cl-withdraw-v1. `stop` is the STOP observation (including an unknown STOP state); `route`
  * is the chain, target or wallet route; `policy` is the configuration, the canonical batch rule or the reviewed recipient set; `key_conflict` is a
  * key already bound to a different request.
  */
@@ -21,7 +21,7 @@ export type ClWithdrawDenialReason = 'stop' | 'route' | 'policy' | 'key_conflict
 
 /**
  * Tags a POLICY_DENIED error with its reason. An error that already carries a reason is returned unchanged. For `stop`, any other error from the STOP
- * observation is refused as POLICY_DENIED too, because an unknown STOP state is refused the same way (B0 B.3).
+ * observation is refused as POLICY_DENIED too, because an unknown STOP state is refused the same way.
  */
 export function withdrawDenied(reason: ClWithdrawDenialReason, error: unknown): unknown {
 	if (error instanceof SignerError) {
@@ -37,7 +37,7 @@ export function withdrawDenied(reason: ClWithdrawDenialReason, error: unknown): 
 export type ClPoolStopRoute = { client: string; keyArray: string; contract: string }
 
 /**
- * The STOP observation identity of one batch withdraw request (r2.7 B5e, S1-1). The observation reads the pool's CL projection and accepts only the
+ * The STOP observation identity of one batch withdraw request. The observation reads the pool's CL projection and accepts only the
  * `vdr-settle:` key family, so a withdraw key has no identity of its own. The exact batch call on the configured route maps to the pool's STOP-check
  * identity, which is the one the redeem-admin check uses. Any other request (another key, another target, another route or selector) maps to nothing and
  * keeps its own identity, so the observation's checks for other keys are unchanged.

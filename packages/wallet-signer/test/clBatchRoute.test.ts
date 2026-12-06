@@ -1,5 +1,5 @@
 /**
- * r2.7 B5c route-level coverage. The batch selector on the CL VDR is a unified CL target, so STOP, replay and the plain-send refusal see it. The
+ * Route-level coverage. The batch selector on the CL VDR is a unified CL target, so STOP, replay and the plain-send refusal see it. The
  * single-recipient withdrawNative stays a unified target and is still refused. The CL policy fragment in deploy/ is the canonical batch rule and
  * carries no single-recipient rule.
  */
@@ -19,7 +19,7 @@ const batchData = batch.encodeFunctionData('withdrawNativeBatch', [[], []])
 const singleData = single.encodeFunctionData('withdrawNative', [OUTSIDE, 1n])
 const settleData = guarded.encodeFunctionData('settleNodeRewardsGuarded', [[], [], [], []])
 
-test('B5c: the batch selector on the CL VDR is a unified CL target, so STOP, replay and plain sends see it', () => {
+test('the batch selector on the CL VDR is a unified CL target, so STOP, replay and plain sends see it', () => {
 	assert.equal(CL_WITHDRAW_BATCH_SIGNATURE, 'withdrawNativeBatch(address[],uint256[])')
 	assert.equal(isClWithdrawBatchCall(CL_CHAIN_ID, VDR, batchData), true)
 	assert.equal(isUnifiedClTarget(CL_CHAIN_ID, VDR, batchData), true)
@@ -27,25 +27,25 @@ test('B5c: the batch selector on the CL VDR is a unified CL target, so STOP, rep
 	assert.equal(isUnifiedClTarget(CL_CHAIN_ID, VDR.toLowerCase(), batchData.toUpperCase().replace('0X', '0x')), true)
 })
 
-test('B5c: the batch selector is not a CL target on another chain or another contract', () => {
+test('the batch selector is not a CL target on another chain or another contract', () => {
 	assert.equal(isClWithdrawBatchCall(1, VDR, batchData), false)
 	assert.equal(isUnifiedClTarget(1, VDR, batchData), false)
 	assert.equal(isClWithdrawBatchCall(CL_CHAIN_ID, OUTSIDE, batchData), false)
 	assert.equal(isUnifiedClTarget(CL_CHAIN_ID, OUTSIDE, batchData), false)
 })
 
-test('B5c: the single-recipient withdrawNative stays a unified target and is still refused (not released by B5c)', () => {
+test('the single-recipient withdrawNative stays a unified target and is still refused', () => {
 	assert.equal(isClWithdrawBatchCall(CL_CHAIN_ID, VDR, singleData), false)
 	assert.equal(isUnifiedClTarget(CL_CHAIN_ID, VDR, singleData), true)
 	assert.equal(isUnifiedClTarget(CL_CHAIN_ID, VDR, id('withdrawNative(address,uint256)').slice(0, 10)), true)
 })
 
-test('B5c: an ordinary guarded settlement is still a unified target', () => {
+test('an ordinary guarded settlement is still a unified target', () => {
 	assert.equal(isClWithdrawBatchCall(CL_CHAIN_ID, VDR, settleData), false)
 	assert.equal(isUnifiedClTarget(CL_CHAIN_ID, VDR, settleData), true)
 })
 
-test('B5c: the CL policy fragment in deploy/ is the canonical batch rule and carries no single-recipient rule', () => {
+test('the CL policy fragment in deploy/ is the canonical batch rule and carries no single-recipient rule', () => {
 	// The compiled test lives in dist/test, so the package root is two levels up.
 	const fragment = JSON.parse(readFileSync(join(__dirname, '..', '..', 'deploy', 'cl-vdr-payout', 'policy.fragment.json'), 'utf8')) as {
 		'vdr-payout': { arrays: Record<string, { chains: number[]; allow: { to: string; selectors: string[]; maxGas: number; maxValueWei: string; equalArrays: number[]; args: Record<string, { itemsIn?: string[]; minItems: number; maxItems: number }> }[] }> }

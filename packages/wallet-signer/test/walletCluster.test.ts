@@ -62,7 +62,7 @@ function make(extra: Partial<ConstructorParameters<typeof WalletCluster>[0]> = {
 
 const tagged = (wallet: string) => new SignerError(ErrorCode.UPSTREAM, 'balance below worst-case gas', { preSignWallet: wallet })
 
-test('B3b standby: an idle queue arms no timer, and an enqueue leases the first idle wallet at once', async () => {
+test('standby: an idle queue arms no timer, and an enqueue leases the first idle wallet at once', async () => {
 	const { cluster, clk } = make()
 	cluster.addWallet(W[0]!)
 	assert.equal(clk.live(), 0)
@@ -72,7 +72,7 @@ test('B3b standby: an idle queue arms no timer, and an enqueue leases the first 
 	assert.equal(cluster.idleWallets(), 1)
 })
 
-test('B3b FIFO: one wallet serves requests in enqueue order', async () => {
+test('FIFO: one wallet serves requests in enqueue order', async () => {
 	const { cluster } = make()
 	cluster.addWallet(W[0]!)
 	const order: string[] = []
@@ -80,7 +80,7 @@ test('B3b FIFO: one wallet serves requests in enqueue order', async () => {
 	assert.deepEqual(order, ['r1', 'r2', 'r3'])
 })
 
-test('B3b concurrency: four wallets run four requests on distinct wallets; the fifth waits for the first returned wallet', async () => {
+test('concurrency: four wallets run four requests on distinct wallets; the fifth waits for the first returned wallet', async () => {
 	const { cluster } = make()
 	for (const wallet of W) cluster.addWallet(wallet)
 	const gates = [0, 1, 2, 3, 4].map(() => deferred())
@@ -102,7 +102,7 @@ test('B3b concurrency: four wallets run four requests on distinct wallets; the f
 	await Promise.all(runs)
 })
 
-test('B3b completion gate: a wallet is not returned before its signed transaction completes; the request resolves after broadcast', async () => {
+test('completion gate: a wallet is not returned before its signed transaction completes; the request resolves after broadcast', async () => {
 	const { cluster, holds } = make()
 	cluster.addWallet(W[0]!)
 	const hold = deferred()
@@ -120,7 +120,7 @@ test('B3b completion gate: a wallet is not returned before its signed transactio
 	assert.equal(cluster.status().completing, 0)
 })
 
-test('B3b untagged failure after a possible signature keeps the wallet until completion, then returns it', async () => {
+test('untagged failure after a possible signature keeps the wallet until completion, then returns it', async () => {
 	const { cluster, holds } = make()
 	cluster.addWallet(W[0]!)
 	const hold = deferred()
@@ -133,7 +133,7 @@ test('B3b untagged failure after a possible signature keeps the wallet until com
 	assert.equal(await next, W[0])
 })
 
-test('B3b single-wallet fault isolation: a pre-signing failure parks only that wallet; the request moves to another wallet', async () => {
+test('single-wallet fault isolation: a pre-signing failure parks only that wallet; the request moves to another wallet', async () => {
 	const { cluster, clk } = make()
 	cluster.addWallet(W[0]!)
 	cluster.addWallet(W[1]!)
@@ -153,7 +153,7 @@ test('B3b single-wallet fault isolation: a pre-signing failure parks only that w
 	assert.equal(cluster.idleWallets(), 2, 'the parked wallet returns to the tail after parkMs')
 })
 
-test('B3b price-cap wait: the wallet returns at once and the request retries at the head after a jittered backoff', async () => {
+test('price-cap wait: the wallet returns at once and the request retries at the head after a jittered backoff', async () => {
 	const { cluster, clk } = make()
 	cluster.addWallet(W[0]!)
 	let calls = 0
@@ -172,7 +172,7 @@ test('B3b price-cap wait: the wallet returns at once and the request retries at 
 	assert.equal(calls, 2)
 })
 
-test('B3b skipped wallets keep their place and are not consumed; a request waits without timer or timeout', async () => {
+test('skipped wallets keep their place and are not consumed; a request waits without timer or timeout', async () => {
 	const { cluster, clk } = make()
 	cluster.addWallet(W[0]!)
 	cluster.addWallet(W[1]!)
@@ -188,7 +188,7 @@ test('B3b skipped wallets keep their place and are not consumed; a request waits
 	assert.equal(cluster.idleWallets(), 3, 'the skipped wallets were not consumed')
 })
 
-test('B3b dedupe: addWallet refuses queued, leased and completing members', async () => {
+test('dedupe: addWallet refuses queued, leased and completing members', async () => {
 	const { cluster, holds } = make()
 	assert.equal(cluster.addWallet(W[0]!), true)
 	assert.equal(cluster.addWallet(W[0]!), false, 'queued')
@@ -206,7 +206,7 @@ test('B3b dedupe: addWallet refuses queued, leased and completing members', asyn
 	assert.equal(cluster.status().members, 1)
 })
 
-test('B3b PM is never a cluster member: addWallet refuses the PM, and a forbidden address that reaches the queue is never leased', async () => {
+test('PM is never a cluster member: addWallet refuses the PM, and a forbidden address that reaches the queue is never leased', async () => {
 	const { cluster, audit } = make()
 	assert.throws(() => cluster.addWallet(PM), /refuses the PM/)
 	let forbidden: string[] = []
@@ -222,7 +222,7 @@ test('B3b PM is never a cluster member: addWallet refuses the PM, and a forbidde
 	assert.equal(audit.length, 0)
 })
 
-test('B3b STOP or locked gate: no request is leased until the gate opens, and a run never starts while closed', async () => {
+test('STOP or locked gate: no request is leased until the gate opens, and a run never starts while closed', async () => {
 	let open = false
 	const { cluster } = make({ mayLease: () => open })
 	cluster.addWallet(W[0]!)
@@ -237,7 +237,7 @@ test('B3b STOP or locked gate: no request is leased until the gate opens, and a 
 	assert.equal(ran, 1)
 })
 
-test('B3b config: the settlement pool refuses the PM array as its key array', () => {
+test('config: the settlement pool refuses the PM array as its key array', () => {
 	const raw = {
 		client: 'vdr-payout', keyArray: 'PM', contract: '0x' + 'ab'.repeat(20), minWallets: 2, maxWallets: 4,
 		growAtPending: 2, minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000',

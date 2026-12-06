@@ -32,13 +32,13 @@ export function isUnifiedClTarget(chainId: number, to: string, data: string): bo
 		(isClSettlement(data) || isLegacyLabSettlement(chainId, to, data) || isClWithdrawBatchCall(chainId, to, data))
 }
 
-/** The batch withdraw call on the CL route (r2.7 B5c): chain 224422, the VDR and the withdrawNativeBatch selector. STOP, replay and sends see it. */
+/** The batch withdraw call on the CL route: chain 224422, the VDR and the withdrawNativeBatch selector. STOP, replay and sends see it. */
 export function isClWithdrawBatchCall(chainId: number, to: string, data: string): boolean {
 	return chainId === CL_CHAIN_ID && to.toLowerCase() === legacyLabTarget && data.slice(0, 10).toLowerCase() === CL_WITHDRAW_BATCH_SELECTOR.toLowerCase()
 }
 
 /**
- * Batch withdraw route (r2.7 B5a, outline v2.1 problem 2): one VDR.withdrawNativeBatch call pays an array of recipients and amounts. The
+ * Batch withdraw route: one VDR.withdrawNativeBatch call pays an array of recipients and amounts. The
  * recipients are the two reviewed fixed addresses (mining pool and project wallet). N_max is the gas-bounded cap of one batch.
  */
 const batchIface = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
@@ -100,7 +100,7 @@ function isCanonicalBatchRule(rule: ClPolicyRuleShape): boolean {
 }
 
 /**
- * Shape of the CL route's rules on the settlement contract (r2.7 B5a). Every rule must be a guarded settle rule or a batch rule, with a positive
+ * Shape of the CL route's rules on the settlement contract. Every rule must be a guarded settle rule or a batch rule, with a positive
  * gas cap and no mixed selectors. Any other selector, including a single-recipient withdrawNative rule, fails the whole route closed.
  * guarded: at least one settle rule. batch: at least one batch rule, all of them canonical.
  */
@@ -117,7 +117,7 @@ export function clRouteShape(rules: readonly ClPolicyRuleShape[], contract: stri
 }
 
 /**
- * The item bound of the route's canonical batch rules (r2.7 B5d, withdrawMaxItems before the CL_WITHDRAW_MAX_ITEMS cap): the smaller of the two
+ * The item bound of the route's canonical batch rules (withdrawMaxItems before the CL_WITHDRAW_MAX_ITEMS cap): the smaller of the two
  * maxItems bounds of each batch rule, and the smallest across the rules. 0 when the route has no batch rule or any rule is not canonical.
  */
 export function clBatchMaxItems(rules: readonly ClPolicyRuleShape[], contract: string): number {
@@ -130,11 +130,11 @@ export function clBatchMaxItems(rules: readonly ClPolicyRuleShape[], contract: s
 	return Math.min(...items)
 }
 
-/** Fee ceiling of the batch withdraw on chain 224422, in Gwei (r2.7 B5e, B0 F). The canonical batch rule must carry it. */
+/** Fee ceiling of the batch withdraw on chain 224422, in Gwei. The canonical batch rule must carry it. */
 export const CL_WITHDRAW_MAX_GAS_PRICE_GWEI = 0.03
 
 /**
- * True when the grant carries the batch withdraw fee ceiling on chain 224422: present, positive and at most 0.03 Gwei (r2.7 B5e, S2-6). Without it the
+ * True when the grant carries the batch withdraw fee ceiling on chain 224422: present, positive and at most 0.03 Gwei. Without it the
  * batch rule is not offered, so withdraw is refused and readiness reports batch-policy-not-canonical.
  */
 export function clBatchPriceCapOk(maxGasPriceGwei: Readonly<Record<string, number>> | undefined): boolean {
@@ -738,7 +738,7 @@ export class ClAdmission {
 	}
 
 	/**
-	 * Queued children whose child id is not in `waiting` (r2.7 B5g, S3-4). A child that already waits in the cluster is one queued child and one cluster
+	 * Queued children whose child id is not in `waiting`. A child that already waits in the cluster is one queued child and one cluster
 	 * request; the caller counts it once, as the request. The ids are matched in chunks, so a long queue stays within the statement parameter limit.
 	 */
 	queuedChildCountExcept(waiting: readonly string[]): number {
@@ -876,7 +876,7 @@ export class ClAdmission {
 		const unavailable = [...new Set(rows.map((row) => row.blockNumber))].filter((block) => blocked.get(block))
 		if (unavailable.length) throw refusal('CL source blocks have unresolved baseline reservations', unavailable)
 		const duplicate = this.db.prepare('SELECT 1 FROM events WHERE event_key=?')
-		// r2.7 B3a: the signer keeps no per-block amount cap. The daemon's block admission is the authority (R20, R-PET21, R-PET23).
+		// The signer keeps no per-block amount cap. The daemon's block admission is the authority.
 		for (const row of rows) {
 			if (this.legacyFloor !== undefined && row.blockNumber < this.legacyFloor) {
 				throw refusal('CL legacy source prefix remains unaccounted', [row.blockNumber])

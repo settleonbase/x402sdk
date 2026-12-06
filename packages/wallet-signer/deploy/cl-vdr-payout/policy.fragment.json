@@ -1,5 +1,5 @@
 {
-  "_note": "Fragment only (r2.7 B5c, outline v2.1 problem 2). Merge the CL client into the live policy.json by hand. The client key must equal clSignerPool.client and the array must equal clSignerPool.keyArray (the CL scope names). The settlement rule (settleNodeRewardsGuarded) stays in the live policy. Single-recipient withdrawNative is not allowed here: a withdrawNative rule on the VDR fails the whole route closed. Addresses are chain constants from the repo, not production config.",
+  "_note": "Fragment only. Merge the CL client into the live policy.json by hand. The client key must equal clSignerPool.client and the array must equal clSignerPool.keyArray (the CL scope names). The settlement rule (settleNodeRewardsGuarded) stays in the live policy. Single-recipient withdrawNative is not allowed here: a withdrawNative rule on the VDR fails the whole route closed. Addresses are chain constants from the repo, not production config.",
   "vdr-payout": {
     "arrays": {
       "beamio_vdr_payout": {

@@ -115,7 +115,7 @@ type Fixture = {
 	mock: { url: string; close: () => Promise<void> }
 }
 
-// The lab grant is read from the shipped fragment so the tests exercise the file Codex will merge.
+// The lab grant is read from the shipped fragment so the tests exercise the file the operator will merge.
 const LAB_FRAGMENT = JSON.parse(readFileSync(join(__dirname, '..', '..', 'deploy', 'lab-mining-pool', 'policy.fragment.json'), 'utf8')) as {
 	'lab-mining-pool': { arrays: { lab_mining_pool_payout: unknown } }
 }

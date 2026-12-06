@@ -24,7 +24,7 @@ export const ErrorCode = {
 	REGISTRY_MISMATCH: -32010,
 	/** RPC node unreachable or broadcast failed. Retry later. */
 	UPSTREAM: -32011,
-	/** cl-withdraw-v1 requests waiting for a wallet reached the limit. Retry the same key later; it is waiting, not a new key (r2.7 B5b). */
+	/** cl-withdraw-v1 requests waiting for a wallet reached the limit. Retry the same key later; it is waiting, not a new key. */
 	QUEUE_FULL: -32012,
 } as const
 

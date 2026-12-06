@@ -77,7 +77,7 @@ const OTHER = getAddress('0x5a1ab0000000000000000000000000000000beef')
 const ZERO = '0x0000000000000000000000000000000000000000'
 const CFG = { enabled: true, targets: [], denyAddresses: [DENY] }
 
-test('B6 durable state: each state write fsyncs the tmp file before rename and the directory after it', async () => {
+test('durable state: each state write fsyncs the tmp file before rename and the directory after it', async () => {
 	const h = harness()
 	// The compiled module reads fs members at call time, so patching the real module object observes its calls.
 	type FsMod = { -readonly [K in keyof typeof import('node:fs')]: (typeof import('node:fs'))[K] }
@@ -117,7 +117,7 @@ test('B6 durable state: each state write fsyncs the tmp file before rename and t
 	} finally { h.cleanup() }
 })
 
-test('B6 derived variant: every refusal happens before any signing and leaves no state file', async () => {
+test('derived variant: every refusal happens before any signing and leaves no state file', async () => {
 	const cases: { name: string; target: string; cfg?: typeof CFG; facts: DerivedTargetFacts; pattern: RegExp }[] = [
 		{ name: 'not registered', target: DERIVED, facts: facts({ enrollment: undefined }), pattern: /not a registered derived enrollment/ },
 		{ name: 'row address differs', target: DERIVED, facts: facts({ enrollment: { account: 0, index: 2, address: OTHER, pm: PM, stage: 'authorized' } }), pattern: /not a registered derived enrollment/ },
@@ -147,7 +147,7 @@ test('B6 derived variant: every refusal happens before any signing and leaves no
 	}
 })
 
-test('B6 derived variant: the stage gate accepts authorized and later stages only', () => {
+test('derived variant: the stage gate accepts authorized and later stages only', () => {
 	for (const stage of ['authorized', 'admin-armed', 'admin-authorized', 'funded', 'active']) {
 		assert.equal(checkRegisteredDerivedTarget(DERIVED, PM, CFG, facts({ stage })), DERIVED, stage)
 	}
@@ -156,7 +156,7 @@ test('B6 derived variant: the stage gate accepts authorized and later stages onl
 	}
 })
 
-test('B6 derived variant: one send under the shared key; the manual path then refuses the same target', async () => {
+test('derived variant: one send under the shared key; the manual path then refuses the same target', async () => {
 	const h = harness()
 	try {
 		const r = await runRegisteredPmGrantAdmin(h.deps, DERIVED, () => facts())
@@ -171,7 +171,7 @@ test('B6 derived variant: one send under the shared key; the manual path then re
 	} finally { h.cleanup() }
 })
 
-test('B6 reconcile: lost reply, no trusted record, no admin on chain becomes aborted; the same key is re-sent once', async () => {
+test('reconcile: lost reply, no trusted record, no admin on chain becomes aborted; the same key is re-sent once', async () => {
 	const h = harness({ sendThrows: true })
 	try {
 		await assert.rejects(runRegisteredPmGrantAdmin(h.deps, DERIVED, () => facts()), /outcome unknown/)
@@ -185,7 +185,7 @@ test('B6 reconcile: lost reply, no trusted record, no admin on chain becomes abo
 	} finally { h.cleanup() }
 })
 
-test('B6 reconcile: a crash after the pending write, before any send, aborts and allows one clean grant', async () => {
+test('reconcile: a crash after the pending write, before any send, aborts and allows one clean grant', async () => {
 	const h = harness()
 	try {
 		writeFileSync(h.statePath, JSON.stringify({ [DERIVED.toLowerCase()]: { status: 'pending', idempotencyKey: KEY, pmAddress: PM, at: '2026-12-06T00:00:00.000Z' } }))
@@ -195,7 +195,7 @@ test('B6 reconcile: a crash after the pending write, before any send, aborts and
 	} finally { h.cleanup() }
 })
 
-test('B6 reconcile: a record without a hash keeps its status and is never aborted', async () => {
+test('reconcile: a record without a hash keeps its status and is never aborted', async () => {
 	const h = harness({ sendThrows: true, recordWithoutHash: true })
 	try {
 		await assert.rejects(runRegisteredPmGrantAdmin(h.deps, DERIVED, () => facts()), /outcome unknown/)
@@ -205,7 +205,7 @@ test('B6 reconcile: a record without a hash keeps its status and is never aborte
 	} finally { h.cleanup() }
 })
 
-test('B6 reconcile: an untrusted journal throws and leaves the state file unchanged', async () => {
+test('reconcile: an untrusted journal throws and leaves the state file unchanged', async () => {
 	const h = harness({ sendThrows: true })
 	try {
 		await assert.rejects(runRegisteredPmGrantAdmin(h.deps, DERIVED, () => facts()), /outcome unknown/)

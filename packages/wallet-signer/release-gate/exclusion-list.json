@@ -157,7 +157,7 @@
 			"line": "All network and send effects are injected for offline tests.",
 			"count": 1,
 			"sha256": "055f7e25380a3e35ed345243e4c5bd38f927f956d60063db10f31d2c5f281cb9",
-			"reason": "Gate false positive, judged one by one: the word appears in a doc comment on runPmLabInitialGas(deps). Production wiring passes real read and send implementations (service.ts:740). The function has no test branch and no test-double symbol. This is a dependency-injection seam, which the outline lists as a known limit that cannot be proven automatically."
+			"reason": "Gate false positive, judged one by one: the word appears in a doc comment on runPmLabInitialGas(deps). Production wiring passes real read and send implementations (service.ts:740). The function has no test branch and no test-double symbol. This is a dependency-injection seam, which the design notes list as a known limit that cannot be proven automatically."
 		}
 	],
 	"detectorLiteralsNote": "Detector literal registry. Each excluded token written in release-gate code (detectors and their negative controls) is registered per file with its exact occurrence count and the file sha256. An unregistered literal, a count that differs, a changed file or a stale entry fails check 1. These files are never in the product build graph.",
