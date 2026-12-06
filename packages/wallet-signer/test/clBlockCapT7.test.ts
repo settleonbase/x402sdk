@@ -2,11 +2,11 @@
  * FIXTURE-SYNTHETIC: the values in this file are synthetic test fixtures; no chain evidence is claimed by them.
  * CL-1204D T7, signer side. Runs the real ClAdmission on its SQLite ledger file; the only local stub is the ledger directory.
  * (a) a row above 0.1 CNET is admitted at its own amount while its block has room;
- * (b) a block total of exactly 4 CNET is admitted, and one wei more refuses the whole request (no partial rows, no state);
- * (c) requests competing for the last wei are serialized by the ledger: one wins, the rest are refused, and splitting
- *     the excess across requests or clients does not evade the cap;
- * (d) a retry after restart, including one whose request is already signing, counts its reserved amount once, and a
- *     refused request leaves no state after restart.
+ * (b) a block total of exactly 4 CNET is admitted, and one wei more is admitted too (r2.7 B3a: the signer keeps no block cap);
+ * (c) requests competing for the last wei are all admitted (r2.7 B3a inverted the former serialized refusal);
+ * (d) a retry after restart, including one whose request is already signing, returns its recorded state, and the rows
+ *     admitted after it survive restart.
+ * The former /cap exceeded/ assertions are inverted in place and listed in the r2.7 B3a receipt.
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -60,7 +60,7 @@ test('T7-S-a: a row above 0.1 CNET is admitted at its own amount while its block
 	} finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('T7-S-b: exactly 4 CNET per block is admitted; one wei more refuses the whole request, with no partial rows or state', () => {
+test('B3a T7-S-b: exactly 4 CNET per block is admitted, and one wei more is admitted whole (was: refused with /cap exceeded/)', () => {
 	const dir = mkdtempSync(join(tmpdir(), 't7-b-'))
 	try {
 		initializeLedger(dir)
@@ -68,15 +68,15 @@ test('T7-S-b: exactly 4 CNET per block is admitted; one wei more refuses the who
 		try {
 			assert.equal(admit(ledger, request('claim', [[800, 1, 3n * cnet]])), 'queued')
 			const over = request('lab', [[800, 2, cnet / 2n], [800, 3, cnet / 2n + 1n]])
-			assert.throws(() => admit(ledger, over), /cap exceeded/)
-			assert.equal(ledger.state(over.reservation), undefined, 'a refused request leaves no request row')
-			assert.equal(admit(ledger, request('lab', [[800, 4, cnet]])), 'queued', 'the refused rows were not counted: exactly 4 CNET fits')
-			assert.throws(() => admit(ledger, request('lab', [[800, 5, 1n]])), /cap exceeded/)
+			assert.equal(admit(ledger, over), 'queued', 'B3a: the signer keeps no per-block cap; the request is admitted whole')
+			assert.equal(ledger.state(over.reservation), 'queued')
+			assert.equal(admit(ledger, request('lab', [[800, 4, cnet]])), 'queued', 'B3a: a row after the block total of 4 CNET is still admitted')
+			assert.equal(admit(ledger, request('lab', [[800, 5, 1n]])), 'queued', 'B3a: one more wei is admitted too')
 		} finally { ledger.close() }
 	} finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('T7-S-c: requests competing for the last wei are serialized; the excess is refused whether it is one request or split', () => {
+test('B3a T7-S-c: requests competing for the last wei are all admitted; the signer keeps no cap to serialize them (was: one wins, the rest refused)', () => {
 	const dir = mkdtempSync(join(tmpdir(), 't7-c-'))
 	try {
 		initializeLedger(dir)
@@ -86,15 +86,15 @@ test('T7-S-c: requests competing for the last wei are serialized; the excess is 
 			assert.equal(admit(ledger, request('lab', [[900, 2, 1n]])), 'queued', 'the last wei goes to the first request that asks')
 			const split = request('lab', [[900, 3, 1n]])
 			const splitOther = request('claim', [[900, 4, 1n]])
-			assert.throws(() => admit(ledger, split), /cap exceeded/)
-			assert.throws(() => admit(ledger, splitOther), /cap exceeded/, 'a second client cannot evade the cap by a new payment key')
-			assert.equal(ledger.state(split.reservation), undefined)
-			assert.equal(ledger.state(splitOther.reservation), undefined)
+			assert.equal(admit(ledger, split), 'queued', 'B3a: no signer cap refuses the split request')
+			assert.equal(admit(ledger, splitOther), 'queued', 'B3a: a second client is admitted too')
+			assert.equal(ledger.state(split.reservation), 'queued')
+			assert.equal(ledger.state(splitOther.reservation), 'queued')
 		} finally { ledger.close() }
 	} finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('T7-S-d: a retry after restart, even while signing, counts the reserved amount once; a refused request stays absent', () => {
+test('B3a T7-S-d: a retry after restart, even while signing, returns its recorded state; rows admitted later survive restart (was: refused and absent after restart)', () => {
 	const dir = mkdtempSync(join(tmpdir(), 't7-d-'))
 	try {
 		initializeLedger(dir)
@@ -106,14 +106,13 @@ test('T7-S-d: a retry after restart, even while signing, counts the reserved amo
 
 		ledger = openLedger(dir)
 		assert.equal(admit(ledger, reserved), 'signing', 'the retry returns the recorded state and adds no rows')
-		assert.equal(admit(ledger, request('lab', [[1000, 2, cnet]])), 'queued', 'the reserved 3 CNET is counted once, so exactly 1 CNET still fits')
-		const refused = request('lab', [[1000, 3, 1n]])
-		assert.throws(() => admit(ledger, refused), /cap exceeded/)
+		assert.equal(admit(ledger, request('lab', [[1000, 2, cnet]])), 'queued', 'B3a: the reserved 3 CNET does not block a later row')
+		const later = request('lab', [[1000, 3, 1n]])
+		assert.equal(admit(ledger, later), 'queued', 'B3a: no signer cap refuses one wei more')
 		ledger.close()
 
 		ledger = openLedger(dir)
-		assert.equal(ledger.state(refused.reservation), undefined, 'the refused request is absent after restart: not paid, not reserved')
-		assert.throws(() => admit(ledger, refused), /cap exceeded/, 'and still refused after restart: the cap is not lost on restart')
+		assert.equal(ledger.state(later.reservation), 'queued', 'B3a: the admitted row survives restart')
 		assert.equal(ledger.state(reserved.reservation), 'signing')
 		ledger.close()
 	} finally { rmSync(dir, { recursive: true, force: true }) }

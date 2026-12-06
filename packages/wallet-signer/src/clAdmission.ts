@@ -22,7 +22,6 @@ const legacyLabSelector = id('withdrawNative(address,uint256)').slice(0, 10)
 const legacyLabTarget = '0xc71e246dd78b37c2fabc905d340932f28f503433'
 export const CL_CHAIN_ID = 224422
 const CL_REWARD_WEI = 400_000_000_000_000_000n
-const CL_SOURCE_CAP_WEI = CL_REWARD_WEI * 10n
 
 export const isClSettlement = (data: string): boolean => data.slice(0, 10).toLowerCase() === selector || isGuardedClSettlement(data)
 export const isLegacyLabSettlement = (chainId: number, to: string, data: string): boolean =>
@@ -752,19 +751,13 @@ export class ClAdmission {
 		const blocked = this.db.prepare('SELECT 1 FROM blocked_sources WHERE block_number=?')
 		const unavailable = [...new Set(rows.map((row) => row.blockNumber))].filter((block) => blocked.get(block))
 		if (unavailable.length) throw refusal('CL source blocks have unresolved baseline reservations', unavailable)
-		const sums = new Map<number, bigint>()
 		const duplicate = this.db.prepare('SELECT 1 FROM events WHERE event_key=?')
+		// r2.7 B3a: the signer keeps no per-block amount cap. The daemon's block admission is the authority (R20, R-PET21, R-PET23).
 		for (const row of rows) {
 			if (this.legacyFloor !== undefined && row.blockNumber < this.legacyFloor) {
 				throw refusal('CL legacy source prefix remains unaccounted', [row.blockNumber])
 			}
 			if (duplicate.get(row.eventKey)) throw refusal('CL source event already reserved or paid', [row.blockNumber])
-			sums.set(row.blockNumber, (sums.get(row.blockNumber) ?? 0n) + row.amount)
-		}
-		const used = this.db.prepare('SELECT amount FROM events WHERE block_number=?')
-		for (const [block, added] of sums) {
-			const occupied = used.all(block).reduce((sum, row) => sum + BigInt(String(row.amount)), 0n)
-			if (occupied + added > CL_SOURCE_CAP_WEI) throw refusal('CL source block cap exceeded', [block])
 		}
 	}
 

@@ -162,7 +162,8 @@ test('offline legacy binding preserves paid, held, unknown, signed, nonce/hash, 
 		ledger.acceptJob(accepted.reference,accepted.call,accepted.rows,undefined,nonce)
 		assert.throws(() => ledger.acceptJob(job(106,1,cnet).reference,job(106,1,cnet).call,
 			job(106,1,cnet).rows,undefined,auth),/nonce.*used/i)
-		assert.throws(() => ledger.acceptJob(job(100,8,1n).reference,job(100,8,1n).call,job(100,8,1n).rows),/cap/i)
+		// B3a (was: assert.throws(..., /cap/i)): the signer keeps no per-block cap; the one-wei job on block 100 is admitted.
+		assert.doesNotThrow(() => ledger.acceptJob(job(100,8,1n).reference,job(100,8,1n).call,job(100,8,1n).rows))
 		assert.throws(() => ledger.acceptJob(job(103,1,1n).reference,job(103,1,1n).call,job(103,1,1n).rows),/blocked|baseline reservations/i)
 		assert.throws(() => ledger.acceptJob(job(99,1,1n).reference,job(99,1,1n).call,job(99,1,1n).rows),/legacy|baseline|source block/i)
 		assert.equal(ledger.jobStatus({ client:oldClient,paymentKey:oldKey,fingerprint:oldFingerprint }).status,'HELD')
