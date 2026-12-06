@@ -12,7 +12,7 @@ import type { Keyring } from './keyring'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
 import type { ClaimStopObservationLease } from './claimStopObservation'
-import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation } from './clAdmission'
+import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation } from './clAdmission'
 import { isFixedClPoolGrant } from './clSignerPool'
 
 import {
@@ -180,7 +180,9 @@ type ClTicketEvent = {
 	requestFingerprint: string
 	attempt?: number
 }
-function clTxScope(route: Pick<TxRecord, 'client' | 'array' | 'chainId' | 'to' | 'method'>) {
+function clTxScope(route: Pick<TxRecord, 'client' | 'array' | 'chainId' | 'to' | 'method' | 'data'>) {
+	// cl-withdraw-v1 batches are inside the CL STOP scope whatever client or array carried them (r2.7 B5c).
+	if (isClWithdrawBatchCall(route.chainId, route.to, route.data)) return CL_SCOPE
 	return route.client === 'cl-pool-redeem-admin' && route.array === 'PM' && route.chainId === CL_SCOPE.chainId &&
 		route.method === 'clPool.addRedeemAdmin' && route.to.toLowerCase() === '0xc71e246dd78b37c2fabc905d340932f28f503433'
 		? CL_SCOPE : route
@@ -325,6 +327,11 @@ export class TxManager {
 
 	inflightCount(chainId: number, address: string): number {
 		return this.state(chainId, address).inflight.size
+	}
+
+	/** Journal trust and the record of one idempotency key for a client. Read-only; used by the CL withdraw status socket (r2.7 B5c). */
+	clWithdrawRecord(client: string, key: string): { trusted: boolean; record?: TxRecord } {
+		return { trusted: this.clJournalTrusted, record: this.get({ idempotencyKey: key, client }) }
 	}
 
 	/**
@@ -1091,8 +1098,9 @@ export class TxManager {
 		throw new SignerError(ErrorCode.UPSTREAM, 'broadcast uncertain')
 	}
 
-	private async checkClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method' | 'clReservation'>): Promise<void> {
-		if (!request.clReservation && request.method !== 'clPool.addRedeemAdmin') return
+	private async checkClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method' | 'clReservation' | 'data'>): Promise<void> {
+		// A batch withdraw is checked at signing and again at broadcast, like a settlement (r2.7 B5c, R-PET23 STOP scope).
+		if (!request.clReservation && request.method !== 'clPool.addRedeemAdmin' && !isClWithdrawBatchCall(request.chainId, request.to, request.data)) return
 		if (!this.openClStop) throw new SignerError(ErrorCode.POLICY_DENIED, 'CL STOP observation unavailable')
 		const lease = this.openClStop(request)
 		try { await lease.recheck() }
@@ -1278,6 +1286,15 @@ export class TxManager {
 			if (r.status !== 0 && r.status !== 1) continue
 			if (rec.clReservation && (r.hash.toLowerCase() !== h.toLowerCase() || r.from.toLowerCase() !== rec.from.toLowerCase() ||
 				r.to?.toLowerCase() !== rec.to.toLowerCase() || !Number.isSafeInteger(r.blockNumber))) continue
+			if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
+				// A batch receipt is terminal only once its canonical block is finalized, so the wallet stays busy until then (r2.7 B5c, outline v2 problem 3).
+				if (r.hash.toLowerCase() !== h.toLowerCase() || r.from.toLowerCase() !== rec.from.toLowerCase() ||
+					r.to?.toLowerCase() !== rec.to.toLowerCase() || !Number.isSafeInteger(r.blockNumber)) continue
+				const finalized = await ctx.provider.getBlock('finalized')
+				if (!finalized || r.blockNumber > finalized.number) return
+				const canonical = await ctx.provider.getBlock(r.blockNumber)
+				if (!canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
+			}
 			if (rec.clReservation && (r.status === 1 || rec.clReservation.childId)) {
 				// Keep the reservation until this exact canonical receipt is finalized.
 				const finalized = await ctx.provider.getBlock('finalized')
@@ -1334,6 +1351,14 @@ export class TxManager {
 		if (this.ownsWallet) {
 			if (!this.keyring.unlocked) return
 			this.verifyPreviousTransaction(rec)
+		}
+		if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
+			// cl.withdrawNativeBatch (r2.7 B5c): only the durable original raw is rebroadcast, under the STOP check. No new nonce, no new price,
+			// and never the generic resend below. Without a trusted journal and an unlocked keyring the record waits.
+			if (!this.keyring.unlocked || !this.clJournalTrusted || !work) return
+			await this.checkClStop(rec)
+			await rebroadcast(rec.raw)
+			return
 		}
 		if (this.protectedClSettlements && isUnifiedClTarget(rec.chainId, rec.to, rec.data)) {
 			if (!isGuardedClSettlement(rec.data) || !rec.clReservation || !this.clAdmission || !this.clJournalTrusted || !this.keyring.unlocked || !work) return

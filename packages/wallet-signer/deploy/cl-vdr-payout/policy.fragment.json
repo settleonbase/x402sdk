@@ -1,0 +1,44 @@
+{
+  "_note": "Fragment only (r2.7 B5c, outline v2.1 problem 2). Merge the CL client into the live policy.json by hand. The client key must equal clSignerPool.client and the array must equal clSignerPool.keyArray (the CL scope names). The settlement rule (settleNodeRewardsGuarded) stays in the live policy. Single-recipient withdrawNative is not allowed here: a withdrawNative rule on the VDR fails the whole route closed. Addresses are chain constants from the repo, not production config.",
+  "vdr-payout": {
+    "arrays": {
+      "beamio_vdr_payout": {
+        "chains": [
+          224422
+        ],
+        "allow": [
+          {
+            "to": "0xc71e246DD78B37C2fABc905D340932F28F503433",
+            "selectors": [
+              "withdrawNativeBatch(address[],uint256[])"
+            ],
+            "maxValueWei": "0",
+            "maxGas": 1000000,
+            "args": {
+              "0": {
+                "itemsIn": [
+                  "0x32bE583C8e778FFfC5107BF34820c2B225336201",
+                  "0x12621b7b90d2a8b1911eEA9B1755C78D7D213464"
+                ],
+                "minItems": 1,
+                "maxItems": 50
+              },
+              "1": {
+                "minItems": 1,
+                "maxItems": 50
+              }
+            },
+            "equalArrays": [
+              0,
+              1
+            ]
+          }
+        ],
+        "maxInflightPerKey": 1,
+        "maxGasPriceGwei": {
+          "224422": 0.03
+        }
+      }
+    }
+  }
+}

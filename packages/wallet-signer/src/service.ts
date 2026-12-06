@@ -98,7 +98,8 @@ export class SignerService {
 	/** r2.7 B3b: FIFO lease of settlement wallets. Completion is watched in the cluster, not inside the job scope. */
 	private clCluster?: WalletCluster
 	/** r2.7 B5b: cl-withdraw-v1 requests not yet finished, by (client, key). Dedupes queued and sending requests; an entry leaves when its run ends. */
-	private readonly clWithdrawQueued = new Map<string, { fingerprint: string }>()
+	/** Queued cl-withdraw-v1 requests by client and key. phase is 'signing' once a wallet is leased (r2.7 B5c status). */
+	private readonly clWithdrawQueued = new Map<string, { fingerprint: string; phase: 'queued' | 'signing' }>()
 	/** r2.7 B5b: cl-withdraw-v1 requests waiting for a wallet (not yet leased). Intake answers QUEUE_FULL at CL_WITHDRAW_PENDING_MAX. */
 	private clWithdrawPending = 0
 	private readonly p: ReturnType<typeof paths>
@@ -339,8 +340,13 @@ export class SignerService {
 		if (!pool) return { enabled: false }
 		const readiness = await pool.readiness()
 		const cluster = this.clCluster?.status()
+		// Without the gas keeper no cluster wallet is ever topped up, so neither readiness level holds (r2.7 B5c, fail closed).
+		const reasons = this.config.gasKeeper?.enabled === true ? [] : ['gas-keeper-disabled']
 		return {
 			...readiness,
+			withdrawReady: readiness.withdrawReady && reasons.length === 0,
+			fullyReady: readiness.fullyReady && reasons.length === 0,
+			reasons,
 			epoch: this.readinessEpoch,
 			cluster: cluster ?? null,
 			expansion: { implemented: false, queued: this.clCluster?.pendingRequests() ?? 0, maxWallets: pool.config.maxWallets, wallets: readiness.wallets.length },
@@ -813,12 +819,13 @@ export class SignerService {
 			idempotencyKey: identity.key, maxInflightPerKey: decision.grant.maxInflightPerKey ?? 1, method: decision.method, args: decision.args,
 			maxGasPriceWei: price === undefined ? undefined : BigInt(Math.round(price * 1e9)),
 		}
-		const entry = { fingerprint: identity.fingerprint }
+		const entry: { fingerprint: string; phase: 'queued' | 'signing' } = { fingerprint: identity.fingerprint, phase: 'queued' }
 		this.clWithdrawQueued.set(seen, entry)
 		this.clWithdrawPending++
 		let waiting = true
 		void cluster.run(identity.key, async (wallet: string, lease: ClusterLease) => {
 			if (waiting) { waiting = false; this.clWithdrawPending-- }
+			entry.phase = 'signing'
 			try {
 				// Each send is checked against the STOP observation on its own. The cluster releases the wallet only after the signed transaction completes.
 				const sendStop = this.openClStop(request)
@@ -831,6 +838,7 @@ export class SignerService {
 				if (clWithdrawRequeues(error, wallet)) {
 					// The cluster runs this request again at its head, so it is waiting again.
 					waiting = true
+					entry.phase = 'queued'
 					this.clWithdrawPending++
 				} else if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
 				throw error
@@ -839,7 +847,31 @@ export class SignerService {
 		}).catch((error: unknown) => {
 			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: (error as Error).message } as never)
 		})
+		// A new signing request arriving is an event: parked top-ups get one retry each (r2.7 B4a-fix2, R-PET26). No timer is involved.
+		this.gasKeeper.retryClusterHolds()
 		return answer
+	}
+
+	/**
+	 * Local status of one cl-withdraw-v1 key (r2.7 B5c, outline v2 problem 3). Read-only; a local Unix socket caller only. MINED is reported only
+	 * after the receipt is finalized, because the transaction manager saves a batch receipt as terminal only at that point.
+	 */
+	getClWithdraw(client: string, p: { paymentKey: unknown }, trustedUnix: boolean) {
+		if (!trustedUnix || this.config.clSignerPool?.client !== client || !this.clPool || this.config.clWithdrawBatch !== true) throw denied('CL withdraw observation is unavailable')
+		this.authorizeClient(client)
+		if (!p || Object.keys(p).join() !== 'paymentKey' || typeof p.paymentKey !== 'string' || !/^vdr-withdraw:0x[0-9a-f]{64}$/.test(p.paymentKey)) {
+			throw new SignerError(ErrorCode.INVALID_PARAMS, 'invalid CL withdraw identity')
+		}
+		const base = { admissionVersion: CL_WITHDRAW_VERSION, paymentKey: p.paymentKey, epoch: this.readinessEpoch }
+		const { trusted, record } = this.txm.clWithdrawRecord(client, p.paymentKey)
+		if (!trusted) return { ...base, status: 'UNKNOWN_UNTRUSTED' as const }
+		if (record) {
+			const status = record.status === 'sent' ? 'SENT' : record.status === 'mined' ? 'MINED' : record.status === 'reverted' ? 'REVERTED' : record.status === 'stuck' ? 'STUCK' : 'UNKNOWN'
+			return { ...base, status, hash: record.hash, from: record.from, nonce: record.nonce, blockNumber: record.blockNumber ?? null }
+		}
+		const queued = this.clWithdrawQueued.get(client + '\n' + p.paymentKey)
+		if (queued) return { ...base, status: queued.phase === 'signing' ? 'SIGNING' as const : 'QUEUED' as const }
+		return { ...base, status: 'UNKNOWN' as const }
 	}
 
 	getClPayment(client: string, p: { paymentKey: unknown; requestFingerprint: unknown }, trustedUnix: boolean) {

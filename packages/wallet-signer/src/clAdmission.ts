@@ -29,7 +29,12 @@ export const isLegacyLabSettlement = (chainId: number, to: string, data: string)
 
 export function isUnifiedClTarget(chainId: number, to: string, data: string): boolean {
 	return chainId === CL_CHAIN_ID && to.toLowerCase() === legacyLabTarget &&
-		(isClSettlement(data) || isLegacyLabSettlement(chainId, to, data))
+		(isClSettlement(data) || isLegacyLabSettlement(chainId, to, data) || isClWithdrawBatchCall(chainId, to, data))
+}
+
+/** The batch withdraw call on the CL route (r2.7 B5c): chain 224422, the VDR and the withdrawNativeBatch selector. STOP, replay and sends see it. */
+export function isClWithdrawBatchCall(chainId: number, to: string, data: string): boolean {
+	return chainId === CL_CHAIN_ID && to.toLowerCase() === legacyLabTarget && data.slice(0, 10).toLowerCase() === CL_WITHDRAW_BATCH_SELECTOR.toLowerCase()
 }
 
 /**
