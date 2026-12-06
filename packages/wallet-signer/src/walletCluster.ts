@@ -1,0 +1,243 @@
+import { ErrorCode, SignerError, denied } from './errors'
+
+/**
+ * CL signing-wallet cluster (r2.7 B3b). Requests and wallets are each served first in, first out.
+ * - A request leases the first idle wallet, in queue order, that it accepts. Skipped wallets keep their place.
+ * - A pre-signing failure tagged with that wallet (preSignWallet) parks only that wallet, and the request returns to the head.
+ * - GAS_PRICE_TOO_HIGH is a wait: the wallet returns at once and the request retries at the head after a jittered backoff.
+ * - Any other failure, or a run that called lease.occupy(), keeps the wallet occupied until completion. Completion means the
+ *   txManager has no unfinished signed transaction for the wallet, and the wallet then returns to the queue tail.
+ * - A request resolves when its run function returns (after broadcast). It never waits for completion itself.
+ * - Forbidden addresses (the PM, the settlement contract, denied addresses) are never members and never leased.
+ * - Idle queues arm no timers. A request with no accepted wallet waits without a timeout; wake() or addWallet() resumes it.
+ */
+export type ClusterLease = { occupy(): void }
+export type WalletClusterDeps = {
+	/** Resolves when the wallet has no unfinished signed transaction (txManager record terminal and receipt finalized). */
+	completion(wallet: string): Promise<void>
+	/** Addresses that must never be cluster members. */
+	forbidden?(): readonly string[]
+	/** When it returns false no request is leased (locked signer or STOP). Queued requests wait. */
+	mayLease?(): boolean
+	now?(): number
+	schedule?(ms: number, fn: () => void): { cancel(): void }
+	audit?(event: Record<string, unknown>): void
+	parkMs?: number
+	priceBackoffMs?: number
+	completionRetryMs?: number
+	random?(): number
+}
+
+type Request = {
+	key: string
+	accepts: (wallet: string) => boolean
+	run: (wallet: string, lease: ClusterLease) => Promise<unknown>
+	resolve: (value: unknown) => void
+	reject: (reason: unknown) => void
+	notBefore: number
+}
+
+function preSignWalletOf(error: unknown): string | undefined {
+	if (!(error instanceof SignerError)) return undefined
+	const wallet = (error.data as { preSignWallet?: unknown } | undefined)?.preSignWallet
+	return typeof wallet === 'string' ? wallet : undefined
+}
+
+const isPriceWait = (error: unknown): boolean => error instanceof SignerError && error.code === ErrorCode.GAS_PRICE_TOO_HIGH
+
+export class WalletCluster {
+	private readonly requests: Request[] = []
+	private readonly wallets: string[] = []
+	private readonly members = new Set<string>()
+	private readonly parked = new Set<string>()
+	private readonly completing = new Set<string>()
+	private wakeTimer?: { cancel(): void }
+	private pumping = false
+	private readonly parkMs: number
+	private readonly priceBackoffMs: number
+	private readonly completionRetryMs: number
+
+	constructor(private readonly deps: WalletClusterDeps) {
+		this.parkMs = deps.parkMs ?? 60_000
+		this.priceBackoffMs = deps.priceBackoffMs ?? 1_000
+		this.completionRetryMs = deps.completionRetryMs ?? 1_000
+		for (const [name, value] of [['parkMs', this.parkMs], ['priceBackoffMs', this.priceBackoffMs], ['completionRetryMs', this.completionRetryMs]] as const) {
+			if (!Number.isSafeInteger(value) || value < 0) throw new Error(`wallet cluster ${name} must be a non-negative integer`)
+		}
+	}
+
+	/** Adds a wallet to the queue tail. Returns false when it is already a member (queued, leased, parked or completing). */
+	addWallet(address: string): boolean {
+		if (this.isForbidden(address)) throw denied('CL wallet cluster refuses the PM, the settlement contract and denied addresses')
+		if (this.members.has(address)) return false
+		this.members.add(address)
+		this.wallets.push(address)
+		this.pump()
+		return true
+	}
+
+	/** Requests that have not yet leased a wallet. */
+	pendingRequests(): number {
+		return this.requests.length
+	}
+
+	idleWallets(): number {
+		return this.wallets.length
+	}
+
+	status(): { queued: number; idle: number; members: number; parked: number; completing: number } {
+		return { queued: this.requests.length, idle: this.wallets.length, members: this.members.size, parked: this.parked.size, completing: this.completing.size }
+	}
+
+	/** Re-evaluates the queue after an external change, such as STOP ending or a gate opening. */
+	wake(): void {
+		this.pump()
+	}
+
+	run<T>(key: string, run: (wallet: string, lease: ClusterLease) => Promise<T>, accepts: (wallet: string) => boolean = () => true): Promise<T> {
+		return new Promise<T>((resolve, reject) => {
+			this.requests.push({ key, accepts, run, resolve: resolve as (value: unknown) => void, reject, notBefore: 0 })
+			this.pump()
+		})
+	}
+
+	private pump(): void {
+		if (this.pumping) return
+		this.pumping = true
+		try {
+			for (;;) {
+				const head = this.requests[0]
+				if (!head || this.deps.mayLease?.() === false) return
+				const now = this.now()
+				if (head.notBefore > now) {
+					this.wakeAt(head.notBefore)
+					return
+				}
+				const index = this.findLeasable(head)
+				if (index < 0) return
+				const [wallet] = this.wallets.splice(index, 1)
+				this.requests.shift()
+				void this.execute(head, wallet!)
+			}
+		} finally {
+			this.pumping = false
+		}
+	}
+
+	private findLeasable(head: Request): number {
+		for (let index = 0; index < this.wallets.length; index++) {
+			const wallet = this.wallets[index]!
+			if (this.isForbidden(wallet)) {
+				// Fail closed: a forbidden address that reached the queue is dropped and never leased.
+				this.wallets.splice(index, 1)
+				this.members.delete(wallet)
+				this.deps.audit?.({ event: 'cl.cluster.forbidden_removed', wallet })
+				index--
+				continue
+			}
+			if (this.accepted(head, wallet)) return index
+		}
+		return -1
+	}
+
+	private accepted(request: Request, wallet: string): boolean {
+		try {
+			return request.accepts(wallet)
+		} catch {
+			return false
+		}
+	}
+
+	private async execute(request: Request, wallet: string): Promise<void> {
+		let occupied = false
+		const lease: ClusterLease = { occupy: () => { occupied = true } }
+		try {
+			const value = await request.run(wallet, lease)
+			this.release(wallet, occupied)
+			request.resolve(value)
+		} catch (error) {
+			if (preSignWalletOf(error) === wallet) {
+				this.park(wallet)
+				this.requeue(request, 0)
+				return
+			}
+			if (isPriceWait(error)) {
+				this.release(wallet, false)
+				this.requeue(request, this.priceBackoffMs + this.jitter())
+				return
+			}
+			// Untagged: the failure may follow signing, so the wallet waits for completion.
+			this.release(wallet, true)
+			request.reject(error)
+		}
+	}
+
+	private release(wallet: string, occupied: boolean): void {
+		if (!occupied) {
+			this.wallets.push(wallet)
+			this.pump()
+			return
+		}
+		this.completing.add(wallet)
+		void this.watchCompletion(wallet)
+	}
+
+	private async watchCompletion(wallet: string): Promise<void> {
+		for (;;) {
+			try {
+				await this.deps.completion(wallet)
+				break
+			} catch (error) {
+				this.deps.audit?.({ event: 'cl.cluster.completion_retry', wallet, reason: (error as Error).message })
+				await new Promise<void>((resolve) => { this.schedule(this.completionRetryMs, resolve) })
+			}
+		}
+		this.completing.delete(wallet)
+		this.wallets.push(wallet)
+		this.pump()
+	}
+
+	private park(wallet: string): void {
+		this.parked.add(wallet)
+		this.deps.audit?.({ event: 'cl.cluster.parked', wallet, parkMs: this.parkMs })
+		this.schedule(this.parkMs, () => {
+			this.parked.delete(wallet)
+			this.wallets.push(wallet)
+			this.pump()
+		})
+	}
+
+	private requeue(request: Request, delayMs: number): void {
+		request.notBefore = this.now() + delayMs
+		this.requests.unshift(request)
+		this.pump()
+	}
+
+	private wakeAt(at: number): void {
+		if (this.wakeTimer) return
+		this.wakeTimer = this.schedule(Math.max(0, at - this.now()), () => {
+			this.wakeTimer = undefined
+			this.pump()
+		})
+	}
+
+	private isForbidden(address: string): boolean {
+		const low = address.toLowerCase()
+		return (this.deps.forbidden?.() ?? []).some((forbidden) => forbidden.toLowerCase() === low)
+	}
+
+	private jitter(): number {
+		return Math.floor((this.deps.random ?? Math.random)() * this.priceBackoffMs)
+	}
+
+	private now(): number {
+		return this.deps.now?.() ?? Date.now()
+	}
+
+	private schedule(ms: number, fn: () => void): { cancel(): void } {
+		if (this.deps.schedule) return this.deps.schedule(ms, fn)
+		const timer = setTimeout(fn, ms)
+		timer.unref?.()
+		return { cancel: () => clearTimeout(timer) }
+	}
+}

@@ -45,6 +45,10 @@ import { openVault, readVaultFile } from './vault'
 
 import { openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool } from './clSignerPool'
+import { WalletCluster, type ClusterLease } from './walletCluster'
+
+/** A settlement child prepared inside the job scope and ready for a cluster lease (r2.7 B3b). */
+type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint> }
 import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, isClSettlement, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
@@ -89,6 +93,9 @@ export class SignerService {
 	private clWorker?: ReturnType<typeof setInterval>
 	private clWorkerCursor = 0
 	private readonly clActiveChildren = new Set<string>()
+	/** r2.7 B3b: FIFO lease of settlement wallets. Completion is watched in the cluster, not inside the job scope. */
+	private clCluster?: WalletCluster
+	private clSyncAt = 0
 	private readonly p: ReturnType<typeof paths>
 	private readonly clStop: ClScopeStop
 	private readonly walletAllocator: WalletAllocator
@@ -211,6 +218,7 @@ export class SignerService {
 		this.txm.start()
 		if (this.guardedClIngress) this.clPool?.start()
 		if (this.guardedClIngress && this.clPool && this.clAdmission && !this.clWorker) {
+			this.clCluster ??= this.createClCluster(this.clPool)
 			this.clWorker = setInterval(() => this.dispatchClJobs(), 500)
 			this.clWorker.unref()
 		}
@@ -750,8 +758,53 @@ export class SignerService {
 			rule.selectors.length > 0 && rule.selectors.every((signature) => FunctionFragment.from(signature).selector === CL_GUARDED_SELECTOR))
 	}
 
+	private createClCluster(pool: ClSignerPool): WalletCluster {
+		return new WalletCluster({
+			completion: (wallet) => this.clWalletCompletion(wallet),
+			// The PM, the settlement contract and denied addresses are never signing wallets (r2.7 B3b).
+			forbidden: () => {
+				const list = [pool.config.contract, ...this.denied]
+				try { list.push(getAddress(this.requireUnlocked().pm)) } catch { /* locked: nothing can lease anyway */ }
+				return list
+			},
+			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined,
+			audit: (event) => this.audit.write(event as never),
+			parkMs: 60_000,
+			priceBackoffMs: 1_000,
+		})
+	}
+
+	/** Resolves once the wallet has no unfinished signed transaction: the txManager record is terminal and the receipt finalized. */
+	private clWalletCompletion(wallet: string): Promise<void> {
+		return new Promise<void>((resolve) => {
+			const check = () => {
+				if (this.txm.inflightCount(CL_CHAIN_ID, wallet) === 0) resolve()
+				else setTimeout(check, 250).unref()
+			}
+			check()
+		})
+	}
+
+	/** Adds idle, eligible settlement wallets to the cluster. Wallets with an open signed transaction join after completion. */
+	private syncClWallets(): void {
+		const pool = this.clPool
+		if (!pool || !this.clCluster || this.state !== 'unlocked' || Date.now() - this.clSyncAt < 2_000) return
+		this.clSyncAt = Date.now()
+		void pool.assessWallets().then(({ wallets }) => {
+			for (const wallet of wallets) {
+				if (this.txm.inflightCount(CL_CHAIN_ID, wallet) !== 0) continue
+				try {
+					this.clCluster?.addWallet(wallet)
+				} catch (error) {
+					this.audit.write({ event: 'cl.cluster.refused', reason: (error as Error).message } as never)
+				}
+			}
+		}).catch(() => undefined)
+	}
+
 	private dispatchClJobs(): void {
 		if (!this.guardedClIngress?.isListening() || !this.clWorker || this.state !== 'unlocked' || !this.clPool || !this.clAdmission) return
+		this.syncClWallets()
 		const parallelism = Math.min(32, Math.max(this.clPool.config.maxWallets, this.clPool.config.growAtPending))
 		if (this.clActiveChildren.size >= parallelism) return
 		try {
@@ -762,10 +815,11 @@ export class SignerService {
 				this.clWorkerCursor = sequence
 				if (this.clActiveChildren.has(job.childId)) continue
 				this.clActiveChildren.add(job.childId)
+				// The job scope covers preparation only. Waiting for a wallet and sending run outside it (r2.7 B3b).
 				void this.clStop.withWork(CL_SCOPE, async (work) => {
 					if (!work) throw denied('CL background work requires the durable stop scope')
-					await this.runClChild(job, work)
-				}).catch((error: unknown) => {
+					return this.runClChild(job, work)
+				}).then((plan) => plan ? this.sendClChild(job, plan) : undefined).catch((error: unknown) => {
 					this.audit.write({ event: 'cl.job.wait', paymentKey: job.paymentKey, child: job.childId, reason: (error as Error).message })
 				}).finally(() => this.clActiveChildren.delete(job.childId))
 			}
@@ -789,7 +843,8 @@ export class SignerService {
 		}))
 	}
 
-	private async runClChild(job: ClJobChild, work: ScopeWork): Promise<void> {
+	/** Prepares one settlement child inside the job scope. Returns the cluster send plan, or undefined when the child finished here. */
+	private async runClChild(job: ClJobChild, work: ScopeWork): Promise<ClSendPlan | undefined> {
 		const { array, to } = job.call
 		// Never carry an incomplete legacy parent across the guarded boundary.
 		const legacy = !isGuardedClSettlement(job.call.data)
@@ -829,29 +884,34 @@ export class SignerService {
 					this.clAdmission!.partitionChild(job, byState('same'), byState('unknown'), byState('changed')))
 				return
 			}
-			await this.clPool!.withCandidates(job.childId, async (wallets,complete) => {
-				const { limits, allOverCap } = await this.txm.estimateClGas(request,wallets)
-				if (!limits.size) {
-					if (complete && allOverCap && this.txm.canCloseClGas(request.clReservation!)) {
-						await stop.recheck()
-						await work.effect('cl-split:' + job.childId, () => this.clAdmission!.splitOrHold(job))
-						return
-					}
-					throw new SignerError(ErrorCode.UPSTREAM,'CL estimate awaits an eligible signing wallet')
+			// The estimate covers the eligible set; the cluster then leases one wallet from the estimated set (r2.7 B3b).
+			const eligible = await this.clPool!.assessWallets()
+			const { limits, allOverCap } = await this.txm.estimateClGas(request,eligible.wallets)
+			if (!limits.size) {
+				if (eligible.complete && allOverCap && this.txm.canCloseClGas(request.clReservation!)) {
+					await stop.recheck()
+					await work.effect('cl-split:' + job.childId, () => this.clAdmission!.splitOrHold(job))
+					return undefined
 				}
-				let available = wallets.filter((wallet) => limits.has(wallet))
-				for (;;) {
-					try {
-						await this.txm.send({ ...request, candidates: available, clGasLimits: limits })
-						return
-					} catch (error) {
-						const wallet = error instanceof SignerError ? (error.data as { preSignWallet?: unknown } | undefined)?.preSignWallet : undefined
-						if (typeof wallet !== 'string' || available.length < 2 || !available.includes(wallet)) throw error
-						available = available.filter((address) => address !== wallet)
-					}
-				}
-			})
+				throw new SignerError(ErrorCode.UPSTREAM,'CL estimate awaits an eligible signing wallet')
+			}
+			return { request, limits }
 		} finally { stop.close() }
+	}
+
+	/**
+	 * Sends one settlement child on a wallet leased from the cluster. The STOP lease covers only this send. The cluster
+	 * returns the wallet after the signed transaction completes (r2.7 B3b).
+	 */
+	private async sendClChild(job: ClJobChild, plan: ClSendPlan): Promise<void> {
+		await this.clCluster!.run(job.childId, async (wallet: string, lease: ClusterLease) => {
+			const stop = this.openClStop(plan.request)
+			try {
+				await stop.recheck()
+				await this.txm.send({ ...plan.request, candidates: [wallet], clGasLimits: plan.limits })
+			} finally { stop.close() }
+			lease.occupy()
+		}, (wallet) => plan.limits.has(wallet))
 	}
 
 	async sendTransaction(client: string, p: SendParams): Promise<SendResult> {
