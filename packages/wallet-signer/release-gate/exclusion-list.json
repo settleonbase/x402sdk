@@ -98,7 +98,7 @@
 			"file": "txManager.ts",
 			"spans": 2,
 			"removedLines": 8,
-			"sha256": "2be5349b2159a48df4387ad9e73f5eb5cd30aebe55f7a0fc8d7f89b6034e27ae",
+			"sha256": "ff2a16aacc8ea68afe2a9b4e2d051d8378689dedff651eaba2264953d2108fbf",
 			"reason": "QA-only reward library test sender and test pool terminals: the two constructor option fields and the two assignments that read them, each in a marker range. Stripped as pure deletion; the formal build keeps the fixed reward library sender and the finalized pool terminals."
 		}
 	],
@@ -173,7 +173,7 @@
 			"id": "inject",
 			"line": "Injected by tests; the default is the wall clock.",
 			"count": 1,
-			"sha256": "fa85a130638e6a5c41bae5b94412766f9f06528b53d390766a3b2fc6caec68b2",
+			"sha256": "7b7e2d0c0556cdf8c37cf098d270c804a6a3aae3aa5d8e91ba82ad6c640843e5",
 			"reason": "生产时钟的依赖注入接缝，不是 QA 分支。重试扫描间隔的时钟是构造参数，默认为墙钟（Date.now），生产构造（service.ts）不传入；命中的 Injected 指该参数可被替换，文件内没有 QA 分支，也没有测试替身符号。与 pmLabInitialGas.ts 的依赖注入接缝相同，属于门禁无法自动证明的已知限制。"
 		}
 	],
