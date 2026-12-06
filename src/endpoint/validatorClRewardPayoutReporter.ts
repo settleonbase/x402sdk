@@ -44,6 +44,9 @@ const CLAIM_RPC_FALLBACK_HOSTS = new Set(['rpc1.conet.network', 'publicrpc.conet
 
 export type ClaimRpcEndpointTag = 'local' | 'rpc1' | 'publicrpc'
 export type ClaimRpcEndpoint = { url: string; tag: ClaimRpcEndpointTag }
+/** Process-local endpoint slot: only chainId MISMATCH is permanently dropped; UNKNOWN stays unverified. */
+export type ClaimRpcTrackedEndpoint = ClaimRpcEndpoint & { verified: boolean }
+export type ClaimRpcProbeOutcome = 'ok' | 'mismatch' | 'unknown'
 
 /** Optional public HTTPS fallbacks (comma-separated). Whitelist hosts only; ws/wss, userinfo, non-default ports refused. */
 export function parseClaimRpcFallbackUrls(raw: string | undefined): ClaimRpcEndpoint[] {
@@ -88,12 +91,28 @@ export function resolveClaimRpcEndpointConfig(): { local: ClaimRpcEndpoint; fall
 	}
 }
 
-let claimRpcActiveEndpoints: ClaimRpcEndpoint[] | null = null
+let claimRpcActiveEndpoints: ClaimRpcTrackedEndpoint[] | null = null
 let claimRpcSourceLabel = 'local'
-let claimRpcBootstrapPromise: Promise<ClaimRpcEndpoint[]> | null = null
+let claimRpcBootstrapPromise: Promise<ClaimRpcTrackedEndpoint[]> | null = null
+
+/** rpcSource format: verified tag as-is; unverified as `tag?` (e.g. `local?,rpc1,publicrpc`). */
+export function formatClaimRpcSourceLabel(endpoints: readonly ClaimRpcTrackedEndpoint[]): string {
+	if (endpoints.length === 0) return 'none'
+	return endpoints.map((e) => (e.verified ? e.tag : `${e.tag}?`)).join(',')
+}
 
 export function claimRpcSource(): string {
 	return claimRpcSourceLabel
+}
+
+function refreshClaimRpcSourceLabel(): void {
+	claimRpcSourceLabel = formatClaimRpcSourceLabel(claimRpcActiveEndpoints ?? [])
+}
+
+function classifyClaimRpcProbeError(error: unknown): ClaimRpcProbeOutcome {
+	const message = (error as Error)?.message ?? String(error)
+	if (message === 'RPC_CHAIN_ID_MISMATCH' || /\bRPC_CHAIN_ID_MISMATCH\b/.test(message)) return 'mismatch'
+	return 'unknown'
 }
 
 // @qa-begin
@@ -105,11 +124,20 @@ export function __engHarnessResetClaimRpcBootstrap(): void {
 	claimRpcSourceLabel = 'local'
 	claimRpcBootstrapPromise = null
 	claimRpcProbeHook = null
+	// Clear bootstrap-refusal flags so product tests can isolate handleClaimRpcBootstrapFailure.
+	reporterStopping = false
+	residentWriterAcceptingMutations = false
+	stateWriteUncertain = null
 }
 
-/** Test harness: replace the startup chainId probe (no live RPC). */
+/** Test harness: replace the startup/lazy chainId probe (no live RPC). */
 export function __engHarnessSetClaimRpcProbe(fn: ((ep: ClaimRpcEndpoint) => Promise<void>) | null): void {
 	claimRpcProbeHook = fn
+}
+
+/** Test harness: inspect retained slots (verified / unverified). */
+export function __engHarnessClaimRpcActiveEndpoints(): ClaimRpcTrackedEndpoint[] | null {
+	return claimRpcActiveEndpoints?.map((e) => ({ ...e })) ?? null
 }
 // @qa-end
 
@@ -129,6 +157,7 @@ function logClaimRpcFallback(from: ClaimRpcEndpointTag, to: ClaimRpcEndpointTag,
 }
 
 type ClaimRpcSendOne = (url: string, body: string) => Promise<{ ok: boolean; status: number; json: unknown }>
+type ClaimRpcVerifyOne = (ep: ClaimRpcTrackedEndpoint) => Promise<ClaimRpcProbeOutcome>
 
 async function defaultClaimRpcSendOne(url: string, body: string, timeoutMs: number): Promise<{ ok: boolean; status: number; json: unknown }> {
 	const req = new ethers.FetchRequest(url)
@@ -137,74 +166,6 @@ async function defaultClaimRpcSendOne(url: string, body: string, timeoutMs: numb
 	req.setHeader('content-type', 'application/json')
 	const response = await req.send()
 	return { ok: response.ok(), status: response.statusCode, json: response.bodyJson }
-}
-
-/** Local-first JSON-RPC: fall back only on transport / timeout / HTTP non-200 / JSON-RPC error. */
-export async function sendJsonRpcWithClaimFallback(
-	endpoints: readonly ClaimRpcEndpoint[],
-	payload: unknown,
-	opts?: { sendOne?: ClaimRpcSendOne; timeoutMs?: number; onFallback?: (from: ClaimRpcEndpointTag, to: ClaimRpcEndpointTag, reason: string) => void },
-): Promise<unknown[]> {
-	if (endpoints.length === 0) throw new Error('CLAIM_RPC_ENDPOINTS_EMPTY')
-	const timeoutMs = opts?.timeoutMs ?? resolveClaimRpcHttpTimeoutMs()
-	const sendOne = opts?.sendOne ?? ((url, body) => defaultClaimRpcSendOne(url, body, timeoutMs))
-	const onFallback = opts?.onFallback ?? logClaimRpcFallback
-	const body = JSON.stringify(payload)
-	let lastError: unknown
-	for (let i = 0; i < endpoints.length; i++) {
-		const ep = endpoints[i]!
-		try {
-			const response = await sendOne(ep.url, body)
-			if (!response.ok) {
-				const reason = `http_${response.status || 0}`
-				lastError = new Error(`CLAIM_RPC_HTTP_${response.status || 0}`)
-				if (i + 1 < endpoints.length) {
-					onFallback(ep.tag, endpoints[i + 1]!.tag, reason)
-					continue
-				}
-				throw lastError
-			}
-			let resp = response.json
-			if (!Array.isArray(resp)) resp = [resp]
-			const rows = resp as unknown[]
-			const rpcError = rows.find((row) => row != null && typeof row === 'object' && 'error' in (row as object) && (row as { error?: unknown }).error != null)
-			if (rpcError) {
-				lastError = new Error('CLAIM_RPC_JSON_RPC_ERROR')
-				if (i + 1 < endpoints.length) {
-					onFallback(ep.tag, endpoints[i + 1]!.tag, 'json_rpc_error')
-					continue
-				}
-				return rows
-			}
-			return rows
-		} catch (error) {
-			lastError = error
-			if (i + 1 < endpoints.length) {
-				onFallback(ep.tag, endpoints[i + 1]!.tag, classifyClaimRpcFailure(error))
-				continue
-			}
-			throw error
-		}
-	}
-	throw lastError instanceof Error ? lastError : new Error(String(lastError))
-}
-
-class ClaimRpcFallbackProvider extends ethers.JsonRpcProvider {
-	readonly #endpoints: readonly ClaimRpcEndpoint[]
-	readonly #timeoutMs: number
-
-	constructor(endpoints: readonly ClaimRpcEndpoint[], timeoutMs: number) {
-		if (endpoints.length === 0) throw new Error('CLAIM_RPC_ENDPOINTS_EMPTY')
-		const req = new ethers.FetchRequest(endpoints[0]!.url)
-		req.timeout = timeoutMs
-		super(req, undefined, { staticNetwork: true, batchMaxCount: 1 })
-		this.#endpoints = endpoints
-		this.#timeoutMs = timeoutMs
-	}
-
-	override async _send(payload: ethers.JsonRpcPayload | Array<ethers.JsonRpcPayload>): Promise<Array<ethers.JsonRpcResult>> {
-		return (await sendJsonRpcWithClaimFallback(this.#endpoints, payload, { timeoutMs: this.#timeoutMs })) as Array<ethers.JsonRpcResult>
-	}
 }
 
 async function probeClaimRpcEndpoint(ep: ClaimRpcEndpoint, timeoutMs: number): Promise<void> {
@@ -220,31 +181,171 @@ async function probeClaimRpcEndpoint(ep: ClaimRpcEndpoint, timeoutMs: number): P
 	await requireClaimChain(provider)
 }
 
-export async function bootstrapClaimRpcEndpoints(config?: { local: ClaimRpcEndpoint; fallbacks: ClaimRpcEndpoint[] }): Promise<ClaimRpcEndpoint[]> {
+async function verifyClaimRpcEndpointLazy(ep: ClaimRpcTrackedEndpoint): Promise<ClaimRpcProbeOutcome> {
+	try {
+		await probeClaimRpcEndpoint(ep, resolveClaimRpcHttpTimeoutMs())
+		return 'ok'
+	} catch (error) {
+		return classifyClaimRpcProbeError(error)
+	}
+}
+
+/**
+ * Local-first JSON-RPC: fall back only on transport / timeout / HTTP non-200 / JSON-RPC error.
+ * Unverified slots must pass verifyOne before any result is returned to callers.
+ * MISMATCH drops the slot permanently from the mutable endpoints array.
+ */
+export async function sendJsonRpcWithClaimFallback(
+	endpoints: ClaimRpcTrackedEndpoint[],
+	payload: unknown,
+	opts?: {
+		sendOne?: ClaimRpcSendOne
+		verifyOne?: ClaimRpcVerifyOne
+		timeoutMs?: number
+		onFallback?: (from: ClaimRpcEndpointTag, to: ClaimRpcEndpointTag, reason: string) => void
+		onSourceChange?: () => void
+	},
+): Promise<unknown[]> {
+	if (endpoints.length === 0) throw new Error('CLAIM_RPC_ENDPOINTS_EMPTY')
+	const timeoutMs = opts?.timeoutMs ?? resolveClaimRpcHttpTimeoutMs()
+	const sendOne = opts?.sendOne ?? ((url, body) => defaultClaimRpcSendOne(url, body, timeoutMs))
+	const verifyOne = opts?.verifyOne
+	const onFallback = opts?.onFallback ?? logClaimRpcFallback
+	const onSourceChange = opts?.onSourceChange ?? refreshClaimRpcSourceLabel
+	const body = JSON.stringify(payload)
+	let lastError: unknown
+	for (let i = 0; i < endpoints.length; ) {
+		const ep = endpoints[i]!
+		if (!ep.verified) {
+			if (!verifyOne) {
+				lastError = new Error('CLAIM_RPC_ENDPOINT_UNVERIFIED')
+				if (i + 1 < endpoints.length) {
+					onFallback(ep.tag, endpoints[i + 1]!.tag, 'unverified')
+					i += 1
+					continue
+				}
+				throw lastError
+			}
+			const outcome = await verifyOne(ep)
+			if (outcome === 'ok') {
+				ep.verified = true
+				onSourceChange()
+			} else if (outcome === 'mismatch') {
+				logger(Colors.yellow(`[validatorClRewardPayout] dropping Claim RPC endpoint tag=${ep.tag} after lazy chain probe: RPC_CHAIN_ID_MISMATCH`))
+				endpoints.splice(i, 1)
+				onSourceChange()
+				if (endpoints.length === 0) throw new Error('CLAIM_RPC_ALL_ENDPOINTS_FAILED')
+				if (i < endpoints.length) onFallback(ep.tag, endpoints[i]!.tag, 'chain_mismatch')
+				else throw new Error('CLAIM_RPC_ALL_ENDPOINTS_FAILED')
+				continue
+			} else {
+				lastError = new Error('RPC_CHAIN_ID_UNKNOWN')
+				if (i + 1 < endpoints.length) {
+					onFallback(ep.tag, endpoints[i + 1]!.tag, 'unverified_probe')
+					i += 1
+					continue
+				}
+				throw lastError
+			}
+		}
+		try {
+			const response = await sendOne(ep.url, body)
+			if (!response.ok) {
+				const reason = `http_${response.status || 0}`
+				lastError = new Error(`CLAIM_RPC_HTTP_${response.status || 0}`)
+				if (i + 1 < endpoints.length) {
+					onFallback(ep.tag, endpoints[i + 1]!.tag, reason)
+					i += 1
+					continue
+				}
+				throw lastError
+			}
+			let resp = response.json
+			if (!Array.isArray(resp)) resp = [resp]
+			const rows = resp as unknown[]
+			const rpcError = rows.find((row) => row != null && typeof row === 'object' && 'error' in (row as object) && (row as { error?: unknown }).error != null)
+			if (rpcError) {
+				lastError = new Error('CLAIM_RPC_JSON_RPC_ERROR')
+				if (i + 1 < endpoints.length) {
+					onFallback(ep.tag, endpoints[i + 1]!.tag, 'json_rpc_error')
+					i += 1
+					continue
+				}
+				return rows
+			}
+			return rows
+		} catch (error) {
+			lastError = error
+			if (i + 1 < endpoints.length) {
+				onFallback(ep.tag, endpoints[i + 1]!.tag, classifyClaimRpcFailure(error))
+				i += 1
+				continue
+			}
+			throw error
+		}
+	}
+	throw lastError instanceof Error ? lastError : new Error(String(lastError))
+}
+
+class ClaimRpcFallbackProvider extends ethers.JsonRpcProvider {
+	readonly #timeoutMs: number
+
+	constructor(seedUrl: string, timeoutMs: number) {
+		const req = new ethers.FetchRequest(seedUrl)
+		req.timeout = timeoutMs
+		super(req, undefined, { staticNetwork: true, batchMaxCount: 1 })
+		this.#timeoutMs = timeoutMs
+	}
+
+	override async _send(payload: ethers.JsonRpcPayload | Array<ethers.JsonRpcPayload>): Promise<Array<ethers.JsonRpcResult>> {
+		const endpoints = claimRpcActiveEndpoints
+		if (!endpoints || endpoints.length === 0) throw new Error('CLAIM_RPC_ENDPOINTS_EMPTY')
+		return (await sendJsonRpcWithClaimFallback(endpoints, payload, {
+			timeoutMs: this.#timeoutMs,
+			verifyOne: verifyClaimRpcEndpointLazy,
+		})) as Array<ethers.JsonRpcResult>
+	}
+}
+
+/**
+ * Startup probe: MISMATCH permanently drops; UNKNOWN keeps the slot unverified (local stays first).
+ * Allows start with zero verified slots so a temporary local outage does not force public-only for the process life.
+ */
+export async function bootstrapClaimRpcEndpoints(config?: { local: ClaimRpcEndpoint; fallbacks: ClaimRpcEndpoint[] }): Promise<ClaimRpcTrackedEndpoint[]> {
 	const resolved = config ?? resolveClaimRpcEndpointConfig()
 	const candidates = [resolved.local, ...resolved.fallbacks]
 	const timeoutMs = resolveClaimRpcHttpTimeoutMs()
-	const kept: ClaimRpcEndpoint[] = []
+	const kept: ClaimRpcTrackedEndpoint[] = []
 	for (const ep of candidates) {
 		try {
 			await probeClaimRpcEndpoint(ep, timeoutMs)
-			kept.push(ep)
+			kept.push({ ...ep, verified: true })
 		} catch (error) {
+			const outcome = classifyClaimRpcProbeError(error)
 			const reason = (error as Error)?.message ?? String(error)
+			if (outcome === 'mismatch') {
+				if (ep.tag === 'local') {
+					logger(Colors.red(`[validatorClRewardPayout] local Claim RPC chain mismatch (${reason}); dropping local for this process`))
+				} else {
+					logger(Colors.yellow(`[validatorClRewardPayout] dropping Claim RPC endpoint tag=${ep.tag} after chain probe: ${reason}`))
+				}
+				continue
+			}
+			kept.push({ ...ep, verified: false })
 			if (ep.tag === 'local') {
-				logger(Colors.red(`[validatorClRewardPayout] local Claim RPC failed chain probe (${reason}); using public fallbacks only`))
+				logger(Colors.yellow(`[validatorClRewardPayout] local Claim RPC unverified at startup (${reason}); retaining local-first order for lazy verify`))
 			} else {
-				logger(Colors.yellow(`[validatorClRewardPayout] dropping Claim RPC endpoint tag=${ep.tag} after chain probe: ${reason}`))
+				logger(Colors.yellow(`[validatorClRewardPayout] Claim RPC endpoint tag=${ep.tag} unverified at startup (${reason}); retained for lazy verify`))
 			}
 		}
 	}
 	if (kept.length === 0) throw new Error('CLAIM_RPC_ALL_ENDPOINTS_FAILED')
 	claimRpcActiveEndpoints = kept
-	claimRpcSourceLabel = kept.map((e) => e.tag).join(',')
+	refreshClaimRpcSourceLabel()
 	return kept
 }
 
-async function ensureClaimRpcBootstrapped(): Promise<ClaimRpcEndpoint[]> {
+async function ensureClaimRpcBootstrapped(): Promise<ClaimRpcTrackedEndpoint[]> {
 	if (claimRpcActiveEndpoints && claimRpcActiveEndpoints.length > 0) return claimRpcActiveEndpoints
 	if (!claimRpcBootstrapPromise) {
 		claimRpcBootstrapPromise = bootstrapClaimRpcEndpoints().finally(() => {
@@ -699,16 +800,8 @@ function createClaimRpcProvider(): ethers.JsonRpcProvider {
 		req.timeout = timeoutMs
 		return new ethers.JsonRpcProvider(req, undefined, { staticNetwork: true, batchMaxCount: 1 })
 	}
-	if (claimRpcActiveEndpoints && claimRpcActiveEndpoints.length > 0) {
-		if (claimRpcActiveEndpoints.length === 1) {
-			const req = new ethers.FetchRequest(claimRpcActiveEndpoints[0]!.url)
-			req.timeout = timeoutMs
-			return new ethers.JsonRpcProvider(req, undefined, { staticNetwork: true, batchMaxCount: 1 })
-		}
-		return new ClaimRpcFallbackProvider(claimRpcActiveEndpoints, timeoutMs)
-	}
-	const config = resolveClaimRpcEndpointConfig()
-	return new ClaimRpcFallbackProvider([config.local, ...config.fallbacks], timeoutMs)
+	const seedUrl = claimRpcActiveEndpoints?.[0]?.url ?? resolveClaimRpcEndpointConfig().local.url
+	return new ClaimRpcFallbackProvider(seedUrl, timeoutMs)
 }
 
 async function requireClaimChain(provider: ethers.JsonRpcProvider): Promise<void> {
@@ -5748,6 +5841,15 @@ export function guardianStoreNotReadyAlert(a: GuardianStartAssessment): string |
 	return `[validatorClRewardPayout] ALERT guardian_store_not_ready reason=${a.reason} ${a.detail}; rows stay unresolved and none is paid until it is ready`
 }
 
+/** Bootstrap failure after challenge ready: keep STOP + writer lease; do not rethrow (avoids unhandledRejection). */
+export function handleClaimRpcBootstrapFailure(error: unknown): void {
+	const message = (error as Error)?.message ?? String(error)
+	logger(Colors.red(`[validatorClRewardPayout] refusing to start: Claim RPC bootstrap failed: ${message}`))
+	reporterStopping = true
+	residentWriterAcceptingMutations = false
+	stateWriteUncertain = new StateWriteUncertainError('Claim RPC bootstrap failed; retaining STOP and writer lease', false, { cause: error })
+}
+
 export function startValidatorClRewardPayoutReporter(): void {
 	if (payoutStarted) return
 	if (reporterStopping || reporterStopPromise) throw new Error('STATE_WRITER_STOP_DRAIN_IN_PROGRESS')
@@ -5890,10 +5992,8 @@ export function startValidatorClRewardPayoutReporter(): void {
 		void bootstrapClaimRpcEndpoints(claimRpcConfig).then(() => {
 			beginWorkers()
 		}).catch((error) => {
-			const message = (error as Error)?.message ?? String(error)
-			logger(Colors.red(`[validatorClRewardPayout] refusing to start: Claim RPC bootstrap failed: ${message}`))
-			stateWriteUncertain = new StateWriteUncertainError('Claim RPC bootstrap failed; retaining STOP and writer lease', false, { cause: error })
-			throw error
+			// Same refusal shape as challenge bind failure: STOP + lease retained, no rethrow (no unhandledRejection).
+			handleClaimRpcBootstrapFailure(error)
 		})
 	}
 	try { startClaimChallengeServer(projection, onChallengeReady) } catch (error) {
