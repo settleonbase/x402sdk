@@ -188,8 +188,7 @@ export class SignerService {
 				},
 				getGrant: (client, key) => this.txm.getTrustedTransaction(client, key),
 				sendGrant: (request) => this.txm.send(request),
-				inflight: (address) => this.txm.inflightCount(CL_CHAIN_ID, address),
-				queuedJobs: () => this.clAdmission?.queuedChildCount() ?? 0,
+				signQueue: () => this.signQueueDepth(),
 				checkEnrollment,
 				canManage: () => {
 					if (!this.guardedClIngress?.isListening() || !this.clAdmission || this.state !== 'unlocked' || this.config.claimStopObservation?.client !== pool.client ||
@@ -219,7 +218,8 @@ export class SignerService {
 			config.gasKeeper.postSignEnabled === true,
 		)
 		// CL cluster wallets are the ACTIVE members of the CL pool array. Their top-up is separate from the Lab post-sign path (r2.7 B4a).
-		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray)
+		// Every post-use Gas read of a cluster wallet feeds the pool's recorded balance (r2.7 B4b1). The pool reads nothing per request.
+		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => this.clPool?.noteBalance(address, balance))
 		// A PM grant mined on chain admits its wallet at once, as an unlock would (r2.7 B4a-fix3). Memory-only listener: no timer, no chain read here.
 		this.txm.onTerminal((rec) => this.onPmGrantTerminal(rec))
 		this.txm.setPostSignHook(async (_client, address, internal) => {
@@ -901,6 +901,11 @@ export class SignerService {
 
 	private hasGuardedClPolicy(): boolean {
 		return this.clPolicyShape().guarded
+	}
+
+	/** Q_sign (r2.7 B4b1): children queued for a signing wallet plus cluster requests still waiting for one. Local counts only; no chain read. */
+	private signQueueDepth(): number {
+		return (this.clAdmission?.queuedChildCount() ?? 0) + (this.clCluster?.pendingRequests() ?? 0)
 	}
 
 	private createClCluster(pool: ClSignerPool): WalletCluster {

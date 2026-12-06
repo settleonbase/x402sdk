@@ -303,6 +303,8 @@ export class GasKeeper {
 	private queue: Promise<void> = Promise.resolve()
 	private postSignActive = new Map<string, Promise<void>>()
 	private clusterArray?: string
+	/** Receives each post-use balance of a cluster wallet (r2.7 B4b1). Set by enableClusterGas; it only observes. */
+	private clusterBalance?: (address: string, balanceWei: bigint) => void
 	/**
 	 * Wallets held out of the cluster queue until their top-up is confirmed. `busy` = an attempt is queued or running; `again` = an event
 	 * arrived meanwhile, so one more attempt follows (events are coalesced, never stacked). `watch` = the unsubscribe of the terminal-record listener that waits for a broadcast top-up (r2.7 B4a-fix3).
@@ -363,9 +365,13 @@ export class GasKeeper {
 		return run
 	}
 
-	/** Names the CL registry array whose ACTIVE members are cluster signing wallets (r2.7 B4a). Without it, no cluster top-up runs. */
-	enableClusterGas(arrayName: string): void {
+	/**
+	 * Names the CL registry array whose ACTIVE members are cluster signing wallets (r2.7 B4a). Without it, no cluster top-up runs.
+	 * `observeBalance` gets every balance this keeper reads for a cluster wallet, which is the post-use check (r2.7 B4b1, R-PET26).
+	 */
+	enableClusterGas(arrayName: string, observeBalance?: (address: string, balanceWei: bigint) => void): void {
 		this.clusterArray = arrayName
+		this.clusterBalance = observeBalance
 	}
 
 	/**
@@ -504,6 +510,7 @@ export class GasKeeper {
 			}
 			// Exactly one balance read per attempt, after the row is settled: a confirmed top-up is read once more here (r2.7 B4a-fix2).
 			const balance = await this.readBalance(provider, address)
+			this.observeClusterBalance(address, balance)
 			if (balance >= CL_CLUSTER_GAS_THRESHOLD_WEI) {
 				// A resumable row was never broadcast and is no longer needed: release it so no late send can follow.
 				if (resumable && row) { row.status = 'released'; this.saveState(state) }
@@ -538,12 +545,19 @@ export class GasKeeper {
 				this.watchTopupReceipt(lower, row)
 				return defer('topup-unconfirmed', { idempotencyKey: row.idempotencyKey })
 			}
-			return (await this.readBalance(provider, address)) >= CL_CLUSTER_GAS_THRESHOLD_WEI
+			const after = await this.readBalance(provider, address)
+			this.observeClusterBalance(address, after)
+			return after >= CL_CLUSTER_GAS_THRESHOLD_WEI
 		} catch (e) {
 			this.alerter.send('warn', `cl-gas-unavailable:${chainKey}:${lower}`, `CL wallet top-up unavailable for ${address}: ${errorMessage(e)}`)
 			this.audit.write({ event: 'cl.cluster.gas.unavailable', chainId, address: lower, reason: errorMessage(e) })
 			return false
 		}
+	}
+
+	/** Hands one post-use balance of a cluster wallet to its observer (r2.7 B4b1). Observation only; it never changes the top-up outcome. */
+	private observeClusterBalance(address: string, balanceWei: bigint): void {
+		this.clusterBalance?.(address, balanceWei)
 	}
 
 	private async readBalance(provider: { getBalance(address: string): Promise<bigint> }, address: string): Promise<bigint> {

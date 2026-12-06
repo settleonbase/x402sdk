@@ -43,6 +43,8 @@ export type ClSignerPoolConfig = {
 	cooldownMs: number
 	minGasBalanceWei: string
 	maxGrantGasPriceWei: string
+	/** manual (default): no wallet is created from pressure. auto: growth runs on its own (r2.7 B4b1, outline v2.1 problem 3). */
+	expansion: { mode: 'manual' | 'auto' }
 }
 
 export function normalizeClSignerPoolConfig(raw: unknown): ClSignerPoolConfig | undefined {
@@ -73,6 +75,12 @@ export function normalizeClSignerPoolConfig(raw: unknown): ClSignerPoolConfig | 
 		return value
 	}
 	const minWallets = integer('minWallets', 2, 64)
+	const expansionRaw: unknown = r.expansion === undefined ? { mode: 'manual' } : r.expansion
+	if (!expansionRaw || typeof expansionRaw !== 'object' || Array.isArray(expansionRaw)) {
+		throw new Error('config: clSignerPool.expansion must be an object')
+	}
+	const mode = (expansionRaw as { mode?: unknown }).mode ?? 'manual'
+	if (mode !== 'manual' && mode !== 'auto') throw new Error('config: clSignerPool.expansion.mode must be manual or auto')
 	return {
 		client: r.client,
 		keyArray: r.keyArray,
@@ -84,6 +92,7 @@ export function normalizeClSignerPoolConfig(raw: unknown): ClSignerPoolConfig | 
 		cooldownMs: integer('cooldownMs', 1),
 		minGasBalanceWei: wei('minGasBalanceWei'),
 		maxGrantGasPriceWei: wei('maxGrantGasPriceWei'),
+		expansion: { mode },
 	}
 }
 
@@ -108,8 +117,8 @@ export type ClSignerPoolDeps = {
 	/** Undefined means the trusted TxManager journal has no transaction for this key. A journal failure throws. */
 	getGrant(client: string, key: string): GrantRecord | undefined
 	sendGrant(request: SendRequest): Promise<unknown>
-	inflight(address: string): number
-	queuedJobs?(): number
+	/** Q_sign (r2.7 B4b1): children queued for a signing wallet plus cluster requests still waiting for one. Read locally, never from the chain. */
+	signQueue(): number
 	checkEnrollment?(): Promise<void>
 	canManage(): boolean
 	audit(event: { event: string; [key: string]: unknown }): void
@@ -142,7 +151,8 @@ function assertUsableEnrollment(row: Enrollment): void {
 
 export class ClSignerPool {
 	private readonly route: string
-	private readonly requests = new Map<string, number>()
+	/** Known facts per member, keyed by lowercase address (r2.7 B4b1): the redeem role from an unlock or grant read, the Gas from the last post-use check. */
+	private readonly known = new Map<string, { redeemAdmin?: boolean; balance?: bigint }>()
 	private readonly enrollments = new Map<number, Enrollment>()
 	private timer?: ReturnType<typeof setInterval>
 	private managing = false
@@ -193,21 +203,7 @@ export class ClSignerPool {
 				return { ...row, transactionHash: null }
 			}
 		})
-		return { route: this.route, journalAvailable: this.journalAvailable, pendingRequests: this.requests.size, enrollments }
-	}
-
-	async withCandidates<T>(paymentKey: string, run: (candidates: string[], complete: boolean) => Promise<T>): Promise<T> {
-		if (!paymentKey) throw denied('CL wallet pool requires a payment idempotency key')
-		this.requests.set(paymentKey, (this.requests.get(paymentKey) ?? 0) + 1)
-		try {
-			void this.tick()
-			const { wallets, complete } = await this.assessWallets()
-			return await run(wallets, complete)
-		} finally {
-			const count = this.requests.get(paymentKey) ?? 1
-			if (count > 1) this.requests.set(paymentKey, count - 1)
-			else this.requests.delete(paymentKey)
-		}
+		return { route: this.route, journalAvailable: this.journalAvailable, pendingRequests: this.deps.signQueue(), enrollments }
 	}
 
 	async eligibleWallets(): Promise<string[]> {
@@ -227,28 +223,34 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Redeem role of one member at the latest block, with the same canonical read `assessWallets` uses (r2.7 B4a-fix2). Called once per
-	 * member at unlock, never on a timer.
+	 * Redeem role of one member at the latest block (r2.7 B4a-fix2). Read on unlock, admission and grant events only, never on a timer.
+	 * The result is recorded for `assessWallets` (r2.7 B4b1).
 	 */
 	async isRedeemAdmin(address: string): Promise<boolean> {
 		await this.checkChain()
-		return this.role(address, 'latest')
+		const redeemAdmin = await this.role(address, 'latest')
+		this.known.set(address.toLowerCase(), { ...this.known.get(address.toLowerCase()), redeemAdmin })
+		return redeemAdmin
 	}
 
+	/** Records the Gas balance of one member after its use (r2.7 B4b1). The gas keeper reports each post-use read here; this reads nothing. */
+	noteBalance(address: string, balanceWei: bigint): void {
+		this.known.set(address.toLowerCase(), { ...this.known.get(address.toLowerCase()), balance: balanceWei })
+	}
+
+	/**
+	 * Signing wallets for one settlement estimate (r2.7 B4b1). Read-free: the redeem role comes from the unlock or grant event and the Gas from
+	 * the last post-use check, both already recorded. Only the estimate itself reads the chain. `complete` means every ACTIVE member has both facts,
+	 * so a split is decided only on a full picture.
+	 */
 	async assessWallets(): Promise<{ wallets: string[]; complete: boolean }> {
 		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
 		if (!this.deps.canManage()) throw denied('CL wallet pool is not available for signing')
-		await this.checkChain()
-		const active = this.activeAddresses()
-		const observations = await Promise.allSettled(active.map(async (address) => {
-			const [isAdmin, balance] = await Promise.all([
-				this.role(address, 'latest'),
-				this.balance(address),
-			])
-			return isAdmin && balance >= BigInt(this.config.minGasBalanceWei) ? address : null
-		}))
-		const usable = observations.flatMap((result) => result.status === 'fulfilled' && result.value ? [result.value] : [])
-		const complete = observations.every((result) => result.status === 'fulfilled')
+		const minimum = BigInt(this.config.minGasBalanceWei)
+		const members = this.activeAddresses().map((address) => ({ address, known: this.known.get(address.toLowerCase()) }))
+		// A member without the redeem role is fully known once its role is read; a member with it also needs its recorded Gas.
+		const complete = members.every(({ known }) => known?.redeemAdmin === false || (known?.redeemAdmin === true && known.balance !== undefined))
+		const usable = members.filter(({ known }) => known?.redeemAdmin === true && known.balance !== undefined && known.balance >= minimum).map(({ address }) => address)
 		if (!usable.length) {
 			if (!complete) {
 				throw new SignerError(ErrorCode.UPSTREAM, 'CL signing wallet readiness unavailable')
@@ -291,8 +293,8 @@ export class ClSignerPool {
 		try {
 			const registry = this.registry()
 			const now = this.now()
-			const pressure = Math.max(this.requests.size, this.deps.queuedJobs?.() ?? 0, registry.addresses.reduce((n, address) => n + this.deps.inflight(address), 0))
-			if (this.requests.size > 0 && pressure >= this.config.growAtPending) this.pressureAt ??= now
+			const pressure = this.deps.signQueue()
+			if (pressure >= this.config.growAtPending) this.pressureAt ??= now
 			else this.pressureAt = undefined
 			const pending = [...this.enrollments.values()].find((row) => row.stage !== 'active' || registry.addresses.length <= row.index)
 			if (this.lastAttemptAt !== undefined && now - this.lastAttemptAt < this.config.cooldownMs) return
@@ -301,7 +303,8 @@ export class ClSignerPool {
 				await this.advance(pending)
 				return
 			}
-			if (this.requests.size === 0 || registry.addresses.length >= this.config.maxWallets) return
+			// Growth creates a wallet and then a grant that spends PM gas, so only the explicit auto mode grows on its own (R-PET22, r2.7 B4b1).
+			if (this.config.expansion.mode !== 'auto' || pressure === 0 || registry.addresses.length >= this.config.maxWallets) return
 			const sustained = this.pressureAt !== undefined && now - this.pressureAt >= this.config.growAfterMs
 			if (!sustained && registry.addresses.length >= this.config.minWallets) return
 			const index = registry.addresses.length
@@ -360,21 +363,24 @@ export class ClSignerPool {
 		}
 		if (proof) {
 			if (!priorProof) this.store({ ...row, stage: 'authorized', proof })
-			if (await this.balance(row.address) < BigInt(this.config.minGasBalanceWei) || !this.deps.canManage()) return
+			const balance = await this.balance(row.address)
+			if (balance < BigInt(this.config.minGasBalanceWei) || !this.deps.canManage()) return
 			const [latestRole, latestPmRole] = await Promise.all([this.role(row.address, 'latest'), this.role(row.pm, 'latest')])
 			if (!latestRole || !latestPmRole || !this.deps.canManage()) return
 			await this.deps.checkEnrollment?.()
 			if (registry.addresses.length === row.index) await this.deps.activate(row)
 			this.store({ ...row, stage: 'active', proof, activatedAt: row.activatedAt ?? this.now() })
+			// Activation is the event that proves the redeem role and the Gas read just above (r2.7 B4b1).
+			this.known.set(row.address.toLowerCase(), { redeemAdmin: true, balance })
 			return
 		}
-		if (record || row.stage === 'authorized' || row.stage === 'active' || this.requests.size === 0) return
+		if (record || row.stage === 'authorized' || row.stage === 'active' || this.deps.signQueue() === 0) return
 		// A just-mined role may not yet be finalized. Wait for it, without submitting another grant.
 		if (await this.role(row.address, 'latest')) return
 		if (!(await this.role(row.pm, anchor)) || !(await this.role(row.pm, 'latest'))) throw denied('CL signer PM lacks redeemAdmin')
 		const gasLimit = await this.deps.provider().estimateGas({ from: row.pm, to: this.config.contract, data, value: 0n })
 		if (gasLimit <= 0n || gasLimit > GRANT_GAS_CAP) throw denied('CL pool grant gas estimate outside allowed range')
-		if (!this.deps.canManage() || this.requests.size === 0) return
+		if (!this.deps.canManage() || this.deps.signQueue() === 0) return
 		await this.deps.checkEnrollment?.()
 		this.deps.confirm(row)
 		if (row.stage !== 'armed') this.store({ ...row, stage: 'armed' })
