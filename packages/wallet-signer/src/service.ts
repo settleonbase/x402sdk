@@ -7,7 +7,7 @@ import {
 	PM_VDR_IMPLEMENTATION_OPERATION, type FixedPmOperation,
 } from './pmRewardLibCreate'
 import { PM_VDR_UPGRADE_OPERATION } from './pmVdrUpgrade'
-import { runPmGrantAdmin, reconcilePmGrant, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, type PmGrantDeps } from './pmGrantAdmin'
+import { runPmGrantAdmin, reconcilePmGrant, grantedAdminTarget, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, PM_GRANT_SELECTOR, PM_GRANT_VDR, type PmGrantDeps } from './pmGrantAdmin'
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -214,6 +214,8 @@ export class SignerService {
 		)
 		// CL cluster wallets are the ACTIVE members of the CL pool array. Their top-up is separate from the Lab post-sign path (r2.7 B4a).
 		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray)
+		// A PM grant mined on chain admits its wallet at once, as an unlock would (r2.7 B4a-fix3). Memory-only listener: no timer, no chain read here.
+		this.txm.onTerminal((rec) => this.onPmGrantTerminal(rec))
 		this.txm.setPostSignHook(async (_client, address, internal) => {
 			if (!internal) await this.postSignBalanceCheck(address)
 		})
@@ -707,7 +709,10 @@ export class SignerService {
 
 	/** Admin-socket only. Reads chain state for a target and never signs. */
 	async pmReconcile(target: unknown): Promise<{ target: string; status: string }> {
-		return reconcilePmGrant(this.pmGrantDeps(), target)
+		const result = await reconcilePmGrant(this.pmGrantDeps(), target)
+		// A grant the chain now shows as confirmed admits its wallet, as a mined grant does (r2.7 B4a-fix3).
+		if (result.status === 'confirmed') this.admitClWallet(result.target)
+		return result
 	}
 
 	private openClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method'>, forSigning = true): ClaimStopObservationLease {
@@ -830,15 +835,41 @@ export class SignerService {
 		const cluster = this.clCluster
 		if (!pool || !cluster || this.state !== 'unlocked') return
 		this.gasKeeper.retryClusterHolds()
-		for (const wallet of pool.activeAddresses()) {
-			if (cluster.hasMember(wallet)) continue
-			void pool.isRedeemAdmin(wallet).then((redeemable) => {
-				if (!redeemable) return undefined
-				return this.clWalletCompletion(wallet).then(() => cluster.addWallet(wallet))
-			}).catch((error: unknown) => {
-				this.audit.write({ event: 'cl.cluster.refused', reason: (error as Error).message } as never)
-			})
-		}
+		for (const wallet of pool.activeAddresses()) this.admitClWallet(wallet)
+	}
+
+	/**
+	 * Admits one ACTIVE pool member to the cluster, the way the unlock sync does (r2.7 B4a-fix3): a member not yet in the cluster is checked once
+	 * for its redeem role; if it has the role, its balance is read once through the completion path, topped up when low, and only then joins the
+	 * queue. Other addresses, and members already in the cluster, are ignored. It runs on an event (unlock or a mined grant), never on a timer.
+	 */
+	private admitClWallet(wallet: string): void {
+		const pool = this.clPool
+		const cluster = this.clCluster
+		if (!pool || !cluster || this.state !== 'unlocked') return
+		if (cluster.hasMember(wallet)) return
+		if (!pool.activeAddresses().some((member) => member.toLowerCase() === wallet.toLowerCase())) return
+		void pool.isRedeemAdmin(wallet).then((redeemable) => {
+			if (!redeemable) return undefined
+			return this.clWalletCompletion(wallet).then(() => cluster.addWallet(wallet))
+		}).catch((error: unknown) => {
+			this.audit.write({ event: 'cl.cluster.refused', reason: (error as Error).message } as never)
+		})
+	}
+
+	/**
+	 * A PM grant of addAdmin(wallet) to the VDR, mined successfully and signed by the PM, admits the wallet at once (r2.7 B4a-fix3). Records of any
+	 * other client, status, target or selector are ignored. The PM itself is never admitted: it is not an ACTIVE pool member.
+	 */
+	private onPmGrantTerminal(rec: TxRecord): void {
+		if (rec.status !== 'mined' || rec.client !== PM_GRANT_CLIENT || rec.chainId !== PM_GRANT_CHAIN_ID) return
+		if (rec.to.toLowerCase() !== PM_GRANT_VDR.toLowerCase() || rec.data.slice(0, 10) !== PM_GRANT_SELECTOR) return
+		let pm: string
+		try { pm = getAddress(this.requireUnlocked().pm) } catch { return }
+		if (rec.from.toLowerCase() !== pm.toLowerCase()) return
+		const target = grantedAdminTarget(rec.data)
+		if (target === null || target.toLowerCase() === pm.toLowerCase()) return
+		this.admitClWallet(target)
 	}
 
 	private dispatchClJobs(): void {

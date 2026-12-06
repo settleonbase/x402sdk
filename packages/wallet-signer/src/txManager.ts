@@ -106,6 +106,8 @@ export type SendRequest = {
 }
 
 export type TxStatus = 'sent' | 'mined' | 'reverted' | 'stuck' | 'rejected'
+/** Statuses that end a transaction's life in the journal: the listeners of onTerminal hear every save into one of them (r2.7 B4a-fix3). */
+const TERMINAL_TX_STATUSES: ReadonlySet<TxStatus> = new Set<TxStatus>(['mined', 'reverted', 'rejected'])
 
 export type TxRecord = {
 	id: string
@@ -221,6 +223,8 @@ export class TxManager {
 	private ownsWallet?: (array:string,address:string,recovery:boolean) => boolean
 	private walletSigning?: <T>(array:string,address:string,sign:()=>T) => T
 	private postSignHook?: (client: string, address: string, internal: boolean) => Promise<void>
+	/** Terminal-save listeners (r2.7 B4a-fix3). In memory only: no timer, no chain read. */
+	private readonly terminalListeners = new Set<(rec: TxRecord) => void>()
 
 	constructor(
 		chainCfg: Record<string, ChainConfig>,
@@ -321,6 +325,15 @@ export class TxManager {
 
 	inflightCount(chainId: number, address: string): number {
 		return this.state(chainId, address).inflight.size
+	}
+
+	/**
+	 * Subscribes to every save of a record into a terminal status (mined, reverted or rejected). The listener runs inside save(), after the
+	 * record is in memory, so it must only read memory and must not await. Returns the unsubscribe function. No timer is involved (r2.7 B4a-fix3).
+	 */
+	onTerminal(listener: (rec: TxRecord) => void): () => void {
+		this.terminalListeners.add(listener)
+		return () => { this.terminalListeners.delete(listener) }
 	}
 
 	spentToday(chainId: number, address: string): bigint {
@@ -1545,6 +1558,12 @@ export class TxManager {
 		}
 		this.records.set(rec.id, rec)
 		if (rec.idempotencyKey) this.byKey.set(idempotencyScopeId(rec.client, rec.idempotencyKey), rec.id)
+		if (TERMINAL_TX_STATUSES.has(rec.status)) {
+			// A listener cannot change the saved record, so a failing listener cannot affect the journal or the receipt handling.
+			for (const listener of [...this.terminalListeners]) {
+				try { listener(rec) } catch { /* isolated: the record is already durable and in memory */ }
+			}
+		}
 	}
 
 	private addSpend(chainId: number, address: string, wei: bigint): void {

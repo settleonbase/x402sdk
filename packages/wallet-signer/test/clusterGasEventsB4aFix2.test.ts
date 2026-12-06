@@ -11,7 +11,7 @@ import { getAddress, zeroPadValue } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import {
-	CL_CLUSTER_GAS_TARGET_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, CL_CLUSTER_TOPUP_RECEIPT_POLL_MS, CL_CLUSTER_TOPUP_RECEIPT_WAIT_MS, GasKeeper,
+	CL_CLUSTER_GAS_TARGET_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, GAS_KEEPER_CLIENT, GasKeeper,
 } from '../src/gasKeeper'
 import type { Keyring } from '../src/keyring'
 import type { RegistryBody } from '../src/registry'
@@ -34,6 +34,7 @@ function fixture() {
 	const reads = new Map<string, number>()
 	const gates = new Map<string, Promise<void>>()
 	const records = new Map<string, { status: string; hash?: string }>()
+	const terminalListeners = new Set<(rec: unknown) => void>()
 	const sends: { idempotencyKey: string; value: bigint; to: string }[] = []
 	const audits: Record<string, unknown>[] = []
 	const lookups = { count: 0 }
@@ -65,6 +66,11 @@ function fixture() {
 			return { status: 'sent', hash, duplicate: false }
 		},
 		inflightCount: () => 0,
+		// Mirrors TxManager.onTerminal: a terminal save reaches every listener synchronously (r2.7 B4a-fix3).
+		onTerminal: (listener: (rec: unknown) => void) => {
+			terminalListeners.add(listener)
+			return () => { terminalListeners.delete(listener) }
+		},
 	}
 	const alerter = { send: () => undefined } as unknown as Alerter
 	const audit = { write: (event: Record<string, unknown>) => { audits.push(event) } } as unknown as AuditLog
@@ -80,7 +86,12 @@ function fixture() {
 	}
 	return {
 		balances, reads, gates, records, sends, audits, lookups, gk: build(), build,
-		markMined: (key: string) => { records.get(key)!.status = 'mined' },
+		markMined: (key: string) => {
+			const rec = records.get(key)!
+			rec.status = 'mined'
+			for (const listener of [...terminalListeners]) listener({ client: GAS_KEEPER_CLIENT, idempotencyKey: key, status: 'mined', hash: rec.hash })
+		},
+		listenerCount: () => terminalListeners.size,
 		readsOf: (wallet: string) => reads.get(wallet.toLowerCase()) ?? 0,
 		cleanup: () => { for (const keeper of keepers) keeper.stop(); rmSync(dir, { recursive: true, force: true }) },
 	}
@@ -131,11 +142,11 @@ test('B4a-fix2 top-up: the balance is read before the top-up and once more after
 		t.mock.timers.tick(5_000)
 		await drain()
 		assert.equal(f.readsOf(W1), 1, 'no balance is read while the broadcast top-up is unconfirmed')
-		assert.ok(f.lookups.count > lookupsBefore, 'only the txManager record is watched')
+		assert.equal(f.lookups.count, lookupsBefore, 'no timer polls the record: the wait is a terminal listener (r2.7 B4a-fix3)')
+		assert.equal(f.listenerCount(), 1, 'exactly one terminal listener waits for the broadcast top-up')
 		assert.equal(released, false)
-		f.markMined(key)
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
-		t.mock.timers.tick(CL_CLUSTER_TOPUP_RECEIPT_POLL_MS)
+		f.markMined(key)
 		await drain()
 		await hold
 		assert.equal(released, true)
@@ -208,26 +219,32 @@ test('B4a-fix2 coalescing: events that arrive during a running attempt become on
 	} finally { f.cleanup() }
 })
 
-test('B4a-fix2 bounded receipt watch: after its bound the watch ends and reads neither the receipt nor the balance again', async (t) => {
+test('B4a-fix3 no deadline: a top-up confirmed long after the former 300 s bound still returns the wallet to the queue', async (t) => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), LOW)
 		t.mock.timers.enable({ apis: ['setTimeout'] })
-		void f.gk.holdClusterWallet(W1)
+		let released = false
+		const hold = f.gk.holdClusterWallet(W1).then(() => { released = true })
 		await drain()
 		assert.equal(f.sends.length, 1)
-		// One poll interval at a time, so each watch check is scheduled and run in turn.
-		for (let elapsed = 0; elapsed < CL_CLUSTER_TOPUP_RECEIPT_WAIT_MS + 2 * CL_CLUSTER_TOPUP_RECEIPT_POLL_MS; elapsed += CL_CLUSTER_TOPUP_RECEIPT_POLL_MS) {
-			t.mock.timers.tick(CL_CLUSTER_TOPUP_RECEIPT_POLL_MS)
-			await drain()
-		}
-		assert.ok(f.audits.some((e) => e.event === 'cl.cluster.gas.receipt_wait_ended'), 'the bound ends the wait with an audit event')
-		const lookupsAtBound = f.lookups.count
+		const key = f.sends[0]!.idempotencyKey
+		const lookupsBefore = f.lookups.count
+		// Ten minutes with no receipt: twice the former bound. Any timer-based watch would have polled or ended by now.
 		t.mock.timers.tick(10 * 60_000)
 		await drain()
-		assert.equal(f.lookups.count, lookupsAtBound, 'no receipt watch runs after the bound')
+		assert.equal(f.lookups.count, lookupsBefore, 'no record poll runs while the receipt is outstanding')
 		assert.equal(f.readsOf(W1), 1, 'no balance is read while waiting')
-		assert.equal(f.sends.length, 1)
+		assert.equal(f.listenerCount(), 1, 'the wait stays open with no deadline')
+		assert.equal(released, false)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.markMined(key)
+		await drain()
+		await hold
+		assert.equal(released, true, 'a late receipt still resumes the wallet')
+		assert.equal(f.readsOf(W1), 2, 'one read before the top-up and one after its confirmation')
+		assert.equal(f.sends.length, 1, 'the same durable row is never re-sent')
+		assert.equal(f.listenerCount(), 0, 'the settled wait unsubscribes')
 	} finally { f.cleanup() }
 })
 

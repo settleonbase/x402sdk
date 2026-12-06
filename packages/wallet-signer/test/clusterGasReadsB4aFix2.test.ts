@@ -36,6 +36,27 @@ type Internals = {
 	dispatchClJobs(): void
 	activeAddresses(array: string): string[]
 	syncClWallets(): void
+	requireUnlocked(): { pm: string }
+	txm: { save(rec: unknown): void }
+}
+
+const grantIface = new Interface(['function addAdmin(address account)'])
+/** A TxManager record for the PM's addAdmin(wallet) to the VDR, saved through the real save() path (synthetic; no chain). */
+function grantRecord(pm: string, wallet: string, status: 'mined' | 'reverted') {
+	const hash = '0x' + 'ab'.repeat(32)
+	const at = '2026-12-06T00:00:00.000Z'
+	return {
+		id: `b4afix3-grant-${status}-${wallet.toLowerCase()}`, client: 'pm-grant-admin', array: 'PM', chainId: CHAIN, from: pm, to: CONTRACT,
+		data: grantIface.encodeFunctionData('addAdmin', [wallet]), value: '0', nonce: 0, gasLimit: '150000', type: 2,
+		hash, hashes: [hash], raw: '0x', status, resends: 0, createdAt: at, updatedAt: at, lastSentAt: 0,
+		idempotencyKey: `pm-grant:${CHAIN}:${wallet.toLowerCase()}`,
+	}
+}
+
+async function waitUntil(check: () => boolean, ms: number): Promise<boolean> {
+	const deadline = Date.now() + ms
+	while (!check() && Date.now() < deadline) await sleep(25)
+	return check()
 }
 
 /** Members in `redeemable` answer redeemAdmins = true; every other address answers false. */
@@ -201,7 +222,7 @@ async function fixture(t: TestContext) {
 	worker = setInterval(() => internals.dispatchClJobs(), 500)
 	worker.unref()
 	internals.clWorker = worker
-	return { svc, internals, members, calls }
+	return { svc, internals, members, calls, redeemable }
 }
 
 /** Calls that touch one member: its balance reads, and its redeem-role reads. */
@@ -231,4 +252,26 @@ test('B4a-fix2 service: unlock reads each ACTIVE member once, and later dispatch
 	await f.svc.gasKeeper.runOnce()
 	const after = [touches(f.calls, w1), touches(f.calls, w2), touches(f.calls, w3)]
 	assert.deepEqual(after, before, 'no cluster wallet balance or role read happens on ticks or keeper passes')
+})
+
+test('B4a-fix3 service: a wallet is admitted when its PM grant is mined, never before, and never by a timer', async (t) => {
+	const f = await fixture(t)
+	const [w1, w2, w3] = f.members as [string, string, string]
+	const cluster = () => f.internals.clCluster!
+	assert.ok(await waitUntil(() => cluster().hasMember(w1) && cluster().hasMember(w2), 5_000), 'the redeemable members are admitted at unlock')
+	assert.equal(cluster().hasMember(w3), false, 'a member without the redeem role is not admitted at unlock')
+	// The role is on chain, but no grant is mined: worker ticks must not admit the wallet.
+	f.redeemable.add(w3.toLowerCase())
+	await sleep(1_600)
+	assert.equal(cluster().hasMember(w3), false, 'no timer admits a wallet whose grant is not mined')
+	// A reverted grant confirms nothing.
+	const pm = f.internals.requireUnlocked().pm
+	f.internals.txm.save(grantRecord(pm, w3, 'reverted'))
+	await sleep(200)
+	assert.equal(cluster().hasMember(w3), false, 'a reverted grant admits nothing')
+	// The mined grant, saved through the real TxManager path, admits the wallet at once with one balance read.
+	f.internals.txm.save(grantRecord(pm, w3, 'mined'))
+	assert.ok(await waitUntil(() => cluster().hasMember(w3), 5_000), 'a mined grant admits its wallet')
+	assert.equal(touches(f.calls, w3).balance, 1, 'the admitted wallet is balance-read once, through the completion path')
+	assert.equal(touches(f.calls, w1).balance, 1, 'the wallet admitted at unlock is still read once only')
 })

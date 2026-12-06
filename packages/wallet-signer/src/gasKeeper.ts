@@ -56,13 +56,6 @@ export const CL_CLUSTER_CHAIN_ID = GAS_KEEPER_CHAIN_ID
 export const CL_CLUSTER_GAS_THRESHOLD_WEI = 1_000_000_000_000_000n
 export const CL_CLUSTER_GAS_TARGET_WEI = 100_000_000_000_000_000n
 export const CL_CLUSTER_GAS_MAX_FEE_WEI = 30_000_000n
-/**
- * r2.7 B4a-fix2 (R-PET26): a broadcast top-up is watched for its receipt only, in memory, for a bounded time. No balance is read while it waits.
- * After the bound the wallet stays held, and only the next event (request, completion, unlock) gives it another attempt.
- */
-export const CL_CLUSTER_TOPUP_RECEIPT_POLL_MS = 1_000
-export const CL_CLUSTER_TOPUP_RECEIPT_WAIT_MS = 300_000
-
 const OWNER_CALL = '0x8da5cb5b'
 
 const GAS_TOPUP_RPC_METHODS = new Set(['gas.run', 'gas_run', 'signer_gasRun', 'signer_topup', 'signer_gasStatus'])
@@ -292,6 +285,8 @@ export type SpendRow = {
 type KeeperState = { version: 2; spend: SpendRow[] }
 
 type TopupReceipt = { hash?: string; status?: string; duplicate?: boolean }
+/** Statuses that settle a top-up row (settleOpenRow returns 'clear' for them); matches the txManager terminal statuses (r2.7 B4a-fix3). */
+const TERMINAL_TOPUP_STATUSES: ReadonlySet<string> = new Set(['mined', 'reverted', 'rejected'])
 
 /**
  * Tops up the oracle owner wallet from the PM key only.
@@ -310,9 +305,9 @@ export class GasKeeper {
 	private clusterArray?: string
 	/**
 	 * Wallets held out of the cluster queue until their top-up is confirmed. `busy` = an attempt is queued or running; `again` = an event
-	 * arrived meanwhile, so one more attempt follows (events are coalesced, never stacked). `watch` = the bounded receipt watch (r2.7 B4a-fix2).
+	 * arrived meanwhile, so one more attempt follows (events are coalesced, never stacked). `watch` = the unsubscribe of the terminal-record listener that waits for a broadcast top-up (r2.7 B4a-fix3).
 	 */
-	private readonly clusterHolds = new Map<string, { promise: Promise<void>; resolve: () => void; busy: boolean; again: boolean; watch?: ReturnType<typeof setTimeout> }>()
+	private readonly clusterHolds = new Map<string, { promise: Promise<void>; resolve: () => void; busy: boolean; again: boolean; watch?: () => void }>()
 
 	constructor(
 		private readonly chains: Record<string, GasKeeperChain>,
@@ -438,43 +433,31 @@ export class GasKeeper {
 		hold.resolve()
 	}
 
-	private cancelTopupWatch(hold: { watch?: ReturnType<typeof setTimeout> }): void {
-		if (hold.watch !== undefined) clearTimeout(hold.watch)
+	private cancelTopupWatch(hold: { watch?: () => void }): void {
+		const unsubscribe = hold.watch
 		hold.watch = undefined
+		unsubscribe?.()
 	}
 
 	/**
-	 * Waits for the receipt of a broadcast top-up, bounded, in memory only (r2.7 B4a-fix2). It reads the txManager record, never a balance.
-	 * When the record turns terminal it requests one attempt, which settles the durable row and reads the balance once. Past the bound it
-	 * stops: the wallet stays held and only a later event resumes it.
+	 * Waits for the txManager to save the top-up record in a terminal status (r2.7 B4a-fix3). There is no deadline and no timer: the txManager
+	 * announces each terminal save from its own receipt handling, and that announcement gives one attempt. The wait reads no chain state and no
+	 * balance. A top-up whose record never turns terminal keeps its wallet held until a later event (completion, unlock or an admitted request).
 	 */
 	private watchTopupReceipt(address: string, row: SpendRow): void {
 		const hold = this.clusterHolds.get(address)
 		if (!hold) return
 		this.cancelTopupWatch(hold)
-		let waited = 0
-		const check = (): void => {
-			hold.watch = undefined
+		const idempotencyKey = row.idempotencyKey
+		hold.watch = this.txm.onTerminal((rec) => {
+			if (rec.client !== GAS_KEEPER_CLIENT || rec.idempotencyKey !== idempotencyKey) return
+			this.cancelTopupWatch(hold)
 			if (this.clusterHolds.get(address) !== hold) return
-			let terminal = false
-			try {
-				terminal = this.settleOpenRow({ ...row }) === 'clear'
-			} catch {
-				terminal = false
-			}
-			if (terminal) {
-				this.attemptClusterHold(address)
-				return
-			}
-			if (waited >= CL_CLUSTER_TOPUP_RECEIPT_WAIT_MS) {
-				this.audit.write({ event: 'cl.cluster.gas.receipt_wait_ended', chainId: CL_CLUSTER_CHAIN_ID, address, idempotencyKey: row.idempotencyKey })
-				this.alerter.send('warn', `cl-gas-receipt:${CL_CLUSTER_CHAIN_ID}:${address}`, `CL wallet top-up ${address} is still unconfirmed after the bounded receipt wait`)
-				return
-			}
-			waited += CL_CLUSTER_TOPUP_RECEIPT_POLL_MS
-			hold.watch = setTimeout(check, CL_CLUSTER_TOPUP_RECEIPT_POLL_MS)
-		}
-		hold.watch = setTimeout(check, CL_CLUSTER_TOPUP_RECEIPT_POLL_MS)
+			this.attemptClusterHold(address)
+		})
+		// A record that is already terminal when the watch starts is settled by one attempt, not by waiting for a later save.
+		const current = this.lookup({ ...row })
+		if (current?.status !== undefined && TERMINAL_TOPUP_STATUSES.has(current.status)) this.attemptClusterHold(address)
 	}
 
 	/**

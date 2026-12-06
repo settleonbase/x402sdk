@@ -21,6 +21,19 @@ export const PM_GRANT_ARRAY = 'PM'
 
 const IFACE = new Interface(['function addAdmin(address account)', 'function admins(address) view returns (bool)'])
 
+/**
+ * Target of a recorded addAdmin(address) call, or null when the calldata is anything else (r2.7 B4a-fix3). Used to admit a granted wallet
+ * when its grant is mined. Decoding only: it signs nothing and reads nothing.
+ */
+export function grantedAdminTarget(data: string): string | null {
+	if (data.slice(0, 10) !== PM_GRANT_SELECTOR) return null
+	try {
+		return getAddress(IFACE.decodeFunctionData('addAdmin', data)[0] as string)
+	} catch {
+		return null
+	}
+}
+
 /** denyAddresses: addresses that are never granted. Supplied by the private configuration; required when enabled (fail closed). */
 export type PmGrantConfig = { enabled: boolean; targets: string[]; denyAddresses?: string[]; maxGasPriceWei?: string }
 export type PmGrantStatus = 'pending' | 'aborted' | 'sent' | 'confirmed' | 'failed' | 'uncertain'

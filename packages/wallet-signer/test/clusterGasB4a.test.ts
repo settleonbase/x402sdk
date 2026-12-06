@@ -7,7 +7,7 @@ import { getAddress, zeroPadValue } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import {
-	CL_CLUSTER_GAS_MAX_FEE_WEI, CL_CLUSTER_GAS_TARGET_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, GasKeeper,
+	CL_CLUSTER_GAS_MAX_FEE_WEI, CL_CLUSTER_GAS_TARGET_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, GAS_KEEPER_CLIENT, GasKeeper,
 	LAB_POSTSIGN_MAX_FEE_WEI, LAB_POSTSIGN_TARGET_WEI, LAB_POSTSIGN_THRESHOLD_WEI, gasKeeperTopupIdempotencyKey,
 } from '../src/gasKeeper'
 import type { Keyring } from '../src/keyring'
@@ -39,6 +39,7 @@ function fixture(members: string[] = [W1]) {
 	const codes = new Map<string, string>()
 	const fee = { price: 10_000_000n }
 	const records = new Map<string, { status: string; hash?: string }>()
+	const terminalListeners = new Set<(rec: unknown) => void>()
 	const sends: Sent[] = []
 	const alerts: { level: string; code: string }[] = []
 	const audits: Record<string, unknown>[] = []
@@ -65,6 +66,11 @@ function fixture(members: string[] = [W1]) {
 			return { status: 'sent', hash, duplicate: false }
 		},
 		inflightCount: () => 0,
+		// Mirrors TxManager.onTerminal: markMined announces the saved terminal record to every listener (r2.7 B4a-fix3).
+		onTerminal: (listener: (rec: unknown) => void) => {
+			terminalListeners.add(listener)
+			return () => { terminalListeners.delete(listener) }
+		},
 	}
 	const alerter = { send: (level: string, code: string) => { alerts.push({ level, code }) } } as unknown as Alerter
 	const audit = { write: (event: Record<string, unknown>) => { audits.push(event) } } as unknown as AuditLog
@@ -79,7 +85,11 @@ function fixture(members: string[] = [W1]) {
 	return {
 		dir, statePath, balances, codes, fee, records, sends, alerts, audits, flags, keyring,
 		gk: build(), build,
-		markMined: (key: string) => { records.get(key)!.status = 'mined' },
+		markMined: (key: string) => {
+			const rec = records.get(key)!
+			rec.status = 'mined'
+			for (const listener of [...terminalListeners]) listener({ client: GAS_KEEPER_CLIENT, idempotencyKey: key, status: 'mined', hash: rec.hash })
+		},
 		// Stops every keeper first, so no bounded receipt watch outlives the directory (r2.7 B4a-fix2).
 		cleanup: () => { for (const keeper of keepers) keeper.stop(); rmSync(dir, { recursive: true, force: true }) },
 	}
