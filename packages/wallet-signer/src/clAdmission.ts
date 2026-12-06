@@ -116,6 +116,20 @@ export function clRouteShape(rules: readonly ClPolicyRuleShape[], contract: stri
 	return { guarded: families.includes('guarded'), batch: batchRules.length > 0 }
 }
 
+/**
+ * The item bound of the route's canonical batch rules (r2.7 B5d, withdrawMaxItems before the CL_WITHDRAW_MAX_ITEMS cap): the smaller of the two
+ * maxItems bounds of each batch rule, and the smallest across the rules. 0 when the route has no batch rule or any rule is not canonical.
+ */
+export function clBatchMaxItems(rules: readonly ClPolicyRuleShape[], contract: string): number {
+	if (!clRouteShape(rules, contract).batch) return 0
+	const bounds = rules
+		.filter((rule) => rule.to.toLowerCase() === contract.toLowerCase() && ruleFamily(rule) === 'batch')
+		.map((rule) => [rule.args?.['0']?.maxItems, rule.args?.['1']?.maxItems])
+	if (bounds.length === 0) return 0
+	const items = bounds.map(([recipients, amounts]) => (recipients === undefined || amounts === undefined ? 0 : Math.min(recipients, amounts)))
+	return Math.min(...items)
+}
+
 const settledEvent = new Interface(['event NodeRewardSettled(uint256 indexed guardianId,address indexed beneficiary,uint256 amount,bytes32 indexed eventKey)'])
 const skippedEvent = new Interface(['event NodeRewardBeneficiaryMismatch(uint256 indexed guardianId,bytes32 indexed eventKey,address expectedBeneficiary,address actualBeneficiary)'])
 const settledTopic = settledEvent.getEvent('NodeRewardSettled')!.topicHash

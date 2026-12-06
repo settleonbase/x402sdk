@@ -10,6 +10,28 @@ import { CL_WITHDRAW_BATCH_SELECTOR, CL_WITHDRAW_MAX_ITEMS, CL_WITHDRAW_RECIPIEN
 export const CL_WITHDRAW_VERSION = 'cl-withdraw-v1'
 /** Withdraw requests waiting for a wallet. Above this count, intake answers QUEUE_FULL (outline v2.1 problem 5). */
 export const CL_WITHDRAW_PENDING_MAX = 512
+/** Last failure per withdraw key kept in memory for signer_getClWithdraw (r2.7 B5d). The oldest key is dropped first. */
+export const CL_WITHDRAW_REFUSAL_MAX = 512
+/**
+ * Reason of a POLICY_DENIED answer on cl-withdraw-v1 (r2.7 B5d, B0 B.3). `stop` is the STOP observation (including an unknown STOP state); `route`
+ * is the chain, target or wallet route; `policy` is the configuration, the canonical batch rule or the reviewed recipient set; `key_conflict` is a
+ * key already bound to a different request.
+ */
+export type ClWithdrawDenialReason = 'stop' | 'route' | 'policy' | 'key_conflict'
+
+/**
+ * Tags a POLICY_DENIED error with its reason. An error that already carries a reason is returned unchanged. For `stop`, any other error from the STOP
+ * observation is refused as POLICY_DENIED too, because an unknown STOP state is refused the same way (B0 B.3).
+ */
+export function withdrawDenied(reason: ClWithdrawDenialReason, error: unknown): unknown {
+	if (error instanceof SignerError) {
+		const data = error.data as { reason?: unknown } | undefined
+		if (error.code !== ErrorCode.POLICY_DENIED || data?.reason !== undefined) return error
+		return denied(error.message, { ...data, reason })
+	}
+	if (reason === 'stop' && error instanceof Error) return denied(error.message, { reason })
+	return error
+}
 
 export type ClWithdrawRow = { blockNumber: number; withdrawalIndex: number; to: string; amountWei: bigint }
 export type ClWithdrawIdentity = {
@@ -76,10 +98,10 @@ export function parseClWithdrawRequest(body: unknown, vdr: string, chainId: numb
 	for (const field of Object.keys(p)) {
 		if (!ALLOWED_FIELDS.has(field)) throw invalid(`CL withdraw field ${field} is not allowed`)
 	}
-	if (p.chainId !== undefined && Number(p.chainId) !== chainId) throw denied('CL withdraw chainId does not match the configured route')
+	if (p.chainId !== undefined && Number(p.chainId) !== chainId) throw denied('CL withdraw chainId does not match the configured route', { reason: 'route' })
 	if (p.value !== '0') throw invalid('CL withdraw value must be "0"')
 	if (typeof p.keyArray !== 'string' || p.keyArray.length === 0) throw invalid('CL withdraw keyArray is required')
-	if (typeof p.to !== 'string' || p.to.toLowerCase() !== vdr.toLowerCase()) throw denied('CL withdraw target is not the configured VDR')
+	if (typeof p.to !== 'string' || p.to.toLowerCase() !== vdr.toLowerCase()) throw denied('CL withdraw target is not the configured VDR', { reason: 'route' })
 	if (typeof p.data !== 'string' || !/^0x[0-9a-fA-F]*$/.test(p.data)) throw invalid('CL withdraw data must be hex calldata')
 	if (!Array.isArray(p.clWithdrawRows)) throw invalid('CL withdraw clWithdrawRows must be an array')
 	if (p.clWithdrawRows.length < 1 || p.clWithdrawRows.length > CL_WITHDRAW_MAX_ITEMS) {
@@ -90,7 +112,7 @@ export function parseClWithdrawRequest(body: unknown, vdr: string, chainId: numb
 		if (!precedes(rows[i - 1]!, rows[i]!)) throw invalid('CL withdraw rows must be strictly ascending and unique')
 	}
 	for (const row of rows) {
-		if (!reviewed.has(row.to.toLowerCase())) throw denied('CL withdraw row recipient is outside the reviewed set')
+		if (!reviewed.has(row.to.toLowerCase())) throw denied('CL withdraw row recipient is outside the reviewed set', { reason: 'policy' })
 	}
 	const data = p.data.toLowerCase()
 	let recipients: string[]
@@ -108,7 +130,7 @@ export function parseClWithdrawRequest(body: unknown, vdr: string, chainId: numb
 	}
 	for (let i = 0; i < rows.length; i++) {
 		const row = rows[i]!
-		if (!reviewed.has(recipients[i]!.toLowerCase())) throw denied('CL withdraw array element is outside the reviewed set')
+		if (!reviewed.has(recipients[i]!.toLowerCase())) throw denied('CL withdraw array element is outside the reviewed set', { reason: 'policy' })
 		if (recipients[i] !== row.to || amounts[i] !== row.amountWei || amounts[i]! <= 0n) {
 			throw invalid('CL withdraw array element does not match its row')
 		}

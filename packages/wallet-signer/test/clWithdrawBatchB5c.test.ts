@@ -40,7 +40,7 @@ const AUTH = {} as VerifiedClRequest
 
 type Cluster = { addWallet(address: string): boolean; pendingRequests(): number }
 type Internals = {
-	clPool: { readiness: () => Promise<unknown> }
+	clPool: { readiness: () => unknown }
 	clCluster?: Cluster
 	clWorker?: unknown
 	clWithdrawPending: number
@@ -391,7 +391,8 @@ test('B5c: a completed wallet is held by the gas keeper before it rejoins the cl
 
 test('B5c: readiness is withheld without the gas keeper, with a reason (fail closed)', async (t) => {
 	const { svc, internals } = await fixture(t)
-	internals.clPool.readiness = async () => ({ withdrawReady: true, fullyReady: true, wallets: [] })
+	// Readiness is event-maintained and synchronous since r2.7 B5d; the stub keeps the same answer shape.
+	internals.clPool.readiness = () => ({ withdrawReady: true, fullyReady: true, wallets: [] })
 	const status = await svc.clReadinessStatus() as { withdrawReady: boolean; fullyReady: boolean; reasons: string[] }
 	assert.equal(status.withdrawReady, false)
 	assert.equal(status.fullyReady, false)

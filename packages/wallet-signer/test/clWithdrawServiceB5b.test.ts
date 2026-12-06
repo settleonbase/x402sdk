@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Interface, Transaction, keccak256 } from 'ethers'
 import { initializeClAdmission } from '../src/clAdmission'
-import { clWithdrawKey, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
+import { clWithdrawKey, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
 import type { GuardedClIngress, VerifiedClRequest } from '../src/clPaymentIngress'
 import { loadConfig } from '../src/config'
 import { ErrorCode, SignerError } from '../src/errors'
@@ -54,6 +54,10 @@ type Internals = {
 	activeAddresses(array: string): string[]
 	openClStop(request: unknown, forSigning?: boolean): { recheck(): Promise<void>; close(): void }
 	txm: { send(request: unknown): Promise<unknown> }
+	// r2.7 B5d: the refusal map and the queue of accepted keys, read or seeded by the B5d tests.
+	clWithdrawRefusals: Map<string, { code: number; reason: string }>
+	clWithdrawQueued: Map<string, { fingerprint: string; phase: string }>
+	noteWithdrawRefusal(client: string, paymentKey: string, error: unknown): void
 }
 
 function answer(method: string, params: unknown[]): unknown {
@@ -142,21 +146,22 @@ function countSignatures(t: TestContext): { count: number } {
 	return counter
 }
 
-const batchRule = {
+/** The canonical batch rule. `maxItems` bounds both arrays; the default 50 is the policy bound (r2.7 B5d withdrawMaxItems tests use a smaller one). */
+const batchRule = (maxItems = 50) => ({
 	to: CONTRACT,
 	selectors: ['withdrawNativeBatch(address[],uint256[])'],
 	maxValueWei: '0',
 	maxGas: 1000000,
-	args: { '0': { itemsIn: [POOL, PROJECT], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } },
+	args: { '0': { itemsIn: [POOL, PROJECT], minItems: 1, maxItems }, '1': { minItems: 1, maxItems } },
 	equalArrays: [0, 1],
-}
+})
 const singleRule = { to: CONTRACT, selectors: ['withdrawNative(address,uint256)'], maxValueWei: '0', maxGas: 200000, args: { '0': { in: [POOL, PROJECT] } } }
 
-type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean }
+type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean; maxItems?: number }
 
 /** An unlocked service with the CL cluster attached and the CL STOP fence open. Wallets join the cluster only when `wallets` is true. */
 async function fixture(t: TestContext, opts: Opts = {}) {
-	const { wallets = true, mixed = false, stop = true, withdrawBatch = true } = opts
+	const { wallets = true, mixed = false, stop = true, withdrawBatch = true, maxItems = 50 } = opts
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5b-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
@@ -196,7 +201,7 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 	keyring.wipe()
 	hd.wipe()
 	writeFileSync(join(dir, 'vault.json'), await createVaultJson(mnemonicToEntropyBytes(phrase), PASSWORD, 2 ** 12), { mode: 0o600 })
-	const rules = mixed ? [batchRule, singleRule] : [batchRule]
+	const rules = mixed ? [batchRule(maxItems), singleRule] : [batchRule(maxItems)]
 	writeFileSync(join(dir, 'policy.json'), JSON.stringify({
 		version: 1,
 		clients: { [CLIENT]: { arrays: { [ARRAY]: { chains: [CHAIN], maxInflightPerKey: 8, allow: rules } } } },
@@ -436,4 +441,111 @@ test('B5b: clWithdrawBatch is off by default, so every batch is refused before a
 	assert.equal(internals.clWithdrawPending, 0)
 	assert.equal(signatures.count, 0)
 	assert.equal(raws.length, 0)
+})
+
+/** The reason of a POLICY_DENIED answer (r2.7 B5d): the code and the data.reason both match. */
+function reasonOf(code: number, reason: string) {
+	return (error: unknown) => error instanceof SignerError && error.code === code && (error.data as { reason?: unknown } | undefined)?.reason === reason
+}
+
+test('B5d: a batch refused by the STOP observation at entry is POLICY_DENIED with reason stop, and nothing is signed', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t, { stop: true })
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(50)]) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'stop'))
+	assert.equal(internals.clWithdrawPending, 0)
+	assert.equal(signatures.count, 0)
+	assert.equal(raws.length, 0)
+})
+
+test('B5d: a request on another chain is POLICY_DENIED with reason route, and nothing is signed', async (t) => {
+	const { svc, internals, signatures } = await fixture(t)
+	openStopForTest(internals)
+	const rows = [rowAt(51)]
+	// The key is bound to chain 1, so the parser passes the request on to the route check.
+	const request = requestFor(rows, { chainId: 1, idempotencyKey: clWithdrawKey(1, CONTRACT, rows) })
+	await assert.rejects(svc.acceptClPayment(CLIENT, request as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'route'))
+	assert.equal(signatures.count, 0)
+	assert.equal(internals.clWithdrawPending, 0)
+})
+
+test('B5d: a request whose target is not the configured VDR is POLICY_DENIED with reason route, and nothing is signed', async (t) => {
+	const { svc, internals, signatures } = await fixture(t)
+	openStopForTest(internals)
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(52)], { to: OUTSIDE }) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'route'))
+	assert.equal(signatures.count, 0)
+	assert.equal(internals.clWithdrawPending, 0)
+})
+
+test('B5d: an array element outside the reviewed set is POLICY_DENIED with reason policy, and nothing is signed', async (t) => {
+	const { svc, internals, signatures } = await fixture(t)
+	openStopForTest(internals)
+	const rows = [rowAt(20), rowAt(21)]
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor(rows, {}, [POOL, OUTSIDE]) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'policy'))
+	assert.equal(signatures.count, 0)
+	assert.equal(internals.clWithdrawPending, 0)
+})
+
+test('B5d: a key already queued under another fingerprint is POLICY_DENIED with reason key_conflict', async (t) => {
+	const { svc, internals, signatures } = await fixture(t, { wallets: false })
+	openStopForTest(internals)
+	const request = requestFor([rowAt(60)])
+	// The parser binds the calldata to the rows, so a wire request cannot differ in fingerprint from its key. The branch is reached by seeding the queue.
+	internals.clWithdrawQueued.set(CLIENT + '\n' + request.idempotencyKey, { fingerprint: '0x' + '99'.repeat(32), phase: 'queued' })
+	await assert.rejects(svc.acceptClPayment(CLIENT, request as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'key_conflict'))
+	assert.equal(signatures.count, 0)
+})
+
+test('B5d: a send refused by the STOP observation is UNKNOWN with refusal reason stop, and nothing is signed', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t)
+	// The entry observation (forSigning false) passes. Every observation made for the send is refused as STOP.
+	internals.openClStop = (_request: unknown, forSigning?: boolean) => {
+		if (forSigning === false) return { recheck: async () => {}, close: () => {} }
+		throw new SignerError(ErrorCode.POLICY_DENIED, 'Claim STOP is active')
+	}
+	const request = requestFor([rowAt(61), rowAt(62)])
+	await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
+	await waitUntil(() => internals.clWithdrawRefusals.has(CLIENT + '\n' + request.idempotencyKey), 5000)
+	const status = svc.getClWithdraw(CLIENT, { paymentKey: request.idempotencyKey }, true) as { status: string; refusal?: unknown }
+	assert.equal(status.status, 'UNKNOWN')
+	assert.deepEqual(status.refusal, { code: ErrorCode.POLICY_DENIED, reason: 'stop' })
+	assert.equal(signatures.count, 0)
+	assert.equal(raws.length, 0)
+})
+
+test('B5d: a send that fails before signing is UNKNOWN with its failure code and message as the refusal', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t)
+	openStopForTest(internals)
+	internals.txm.send = async () => { throw new SignerError(ErrorCode.UPSTREAM, 'send refused by test') }
+	const request = requestFor([rowAt(63), rowAt(64)])
+	await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
+	await waitUntil(() => internals.clWithdrawRefusals.has(CLIENT + '\n' + request.idempotencyKey), 5000)
+	const status = svc.getClWithdraw(CLIENT, { paymentKey: request.idempotencyKey }, true) as { status: string; refusal?: unknown }
+	assert.equal(status.status, 'UNKNOWN')
+	assert.deepEqual(status.refusal, { code: ErrorCode.UPSTREAM, reason: 'send refused by test' })
+	assert.equal(raws.length, 0)
+	assert.equal(signatures.count, 0)
+})
+
+test('B5d: the refusal map holds at most CL_WITHDRAW_REFUSAL_MAX keys and drops the oldest first', async (t) => {
+	const { internals } = await fixture(t, { wallets: false })
+	const key = (i: number) => 'vdr-withdraw:0x' + i.toString(16).padStart(64, '0')
+	const last = CL_WITHDRAW_REFUSAL_MAX + 2
+	for (let i = 0; i <= last; i++) internals.noteWithdrawRefusal(CLIENT, key(i), new SignerError(ErrorCode.UPSTREAM, 'refused ' + i))
+	assert.equal(internals.clWithdrawRefusals.size, CL_WITHDRAW_REFUSAL_MAX)
+	assert.equal(internals.clWithdrawRefusals.has(CLIENT + '\n' + key(0)), false, 'the oldest key is dropped first')
+	assert.equal(internals.clWithdrawRefusals.has(CLIENT + '\n' + key(3)), true, 'the key after the dropped ones is kept')
+	assert.deepEqual(internals.clWithdrawRefusals.get(CLIENT + '\n' + key(last)), { code: ErrorCode.UPSTREAM, reason: 'refused ' + last })
+})
+
+test('B5d: local readiness answers its fields to the local Unix caller only; any other route is POLICY_DENIED with reason route', async (t) => {
+	const { svc } = await fixture(t)
+	const status = svc.getClReadiness(CLIENT, true) as Record<string, unknown>
+	assert.deepEqual(Object.keys(status).sort(), ['cluster', 'epoch', 'expansion', 'fullyReady', 'reasons', 'wallets', 'withdrawMaxItems', 'withdrawReady'])
+	assert.equal(status.withdrawMaxItems, 50, 'the canonical batch bound of this route')
+	assert.throws(() => svc.getClReadiness(CLIENT, false), reasonOf(ErrorCode.POLICY_DENIED, 'route'))
+	assert.throws(() => svc.getClReadiness('other-client', true), reasonOf(ErrorCode.POLICY_DENIED, 'route'))
+})
+
+test('B5d: withdrawMaxItems follows the canonical batch rule of the route: a maxItems 20 policy answers 20', async (t) => {
+	const { svc } = await fixture(t, { maxItems: 20 })
+	assert.equal((svc.getClReadiness(CLIENT, true) as { withdrawMaxItems: number }).withdrawMaxItems, 20)
 })

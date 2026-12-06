@@ -288,8 +288,11 @@ export type ClExpansionStatus = {
 
 export class ClSignerPool {
 	private readonly route: string
-	/** Known facts per member, keyed by lowercase address (r2.7 B4b1): the redeem role from an unlock or grant read, the Gas from the last post-use check. */
-	private readonly known = new Map<string, { redeemAdmin?: boolean; balance?: bigint }>()
+	/**
+	 * Known facts per member, keyed by lowercase address (r2.7 B4b1, B5d): the admin and redeem roles from an unlock, grant or activation event, and the
+	 * Gas from the last event read or post-use check. The readiness answer reads only these facts, never the chain (r2.7 B5d, R-PET26).
+	 */
+	private readonly known = new Map<string, { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }>()
 	private readonly enrollments = new Map<number, Enrollment>()
 	private managing = false
 	private running = false
@@ -401,23 +404,43 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Per-role readiness of the ACTIVE registry members (r2.7 B4a). Read-only: no transaction and no state change.
-	 * withdrawReady: some wallet holds admin with at least the minimum Gas. fullyReady: the pool has minWallets, every member is active,
-	 * and every member holds admin and redeemAdmin with at least the minimum Gas.
+	 * Reads the admin role of one member at the latest block and records it (r2.7 B5d). It runs on admission and grant events only, for a member that
+	 * holds the redeem role or is already in the cluster. A failed read records the member as not admin (fail closed). The Gas balance is not read here:
+	 * the cluster completion path reads it once (R-PET26).
 	 */
-	async readiness(): Promise<{ withdrawReady: boolean; fullyReady: boolean; wallets: { address: string; roles: { admin: boolean; redeemAdmin: boolean }; balance: string }[] }> {
+	async readAdmin(address: string): Promise<boolean> {
+		try {
+			await this.checkChain()
+			const admin = await this.adminRole(address, 'latest')
+			this.noteFacts(address, { admin })
+			return admin
+		} catch (error) {
+			this.noteFacts(address, { admin: false })
+			throw error
+		}
+	}
+
+	/** Records facts that an event has just proved, such as a finalized grant event (r2.7 B5d). Reads nothing. */
+	private noteFacts(address: string, facts: { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }): void {
+		const lower = address.toLowerCase()
+		this.known.set(lower, { ...this.known.get(lower), ...facts })
+	}
+
+	/**
+	 * Per-role readiness of the ACTIVE registry members (r2.7 B4a; event-maintained since r2.7 B5d). Read-free: it reads the registry, the enrollment rows
+	 * and the facts the events recorded, and never the chain. withdrawReady: some wallet holds admin with at least the minimum Gas. fullyReady: the pool
+	 * has minWallets, every member is active, and every member holds admin and redeemAdmin with at least the minimum Gas. A fact no event has recorded
+	 * counts as false, and a balance no event has recorded counts as zero, so an unknown member is never ready (fail closed).
+	 */
+	readiness(): { withdrawReady: boolean; fullyReady: boolean; wallets: { address: string; roles: { admin: boolean; redeemAdmin: boolean }; balance: string }[] } {
 		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
-		await this.checkChain()
 		const registry = this.registry()
-		const active = registry.addresses.filter((_address, index) => {
-			const row = this.enrollments.get(index)
-			return !row || (row.stage === 'active' && row.account === registry.account && row.address === registry.addresses[index])
-		})
+		const active = this.activeAddresses()
 		const minimum = BigInt(this.config.minGasBalanceWei)
-		const rows = await Promise.all(active.map(async (address) => {
-			const [admin, redeemAdmin, balance] = await Promise.all([this.adminRole(address, 'latest'), this.role(address, 'latest'), this.balance(address)])
-			return { address, roles: { admin, redeemAdmin }, balance }
-		}))
+		const rows = active.map((address) => {
+			const known = this.known.get(address.toLowerCase())
+			return { address, roles: { admin: known?.admin === true, redeemAdmin: known?.redeemAdmin === true }, balance: known?.balance ?? 0n }
+		})
 		const funded = (row: (typeof rows)[number]) => row.balance >= minimum
 		return {
 			withdrawReady: rows.some((row) => row.roles.admin && funded(row)),
@@ -722,6 +745,8 @@ export class ClSignerPool {
 			}
 			case 'authorize-redeem':
 				this.store({ ...step.row!, stage: 'authorized', proof: step.proof })
+				// The finalized RedeemAdminAdded event is the grant confirmation (r2.7 B5d).
+				this.noteFacts(step.row!.address, { redeemAdmin: true })
 				return
 			case 'enroll': {
 				// Local step: the wallet enters the pool array (allocation active, keyring reloaded). The stage does not change; `activate` is the
@@ -751,6 +776,8 @@ export class ClSignerPool {
 			}
 			case 'authorize-admin':
 				this.store({ ...step.row!, stage: 'admin-authorized', adminProof: step.adminProof })
+				// The finalized AdminAdded event is the grant confirmation (r2.7 B5d).
+				this.noteFacts(step.row!.address, { admin: true })
 				return
 			case 'admin': {
 				await this.deps.checkEnrollment?.()
@@ -788,7 +815,7 @@ export class ClSignerPool {
 				}
 				const activatedAt = row.activatedAt ?? this.now()
 				this.store({ ...row, stage: 'active', activatedAt })
-				this.known.set(row.address.toLowerCase(), { redeemAdmin: true, balance: await this.balance(row.address) })
+				this.noteFacts(row.address, { admin: true, redeemAdmin: true, balance: await this.balance(row.address) })
 				this.deps.onActive(row.address)
 				this.deps.audit({ event: 'cl.expand.done', address: row.address, index: row.index })
 				this.deps.alert?.('info', `cl-expand-done:${row.index}`, `CL wallet ${row.address} is active`)

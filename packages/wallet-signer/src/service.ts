@@ -47,11 +47,11 @@ import { openVault, readVaultFile } from './vault'
 import { openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { WalletCluster, type ClusterLease } from './walletCluster'
-import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_VERSION, clWithdrawRequeues, parseClWithdrawRequest } from './clWithdrawAdmission'
+import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, clWithdrawRequeues, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
 
 /** A settlement child prepared inside the job scope and ready for a cluster lease (r2.7 B3b). */
 type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint> }
-import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, clRouteShape, isClSettlement, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
+import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
 
@@ -102,6 +102,8 @@ export class SignerService {
 	private readonly clWithdrawQueued = new Map<string, { fingerprint: string; phase: 'queued' | 'signing' }>()
 	/** r2.7 B5b: cl-withdraw-v1 requests waiting for a wallet (not yet leased). Intake answers QUEUE_FULL at CL_WITHDRAW_PENDING_MAX. */
 	private clWithdrawPending = 0
+	/** Last failure per withdraw key before a transaction record exists, shown as `refusal` on UNKNOWN (r2.7 B5d). Bounded by CL_WITHDRAW_REFUSAL_MAX. */
+	private readonly clWithdrawRefusals = new Map<string, { code: number; reason: string }>()
 	private readonly p: ReturnType<typeof paths>
 	private readonly clStop: ClScopeStop
 	private readonly walletAllocator: WalletAllocator
@@ -350,20 +352,27 @@ export class SignerService {
 	 * Local readiness and cluster status (r2.7 B4a): per-role readiness of the active CL wallets, the per-start readiness epoch, the cluster
 	 * membershipVersion and queue counts, and the expansion placeholder (the engine is not implemented yet; B4b fills it). Read-only; no socket command yet (B5c).
 	 */
-	async clReadinessStatus(): Promise<unknown> {
+	clReadinessStatus(): unknown {
 		const pool = this.clPool
 		if (!pool) return { enabled: false }
-		const readiness = await pool.readiness()
+		const readiness = pool.readiness()
 		const cluster = this.clCluster?.status()
 		// Without the gas keeper no cluster wallet is ever topped up, so neither readiness level holds (r2.7 B5c, fail closed).
-		const reasons = this.config.gasKeeper?.enabled === true ? [] : ['gas-keeper-disabled']
+		const reasons: string[] = []
+		if (this.state !== 'unlocked') reasons.push('locked')
+		if (this.config.gasKeeper?.enabled !== true) reasons.push('gas-keeper-disabled')
+		if (this.config.clWithdrawBatch !== true) reasons.push('withdraw-batch-disabled')
+		if (this.config.clScopeStop !== true) reasons.push('scope-stop-disabled')
+		if (!this.clPolicyShape().batch) reasons.push('batch-policy-not-canonical')
+		if (cluster === undefined) reasons.push('cluster-not-started')
 		return {
-			...readiness,
+			wallets: readiness.wallets,
 			withdrawReady: readiness.withdrawReady && reasons.length === 0,
 			fullyReady: readiness.fullyReady && reasons.length === 0,
 			reasons,
 			epoch: this.readinessEpoch,
-			cluster: cluster ?? null,
+			withdrawMaxItems: this.clWithdrawMaxItems(),
+			cluster: cluster ?? { queued: 0, idle: 0, members: 0, parked: 0, completing: 0, membershipVersion: 0 },
 			expansion: pool.expansionStatus(),
 		}
 	}
@@ -817,26 +826,26 @@ export class SignerService {
 	async acceptClWithdraw(client: string, p: SendParams & { admissionVersion: unknown }, authentication: VerifiedClRequest | null, work?: ScopeWork) {
 		const cluster = this.clCluster
 		if (!authentication || !this.guardedClIngress || !work || !this.clPool || !cluster || this.config.clWithdrawBatch !== true || this.config.clScopeStop !== true) {
-			throw denied('CL withdraw admission is unavailable')
+			throw denied('CL withdraw admission is unavailable', { reason: 'policy' })
 		}
 		this.authorizeClient(client)
 		const chainId = p.chainId === undefined ? CL_CHAIN_ID : Number(p.chainId)
 		const identity = parseClWithdrawRequest(p, this.clPool.config.contract, chainId)
-		if (!this.clPool.matches(client, identity.array, chainId, identity.to)) throw denied('CL withdraw does not match the configured route')
-		if (!this.clPolicyShape().batch) throw denied('CL withdraw requires the canonical batch policy rule')
-		const decision = this.policy.checkCall({ client, array: identity.array, chainId, to: identity.to, data: identity.data, value: 0n },
-			{ denied: this.denied, registry: this.registrySet() })
-		if (!decision.maxGas) throw denied('CL signer policy must define a positive maximum gas')
+		if (!this.clPool.matches(client, identity.array, chainId, identity.to)) throw denied('CL withdraw does not match the configured route', { reason: 'route' })
+		if (!this.clPolicyShape().batch) throw denied('CL withdraw requires the canonical batch policy rule', { reason: 'policy' })
+		const decision = this.withdrawPolicy(() => this.policy.checkCall({ client, array: identity.array, chainId, to: identity.to, data: identity.data, value: 0n },
+			{ denied: this.denied, registry: this.registrySet() }))
+		if (!decision.maxGas) throw denied('CL signer policy must define a positive maximum gas', { reason: 'policy' })
 		const seen = client + '\n' + identity.key
 		const answer = { admissionVersion: CL_WITHDRAW_VERSION, paymentKey: identity.key, requestFingerprint: identity.fingerprint, status: 'ACCEPTED' }
 		const sameRequest = (known: { fingerprint: string }) => {
-			if (known.fingerprint !== identity.fingerprint) throw denied('CL withdraw key is already bound to a different request')
+			if (known.fingerprint !== identity.fingerprint) throw denied('CL withdraw key is already bound to a different request', { reason: 'key_conflict' })
 			return answer
 		}
 		const known = this.clWithdrawQueued.get(seen)
 		if (known) return sameRequest(known)
-		const stop = this.openClStop({ client, array: identity.array, chainId, to: identity.to, idempotencyKey: identity.key }, false)
-		try { await stop.recheck() }
+		const stop = this.withdrawStop(() => this.openClStop({ client, array: identity.array, chainId, to: identity.to, idempotencyKey: identity.key }, false))
+		try { await stop.recheck().catch((error: unknown) => { throw withdrawDenied('stop', error) }) }
 		finally { stop.close() }
 		// The STOP check awaited, so duplicate and capacity are decided again on the synchronous path that queues the request.
 		const again = this.clWithdrawQueued.get(seen)
@@ -858,9 +867,9 @@ export class SignerService {
 			entry.phase = 'signing'
 			try {
 				// Each send is checked against the STOP observation on its own. The cluster releases the wallet only after the signed transaction completes.
-				const sendStop = this.openClStop(request)
+				const sendStop = this.withdrawStop(() => this.openClStop(request))
 				try {
-					await sendStop.recheck()
+					await sendStop.recheck().catch((error: unknown) => { throw withdrawDenied('stop', error) })
 					await this.txm.send({ ...request, candidates: [wallet] })
 				} finally { sendStop.close() }
 				lease.occupy()
@@ -875,6 +884,7 @@ export class SignerService {
 			}
 			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
 		}).catch((error: unknown) => {
+			this.noteWithdrawRefusal(client, identity.key, error)
 			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: (error as Error).message } as never)
 		})
 		// A new signing request arriving is an event: parked top-ups get one retry each (r2.7 B4a-fix2, R-PET26). No timer is involved.
@@ -887,7 +897,8 @@ export class SignerService {
 	 * after the receipt is finalized, because the transaction manager saves a batch receipt as terminal only at that point.
 	 */
 	getClWithdraw(client: string, p: { paymentKey: unknown }, trustedUnix: boolean) {
-		if (!trustedUnix || this.config.clSignerPool?.client !== client || !this.clPool || this.config.clWithdrawBatch !== true) throw denied('CL withdraw observation is unavailable')
+		if (!trustedUnix || this.config.clSignerPool?.client !== client) throw denied('CL withdraw observation is unavailable', { reason: 'route' })
+		if (!this.clPool || this.config.clWithdrawBatch !== true) throw denied('CL withdraw observation is unavailable', { reason: 'policy' })
 		this.authorizeClient(client)
 		if (!p || Object.keys(p).join() !== 'paymentKey' || typeof p.paymentKey !== 'string' || !/^vdr-withdraw:0x[0-9a-f]{64}$/.test(p.paymentKey)) {
 			throw new SignerError(ErrorCode.INVALID_PARAMS, 'invalid CL withdraw identity')
@@ -897,11 +908,60 @@ export class SignerService {
 		if (!trusted) return { ...base, status: 'UNKNOWN_UNTRUSTED' as const }
 		if (record) {
 			const status = record.status === 'sent' ? 'SENT' : record.status === 'mined' ? 'MINED' : record.status === 'reverted' ? 'REVERTED' : record.status === 'stuck' ? 'STUCK' : 'UNKNOWN'
-			return { ...base, status, hash: record.hash, from: record.from, nonce: record.nonce, blockNumber: record.blockNumber ?? null }
+			return { ...base, status, hash: record.hash, from: record.from, nonce: record.nonce, blockNumber: record.blockNumber ?? null, ...(status === 'UNKNOWN' ? this.withdrawRefusalField(client, p.paymentKey) : {}) }
 		}
 		const queued = this.clWithdrawQueued.get(client + '\n' + p.paymentKey)
 		if (queued) return { ...base, status: queued.phase === 'signing' ? 'SIGNING' as const : 'QUEUED' as const }
-		return { ...base, status: 'UNKNOWN' as const }
+		return { ...base, status: 'UNKNOWN' as const, ...this.withdrawRefusalField(client, p.paymentKey) }
+	}
+
+	/**
+	 * Local cluster readiness over the Unix socket (r2.7 B5d, B0 D.1). It answers from the facts the events recorded and reads no chain state. It does not
+	 * depend on cl-withdraw-v1 being enabled: while it is off, withdrawReady is false.
+	 */
+	getClReadiness(client: string, trustedUnix: boolean) {
+		if (!trustedUnix || this.config.clSignerPool?.client !== client) throw denied('CL readiness observation is unavailable', { reason: 'route' })
+		this.authorizeClient(client)
+		return this.clReadinessStatus()
+	}
+
+	/** The `refusal` field of an UNKNOWN status, when the key has a recorded failure before send (r2.7 B5d). */
+	private withdrawRefusalField(client: string, paymentKey: string): { refusal?: { code: number; reason: string } } {
+		const refusal = this.clWithdrawRefusals.get(client + '\n' + paymentKey)
+		return refusal === undefined ? {} : { refusal: { ...refusal } }
+	}
+
+	/**
+	 * Keeps the last failure of a withdraw key that ended without a transaction record (r2.7 B5d). The map is bounded by CL_WITHDRAW_REFUSAL_MAX: the
+	 * oldest key is dropped first. The reason is the POLICY_DENIED reason when there is one, otherwise the error message.
+	 */
+	private noteWithdrawRefusal(client: string, paymentKey: string, error: unknown): void {
+		const name = client + '\n' + paymentKey
+		const data = error instanceof SignerError ? (error.data as { reason?: unknown } | undefined) : undefined
+		const message = error instanceof Error ? error.message : String(error)
+		const reason = typeof data?.reason === 'string' ? data.reason : message.slice(0, 200)
+		this.clWithdrawRefusals.delete(name)
+		this.clWithdrawRefusals.set(name, { code: error instanceof SignerError ? error.code : ErrorCode.INTERNAL, reason })
+		while (this.clWithdrawRefusals.size > CL_WITHDRAW_REFUSAL_MAX) this.clWithdrawRefusals.delete(this.clWithdrawRefusals.keys().next().value!)
+	}
+
+	/** Runs one STOP-observation step of cl-withdraw-v1; a failure is refused as POLICY_DENIED with reason stop (r2.7 B5d). */
+	private withdrawStop<T>(step: () => T): T {
+		try { return step() } catch (error) { throw withdrawDenied('stop', error) }
+	}
+
+	/** Runs the policy check of cl-withdraw-v1; a failure is refused as POLICY_DENIED with reason policy (r2.7 B5d). */
+	private withdrawPolicy<T>(check: () => T): T {
+		try { return check() } catch (error) { throw withdrawDenied('policy', error) }
+	}
+
+	/** withdrawMaxItems (r2.7 B5d, B0 D.2): the canonical batch bound of the route, capped at CL_WITHDRAW_MAX_ITEMS. 0 when the rule is not canonical. */
+	private clWithdrawMaxItems(): number {
+		const route = this.config.clSignerPool
+		if (!route) return 0
+		const grant = this.policy.client(route.client)?.arrays[route.keyArray]
+		if (grant?.chains.includes(CL_CHAIN_ID) !== true) return 0
+		return Math.min(CL_WITHDRAW_MAX_ITEMS, clBatchMaxItems(grant.allow, route.contract))
 	}
 
 	getClPayment(client: string, p: { paymentKey: unknown; requestFingerprint: unknown }, trustedUnix: boolean) {
@@ -987,6 +1047,13 @@ export class SignerService {
 		for (const wallet of pool.activeAddresses()) this.admitClWallet(wallet)
 	}
 
+	/** Reads one member's admin fact after an admission or grant event (r2.7 B5d). A failed read is audited and records the member as not admin. */
+	private noteClAdmin(pool: ClSignerPool, wallet: string): void {
+		pool.readAdmin(wallet).catch((error: unknown) => {
+			this.audit.write({ event: 'cl.pool.admin_read_failed', reason: (error as Error).message } as never)
+		})
+	}
+
 	/**
 	 * Admits one ACTIVE pool member to the cluster, the way the unlock sync does (r2.7 B4a-fix3): a member not yet in the cluster is checked once
 	 * for its redeem role; if it has the role, its balance is read once through the completion path, topped up when low, and only then joins the
@@ -996,10 +1063,16 @@ export class SignerService {
 		const pool = this.clPool
 		const cluster = this.clCluster
 		if (!pool || !cluster || this.state !== 'unlocked') return
-		if (cluster.hasMember(wallet)) return
 		if (!pool.activeAddresses().some((member) => member.toLowerCase() === wallet.toLowerCase())) return
+		// A grant on a member already in the cluster changes its admin fact only (r2.7 B5d).
+		if (cluster.hasMember(wallet)) {
+			this.noteClAdmin(pool, wallet)
+			return
+		}
 		void pool.isRedeemAdmin(wallet).then((redeemable) => {
 			if (!redeemable) return undefined
+			// The admin fact is read once the wallet holds the redeem role (r2.7 B5d).
+			this.noteClAdmin(pool, wallet)
 			return this.clWalletCompletion(wallet).then(() => cluster.addWallet(wallet))
 		}).catch((error: unknown) => {
 			this.audit.write({ event: 'cl.cluster.refused', reason: (error as Error).message } as never)
