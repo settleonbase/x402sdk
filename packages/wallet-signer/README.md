@@ -142,7 +142,7 @@ wsctl client disable <cn>        # cut one daemon off immediately
 wsctl verify-vault               # offline recovery drill
 ```
 
-Passwords and words are read from `/dev/tty` with echo off. `--password-stdin` exists for tests.
+Passwords and words are read from `/dev/tty` with echo off. `--password-stdin` exists only in the QA variant; the formal build does not include it.
 
 ## Build and test
 

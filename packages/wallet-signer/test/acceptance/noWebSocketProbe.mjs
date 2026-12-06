@@ -24,7 +24,7 @@ const http = require('node:http')
 const https = require('node:https')
 
 const self = fileURLToPath(import.meta.url)
-const worktree = path.resolve(path.dirname(self), '../../..')
+const worktree = path.resolve(path.dirname(self), '../../../..')
 const signerGuard = path.join(worktree, 'packages/wallet-signer/src/noWebSocket.ts')
 const oracleGuard = path.join(worktree, 'packages/conet-oracle-daemon/src/noWebSocket.ts')
 const WIP_SHA256 = '4e66e94ce6a93eaa5c526b5446fd024baeb1ac271260af9b43043e13039625ff'

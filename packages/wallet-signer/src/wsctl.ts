@@ -2,8 +2,11 @@
 /**
  * wsctl — admin CLI for wallet-signer. Run on the signer host after SSH login, as a member of the
  * wsadmin group. Passwords and mnemonic words are read from /dev/tty with echo off: never from
- * argv or environment. `--password-stdin` exists for automation/tests only.
+ * argv or environment.
  */
+// @qa-begin
+// `--password-stdin` exists for automation/tests only (QA variant; stripped from the formal build).
+// @qa-end
 import './noWebSocket'
 import { openSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { connect } from 'node:net'
@@ -29,8 +32,29 @@ function opt(name: string): string | undefined {
 	return v
 }
 
+// Every option this build accepts. main() refuses any other token that starts with "--" before a command runs.
+const KNOWN_OPTIONS = new Set([
+	'--config',
+	'--socket',
+	'--restore',
+	'--confirm-signer-stopped',
+	'--confirm-no-prior-cl-obligations',
+	'--checkpoint',
+	'--request-id',
+	'--count',
+	'--chains',
+	'--limit',
+	'--help',
+	// @qa-begin
+	'--password-stdin',
+	'--unsafe-test-init',
+	// @qa-end
+])
+
 const configPath = opt('--config') ?? process.env.WALLET_SIGNER_CONFIG ?? '/etc/wallet-signer/config.json'
+// @qa-begin
 const passwordStdin = flag('--password-stdin')
+// @qa-end
 
 function tty(): { input: ReadStream; output: WriteStream } {
 	const fd = openSync('/dev/tty', 'r+')
@@ -76,14 +100,19 @@ function ttyWrite(text: string): void {
 	input.destroy()
 }
 
+// @qa-begin
 async function readStdinLine(): Promise<string> {
 	const chunks: Buffer[] = []
 	for await (const c of process.stdin) chunks.push(c as Buffer)
 	return Buffer.concat(chunks).toString('utf8').split('\n')[0]!.replace(/\r$/, '')
 }
+// @qa-end
 
 async function readPassword(prompt: string): Promise<string> {
-	return passwordStdin ? readStdinLine() : readHidden(prompt)
+	// @qa-begin
+	if (passwordStdin) return readStdinLine()
+	// @qa-end
+	return readHidden(prompt)
 }
 
 function admin(socketPath: string, cmd: string, args: Record<string, unknown> = {}): Promise<{ ok: boolean; result?: unknown; error?: string; code?: number; data?: unknown }> {
@@ -114,14 +143,16 @@ async function cmdInit(): Promise<void> {
 	assertDataMount(cfg)
 	const vaultPath = paths(cfg).vault
 	if (existsSync(vaultPath)) throw new Error(`vault already exists at ${vaultPath}; refusing to overwrite`)
-	const unsafe = flag('--unsafe-test-init')
 	const restore = flag('--restore')
 	let phrase: string
-	if (unsafe) {
+	// @qa-begin
+	if (flag('--unsafe-test-init')) {
 		if (!cfg.allowUnsafeTestInit) throw new Error('--unsafe-test-init needs allowUnsafeTestInit in config (tests only)')
 		phrase = newMnemonic()
 		process.stderr.write('WARNING: test vault, mnemonic never shown and not recoverable\n')
-	} else if (restore) {
+	} else
+	// @qa-end
+	if (restore) {
 		phrase = (await readHidden('Enter the 24 words separated by spaces (hidden): ')).trim().toLowerCase().replace(/\s+/g, ' ')
 		if (!isValidMnemonic(phrase)) throw new Error('invalid mnemonic')
 	} else {
@@ -142,8 +173,11 @@ async function cmdInit(): Promise<void> {
 		}
 	}
 	let password: string
+	// @qa-begin
 	if (passwordStdin) password = await readStdinLine()
-	else {
+	else
+	// @qa-end
+	{
 		password = await readHidden('New vault password (min 12 chars, hidden): ')
 		const again = await readHidden('Repeat password: ')
 		if (again !== password) throw new Error('passwords differ')
@@ -260,9 +294,13 @@ async function cmdClVerifyInstance(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+	// Refused before any command runs: no passphrase is read, no vault is created, no data directory is written.
+	const refused = argv.find((token) => token.startsWith('--') && !KNOWN_OPTIONS.has(token))
+	if (refused !== undefined) throw new Error(`unknown option: ${refused}`)
 	const socketOverride = opt('--socket')
 	const sock = () => socketOverride ?? loadConfig(configPath).adminSocket
-	const [cmd, sub, ...rest] = argv
+	// --help anywhere on the command line prints the usage and runs no command: no passphrase is read, no data is written.
+	const [cmd, sub, ...rest] = argv.includes('--help') ? ['--help'] : argv
 	const call = async (c: string, args: Record<string, unknown> = {}) => {
 		const r = await admin(sock(), c, args)
 		if (!r.ok) {
@@ -334,10 +372,12 @@ async function main(): Promise<void> {
 			}
 			throw new Error('pm oneshot-status | oneshot-vdr-gas-0.1 | oneshot-abort-unsent')
 		}
+		case '--help':
 		default:
 			process.stdout.write(
 				[
 					'usage: wsctl [--config path] <command>',
+					'  --help                        print this usage; no command runs and no passphrase is read',
 					'  init [--restore]              create the vault (shows 24 words once)',
 					'  cl-init --confirm-no-prior-cl-obligations --confirm-signer-stopped',
 					'  cl-bind-instance --confirm-signer-stopped (legacy ledger only)',

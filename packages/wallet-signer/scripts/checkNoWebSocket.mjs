@@ -19,6 +19,18 @@ const worktree = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../
 const WIP_SHA256 = '4e66e94ce6a93eaa5c526b5446fd024baeb1ac271260af9b43043e13039625ff'
 const failures = []
 const businessFindings = []
+// --dist <product root>: scan <product root>/dist as the formal product instead of the source tree. The entries
+// main.js and wsctl.js must exist; dist/p0/p0Plan.js may be absent because the formal build does not ship p0.
+// Every other check runs unchanged. A formal product tolerates no node_modules, .git, .d.ts or .map entry.
+const distFlag = process.argv.indexOf('--dist')
+const distArg = distFlag >= 0 ? process.argv[distFlag + 1] : undefined
+if (distFlag >= 0 && (!distArg || distArg.startsWith('--'))) {
+	console.error('usage: checkNoWebSocket.mjs [--dist <product root>]')
+	process.exit(2)
+}
+const distRoot = distArg ? path.resolve(distArg) : null
+const displayRoot = distRoot ?? worktree
+console.log(`mode=${distRoot ? 'formal-dist' : 'source'}`)
 
 function fail(message) {
 	failures.push(message)
@@ -28,13 +40,19 @@ function sha256(file) {
 	return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 }
 
-function walk(dir, out) {
+// strict (formal product scan): node_modules, .git, declaration and source-map entries are refused, not skipped.
+function walk(dir, out, strict = false) {
 	if (!fs.existsSync(dir)) return
 	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-		if (entry.name === 'node_modules' || entry.name === '.git') continue
 		const full = path.join(dir, entry.name)
-		if (entry.isDirectory()) walk(full, out)
-		else if (/\.(ts|tsx|js|mjs|cjs)$/.test(entry.name) && !entry.name.endsWith('.d.ts') && !entry.name.endsWith('.map')) out.push(full)
+		if (entry.name === 'node_modules' || entry.name === '.git') {
+			if (strict) fail(`${full}: not allowed in the formal product`)
+			continue
+		}
+		if (entry.isDirectory()) walk(full, out, strict)
+		else if (entry.name.endsWith('.d.ts') || entry.name.endsWith('.map')) {
+			if (strict) fail(`${full}: declaration and source-map files are not allowed in the formal product`)
+		} else if (/\.(ts|tsx|js|mjs|cjs)$/.test(entry.name)) out.push(full)
 	}
 }
 
@@ -260,25 +278,38 @@ if (oraclePresent) {
 
 const packages = ['packages/wallet-signer', ...(oraclePresent ? [ORACLE_PKG] : [])]
 if (!oraclePresent) console.log('SKIPPED oracle_package_scan: packages/conet-oracle-daemon absent')
-const allow = new Set(['noWebSocket.ts', 'noWebSocket.js', 'noWebSocketProbe.mjs', 'noWebSocketEsmProbe.mjs', 'noWebSocketCjsProbe.mjs', 'httpRpcReconnectAcceptance.js', 'httpRpcDisconnectAcceptance.js', '.noWebSocket.probe-compile.cjs'])
+// Path-bound exemptions, relative to the worktree (development scan) or to the product root (formal scan). The guard
+// modules are exempt only where they belong: the source and compiled guard of each package, and the probe artifact
+// written beside the source guard (development scan only). A file with the same name anywhere else is scanned.
+const allowedRel = distRoot
+	? new Set(['dist/src/noWebSocket.js'])
+	: new Set(packages.flatMap((pkg) => [`${pkg}/src/noWebSocket.ts`, `${pkg}/dist/src/noWebSocket.js`, `${pkg}/src/.noWebSocket.probe-compile.cjs`]))
+// Acceptance probes are exempt only where they live: wallet-signer's test/acceptance directory (development scan only).
+// A file with the same name anywhere else is scanned like business code.
+const ACCEPTANCE_DIR = 'packages/wallet-signer/test/acceptance'
+const acceptanceProbes = new Set(['noWebSocketProbe.mjs', 'noWebSocketEsmProbe.mjs', 'noWebSocketCjsProbe.mjs', 'httpRpcReconnectAcceptance.js', 'httpRpcDisconnectAcceptance.js'])
 const scanned = []
-for (const pkg of packages) {
-	for (const rel of ['src', 'p0', 'test', 'dist']) {
-		const root = path.join(worktree, pkg, rel)
-		const files = []
-		walk(root, files)
-		for (const file of files) {
-			scanned.push(path.relative(worktree, file))
-			const base = path.basename(file)
-			const text = fs.readFileSync(file, 'utf8')
-			if (allow.has(base)) {
-				if (/\beval\s*\(|\bnew\s+Function\s*\(/.test(text)) fail(`${file}: enforcement or probe uses eval or new Function`)
-				continue
-			}
-			businessFindings.push(...scan(text, path.relative(worktree, file)))
+const scanJobs = distRoot
+	? [path.join(distRoot, 'dist')]
+	: packages.flatMap((pkg) => ['src', 'p0', 'test', 'dist'].map((rel) => path.join(worktree, pkg, rel)))
+if (distRoot && !fs.existsSync(scanJobs[0])) fail(`${scanJobs[0]}: formal product has no dist directory`)
+for (const root of scanJobs) {
+	const files = []
+	walk(root, files, distRoot !== null)
+	for (const file of files) {
+		scanned.push(path.relative(displayRoot, file))
+		const base = path.basename(file)
+		const text = fs.readFileSync(file, 'utf8')
+		const rootRel = path.relative(distRoot ?? worktree, file).split(path.sep).join('/')
+		const inAcceptance = !distRoot && acceptanceProbes.has(base) && path.relative(worktree, path.dirname(file)).split(path.sep).join('/') === ACCEPTANCE_DIR
+		if (allowedRel.has(rootRel) || inAcceptance) {
+			if (/\beval\s*\(|\bnew\s+Function\s*\(/.test(text)) fail(`${file}: enforcement or probe uses eval or new Function`)
+			continue
 		}
+		businessFindings.push(...scan(text, path.relative(displayRoot, file)))
 	}
 }
+if (distRoot && scanned.length === 0) fail(`${distRoot}: no compiled files under dist`)
 
 const entries = [
 	['packages/wallet-signer/src/main.ts', './noWebSocket', 'packages/wallet-signer/dist/src/main.js'],
@@ -288,12 +319,15 @@ const entries = [
 if (oraclePresent) entries.push(['packages/conet-oracle-daemon/src/main.ts', './noWebSocket', 'packages/conet-oracle-daemon/dist/src/main.js'])
 else console.log('SKIPPED oracle_entry: packages/conet-oracle-daemon/src/main.ts absent')
 console.log('covered_entries:')
-for (const [src, spec, dist] of entries) {
-	console.log(`- ${src} -> ${dist}`)
+for (const [src, spec, dist] of entries.filter(([, , d]) => !distRoot || d.startsWith('packages/wallet-signer/'))) {
+	const notShipped = Boolean(distRoot) && dist.endsWith('/dist/p0/p0Plan.js')
+	console.log(notShipped ? `- ${src} (source-side first import only; not shipped in the formal product)` : `- ${src} -> ${dist}`)
 	if (firstImport(path.join(worktree, src)) !== spec) fail(`${src}: first import is not ${spec}`)
-	const distPath = path.join(worktree, dist)
-	if (!fs.existsSync(distPath)) fail(`${dist}: missing compiled entry; run tsc before this check`)
-	else if (!firstRequire(distPath).endsWith('noWebSocket')) fail(`${dist}: first require is not the guard (${firstRequire(distPath)})`)
+	const distPath = distRoot ? path.join(distRoot, dist.replace('packages/wallet-signer/', '')) : path.join(worktree, dist)
+	if (!fs.existsSync(distPath)) {
+		if (distRoot && dist.endsWith('/p0/p0Plan.js')) console.log(`formal product omits ${dist} (p0 is not shipped)`)
+		else fail(`${dist}: missing compiled entry; run tsc before this check`)
+	} else if (!firstRequire(distPath).endsWith('noWebSocket')) fail(`${dist}: first require is not the guard (${firstRequire(distPath)})`)
 }
 
 const startups = [
@@ -322,8 +356,10 @@ function walkService(dir) {
 }
 walkService(path.join(worktree, 'service'))
 console.log(`scanned_business_files=${scanned.length}`)
-console.log('not_business_use=node_modules/ethers WebSocketProvider export; transitive load of ws; noWebSocket.ts guard; noWebSocketProbe.mjs')
-console.log(`covered=wallet-signer main, wsctl, p0Plan, ${oraclePresent ? 'oracle main, conet-oracle-quote.service, run-systemd-fetch-acceptance.sh, ' : ''}wallet-signer.service, wallet-signer-lab.service`)
+console.log('not_business_use=node_modules/ethers WebSocketProvider export; transitive load of ws; noWebSocket.ts guard; test/acceptance/noWebSocketProbe.mjs')
+console.log(
+	`covered=${distRoot ? 'wallet-signer main (dist), wsctl (dist)' : `wallet-signer main, wsctl, p0Plan${oraclePresent ? ', oracle main' : ''}`}, ${oraclePresent ? 'conet-oracle-quote.service, run-systemd-fetch-acceptance.sh, ' : ''}wallet-signer.service, wallet-signer-lab.service`,
+)
 console.log(`checks_skipped=${checksSkipped.length ? checksSkipped.join('; ') : 'none'}`)
 console.log('not_covered=rest-of-repository, browsers, chain-nodes, http2')
 console.log('not_globally_safe=yes')

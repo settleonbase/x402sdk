@@ -1,0 +1,215 @@
+{
+	"note": "Registry for the wallet-signer release gate. closure lists every src .ts file, the formal build compiles it through tsconfig.release.json; srcNonCompiled lists every other file under src (never compiled into dist). Waivers are file-bound: each carries the file sha256 at registration, and a changed file voids the waiver until re-registered. Marker segments are registered per file (span count, removed line count, file sha256).",
+	"markers": {
+		"begin": "// @qa-begin",
+		"end": "// @qa-end"
+	},
+	"tsconfig": "tsconfig.release.json",
+	"closure": [
+		"adminServer.ts",
+		"alerts.ts",
+		"audit.ts",
+		"canonical.ts",
+		"clAdmission.ts",
+		"clPaymentIngress.ts",
+		"clScopeStop.ts",
+		"clSignerPool.ts",
+		"clWithdrawAdmission.ts",
+		"claimStopObservation.ts",
+		"config.ts",
+		"deriveCandidate.ts",
+		"errors.ts",
+		"gasKeeper.ts",
+		"hd.ts",
+		"keyring.ts",
+		"main.ts",
+		"noWebSocket.ts",
+		"pmGrantAdmin.ts",
+		"pmLabInitialGas.ts",
+		"pmOneShotTopup.ts",
+		"pmRewardLibCreate.ts",
+		"pmVdrUpgrade.ts",
+		"policy.ts",
+		"preflight.ts",
+		"rateLimit.ts",
+		"redact.ts",
+		"registry.ts",
+		"rewardLibInitcode.ts",
+		"rpcServer.ts",
+		"runtimeCode.ts",
+		"service.ts",
+		"txJournal.ts",
+		"txManager.ts",
+		"typedDataReplay.ts",
+		"vault.ts",
+		"vdrImplementationInitcode.ts",
+		"walletAllocation.ts",
+		"walletCluster.ts",
+		"wsctl.ts"
+	],
+	"srcNonCompiled": [],
+	"srcNonCompiledNote": "Acceptance probes live in test/acceptance (outside src). src holds only closure .ts files, so no non-TypeScript file is registered here.",
+	"envWhitelist": [
+		"WALLET_SIGNER_CONFIG"
+	],
+	"kdf": {
+		"key": "scryptN",
+		"min": 262144
+	},
+	"excludedTokens": [
+		"allowUnsafeTestInit",
+		"unsafe-test-init",
+		"password-stdin",
+		"passwordStdin",
+		"readStdinLine",
+		"@qa-"
+	],
+	"productionAnchors": [
+		{
+			"file": "main.ts",
+			"text": "function main(): void {"
+		},
+		{
+			"file": "wsctl.ts",
+			"text": "function readHidden(prompt: string): Promise<string> {"
+		},
+		{
+			"file": "wsctl.ts",
+			"text": "async function cmdInit(): Promise<void> {"
+		}
+	],
+	"markerSegments": [
+		{
+			"file": "config.ts",
+			"spans": 3,
+			"removedLines": 10,
+			"sha256": "b771f2250f8f69e482474406257c0c2aa552566a04b8f9dd999b315957815412",
+			"reason": "QA-only configuration key: the interface field, its entry in the known-keys list and its parse. Stripped as pure deletion; the formal build refuses the removed key as an unknown configuration key."
+		},
+		{
+			"file": "wsctl.ts",
+			"spans": 7,
+			"removedLines": 31,
+			"sha256": "9f81912683c8f82b65bff79c8c94d24f598ce7507786b675e6055ce6e1b1adcd",
+			"reason": "QA-only admin CLI options (password from stdin, test vault initialisation) and their readers. Stripped as pure deletion; the formal build refuses the removed options as unknown."
+		}
+	],
+	"genericPatterns": [
+		{
+			"id": "mem-store",
+			"regex": "\\bMem[A-Z][A-Za-z]*Store\\b"
+		},
+		{
+			"id": "for-test",
+			"regex": "ForTest\\b"
+		},
+		{
+			"id": "test-hook",
+			"regex": "[Tt]est hooks?\\b"
+		},
+		{
+			"id": "set-failure",
+			"regex": "\\bsetFailure\\b"
+		},
+		{
+			"id": "inject",
+			"regex": "\\b[Ii]nject"
+		},
+		{
+			"id": "stub",
+			"regex": "\\b[Ss]tub"
+		},
+		{
+			"id": "fake",
+			"regex": "\\b[Ff]ake"
+		},
+		{
+			"id": "mock",
+			"regex": "\\b[Mm]ock"
+		},
+		{
+			"id": "harness",
+			"regex": "[Hh]arness"
+		},
+		{
+			"id": "stand-in",
+			"regex": "[Ss]tand-in"
+		},
+		{
+			"id": "test-only",
+			"regex": "[Tt]est[- ]only|[Tt]est builds?\\b"
+		}
+	],
+	"waivers": [
+		{
+			"kind": "generic",
+			"file": "noWebSocket.ts",
+			"id": "stub",
+			"line": "stubSource(",
+			"count": 2,
+			"sha256": "1fd705359eba1b81ad115ab0c4e470dc9fdb08d4485cd318279009569dcb945e",
+			"reason": "Gate false positive, judged one by one: stubSource() builds the replacement module source that the WebSocket guard installs (production security code, lines 263 and 302). The word stub is matched by naming only. It is not a test double, and the file has no QA branch."
+		},
+		{
+			"kind": "generic",
+			"file": "pmLabInitialGas.ts",
+			"id": "inject",
+			"line": "All network and send effects are injected for offline tests.",
+			"count": 1,
+			"sha256": "055f7e25380a3e35ed345243e4c5bd38f927f956d60063db10f31d2c5f281cb9",
+			"reason": "Gate false positive, judged one by one: the word appears in a doc comment on runPmLabInitialGas(deps). Production wiring passes real read and send implementations (service.ts:740). The function has no test branch and no test-double symbol. This is a dependency-injection seam, which the outline lists as a known limit that cannot be proven automatically."
+		}
+	],
+	"detectorLiteralsNote": "Detector literal registry. Each excluded token written in release-gate code (detectors and their negative controls) is registered per file with its exact occurrence count and the file sha256. An unregistered literal, a count that differs, a changed file or a stale entry fails check 1. These files are never in the product build graph.",
+	"detectorLiterals": [
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "allowUnsafeTestInit",
+			"count": 2,
+			"sha256": "fa9bde93b732eb83cf24d76fd4a477efe776bcaf9f81499d41590fa02ad7f87a",
+			"reason": "Negative-control plant text only: the NC1 plant line and the NC12 planted src file. Each is written into a copy of the package, never into the product."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "unsafe-test-init",
+			"count": 3,
+			"sha256": "fa9bde93b732eb83cf24d76fd4a477efe776bcaf9f81499d41590fa02ad7f87a",
+			"reason": "Negative-control text only: the NC6 scenario title, the NC6 deployment-file plant and the NC13 release-script plant. Written into copies of the package, never into the product."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "@qa-",
+			"count": 1,
+			"sha256": "fa9bde93b732eb83cf24d76fd4a477efe776bcaf9f81499d41590fa02ad7f87a",
+			"reason": "NC2 plant text (an unclosed marker line) written into a copy of the package. Not product code."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "@qa-",
+			"count": 3,
+			"sha256": "f432592f50b57ac1ae280a78760ce8818c67b219819d3b3e7133b833e2843542",
+			"reason": "Detector text: the malformed-marker guard in scanMarkers (line 97) and the marker-pair equality guard that compares the registry markers with the literal pair (line 244). Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "strip-marked.cjs",
+			"literal": "@qa-",
+			"count": 1,
+			"sha256": "da5679b6627cb7601d562be5b50c17fab7f3ffd170a59fa9a6a2c671d0a0601b",
+			"reason": "Stripper detector text: the malformed-marker guard (line 29). Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "tests/gate-selftest.cjs",
+			"literal": "allowUnsafeTestInit",
+			"count": 1,
+			"sha256": "67e40fa7f2b441fa8cf3ef9283149722d969d37dcdd1487fa7b1651eb3112dfd",
+			"reason": "Self-test fixture text (line 54): the QA-variant main.ts written into a temporary fixture that is removed before exit. Never product code."
+		},
+		{
+			"file": "tests/gate-selftest.cjs",
+			"literal": "@qa-",
+			"count": 8,
+			"sha256": "67e40fa7f2b441fa8cf3ef9283149722d969d37dcdd1487fa7b1651eb3112dfd",
+			"reason": "Self-test fixture marker lines (lines 53 and 55) and the stripper assertions for nested, unclosed and pure-deletion marker text (lines 187, 189 and 191). Written only into temporary fixtures; never product code."
+		}
+	]
+}

@@ -1,24 +1,22 @@
 /**
- * Reproduces CJS require("ws") against the compiled guard.
+ * Reproduces dynamic ESM import("ws") against the compiled guard.
  *
  * The child is started as:
  *   node --disable-sigusr1 --disallow-code-generation-from-strings --require <dist>/noWebSocket.js this-file --child
- * It stubs net listen/connect, then requires the installed ws package and constructs
- * WebSocketServer({ noServer: true }), the default client, and the named client.
- * Those must throw before any transport call.
+ * It stubs net listen/connect, then imports the ws ESM entry and constructs the
+ * default export, the named client, and WebSocketServer({ noServer: true }).
+ * Those must throw before any transport call. CJS require("ws") is not this probe.
  */
-import { createRequire } from 'node:module'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const self = fileURLToPath(import.meta.url)
-const packageDir = path.resolve(path.dirname(self), '..')
-const require = createRequire(self)
+const packageDir = path.resolve(path.dirname(self), '../..')
 
-function runChild() {
-	const net = require('node:net')
+async function runChild() {
+	const net = await import('node:net')
 	let transportCalls = 0
 	const stub = (name) =>
 		function transportStub() {
@@ -30,12 +28,12 @@ function runChild() {
 	net.Server.prototype.listen = stub('listen')
 	net.Socket.prototype.connect = stub('connect')
 
-	const ws = require('ws')
+	const imported = await import('ws')
 	let accepted = false
 	const attempts = [
-		['CJS_WS_SERVER_CONSTRUCTOR', () => new ws.WebSocketServer({ noServer: true })],
-		['CJS_WS_DEFAULT_CONSTRUCTOR', () => new ws('ws://127.0.0.1:9')],
-		['CJS_WS_NAMED_CLIENT_CONSTRUCTOR', () => new ws.WebSocket('ws://127.0.0.1:9')],
+		['ESM_WS_SERVER_CONSTRUCTOR', () => new imported.WebSocketServer({ noServer: true })],
+		['ESM_WS_DEFAULT_CONSTRUCTOR', () => new imported.default('ws://127.0.0.1:9')],
+		['ESM_WS_NAMED_CLIENT_CONSTRUCTOR', () => new imported.WebSocket('ws://127.0.0.1:9')],
 	]
 	for (const [label, construct] of attempts) {
 		try {
@@ -74,7 +72,7 @@ function runParent() {
 		process.stdout.write(result.stdout)
 		process.stderr.write(result.stderr)
 		console.log(`${name}_exit=${result.status}`)
-		const serverRejected = result.stdout.includes('CJS_WS_SERVER_CONSTRUCTOR=REJECTED')
+		const serverRejected = result.stdout.includes('ESM_WS_SERVER_CONSTRUCTOR=REJECTED')
 		const transportClear = result.stdout.includes('TRANSPORT_CALLS=0') && result.stdout.includes('REAL_NETWORK_CALLS=0')
 		const notAccepted = !result.stdout.includes('=ACCEPTED')
 		if (result.status !== 0 || !serverRejected || !transportClear || !notAccepted) failed = true
@@ -83,7 +81,7 @@ function runParent() {
 }
 
 if (process.argv.includes('--child')) {
-	runChild()
+	await runChild()
 } else {
 	runParent()
 }

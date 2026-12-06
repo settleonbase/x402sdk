@@ -11,7 +11,9 @@
 	},
 	"scripts": {
 		"build": "tsc -p tsconfig.json",
+		"build:release": "tsc -p tsconfig.release.json",
 		"check:no-websocket": "node scripts/checkNoWebSocket.mjs",
+		"gate:package": "node release-gate/gate.cjs .",
 		"test:unit": "node --require ./dist/src/noWebSocket.js --test dist/test/unit.test.js dist/test/vdrPayoutSocket.test.js dist/test/labPayoutSocket.test.js dist/test/pmGrantAdmin.test.js",
 		"test:anvil": "node --require ./dist/src/noWebSocket.js --test dist/test/oracleOwnerAnvil.test.js",
 		"test:e2e": "node dist/test/e2e.js",
