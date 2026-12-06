@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { AbiCoder, Interface, getAddress, keccak256, toQuantity, zeroPadValue } from 'ethers'
 import { CL_POOL_CHAIN_ID, ClSignerPool, clStepId, normalizeClSignerPoolConfig, parseNewAdminArgs, type ClSignerPoolDeps, type PreviewStep } from '../src/clSignerPool'
+import { CL_CLUSTER_GAS_TARGET_WEI } from '../src/gasKeeper'
 import { ErrorCode } from '../src/errors'
 import type { SendRequest } from '../src/txManager'
 import { WalletCluster } from '../src/walletCluster'
@@ -40,6 +41,8 @@ type Options = {
 	derive?: (account: number, index: number) => string
 	/** r2.7 B5f S2-3: the Gas read of the first ACTIVATE after the row is stored `funded` fails once. */
 	activateBalanceFailure?: boolean
+	/** The amount an open top-up row of the staged wallet would be reused for; absent when no row is reused. */
+	openAmount?: string
 }
 
 function receiptFor(hash: string, event: 'RedeemAdminAdded' | 'AdminAdded', target: string) {
@@ -84,7 +87,7 @@ function fixture(t: TestContext, o: Options = {}) {
 		client: 'vdr-payout', keyArray: 'cl_test', contract: CONTRACT,
 		minWallets: 2, maxWallets: o.maxWallets ?? 3, growAtPending: 2,
 		minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000',
-		expansion: { mode: o.mode ?? 'auto', queueAbove: o.queueAbove ?? 1, sustainMs: o.sustainMs ?? 0, cooldownMs: o.cooldownMs ?? 1, targetGasWei: '1000', minGasWei: '10' },
+		expansion: { mode: o.mode ?? 'auto', queueAbove: o.queueAbove ?? 1, sustainMs: o.sustainMs ?? 0, cooldownMs: o.cooldownMs ?? 1 },
 	})!
 	if (o.preActivated) {
 		// The journal is a transition log: a wallet's first row is `planned`, then each stage follows in order (the loader enforces this).
@@ -159,8 +162,9 @@ function fixture(t: TestContext, o: Options = {}) {
 		fund: async (address) => {
 			counts.fund++
 			funds.push(address)
-			balances.set(address, 100n)
+			balances.set(address, CL_CLUSTER_GAS_TARGET_WEI)
 		},
+		fundOpenAmountWei: () => o.openAmount,
 		onActive: (address) => {
 			counts.onActive++
 			activated.push(address)
@@ -399,7 +403,7 @@ test('CL pool does not admit a wallet to the cluster before its array entry and 
 })
 
 test('CL pool tops up a wallet only below the cluster threshold, and a wallet holding 0.001–0.1 is funded without a top-up (r2.7 B4b2)', async (t) => {
-	const f = fixture(t, { queueAbove: 1, startBalance: 500n })
+	const f = fixture(t, { queueAbove: 1, startBalance: 5n * 10n ** 16n })
 	const pool = await enrollToAdmin(t, f)
 	f.confirmAdmin()
 	f.advance(5000) // r2.7 B5f S2-4: 5 s after the last pass
@@ -568,11 +572,22 @@ async function previewFund(pool: ClSignerPool): Promise<PreviewStep> {
 
 const fundRefusedFor = (reason: string) => (error: unknown) => (error as { data?: { reason?: unknown } }).data?.reason === reason
 
+test('a preview shows the amount of an open top-up row when that row is reused, and the target less the balance otherwise', async (t) => {
+	const reused = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n, openAmount: '777' })
+	const reusedPool = await fundHead(reused)
+	assert.equal((await previewFund(reusedPool)).amountWei, '777', 'the open row amount is the amount the keeper would send')
+	reusedPool.stop()
+	const fresh = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 5n })
+	const freshPool = await fundHead(fresh)
+	assert.equal((await previewFund(freshPool)).amountWei, (CL_CLUSTER_GAS_TARGET_WEI - 5n).toString(), 'no open row: the target less the balance')
+	freshPool.stop()
+})
+
 test('a fund step signs once when the balance still gives the previewed amount (r2.7 B5g, R-SIG1s)', async (t) => {
 	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
 	const pool = await fundHead(f)
 	const fund = await previewFund(pool)
-	assert.equal(fund.amountWei, '1000', 'target 1000 minus balance 0')
+	assert.equal(fund.amountWei, CL_CLUSTER_GAS_TARGET_WEI.toString(), 'the shared target minus balance 0')
 	await pool.step(fund.stepId)
 	assert.deepEqual(f.funds, [STAGED])
 	assert.equal(f.counts.fund, 1)
@@ -583,13 +598,13 @@ test('a fund step whose balance moved after preview is refused and signs nothing
 	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
 	const pool = await fundHead(f)
 	const stale = await previewFund(pool)
-	assert.equal(stale.amountWei, '1000')
-	// Still below the threshold of 10, so the step stays a fund step, now for 995.
+	assert.equal(stale.amountWei, CL_CLUSTER_GAS_TARGET_WEI.toString())
+	// Still below the threshold, so the step stays a fund step, now for the target less 5.
 	f.setBalance(STAGED, 5n)
 	await assert.rejects(pool.step(stale.stepId), fundRefusedFor('fund-amount-changed'))
 	assert.equal(f.counts.fund, 0, 'nothing was funded or signed for the stale amount')
 	const fresh = await previewFund(pool)
-	assert.equal(fresh.amountWei, '995')
+	assert.equal(fresh.amountWei, (CL_CLUSTER_GAS_TARGET_WEI - 5n).toString())
 	await pool.step(fresh.stepId)
 	assert.equal(f.counts.fund, 1)
 	pool.stop()
@@ -630,7 +645,8 @@ test('a local head runs in the step call and no signing step runs: kind none, ne
 	await assert.rejects(pool.step('0x' + '0'.repeat(64)), { code: ErrorCode.POLICY_DENIED })
 	assert.equal(f.counts.activate, 0)
 	const result = await pool.step(enroll.stepId)
-	assert.deepEqual(result.localSteps, ['enroll'])
+	assert.deepEqual(result.localSteps.map((step) => step.kind), ['enroll'])
+	assert.deepEqual(result.localSteps.map((step) => [step.address, step.stepId]), [[enroll.address, enroll.stepId]], 'each local step names its wallet and its step id')
 	if (result.executed.state === 'step') throw new Error('a local step must not be reported as an executed step')
 	assert.equal(result.executed.kind, 'none')
 	assert.equal(result.executed.reason, 'signing-step-next', 'the Gas top-up needs its own approval')
@@ -734,12 +750,12 @@ test('pm.newAdmin takes exactly preview, step with approvedStepId, or status, an
 	}
 })
 
-test('CL pool configuration fails closed: the PM is never a pool array, the target is not below the threshold, and only manual or auto modes exist (r2.7 B4b2)', () => {
+test('CL pool configuration fails closed: the PM is never a pool array, and only manual or auto modes exist', () => {
 	const base = { client: 'vdr-payout', keyArray: 'cl_test', contract: CONTRACT, minWallets: 2, growAtPending: 2, minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000' }
 	assert.throws(() => normalizeClSignerPoolConfig({ ...base, keyArray: 'PM' }))
 	assert.throws(() => normalizeClSignerPoolConfig({ ...base, expansion: { mode: 'always' } }))
-	assert.throws(() => normalizeClSignerPoolConfig({ ...base, expansion: { targetGasWei: '5', minGasWei: '10' } }))
+	assert.throws(() => normalizeClSignerPoolConfig({ ...base, expansion: { targetGasWei: '5' } }), /clSignerPool\.expansion\.targetGasWei is not a known key/)
 	const defaults = normalizeClSignerPoolConfig(base)!
 	assert.equal(defaults.maxWallets, 8)
-	assert.deepEqual(defaults.expansion, { mode: 'manual', queueAbove: 2000, sustainMs: 30_000, cooldownMs: 600_000, targetGasWei: '100000000000000000', minGasWei: '1000000000000000' })
+	assert.deepEqual(defaults.expansion, { mode: 'manual', queueAbove: 2000, sustainMs: 30_000, cooldownMs: 600_000 })
 })

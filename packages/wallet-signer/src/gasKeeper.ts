@@ -58,6 +58,20 @@ export const CL_CLUSTER_GAS_TARGET_WEI = 100_000_000_000_000_000n
 /** Minimum spacing of event-driven cluster retry sweeps (r2.7 B5f, S2-4). Inside it a sweep is coalesced away; there is no timer (R-PET26). */
 export const CLUSTER_RETRY_MIN_INTERVAL_MS = 5_000
 export const CL_CLUSTER_GAS_MAX_FEE_WEI = 30_000_000n
+
+/**
+ * The amount one cluster top-up sends: the amount of an open top-up row when that row is reused, otherwise the target less the balance. The preview of a
+ * fund step and the keeper both call this function, so the amount a fund step shows is the amount the keeper transfers.
+ */
+export function clusterTopUpAmountWei(balanceWei: bigint, reusedRowAmountWei?: string): bigint {
+	return reusedRowAmountWei === undefined ? CL_CLUSTER_GAS_TARGET_WEI - balanceWei : BigInt(reusedRowAmountWei)
+}
+
+/** A cluster wallet needs a top-up while its balance is below the threshold. The preview of a fund step and the keeper both use this rule. */
+export function clusterTopUpNeeded(balanceWei: bigint): boolean {
+	return balanceWei < CL_CLUSTER_GAS_THRESHOLD_WEI
+}
+
 const OWNER_CALL = '0x8da5cb5b'
 
 const GAS_TOPUP_RPC_METHODS = new Set(['gas.run', 'gas_run', 'signer_gasRun', 'signer_topup', 'signer_gasStatus'])
@@ -312,8 +326,13 @@ export class GasKeeper {
 	 * S2-1). It is independent of config.gasKeeper.enabled and starts no timer (r2.7 B5f, R-SIG1r).
 	 */
 	private clusterTopUpEnabled = false
-	/** When the last event-driven retry sweep started (r2.7 B5f, S2-4). */
+	/** When the last event-driven retry sweep started. */
 	private lastSweepAt?: number
+	/**
+	 * Sweep events that arrived inside the window and were deferred, not dropped. `unscoped`: one of them named no wallet, so the next sweep covers every held
+	 * wallet. `excepts`: the wallets the deferred events named; the next sweep still retries each of them.
+	 */
+	private deferredSweep?: { unscoped: boolean; excepts: Set<string> }
 	/**
 	 * Wallets held out of the cluster queue until their top-up is confirmed. `busy` = an attempt is queued or running; `again` = an event
 	 * arrived meanwhile, so one more attempt follows (events are coalesced, never stacked). `watch` = the unsubscribe of the terminal-record listener that waits for a broadcast top-up (r2.7 B4a-fix3).
@@ -409,17 +428,57 @@ export class GasKeeper {
 	}
 
 	/**
-	 * Event-driven retry (r2.7 B4a-fix2, R-PET26): an admitted request, another cluster wallet's completion, or an unlock gives every held
-	 * wallet one attempt. There is no timer and no periodic balance read. `except` is the wallet whose own event this is.
+	 * Event-driven retry: an admitted request, another cluster wallet's completion, or an unlock gives every held wallet one attempt. There is no
+	 * timer and no periodic balance read. `except` is the wallet whose own event this is. An event inside the sweep window is deferred, not dropped:
+	 * the next event after the window, or a read-only request (see retryDeferredClusterHolds), runs one sweep that covers it.
 	 */
 	retryClusterHolds(except?: string): void {
-		// A sweep that starts within CLUSTER_RETRY_MIN_INTERVAL_MS of the last one is coalesced away: the first event after the window runs one sweep (r2.7 B5f, S2-4).
-		const now = this.clock()
-		if (this.lastSweepAt !== undefined && now - this.lastSweepAt < CLUSTER_RETRY_MIN_INTERVAL_MS) return
-		this.lastSweepAt = now
 		const skip = except === undefined ? undefined : getAddress(except).toLowerCase()
+		if (this.inSweepWindow()) {
+			const deferred = this.deferredSweep ?? (this.deferredSweep = { unscoped: false, excepts: new Set<string>() })
+			if (skip === undefined) deferred.unscoped = true
+			else deferred.excepts.add(skip)
+			return
+		}
+		this.runSweep(skip)
+	}
+
+	/**
+	 * A read-only request runs a sweep only when one was deferred inside the window, and runs that sweep once. With nothing deferred it reads no chain
+	 * state. Inside the window it changes nothing.
+	 */
+	retryDeferredClusterHolds(): void {
+		if (this.deferredSweep === undefined || this.inSweepWindow()) return
+		this.runSweep(undefined)
+	}
+
+	/**
+	 * The amount a fund step for this wallet would send when an open top-up row is reused, or undefined when the amount is the target less the balance.
+	 * It follows the same row gate as clusterAttempt. It reads the keeper state file and memory only, never the chain.
+	 */
+	openTopupAmountWei(rawAddress: string): string | undefined {
+		const state = this.loadState()
+		if (!state) return undefined
+		const row = openRow(state, String(CL_CLUSTER_CHAIN_ID), getAddress(rawAddress).toLowerCase())
+		if (!row) return undefined
+		return this.settleOpenRow(row) === 'resume' ? row.amountWei : undefined
+	}
+
+	private inSweepWindow(): boolean {
+		return this.lastSweepAt !== undefined && this.clock() - this.lastSweepAt < CLUSTER_RETRY_MIN_INTERVAL_MS
+	}
+
+	/**
+	 * Runs one sweep over the held wallets. Only the wallet of the current event is skipped, and only when no deferred event named that wallet:
+	 * a deferred event still gets its retry, and a deferred unscoped event covers every wallet.
+	 */
+	private runSweep(skip: string | undefined): void {
+		const deferred = this.deferredSweep
+		this.deferredSweep = undefined
+		this.lastSweepAt = this.clock()
+		const exclude = deferred?.unscoped === true || (skip !== undefined && deferred?.excepts.has(skip) === true) ? undefined : skip
 		for (const address of [...this.clusterHolds.keys()]) {
-			if (address !== skip) this.attemptClusterHold(address)
+			if (address !== exclude) this.attemptClusterHold(address)
 		}
 	}
 
@@ -531,7 +590,7 @@ export class GasKeeper {
 			// Exactly one balance read per attempt, after the row is settled: a confirmed top-up is read once more here (r2.7 B4a-fix2).
 			const balance = await this.readBalance(provider, address)
 			this.observeClusterBalance(address, balance)
-			if (balance >= CL_CLUSTER_GAS_THRESHOLD_WEI) {
+			if (!clusterTopUpNeeded(balance)) {
 				// A resumable row was never broadcast and is no longer needed: release it so no late send can follow.
 				if (resumable && row) { row.status = 'released'; this.saveState(state) }
 				return true
@@ -543,7 +602,7 @@ export class GasKeeper {
 				this.alerter.send('warn', `cl-gas-fee:${chainKey}:${lower}`, `CL wallet ${address} top-up waits for the fee to fall under 0.03 Gwei`)
 				return defer('fee-cap', { worstFeeWei: worstFee.toString() })
 			}
-			const amount = row ? BigInt(row.amountWei) : CL_CLUSTER_GAS_TARGET_WEI - balance
+			const amount = clusterTopUpAmountWei(balance, row?.amountWei)
 			const gasReserve = NATIVE_TOPUP_GAS_LIMIT * worstFee
 			const pmBalance = await this.readBalance(provider, pm)
 			if (pmBalance < amount + gasReserve) {
@@ -567,7 +626,7 @@ export class GasKeeper {
 			}
 			const after = await this.readBalance(provider, address)
 			this.observeClusterBalance(address, after)
-			return after >= CL_CLUSTER_GAS_THRESHOLD_WEI
+			return !clusterTopUpNeeded(after)
 		} catch (e) {
 			this.alerter.send('warn', `cl-gas-unavailable:${chainKey}:${lower}`, `CL wallet top-up unavailable for ${address}: ${errorMessage(e)}`)
 			this.audit.write({ event: 'cl.cluster.gas.unavailable', chainId, address: lower, reason: errorMessage(e) })

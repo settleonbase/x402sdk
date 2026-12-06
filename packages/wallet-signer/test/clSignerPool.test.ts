@@ -7,6 +7,7 @@ import { Interface, getAddress, toQuantity, zeroPadValue } from 'ethers'
 import { CL_POOL_CHAIN_ID, ClSignerPool, normalizeClSignerPoolConfig, type ClSignerPoolDeps } from '../src/clSignerPool'
 import { ErrorCode } from '../src/errors'
 import type { SendRequest } from '../src/txManager'
+import { CL_CLUSTER_GAS_TARGET_WEI } from '../src/gasKeeper'
 
 const VDR = new Interface([
 	'function redeemAdmins(address) view returns (bool)',
@@ -59,7 +60,7 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 		client: 'vdr-payout', keyArray: 'cl_test', contract: CONTRACT,
 		minWallets: 2, maxWallets: 3, growAtPending: 2,
 		minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000',
-		expansion: { mode, queueAbove: 1, sustainMs: 0, cooldownMs: 1, targetGasWei: '1000', minGasWei: '10' },
+		expansion: { mode, queueAbove: 1, sustainMs: 0, cooldownMs: 1 },
 	})!
 	let stopped = false
 	const deps: ClSignerPoolDeps = {
@@ -117,7 +118,7 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 		},
 		fund: async (address) => {
 			funds.push(address)
-			balances.set(address, 100n)
+			balances.set(address, CL_CLUSTER_GAS_TARGET_WEI)
 		},
 		onActive: (address) => { activated.push(address) },
 		signQueue: () => sign,
@@ -263,7 +264,7 @@ test('CL pool does not admit a derived address from an unrelated role grant', as
 	const f = fixture(t)
 	f.latest.add(STAGED)
 	f.finalized.add(STAGED)
-	f.balances.set(STAGED, 100n)
+	f.balances.set(STAGED, CL_CLUSTER_GAS_TARGET_WEI)
 	const pool = f.create()
 	await seed(pool)
 	f.setSign(2)

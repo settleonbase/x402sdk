@@ -212,6 +212,8 @@ export class SignerService {
 				},
 				// The gas keeper's cluster top-up (R-PET23). It resolves once the wallet holds at least the cluster threshold.
 				fund: (address) => this.gasKeeper.holdClusterWallet(address),
+				// The amount an open top-up row would be reused for, so the preview shows the amount the keeper transfers (no chain read).
+				fundOpenAmountWei: (address) => this.gasKeeper.openTopupAmountWei(address),
 				// Admission of an ACTIVE wallet, the way a grant admits it (r2.7 B4b2). It reads the redeem role once and tops up before queueing.
 				onActive: (address) => this.admitClWallet(address),
 				checkEnrollment,
@@ -960,6 +962,8 @@ export class SignerService {
 	getClReadiness(client: string, trustedUnix: boolean) {
 		if (!trustedUnix || this.config.clSignerPool?.client !== client) throw denied('CL readiness observation is unavailable', { reason: 'route' })
 		this.authorizeClient(client)
+		// A read-only query is an event: it runs the one sweep deferred inside the window, if any, and reads no chain state otherwise.
+		this.gasKeeper.retryDeferredClusterHolds()
 		return this.clReadinessStatus()
 	}
 
@@ -1475,6 +1479,8 @@ export class SignerService {
 	}
 
 	getTransaction(client: string, q: { idempotencyKey?: string; hash?: string }): Partial<TxRecord> | null {
+		// A read-only query is an event: it runs the one sweep deferred inside the window, if any, and reads no chain state otherwise.
+		this.gasKeeper.retryDeferredClusterHolds()
 		const r = this.txm.get({ ...q, client })
 		if (!r || r.client !== client) return null
 		const { raw: _raw, data: _data, ...rest } = r

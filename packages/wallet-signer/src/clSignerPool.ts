@@ -6,6 +6,7 @@ import { ARRAY_NAME_RE } from './registry'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
 import type { DerivedEnrollmentFact } from './pmGrantAdmin'
+import { CL_CLUSTER_GAS_TARGET_WEI, clusterTopUpAmountWei, clusterTopUpNeeded } from './gasKeeper'
 import type { SendRequest, TxRecord } from './txManager'
 
 export const CL_POOL_CHAIN_ID = 224422
@@ -48,8 +49,6 @@ export type ClExpansionConfig = {
 	sustainMs: number
 	/** Minimum time after the last activation before the next wallet is started. */
 	cooldownMs: number
-	targetGasWei: string
-	minGasWei: string
 }
 
 export type ClSignerPoolConfig = {
@@ -74,7 +73,7 @@ export type ClSignerPoolConfig = {
 const CL_POOL_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'client', 'keyArray', 'contract', 'minWallets', 'maxWallets', 'growAtPending', 'minGasBalanceWei', 'maxGrantGasPriceWei', 'expansion', 'clusterTopUp',
 ])
-const CL_EXPANSION_CONFIG_KEYS: ReadonlySet<string> = new Set(['mode', 'queueAbove', 'sustainMs', 'cooldownMs', 'targetGasWei', 'minGasWei'])
+const CL_EXPANSION_CONFIG_KEYS: ReadonlySet<string> = new Set(['mode', 'queueAbove', 'sustainMs', 'cooldownMs'])
 
 /** Names the first key that is not in `known`, so the startup error points at the stale key (r2.7 B5g, S3-5). */
 function rejectUnknownKeys(object: Record<string, unknown>, known: ReadonlySet<string>, path: string): void {
@@ -98,23 +97,11 @@ function expansionConfig(raw: unknown): ClExpansionConfig {
 		}
 		return value
 	}
-	const wei = (key: string, fallback: string): string => {
-		const value = e[key] ?? fallback
-		if (typeof value !== 'string' || !/^[0-9]{1,78}$/.test(value) || BigInt(value) <= 0n || BigInt(value) >= 2n ** 256n) {
-			throw new Error(`config: clSignerPool.expansion.${key} must be a positive wei value`)
-		}
-		return value
-	}
-	const targetGasWei = wei('targetGasWei', '100000000000000000')
-	const minGasWei = wei('minGasWei', '1000000000000000')
-	if (BigInt(targetGasWei) < BigInt(minGasWei)) throw new Error('config: clSignerPool.expansion.targetGasWei must not be below minGasWei')
 	return {
 		mode,
 		queueAbove: integer('queueAbove', 2000),
 		sustainMs: integer('sustainMs', 30_000),
 		cooldownMs: integer('cooldownMs', 600_000),
-		targetGasWei,
-		minGasWei,
 	}
 }
 
@@ -196,6 +183,11 @@ export type ClSignerPoolDeps = {
 	grantAdmin(address: string, enrollment: DerivedEnrollmentFact): Promise<{ hash: string | null; status: string }>
 	/** Starts a gas top-up of one cluster wallet. Resolves when the gas keeper reports it funded; it may never resolve while held (r2.7 B4b2). */
 	fund(address: string): Promise<void>
+	/**
+	 * The amount an open top-up row of this wallet would be reused for, or undefined when no row is reused. Memory and the keeper state file only, no chain
+	 * read. The preview of a fund step uses it, so the shown amount is the amount the keeper transfers.
+	 */
+	fundOpenAmountWei?(address: string): string | undefined
 	/** Admits an ACTIVE wallet to the cluster, the way a grant admits it (r2.7 B4b2). */
 	onActive(address: string): void
 	/** Q_sign (r2.7 B4b1): children queued for a signing wallet plus cluster requests still waiting for one. Read locally, never from the chain. */
@@ -334,6 +326,9 @@ export type PreviewStep = {
 
 /** The answer when no signing step ran (r2.7 B5g, S3-9): the same shape as a preview without a step, so `kind` is `none`. */
 export type NoneStep = { state: 'wait' | 'blocked'; mode: 'manual' | 'auto'; kind: 'none'; reason: string }
+
+/** One local step that a step call ran: its kind, the wallet it concerns and the step id it was run under. */
+export type LocalStepReport = { kind: string; address: string; stepId: string }
 
 /** Local steps one `step` call may run ahead of the signing step (r2.7 B5g, S3-9). Each local step moves the stage on, so the bound is small. */
 const LOCAL_STEP_PASSES = 8
@@ -571,7 +566,7 @@ export class ClSignerPool {
 	 * - A local head (reserve, enroll, ...) and the local steps behind it run in this call; they sign nothing (r2.7 B5g, S3-9). The next signing step then
 	 *   needs its own approval, so this call executes no signing step. It reports `kind: none` and the local steps it ran, never a local step as executed.
 	 */
-	async step(approvedStepId: unknown): Promise<{ executed: PreviewStep | NoneStep; localSteps: string[] }> {
+	async step(approvedStepId: unknown): Promise<{ executed: PreviewStep | NoneStep; localSteps: LocalStepReport[] }> {
 		const approved = normalizeStepId(approvedStepId)
 		if (approved === undefined) throw new SignerError(ErrorCode.INVALID_PARAMS, 'approvedStepId must be 0x plus 64 hex, or 64 hex, from preview')
 		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
@@ -588,11 +583,11 @@ export class ClSignerPool {
 				await this.execute(head)
 				return { executed: this.describe(head), localSteps: [] }
 			}
-			const localSteps: string[] = []
+			const localSteps: LocalStepReport[] = []
 			let next: NextStep = head
 			for (let pass = 0; pass < LOCAL_STEP_PASSES && !isWait(next) && !next.signs; pass++) {
 				await this.execute(next)
-				localSteps.push(operatorKind(next.kind))
+				localSteps.push({ kind: operatorKind(next.kind), address: next.address, stepId: clStepId(next) })
 				next = await this.operatorStep()
 			}
 			if (isWait(next)) return { executed: { state: next.kind, mode: this.config.expansion.mode, kind: 'none', reason: next.reason }, localSteps }
@@ -615,7 +610,6 @@ export class ClSignerPool {
 			throw denied('fund step was not previewed by this process; nothing was signed', { reason: 'fund-not-previewed' })
 		}
 		if (previewed !== head.amountWei) {
-
 			throw denied('fund amount changed since preview; nothing was signed; preview again', { reason: 'fund-amount-changed' })
 		}
 		this.fundPreviews.delete(approved)
@@ -729,7 +723,7 @@ export class ClSignerPool {
 				throw denied('invalid derived CL signing wallet')
 			}
 			// The PM must hold the funds for the whole wallet: the target Gas plus three grant transactions at the price cap (r2.7 B4b2).
-			const required = BigInt(this.config.expansion.targetGasWei) + 3n * GRANT_GAS_CAP * BigInt(this.config.maxGrantGasPriceWei)
+			const required = CL_CLUSTER_GAS_TARGET_WEI + 3n * GRANT_GAS_CAP * BigInt(this.config.maxGrantGasPriceWei)
 			if (await this.balance(pm) < required) return { kind: 'wait', reason: 'pm-short' }
 			return {
 				kind: 'reserve', stage: 'planned', address, key: `cl:${registry.account}:${index}`, calldata: null, signs: false,
@@ -791,21 +785,20 @@ export class ClSignerPool {
 			}
 		}
 		const balance = await this.balance(row.address)
-		// Funded means at least the cluster threshold (PM R-SIG1o): a wallet holding 0.001–0.1 is not held for the 0.1 target. Below the threshold the
-		// gas keeper's cluster path tops it up to its target (R-PET23).
-		const minimum = BigInt(this.config.expansion.minGasWei)
+		// Funded means at least the cluster threshold, the one rule the gas keeper also uses. A wallet below it is topped up by the gas keeper to the shared target.
 		const lower = row.address.toLowerCase()
-		if (balance < minimum) {
+		if (clusterTopUpNeeded(balance)) {
 			if (this.fundSettled.has(lower)) return { kind: 'blocked', reason: 'gas-below-target' }
 			if (this.fundPending.has(lower)) return { kind: 'wait', reason: 'fund-pending' }
-			const target = BigInt(this.config.expansion.targetGasWei)
-			return this.action('fund', 'funded', row, `gas-topup:${lower}`, null, true, { amountWei: (target - balance).toString() })
+			// The same function the gas keeper uses for its transfer, so the approved amount is the transferred amount (no configured value).
+			const amount = clusterTopUpAmountWei(balance, this.deps.fundOpenAmountWei?.(row.address))
+			return this.action('fund', 'funded', row, `gas-topup:${lower}`, null, true, { amountWei: amount.toString() })
 		}
 		if (row.stage !== 'funded') return this.action('funded', 'funded', row, 'funded', null, false)
 		const [latestRedeem, latestPm, latestAdmin, anchoredAdmin] = await Promise.all([
 			this.role(row.address, 'latest'), this.role(row.pm, 'latest'), this.adminRole(row.address, 'latest'), this.adminRole(row.address, anchor),
 		])
-		if (!latestRedeem || !latestPm || !latestAdmin || !anchoredAdmin || balance < minimum) return { kind: 'wait', reason: 'readback' }
+		if (!latestRedeem || !latestPm || !latestAdmin || !anchoredAdmin || clusterTopUpNeeded(balance)) return { kind: 'wait', reason: 'readback' }
 		return this.action('activate', 'active', row, 'activate', null, false)
 	}
 

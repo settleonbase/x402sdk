@@ -190,7 +190,7 @@ async function fixture(t: TestContext) {
 		policyFile: join(dir, 'policy.json'),
 		rpc: {},
 		chains: { [String(CHAIN)]: { rpcUrls: [rpc.url] } },
-		gasKeeper: { enabled: true, refusedOwners: ['0x000000000000000000000000000000000000dead'], intervalMs: 60000, chains: {} }, // B5e S2-1: the cluster needs the keeper enabled
+		gasKeeper: { enabled: false, refusedOwners: ['0x000000000000000000000000000000000000dead'], intervalMs: 60000, chains: {} }, // The cluster switch is clSignerPool.clusterTopUp; the keeper's own timer stays off.
 		clScopeStop: true,
 		clAdmission: { ledgerId, ledgerInstanceId },
 		clSignerPool: { clusterTopUp: true,

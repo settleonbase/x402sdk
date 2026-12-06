@@ -1164,21 +1164,38 @@ export class TxManager {
 	}
 
 	/**
-	 * The stuck identification of a record whose nonce the account has used (r2.7 B5g, S3-6). Shared by the batch replay and the generic path, and run
-	 * before either replays. Returns true when the nonce is taken, so the caller must not replay; the record is STUCK when no known transaction holds it.
+	 * The stuck identification of a record whose nonce the account has used. Shared by the batch replay and the generic path, and run before either
+	 * replays. Returns true when the nonce is taken, so the caller must not replay; the record is STUCK only when no known transaction holds the nonce
+	 * and no receipt of its own hashes is visible.
 	 */
 	private async markStuckIfNonceTaken(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
 		const latest = await ctx.provider.getTransactionCount(rec.from, 'latest')
 		if (latest <= rec.nonce) return false
 		const who = await this.identifyNonce(ctx, rec)
 		if (who === 'original' || who === 'replacement' || who === 'unknown') return true
+		// A node that is behind, or has pruned its transaction index, can report a mined transaction as absent. Its receipt settles the record, so no STUCK mark is made.
+		if (await this.receiptVisible(ctx, rec)) return true
 		const updated: TxRecord = { ...rec, status: 'stuck', updatedAt: new Date().toISOString() }
 		this.state(rec.chainId, rec.from).inflight.delete(rec.id)
 		this.state(rec.chainId, rec.from).next = null
 		this.save(updated)
+		// STUCK is not a terminal status, so onTerminal does not hear it. The in-flight count fell, so the completion waiters are told.
+		this.notifyInflightRelease(rec.chainId, rec.from)
 		this.audit.write({ event: 'tx.stuck', client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, nonce: rec.nonce, hash: rec.hash, reason: 'unidentified nonce occupant' })
 		this.alerter.send('critical', `replaced:${rec.id}`, `nonce ${rec.nonce} of ${rec.from} was consumed by a transaction that is not this task`)
 		return true
+	}
+
+	/** Whether a receipt of one of the record's own hashes is visible now. A failed read answers true, so an unknown answer never becomes STUCK. */
+	private async receiptVisible(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
+		for (const hash of rec.hashes) {
+			try {
+				if (await ctx.provider.getTransactionReceipt(hash)) return true
+			} catch {
+				return true
+			}
+		}
+		return false
 	}
 
 	/** ours: this hash is in the pool or a block. nonce-used: the account nonce moved on. absent: still free. */

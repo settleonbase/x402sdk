@@ -27,6 +27,7 @@ const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
 const PASSWORD = 'b5g-review-password-123'
 const RECIPIENT = '0x000000000000000000000000000000000000dEaD'
 const HASH = `0x${'9'.repeat(64)}`
+const BLOCK = `0x${'6'.repeat(64)}`
 const batch = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
 const BATCH_DATA = batch.encodeFunctionData('withdrawNativeBatch', [[RECIPIENT], [1n]])
 
@@ -231,6 +232,7 @@ test('a batch withdraw whose nonce another transaction took becomes STUCK and is
 	const provider = {
 		getTransactionCount: async () => 6,
 		getTransaction: async () => null,
+		getTransactionReceipt: async () => null,
 		broadcastTransaction: async () => { broadcasts++; return null },
 	}
 	// No work scope is passed: the old replay branch returned on that before any stuck check.
@@ -238,4 +240,82 @@ test('a batch withdraw whose nonce another transaction took becomes STUCK and is
 	assert.equal(internals.txm.records.get(rec.id as string)?.status, 'stuck')
 	assert.equal(broadcasts, 0, 'the taken nonce is not replayed')
 	assert.equal(internals.txm.inflightCount(CHAIN, from), 0, 'the wallet no longer waits on this record')
+})
+
+/** A batch withdraw record whose nonce the account has used, for the STUCK tests below (the same shape as the STUCK test above). */
+function batchRecord(from: string, id: string): Record<string, unknown> {
+	return {
+		id, client: CLIENT, array: ARRAY, chainId: CHAIN, from, to: CONTRACT, data: BATCH_DATA, nonce: 5, hash: HASH, hashes: [HASH],
+		raw: '0x02', status: 'sent', resends: 0, createdAt: '2026-12-06T00:00:00.000Z', updatedAt: '2026-12-06T00:00:00.000Z', lastSentAt: 0, method: 'cl.withdrawNativeBatch', idempotencyKey: `${id}-key`,
+	}
+}
+
+async function settle(): Promise<void> {
+	for (let i = 0; i < 30; i++) await flush()
+}
+
+test('a batch withdraw that becomes STUCK wakes the cluster completion that waits on its wallet', async (t) => {
+	const { svc } = await service(t, { pool: false })
+	const internals = internalsOf(svc)
+	const from = internals.activeAddresses(ARRAY)[0]!
+	internals.txm.verifyPreviousTransaction = () => undefined
+	const rec = batchRecord(from, 'stuck-wake')
+	internals.txm.records.set(rec.id as string, rec)
+	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)
+	const provider = {
+		getTransactionCount: async () => 6,
+		getTransaction: async () => null,
+		getTransactionReceipt: async () => null,
+		broadcastTransaction: async () => null,
+	}
+	const completion = (internals as unknown as { clCompletion: { untilIdle(wallet: string): Promise<void> } }).clCompletion
+	let woke = false
+	void completion.untilIdle(from).then(() => { woke = true })
+	await settle()
+	assert.equal(woke, false, 'the record is still in flight, so the completion keeps waiting')
+	await internals.txm.trackAfterReceipt({ provider, cfg: { resendAfterMs: 0, maxResends: 3 } }, rec)
+	await settle()
+	assert.equal(internals.txm.records.get(rec.id as string)?.status, 'stuck')
+	assert.equal(woke, true, 'the STUCK mark releases the in-flight count, and the waiting completion resolves')
+})
+
+test('a batch withdraw whose nonce was taken, with a receipt of its own hash visible, is not STUCK and is settled by the mined path', async (t) => {
+	const { svc } = await service(t, { pool: false })
+	const internals = internalsOf(svc)
+	const from = internals.activeAddresses(ARRAY)[0]!
+	internals.txm.verifyPreviousTransaction = () => undefined
+	const rec = batchRecord(from, 'receipt-visible')
+	internals.txm.records.set(rec.id as string, rec)
+	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)
+	const receipt = { hash: HASH, from, to: CONTRACT, status: 1, blockNumber: 10, blockHash: BLOCK, gasUsed: 21000n, gasPrice: 1n, logs: [] }
+	let broadcasts = 0
+	const provider = {
+		getTransactionCount: async () => 6,
+		// The node cannot find the transaction (it is behind, or its index is pruned), but the receipt of its hash is visible.
+		getTransaction: async () => null,
+		getTransactionReceipt: async (hash: string) => (hash === HASH ? receipt : null),
+		getBlock: async (tag: unknown) => (tag === 'finalized' ? { number: 20 } : { number: 10, hash: BLOCK }),
+		broadcastTransaction: async () => { broadcasts++; return null },
+	}
+	const ctx = { provider, cfg: { resendAfterMs: 0, maxResends: 3 } }
+	await internals.txm.trackAfterReceipt(ctx, rec)
+	assert.equal(internals.txm.records.get(rec.id as string)?.status, 'sent', 'a visible receipt prevents the STUCK mark')
+	assert.equal(broadcasts, 0, 'the taken nonce is not replayed')
+	assert.equal(internals.txm.inflightCount(CHAIN, from), 1, 'the record still counts until its receipt is settled')
+	// The next pass reads the same receipt through the mined path.
+	;(internals.txm as unknown as { chains: Map<number, unknown> }).chains.set(CHAIN, ctx)
+	await (internals.txm as unknown as { track(record: Record<string, unknown>): Promise<void> }).track(rec)
+	assert.equal(internals.txm.records.get(rec.id as string)?.status, 'mined')
+	assert.equal(internals.txm.inflightCount(CHAIN, from), 0)
+})
+
+test('a transaction query and a readiness query each hand the gas keeper one read-only event', async (t) => {
+	const { svc } = await service(t, { pool: true })
+	const keeper = (svc as unknown as { gasKeeper: { retryDeferredClusterHolds(): void } }).gasKeeper
+	let events = 0
+	t.mock.method(keeper, 'retryDeferredClusterHolds', () => { events++ })
+	svc.getTransaction(CLIENT, { idempotencyKey: 'no-such-key' })
+	assert.equal(events, 1, 'a transaction query is an inbound read-only event')
+	svc.getClReadiness(CLIENT, true)
+	assert.equal(events, 2, 'a readiness query is an inbound read-only event')
 })

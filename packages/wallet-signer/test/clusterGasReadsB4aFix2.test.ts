@@ -201,7 +201,7 @@ async function fixture(t: TestContext) {
 		policyFile: join(dir, 'policy.json'),
 		rpc: {},
 		chains: { [String(CHAIN)]: { rpcUrls: [rpc.url] } },
-		gasKeeper: { enabled: true, refusedOwners: ['0x000000000000000000000000000000000000dead'], intervalMs: 60000, chains: {} }, // B5e S2-1: the cluster needs the keeper enabled
+		gasKeeper: { enabled: false, refusedOwners: ['0x000000000000000000000000000000000000dead'], intervalMs: 60000, chains: {} }, // The cluster switch is clSignerPool.clusterTopUp; the keeper's own timer stays off.
 		clScopeStop: true,
 		clAdmission: { ledgerId, ledgerInstanceId },
 		clSignerPool: { clusterTopUp: true,
@@ -252,6 +252,47 @@ test('B4a-fix2 service: unlock reads each ACTIVE member once, and later dispatch
 	await f.svc.gasKeeper.runOnce()
 	const after = [touches(f.calls, w1), touches(f.calls, w2), touches(f.calls, w3)]
 	assert.deepEqual(after, before, 'no cluster wallet balance or role read happens on ticks or keeper passes')
+})
+
+/**
+ * Counts the timers that product code arms: a setTimeout or setInterval whose caller is compiled product code (dist/src). Timers armed by the test, by
+ * the RPC client or by Node itself are not counted.
+ */
+function countProductTimers() {
+	const original = { setTimeout: globalThis.setTimeout, setInterval: globalThis.setInterval }
+	const counter = {
+		count: 0,
+		restore() {
+			globalThis.setTimeout = original.setTimeout
+			globalThis.setInterval = original.setInterval
+		},
+	}
+	const fromProduct = (): boolean => {
+		const caller = (new Error().stack ?? '').split('\n')[3] ?? ''
+		return /\/dist\/src\//.test(caller) && !caller.includes('node_modules')
+	}
+	globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => { if (fromProduct()) counter.count++; return original.setTimeout(...args) }) as unknown as typeof setTimeout
+	globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => { if (fromProduct()) counter.count++; return original.setInterval(...args) }) as unknown as typeof setInterval
+	return counter
+}
+
+test('unlock, admission, a mined grant and a Gas check arm no timer from product code on the cluster path', async (t) => {
+	const timers = countProductTimers()
+	try {
+		const f = await fixture(t)
+		const [w1, w2, w3] = f.members as [string, string, string]
+		const cluster = () => f.internals.clCluster!
+		assert.ok(await waitUntil(() => cluster().hasMember(w1) && cluster().hasMember(w2), 5_000), 'unlock admits the redeemable members')
+		const pm = f.internals.requireUnlocked().pm
+		// The role is on chain before the grant is mined: a mined grant admits the wallet only when its redeem role reads true.
+		f.redeemable.add(w3.toLowerCase())
+		f.internals.txm.save(grantRecord(pm, w3, 'mined'))
+		assert.ok(await waitUntil(() => cluster().hasMember(w3), 5_000), 'a mined grant admits its wallet')
+		await f.svc.gasKeeper.holdClusterWallet(w1)
+		assert.equal(timers.count, 0, 'the cluster path armed no timer from product code')
+	} finally {
+		timers.restore()
+	}
 })
 
 test('B4a-fix3 service: a wallet is admitted when its PM grant is mined, never before, and never by a timer', async (t) => {
