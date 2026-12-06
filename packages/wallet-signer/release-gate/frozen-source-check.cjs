@@ -9,7 +9,7 @@
 //   1  closure and marker coverage (gate.cjs check 1) on a copy of the package
 //   2  strip and rescan (gate.cjs check 2) on the copy
 //   3  formal build, service switches and dependency locks (gate.cjs check 3) on the copy
-//   4  negative controls NC1-NC10: each planted defect on its own copy must be reported by the detectors
+//   4  negative controls NC1-NC13: each planted defect on its own copy must be reported by the detectors
 //   Check 1 resolves typescript from the export's package directory (the --work copy has no node_modules). An
 //   unresolvable typescript is a FAIL, never a skip (NC10 plants this case).
 // Exit codes: 0 RESULT PASS, 1 RESULT FAIL, 2 usage error or unreadable input. The last line is always RESULT.
@@ -114,6 +114,34 @@ const SCENARIOS = [
 			return empty
 		},
 		expect: (t) => t.includes('TypeScript closure cross-check cannot run'),
+	},
+	{
+		id: 'NC11',
+		text: 'unregistered detector literal in a release-gate file is reported (judgement rule A)',
+		// The planted token is taken from the registry at run time, so no literal absent from this file's registration
+		// is written into this source. It is the first excluded token that this file does not register.
+		plant: (dir) => {
+			const reg = readRegistry(dir)
+			const own = new Set(reg.detectorLiterals.filter((e) => e.file === 'frozen-source-check.cjs').map((e) => e.literal))
+			const token = reg.excludedTokens.find((t) => !own.has(t))
+			fs.appendFileSync(path.join(dir, 'release-gate', 'frozen-source-check.cjs'), `\nconst nc11 = '${token}' // NCPLANT11\n`)
+		},
+		expect: (t) => /NCPLANT11/.test(t) && t.includes('unregistered detector literal'),
+	},
+	{
+		id: 'NC12',
+		text: 'a registered detector literal moved into the product path is reported (waiver is bound to the detector path)',
+		plant: (dir) => fs.writeFileSync(path.join(dir, 'src', 'NCPLANT12.ts'), "export const nc12 = 'allowUnsafeTestInit' // NCPLANT12\n"),
+		expect: (t) => /NCPLANT12/.test(t) && t.includes('known test hook outside a marker'),
+	},
+	{
+		id: 'NC13',
+		text: 'QA switch in the formal build script under release/ is reported',
+		plant: (dir) => {
+			fs.mkdirSync(path.join(dir, 'release'), { recursive: true })
+			fs.writeFileSync(path.join(dir, 'release', 'NCPLANT13.sh'), '#!/bin/bash\nnode build.js --unsafe-test-init # NCPLANT13\n')
+		},
+		expect: (t) => /NCPLANT13/.test(t) && t.includes('carries a QA switch'),
 	},
 ]
 

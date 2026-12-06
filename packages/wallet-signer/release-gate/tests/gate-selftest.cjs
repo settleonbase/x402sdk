@@ -3,11 +3,13 @@
 // Self-test for the wallet-signer release gate (r2.7 G1). No arguments; the working directory does not matter.
 // Assertions:
 //   1. Positive: a clean fixture package passes the frozen check (rc 0, last line RESULT: PASS).
-//   2. Negative controls NC1-NC10: each defect planted into a fixture copy fails the check (rc 1), and the
+//   2. Negative controls NC1-NC13: each defect planted into a fixture copy fails the check (rc 1), and the
 //      detector output names the planted defect.
 //   3. Usage: no arguments, --work inside the export, and a non-empty --work are rejected (rc 2).
 //   4. Stripper: nested and unclosed markers throw; pure deletion keeps every other line verbatim.
 //   5. TypeScript closure cross-check on the fixture, asserted only when typescript resolves from it.
+//   6. checkNoWebSocket (r2.7 G3): source-scan probe exemptions bound to test/acceptance, and the --dist product scan
+//      with its positive and planted negative controls (typescript must resolve from the fixture; never skipped).
 // Information only (not asserted): the frozen check and the gate run on this package as it stands in the working tree.
 // Fixtures live in an OS temporary directory and are removed before exit. The last line is always RESULT.
 const fs = require('node:fs')
@@ -203,6 +205,67 @@ try {
 		negTs.problems.some((p) => p.includes('TypeScript closure cross-check cannot run')) && negTs.summary.includes('cannot run'),
 		negTs.summary,
 	)
+
+	// 6. checkNoWebSocket (r2.7 G3): the source scan with path-bound probe exemptions, and the --dist product scan.
+	// Each fixture reproduces the repository layout the checker reads; typescript must resolve from the fixture.
+	const WS_FILES = {
+		'src/main.ts': "import './noWebSocket'\nexport {}\n",
+		'src/wsctl.ts': "import './noWebSocket'\nexport {}\n",
+		'src/noWebSocket.ts': fs.readFileSync(path.join(PKG, 'src', 'noWebSocket.ts'), 'utf8'),
+		'p0/p0Plan.ts': "import '../src/noWebSocket'\nexport {}\n",
+		'dist/src/main.js': "require('./noWebSocket')\n",
+		'dist/src/wsctl.js': "require('./noWebSocket')\n",
+		'dist/src/noWebSocket.js': "'use strict'\n",
+		'dist/p0/p0Plan.js': "require('../src/noWebSocket')\n",
+		'deploy/wallet-signer.service': '[Service]\nExecStart=/usr/bin/node --require /opt/ws/dist/src/noWebSocket.js /opt/ws/dist/src/main.js\n',
+		'deploy/lab-mining-pool/wallet-signer-lab.service': '[Service]\nExecStart=/usr/bin/node --require /opt/ws/dist/src/noWebSocket.js /opt/ws/dist/src/main.js\n',
+	}
+	const writeTree = (root, files) => {
+		for (const [rel, text] of Object.entries(files)) {
+			fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true })
+			fs.writeFileSync(path.join(root, rel), text)
+		}
+	}
+	const wsFixture = (name, extra) => {
+		const pkg = path.join(base, name, 'packages', 'wallet-signer')
+		writeTree(pkg, { ...WS_FILES, ...extra })
+		fs.mkdirSync(path.join(pkg, 'scripts'), { recursive: true })
+		fs.copyFileSync(path.join(PKG, 'scripts', 'checkNoWebSocket.mjs'), path.join(pkg, 'scripts', 'checkNoWebSocket.mjs'))
+		if (fs.existsSync(path.join(PKG, 'node_modules'))) fs.symlinkSync(path.join(PKG, 'node_modules'), path.join(pkg, 'node_modules'), 'dir')
+		return path.join(pkg, 'scripts', 'checkNoWebSocket.mjs')
+	}
+	const runNows = (script, args = []) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', timeout: 300000 })
+	const nowsOut = (r) => `${r.stdout || ''}${r.stderr || ''}`
+	const wsBase = wsFixture('ws-base', {})
+	const nowsBase = runNows(wsBase)
+	check('checkNoWebSocket source scan: clean fixture layout passes, rc 0', nowsBase.status === 0, `rc=${nowsBase.status} ${nowsOut(nowsBase).slice(-400)}`)
+	const nowsSrc = runNows(wsFixture('ws-src-probe', { 'src/noWebSocketProbe.mjs': "export const ws = new WebSocket('ws://127.0.0.1:9')\n" }))
+	check(
+		'checkNoWebSocket negative (b): a probe-named file under src/ is scanned and reported, rc 1 (exemption is by path)',
+		nowsSrc.status === 1 && nowsOut(nowsSrc).includes('packages/wallet-signer/src/noWebSocketProbe.mjs:'),
+		`rc=${nowsSrc.status}`,
+	)
+	const nowsAcc = runNows(wsFixture('ws-acc-probe', { 'test/acceptance/noWebSocketProbe.mjs': "export const ws = new WebSocket('ws://127.0.0.1:9')\n" }))
+	check('checkNoWebSocket: the same probe under test/acceptance/ stays exempt, rc 0', nowsAcc.status === 0, `rc=${nowsAcc.status}`)
+	const prodFiles = {
+		'dist/src/main.js': WS_FILES['dist/src/main.js'],
+		'dist/src/wsctl.js': WS_FILES['dist/src/wsctl.js'],
+		'dist/src/noWebSocket.js': WS_FILES['dist/src/noWebSocket.js'],
+	}
+	const prodOk = path.join(base, 'ws-prod-ok')
+	writeTree(prodOk, prodFiles)
+	const nowsDistOk = runNows(wsBase, ['--dist', prodOk])
+	check('checkNoWebSocket --dist: a formal product without dist/p0 passes, rc 0', nowsDistOk.status === 0, `rc=${nowsDistOk.status} ${nowsOut(nowsDistOk).slice(-400)}`)
+	const prodPlant = path.join(base, 'ws-prod-plant')
+	writeTree(prodPlant, { ...prodFiles, 'dist/src/extra.js': "const ws = new WebSocket('wss://127.0.0.1:9')\n" })
+	const nowsDistPlant = runNows(wsBase, ['--dist', prodPlant])
+	check(
+		'checkNoWebSocket --dist negative (a): a WebSocket use planted in the product is reported, rc 1',
+		nowsDistPlant.status === 1 && nowsOut(nowsDistPlant).includes('dist/src/extra.js:'),
+		`rc=${nowsDistPlant.status}`,
+	)
+	const nowsUsage = runNows(wsBase, ['--dist'])
+	check('checkNoWebSocket --dist without a path is rejected, rc 2', nowsUsage.status === 2, `rc=${nowsUsage.status}`)
 
 	process.stdout.write('[selftest] INFO working-tree package, frozen check (not asserted):\n')
 	const probe = runChecker(ROOT, path.join(base, 'work-probe'))

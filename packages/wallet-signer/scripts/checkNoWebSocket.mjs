@@ -19,6 +19,18 @@ const worktree = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../
 const WIP_SHA256 = '4e66e94ce6a93eaa5c526b5446fd024baeb1ac271260af9b43043e13039625ff'
 const failures = []
 const businessFindings = []
+// --dist <product root> (r2.7 G3): scan <product root>/dist as the formal product instead of the source tree. The
+// entries main.js and wsctl.js must exist; dist/p0/p0Plan.js may be absent because the formal build does not ship p0.
+// Every other check runs unchanged.
+const distFlag = process.argv.indexOf('--dist')
+const distArg = distFlag >= 0 ? process.argv[distFlag + 1] : undefined
+if (distFlag >= 0 && (!distArg || distArg.startsWith('--'))) {
+	console.error('usage: checkNoWebSocket.mjs [--dist <product root>]')
+	process.exit(2)
+}
+const distRoot = distArg ? path.resolve(distArg) : null
+const displayRoot = distRoot ?? worktree
+console.log(`mode=${distRoot ? 'formal-dist' : 'source'}`)
 
 function fail(message) {
 	failures.push(message)
@@ -266,24 +278,26 @@ const allow = new Set(['noWebSocket.ts', 'noWebSocket.js', '.noWebSocket.probe-c
 const ACCEPTANCE_DIR = 'packages/wallet-signer/test/acceptance'
 const acceptanceProbes = new Set(['noWebSocketProbe.mjs', 'noWebSocketEsmProbe.mjs', 'noWebSocketCjsProbe.mjs', 'httpRpcReconnectAcceptance.js', 'httpRpcDisconnectAcceptance.js'])
 const scanned = []
-for (const pkg of packages) {
-	for (const rel of ['src', 'p0', 'test', 'dist']) {
-		const root = path.join(worktree, pkg, rel)
-		const files = []
-		walk(root, files)
-		for (const file of files) {
-			scanned.push(path.relative(worktree, file))
-			const base = path.basename(file)
-			const text = fs.readFileSync(file, 'utf8')
-			const inAcceptance = acceptanceProbes.has(base) && path.relative(worktree, path.dirname(file)).split(path.sep).join('/') === ACCEPTANCE_DIR
-				if (allow.has(base) || inAcceptance) {
-				if (/\beval\s*\(|\bnew\s+Function\s*\(/.test(text)) fail(`${file}: enforcement or probe uses eval or new Function`)
-				continue
-			}
-			businessFindings.push(...scan(text, path.relative(worktree, file)))
+const scanJobs = distRoot
+	? [path.join(distRoot, 'dist')]
+	: packages.flatMap((pkg) => ['src', 'p0', 'test', 'dist'].map((rel) => path.join(worktree, pkg, rel)))
+if (distRoot && !fs.existsSync(scanJobs[0])) fail(`${scanJobs[0]}: formal product has no dist directory`)
+for (const root of scanJobs) {
+	const files = []
+	walk(root, files)
+	for (const file of files) {
+		scanned.push(path.relative(displayRoot, file))
+		const base = path.basename(file)
+		const text = fs.readFileSync(file, 'utf8')
+		const inAcceptance = acceptanceProbes.has(base) && path.relative(worktree, path.dirname(file)).split(path.sep).join('/') === ACCEPTANCE_DIR
+		if (allow.has(base) || inAcceptance) {
+			if (/\beval\s*\(|\bnew\s+Function\s*\(/.test(text)) fail(`${file}: enforcement or probe uses eval or new Function`)
+			continue
 		}
+		businessFindings.push(...scan(text, path.relative(displayRoot, file)))
 	}
 }
+if (distRoot && scanned.length === 0) fail(`${distRoot}: no compiled files under dist`)
 
 const entries = [
 	['packages/wallet-signer/src/main.ts', './noWebSocket', 'packages/wallet-signer/dist/src/main.js'],
@@ -293,12 +307,14 @@ const entries = [
 if (oraclePresent) entries.push(['packages/conet-oracle-daemon/src/main.ts', './noWebSocket', 'packages/conet-oracle-daemon/dist/src/main.js'])
 else console.log('SKIPPED oracle_entry: packages/conet-oracle-daemon/src/main.ts absent')
 console.log('covered_entries:')
-for (const [src, spec, dist] of entries) {
+for (const [src, spec, dist] of entries.filter(([, , d]) => !distRoot || d.startsWith('packages/wallet-signer/'))) {
 	console.log(`- ${src} -> ${dist}`)
 	if (firstImport(path.join(worktree, src)) !== spec) fail(`${src}: first import is not ${spec}`)
-	const distPath = path.join(worktree, dist)
-	if (!fs.existsSync(distPath)) fail(`${dist}: missing compiled entry; run tsc before this check`)
-	else if (!firstRequire(distPath).endsWith('noWebSocket')) fail(`${dist}: first require is not the guard (${firstRequire(distPath)})`)
+	const distPath = distRoot ? path.join(distRoot, dist.replace('packages/wallet-signer/', '')) : path.join(worktree, dist)
+	if (!fs.existsSync(distPath)) {
+		if (distRoot && dist.endsWith('/p0/p0Plan.js')) console.log(`formal product omits ${dist} (p0 is not shipped)`)
+		else fail(`${dist}: missing compiled entry; run tsc before this check`)
+	} else if (!firstRequire(distPath).endsWith('noWebSocket')) fail(`${dist}: first require is not the guard (${firstRequire(distPath)})`)
 }
 
 const startups = [

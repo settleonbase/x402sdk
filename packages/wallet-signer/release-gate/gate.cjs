@@ -6,12 +6,13 @@
 //   0  pins: every release-gate file matches GATE.expected.sha256, and no unpinned file exists
 //   1  closure and marker coverage: src .ts files equal the registered closure; marker structure; excluded
 //      identifiers outside markers; TypeScript API cross-check of the closure (mandatory: typescript must resolve from
-//      tsFrom, default the package directory; an unresolvable typescript FAILs, never skips)
+//      tsFrom, default the package directory; an unresolvable typescript FAILs, never skips); detector literals in
+//      release-gate registered per file with exact counts and file sha256 (judgement rule A)
 //   2  after pure-deletion stripping: no excluded identifiers; generic QA hits are waived only by reviewed entries
 //      (file sha256 bound, hit count exact); process.env reads limited to the whitelist; production anchors present;
 //      imports stay inside src and on registered dependencies
 //   3  formal build and service switches: tsconfig.release.json, formal build script, dependency pins and lockfile
-//      sources, deployment files free of QA switches, KDF floor
+//      sources, deployment files and the release/ build script free of QA switches, KDF floor
 // Usage: node release-gate/gate.cjs <package directory>
 // Exit codes: 0 PASS, 1 FAIL, 2 usage error. frozen-source-check.cjs runs these same functions on export copies.
 const fs = require('node:fs')
@@ -181,6 +182,57 @@ function checkTypeScriptClosure(ctx, tsFrom) {
 	return { note: `ran (${reached.size} file(s) reached)`, problems }
 }
 
+// Detector literals (judgement rule A): every excluded token written in release-gate code (the detectors and their
+// negative controls) is registered per file with its occurrence count and the file sha256. An unregistered literal,
+// a count that differs, a changed file or a stale entry FAILs. The closure scan is unchanged; this scan covers only
+// release-gate itself. The data files (the registry and the pin file) are not scanned.
+const DATA_FILES = new Set(['exclusion-list.json', PIN_FILE])
+function checkDetectorLiterals(ctx) {
+	const { reg, pkgDir } = ctx
+	const gateDir = path.join(pkgDir, 'release-gate')
+	const tokens = reg.excludedTokens || []
+	const entries = reg.detectorLiterals || []
+	const problems = []
+	const keys = entries.map((e) => `${e.file}\u0000${e.literal}`)
+	if (new Set(keys).size !== keys.length) problems.push('duplicate detector literal entry in exclusion-list.json')
+	const files = walk(gateDir).filter((f) => !DATA_FILES.has(f))
+	const counted = new Map()
+	let occurrences = 0
+	for (const rel of files) {
+		const file = path.join(gateDir, rel)
+		const text = fs.readFileSync(file, 'utf8')
+		const lines = text.split('\n')
+		const actual = sha256(file)
+		for (const token of tokens) {
+			const n = text.split(token).length - 1
+			if (n === 0) continue
+			occurrences += n
+			counted.set(`${rel}\u0000${token}`, n)
+			const where = lines
+				.map((l, i) => (l.includes(token) ? `${i + 1}: ${l.trim().slice(0, 160)}` : null))
+				.filter(Boolean)
+				.join(' | ')
+			const at = `release-gate/${rel} "${token}" x${n} at line ${where}`
+			const entry = entries.find((e) => e.file === rel && e.literal === token)
+			if (!entry) problems.push(`unregistered detector literal: ${at}`)
+			else {
+				if (!entry.reason || !String(entry.reason).trim()) problems.push(`detector literal without reason: release-gate/${rel} "${token}"`)
+				if (entry.sha256 !== actual) problems.push(`detector literal waiver void: release-gate/${rel} "${token}" registered sha256 ${entry.sha256}, actual ${actual}`)
+				if (entry.count !== n) problems.push(`detector literal count mismatch: ${at}; registered ${entry.count}, found ${n}`)
+			}
+		}
+	}
+	for (const e of entries) {
+		if (!counted.has(`${e.file}\u0000${e.literal}`)) problems.push(`stale detector literal entry (no occurrence): release-gate/${e.file} "${e.literal}"`)
+	}
+	return {
+		problems,
+		occurrences,
+		files: files.length,
+		summary: `detector literal occurrences ${occurrences} in ${files.length} release-gate file(s), registered entries ${entries.length}`,
+	}
+}
+
 // Check 1.
 function checkCoverage(ctx, opts = {}) {
 	const { reg, ts, other } = ctx
@@ -213,10 +265,12 @@ function checkCoverage(ctx, opts = {}) {
 	}
 	const tsc = checkTypeScriptClosure(ctx, opts.tsFrom || ctx.pkgDir)
 	problems.push(...tsc.problems)
+	const det = checkDetectorLiterals(ctx)
+	problems.push(...det.problems)
 	return {
 		id: 1,
 		label: 'QA configuration coverage',
-		summary: `${ts.length} closure .ts file(s), ${spans} marker span(s), excluded identifiers outside markers ${outside}, TypeScript closure cross-check ${tsc.note}`,
+		summary: `${ts.length} closure .ts file(s), ${spans} marker span(s), excluded identifiers outside markers ${outside}, TypeScript closure cross-check ${tsc.note}; ${det.summary}`,
 		problems,
 	}
 }
@@ -398,10 +452,18 @@ function checkSwitches(ctx) {
 			}
 		})
 	}
+	// The formal build script lives in release/ and must not carry a QA switch either.
+	const releaseRoot = path.join(pkgDir, 'release')
+	const releaseFiles = fs.existsSync(releaseRoot) ? walk(releaseRoot) : []
+	for (const f of releaseFiles) {
+		fs.readFileSync(path.join(releaseRoot, f), 'utf8').split('\n').forEach((line, i) => {
+			if (tokens.some((t) => line.includes(t))) problems.push(`build script carries a QA switch: release/${f}:${i + 1}: ${line.trim()}`)
+		})
+	}
 	return {
 		id: 3,
 		label: 'formal build, service switches and dependency locks',
-		summary: `${RELEASE_TSCONFIG} and build:release checked; lock entries ${lockEntries}; deployment files ${deployFiles.length}`,
+		summary: `${RELEASE_TSCONFIG} and build:release checked; lock entries ${lockEntries}; deployment files ${deployFiles.length}; release files ${releaseFiles.length}`,
 		problems,
 	}
 }

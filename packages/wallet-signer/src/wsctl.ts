@@ -32,6 +32,24 @@ function opt(name: string): string | undefined {
 	return v
 }
 
+// Every option this build accepts. main() refuses any other token that starts with "--" before a command runs.
+const KNOWN_OPTIONS = new Set([
+	'--config',
+	'--socket',
+	'--restore',
+	'--confirm-signer-stopped',
+	'--confirm-no-prior-cl-obligations',
+	'--checkpoint',
+	'--request-id',
+	'--count',
+	'--chains',
+	'--limit',
+	// @qa-begin
+	'--password-stdin',
+	'--unsafe-test-init',
+	// @qa-end
+])
+
 const configPath = opt('--config') ?? process.env.WALLET_SIGNER_CONFIG ?? '/etc/wallet-signer/config.json'
 // @qa-begin
 const passwordStdin = flag('--password-stdin')
@@ -275,6 +293,9 @@ async function cmdClVerifyInstance(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+	// Refused before any command runs: no passphrase is read, no vault is created, no data directory is written.
+	const refused = argv.find((token) => token.startsWith('--') && !KNOWN_OPTIONS.has(token))
+	if (refused !== undefined) throw new Error(`unknown option: ${refused}`)
 	const socketOverride = opt('--socket')
 	const sock = () => socketOverride ?? loadConfig(configPath).adminSocket
 	const [cmd, sub, ...rest] = argv
