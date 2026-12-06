@@ -130,6 +130,18 @@ export function clBatchMaxItems(rules: readonly ClPolicyRuleShape[], contract: s
 	return Math.min(...items)
 }
 
+/** Fee ceiling of the batch withdraw on chain 224422, in Gwei (r2.7 B5e, B0 F). The canonical batch rule must carry it. */
+export const CL_WITHDRAW_MAX_GAS_PRICE_GWEI = 0.03
+
+/**
+ * True when the grant carries the batch withdraw fee ceiling on chain 224422: present, positive and at most 0.03 Gwei (r2.7 B5e, S2-6). Without it the
+ * batch rule is not offered, so withdraw is refused and readiness reports batch-policy-not-canonical.
+ */
+export function clBatchPriceCapOk(maxGasPriceGwei: Readonly<Record<string, number>> | undefined): boolean {
+	const cap = maxGasPriceGwei?.[String(CL_CHAIN_ID)]
+	return typeof cap === 'number' && Number.isFinite(cap) && cap > 0 && cap <= CL_WITHDRAW_MAX_GAS_PRICE_GWEI
+}
+
 const settledEvent = new Interface(['event NodeRewardSettled(uint256 indexed guardianId,address indexed beneficiary,uint256 amount,bytes32 indexed eventKey)'])
 const skippedEvent = new Interface(['event NodeRewardBeneficiaryMismatch(uint256 indexed guardianId,bytes32 indexed eventKey,address expectedBeneficiary,address actualBeneficiary)'])
 const settledTopic = settledEvent.getEvent('NodeRewardSettled')!.topicHash

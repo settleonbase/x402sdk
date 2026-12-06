@@ -47,11 +47,11 @@ import { openVault, readVaultFile } from './vault'
 import { openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { WalletCluster, type ClusterLease } from './walletCluster'
-import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, clWithdrawRequeues, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
+import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, clWithdrawRequeues, clWithdrawStopIdentity, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
 
 /** A settlement child prepared inside the job scope and ready for a cluster lease (r2.7 B3b). */
 type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint> }
-import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
+import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
 
@@ -236,7 +236,8 @@ export class SignerService {
 		)
 		// CL cluster wallets are the ACTIVE members of the CL pool array. Their top-up is separate from the Lab post-sign path (r2.7 B4a).
 		// Every post-use Gas read of a cluster wallet feeds the pool's recorded balance (r2.7 B4b1). The pool reads nothing per request.
-		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => this.clPool?.noteBalance(address, balance))
+		// The keeper's enabled flag gates every cluster top-up attempt (r2.7 B5e, S2-1). Off means no wallet is funded from the PM.
+		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => this.clPool?.noteBalance(address, balance), config.gasKeeper.enabled === true)
 		// A PM grant mined on chain admits its wallet at once, as an unlock would (r2.7 B4a-fix3). Memory-only listener: no timer, no chain read here.
 		this.txm.onTerminal((rec) => this.onPmGrantTerminal(rec))
 		this.txm.setPostSignHook(async (_client, address, internal) => {
@@ -764,7 +765,7 @@ export class SignerService {
 		return result
 	}
 
-	private openClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method'>, forSigning = true): ClaimStopObservationLease {
+	private openClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method'> & { data?: string }, forSigning = true): ClaimStopObservationLease {
 		const observation = this.config.claimStopObservation
 		const pool = this.config.clSignerPool
 		if (this.config.clScopeStop !== true || !observation || !pool || !this.clAdmission || (forSigning && this.state !== 'unlocked')) throw denied('CL route or STOP observation is unavailable')
@@ -773,7 +774,8 @@ export class SignerService {
 		const identity = request.method === 'clPool.addRedeemAdmin' && request.client === 'cl-pool-redeem-admin' && request.array === 'PM' &&
 			request.chainId === CL_CHAIN_ID && request.to.toLowerCase() === pool.contract.toLowerCase()
 			? { client: pool.client, array: pool.keyArray, chainId: CL_CHAIN_ID, idempotencyKey: 'vdr-settle:cl-pool-stop-check' }
-			: request
+			// The batch withdraw reads the same pool STOP observation at intake, before each send, before signing and before broadcast (r2.7 B5e, S1-1).
+			: clWithdrawStopIdentity(request, pool) ?? request
 		const lease = openClaimStopObservation(identity, observation)
 		if (!lease) throw denied('CL STOP state binding is unknown')
 		return lease
@@ -828,6 +830,8 @@ export class SignerService {
 		if (!authentication || !this.guardedClIngress || !work || !this.clPool || !cluster || this.config.clWithdrawBatch !== true || this.config.clScopeStop !== true) {
 			throw denied('CL withdraw admission is unavailable', { reason: 'policy' })
 		}
+		// Without the gas keeper no cluster wallet is topped up, so a withdraw could never be paid. Refused before any other step (r2.7 B5e, S2-1).
+		if (this.config.gasKeeper.enabled !== true) throw denied('CL withdraw requires the gas keeper', { reason: 'policy' })
 		this.authorizeClient(client)
 		const chainId = p.chainId === undefined ? CL_CHAIN_ID : Number(p.chainId)
 		const identity = parseClWithdrawRequest(p, this.clPool.config.contract, chainId)
@@ -844,7 +848,7 @@ export class SignerService {
 		}
 		const known = this.clWithdrawQueued.get(seen)
 		if (known) return sameRequest(known)
-		const stop = this.withdrawStop(() => this.openClStop({ client, array: identity.array, chainId, to: identity.to, idempotencyKey: identity.key }, false))
+		const stop = this.withdrawStop(() => this.openClStop({ client, array: identity.array, chainId, to: identity.to, idempotencyKey: identity.key, data: identity.data }, false))
 		try { await stop.recheck().catch((error: unknown) => { throw withdrawDenied('stop', error) }) }
 		finally { stop.close() }
 		// The STOP check awaited, so duplicate and capacity are decided again on the synchronous path that queues the request.
@@ -961,6 +965,8 @@ export class SignerService {
 		if (!route) return 0
 		const grant = this.policy.client(route.client)?.arrays[route.keyArray]
 		if (grant?.chains.includes(CL_CHAIN_ID) !== true) return 0
+		// A route that does not offer the canonical batch (including a missing fee ceiling, B5e S2-6) has no bound to report.
+		if (!this.clPolicyShape().batch) return 0
 		return Math.min(CL_WITHDRAW_MAX_ITEMS, clBatchMaxItems(grant.allow, route.contract))
 	}
 
@@ -986,7 +992,9 @@ export class SignerService {
 		if (!route) return none
 		const grant = this.policy.client(route.client)?.arrays[route.keyArray]
 		if (grant?.chains.includes(CL_CHAIN_ID) !== true) return none
-		return clRouteShape(grant.allow, route.contract)
+		const shape = clRouteShape(grant.allow, route.contract)
+		// The batch rule also needs the 0.03 Gwei fee ceiling on chain 224422 (r2.7 B5e, S2-6). Without it batch is false and withdraw is not offered.
+		return { guarded: shape.guarded, batch: shape.batch && clBatchPriceCapOk(grant.maxGasPriceGwei) }
 	}
 
 	private hasGuardedClPolicy(): boolean {
@@ -1008,7 +1016,8 @@ export class SignerService {
 				return list
 			},
 			// Queued requests are not leased while the CL scope is stopped. The admission generation is null unless the fence is open (r2.7 B3c).
-			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined && this.clStop.admissionGeneration() !== null,
+			// No wallet is leased while the gas keeper is disabled, since no cluster wallet could be topped up (r2.7 B5e, S2-1).
+			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined && this.clStop.admissionGeneration() !== null && this.config.gasKeeper.enabled === true,
 			audit: (event) => this.audit.write(event as never),
 			// Q_sign is evaluated on queue events only (r2.7 B4b2): every enqueue and lease of a cluster request reports here.
 			queueChanged: () => pool.noteQueue(),

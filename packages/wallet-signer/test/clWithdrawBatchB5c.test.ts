@@ -76,7 +76,8 @@ function answer(method: string, params: unknown[], chain: Chain): unknown {
 			return '0x' + RECEIPT_BLOCK.toString(16)
 		case 'eth_gasPrice':
 		case 'eth_maxPriorityFeePerGas':
-			return '0x3b9aca00'
+			// 0.01 Gwei, under the 0.03 Gwei batch fee ceiling the canonical rule now requires (r2.7 B5e, S2-6). Was 1 Gwei (0x3b9aca00).
+			return '0x989680'
 		case 'eth_getBalance':
 			return '0x3635c9adc5dea00000'
 		case 'eth_getTransactionCount':
@@ -163,8 +164,9 @@ const batchRule = {
 }
 
 /** An unlocked service with the CL cluster attached. The fence is a pass-through that records routes. Wallets join the cluster only when `wallets` is true. */
-async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: boolean } = {}) {
-	const { wallets = true, realFence = false } = opts
+/** `keeper` is config.gasKeeper.enabled (default on, B5e S2-1): the cluster leases and tops up only with the keeper enabled. */
+async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: boolean; keeper?: boolean } = {}) {
+	const { wallets = true, realFence = false, keeper = true } = opts
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5c-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
@@ -208,7 +210,7 @@ async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: bo
 	writeFileSync(join(dir, 'vault.json'), await createVaultJson(mnemonicToEntropyBytes(phrase), PASSWORD, 2 ** 12), { mode: 0o600 })
 	writeFileSync(join(dir, 'policy.json'), JSON.stringify({
 		version: 1,
-		clients: { [CLIENT]: { arrays: { [ARRAY]: { chains: [CHAIN], maxInflightPerKey: 8, allow: [batchRule] } } } },
+		clients: { [CLIENT]: { arrays: { [ARRAY]: { chains: [CHAIN], maxInflightPerKey: 8, allow: [batchRule], maxGasPriceGwei: { [String(CHAIN)]: 0.03 } } } } },
 	}))
 	const ledgerId = 'cd'.repeat(16)
 	const ledgerInstanceId = initializeClAdmission(dir, { ledgerId })
@@ -219,7 +221,7 @@ async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: bo
 		policyFile: join(dir, 'policy.json'),
 		rpc: {},
 		chains: { [String(CHAIN)]: { rpcUrls: [rpc.url] } },
-		gasKeeper: { enabled: false, intervalMs: 60000, chains: {} },
+		gasKeeper: keeper ? { enabled: true, refusedOwners: [OUTSIDE], intervalMs: 60000, chains: {} } : { enabled: false, intervalMs: 60000, chains: {} },
 		clScopeStop: true,
 		clWithdrawBatch: true,
 		clAdmission: { ledgerId, ledgerInstanceId },
@@ -390,7 +392,7 @@ test('B5c: a completed wallet is held by the gas keeper before it rejoins the cl
 })
 
 test('B5c: readiness is withheld without the gas keeper, with a reason (fail closed)', async (t) => {
-	const { svc, internals } = await fixture(t)
+	const { svc, internals } = await fixture(t, { keeper: false })
 	// Readiness is event-maintained and synchronous since r2.7 B5d; the stub keeps the same answer shape.
 	internals.clPool.readiness = () => ({ withdrawReady: true, fullyReady: true, wallets: [] })
 	const status = await svc.clReadinessStatus() as { withdrawReady: boolean; fullyReady: boolean; reasons: string[] }

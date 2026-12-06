@@ -80,7 +80,7 @@ function fixture() {
 	const build = () => {
 		const keeper = new GasKeeper({}, 60_000, txm as unknown as TxManager, keyring as unknown as Keyring,
 			() => registry as unknown as RegistryBody, () => denied, alerter, audit, statePath, false)
-		keeper.enableClusterGas(ARRAY)
+		keeper.enableClusterGas(ARRAY, undefined, true)
 		keepers.push(keeper)
 		return keeper
 	}

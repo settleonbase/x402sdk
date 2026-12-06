@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Interface, Transaction, keccak256 } from 'ethers'
 import { initializeClAdmission } from '../src/clAdmission'
-import { clWithdrawKey, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
+import { clWithdrawKey, clWithdrawStopIdentity, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
 import type { GuardedClIngress, VerifiedClRequest } from '../src/clPaymentIngress'
 import { loadConfig } from '../src/config'
 import { ErrorCode, SignerError } from '../src/errors'
@@ -69,7 +69,7 @@ function answer(method: string, params: unknown[]): unknown {
 			return '0x10'
 		case 'eth_gasPrice':
 		case 'eth_maxPriorityFeePerGas':
-			return '0x3b9aca00'
+			return '0x989680' // 0.01 Gwei, under the 0.03 Gwei batch fee ceiling (r2.7 B5e, S2-6). Was 1 Gwei (0x3b9aca00).
 		case 'eth_getBalance':
 			return '0x3635c9adc5dea00000'
 		case 'eth_getTransactionCount':
@@ -157,11 +157,12 @@ const batchRule = (maxItems = 50) => ({
 })
 const singleRule = { to: CONTRACT, selectors: ['withdrawNative(address,uint256)'], maxValueWei: '0', maxGas: 200000, args: { '0': { in: [POOL, PROJECT] } } }
 
-type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean; maxItems?: number }
+/** `keeper` is config.gasKeeper.enabled (default on: the withdraw and cluster tests need it, B5e S2-1). `price` is the chain 224422 fee ceiling of the grant (B5e S2-6); null omits it. */
+type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean; maxItems?: number; keeper?: boolean; price?: number | null }
 
 /** An unlocked service with the CL cluster attached and the CL STOP fence open. Wallets join the cluster only when `wallets` is true. */
 async function fixture(t: TestContext, opts: Opts = {}) {
-	const { wallets = true, mixed = false, stop = true, withdrawBatch = true, maxItems = 50 } = opts
+	const { wallets = true, mixed = false, stop = true, withdrawBatch = true, maxItems = 50, keeper = true, price = 0.03 } = opts
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'b5b-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
@@ -204,7 +205,7 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 	const rules = mixed ? [batchRule(maxItems), singleRule] : [batchRule(maxItems)]
 	writeFileSync(join(dir, 'policy.json'), JSON.stringify({
 		version: 1,
-		clients: { [CLIENT]: { arrays: { [ARRAY]: { chains: [CHAIN], maxInflightPerKey: 8, allow: rules } } } },
+		clients: { [CLIENT]: { arrays: { [ARRAY]: { chains: [CHAIN], maxInflightPerKey: 8, allow: rules, maxGasPriceGwei: price === null ? undefined : { [String(CHAIN)]: price } } } } },
 	}))
 	const ledgerId = 'cd'.repeat(16)
 	const ledgerInstanceId = initializeClAdmission(dir, { ledgerId })
@@ -215,7 +216,7 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 		policyFile: join(dir, 'policy.json'),
 		rpc: {},
 		chains: { [String(CHAIN)]: { rpcUrls: [rpc.url] } },
-		gasKeeper: { enabled: false, intervalMs: 60000, chains: {} },
+		gasKeeper: keeper ? { enabled: true, refusedOwners: [OUTSIDE], intervalMs: 60000, chains: {} } : { enabled: false, intervalMs: 60000, chains: {} },
 		clScopeStop: true,
 		clWithdrawBatch: withdrawBatch,
 		clAdmission: { ledgerId, ledgerInstanceId },
@@ -409,13 +410,112 @@ test('B5b: a route with a single-recipient withdrawNative rule beside the batch 
 	assert.equal(internals.clWithdrawPending, 0)
 })
 
-test('B5b: while the CL STOP observation reports STOP, a batch is refused at intake and nothing is queued', async (t) => {
+/** The real CL STOP observation reads the Linux fence and the challenge socket, so the tests that open it run on Linux. darwin keeps the mapping and the gates. */
+const linuxOnly = process.platform === 'linux' ? {} : { skip: 'the real CL STOP observation needs Linux (fence and challenge socket)' }
+
+/** A batch withdraw request in the shape acceptClWithdraw hands to openClStop: the business key and the calldata on the configured route. */
+const withdrawRequest = () => ({
+	client: CLIENT, array: ARRAY, chainId: CHAIN, to: CONTRACT,
+	idempotencyKey: 'vdr-withdraw:0x' + '33'.repeat(32),
+	data: batch.encodeFunctionData('withdrawNativeBatch', [[POOL], [1n]]),
+})
+
+test('B5b: while the CL STOP observation reports STOP, a batch is refused at intake and nothing is queued', linuxOnly, async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t, { stop: true })
-	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(50)]) as never, AUTH, WORK), /STOP/)
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(50)]) as never, AUTH, WORK), (error: unknown) => {
+		// B5e S1-1: tightened from /STOP/, which the former binding-unknown refusal also satisfied. The reason is the STOP observation's (B5d).
+		assert.match((error as Error).message, /Claim STOP is active/)
+		assert.equal((error as { data?: { reason?: unknown } }).data?.reason, 'stop')
+		return true
+	})
 	assert.equal(internals.clWithdrawPending, 0)
 	assert.equal(internals.clCluster!.pendingRequests(), 0)
 	assert.equal(signatures.count, 0)
 	assert.equal(raws.length, 0)
+})
+
+// B5e S1-1 (r2.7). The withdraw key has no identity of its own on the pool observation; the batch call maps to the pool STOP identity.
+test('B5e S1-1: the batch withdraw maps to the pool STOP identity; every other request keeps its own identity', () => {
+	const pool = { client: CLIENT, keyArray: ARRAY, contract: CONTRACT }
+	const request = withdrawRequest()
+	assert.deepEqual(clWithdrawStopIdentity(request, pool), { client: CLIENT, array: ARRAY, chainId: CHAIN, idempotencyKey: 'vdr-settle:cl-pool-stop-check' })
+	const single = new Interface(['function withdrawNative(address,uint256)']).encodeFunctionData('withdrawNative', [POOL, 1n])
+	assert.equal(clWithdrawStopIdentity({ ...request, idempotencyKey: 'vdr-settle:0x' + '33'.repeat(32) }, pool), undefined, 'a settle key is not mapped')
+	assert.equal(clWithdrawStopIdentity({ ...request, data: single }, pool), undefined, 'a non-batch call is not mapped')
+	assert.equal(clWithdrawStopIdentity({ ...request, to: OUTSIDE }, pool), undefined, 'a target other than the configured VDR is not mapped')
+	assert.equal(clWithdrawStopIdentity({ ...request, array: 'other_array' }, pool), undefined, 'another array is not mapped')
+	assert.equal(clWithdrawStopIdentity({ ...request, client: 'other-client' }, pool), undefined, 'another client is not mapped')
+	assert.equal(clWithdrawStopIdentity({ ...request, chainId: 1 }, pool), undefined, 'another chain is not mapped')
+})
+
+test('B5e S1-1: the withdraw key no longer fails on the binding; only the observation itself can refuse it', async (t) => {
+	const { internals } = await fixture(t, { stop: false })
+	let message = ''
+	try { internals.openClStop(withdrawRequest(), false).close() } catch (error) { message = (error as Error).message }
+	assert.doesNotMatch(message, /binding unknown/)
+})
+
+test('B5e S1-1: on the open projection the batch withdraw key opens the real CL STOP observation (Linux)', linuxOnly, async (t) => {
+	const { internals } = await fixture(t, { stop: false })
+	const lease = internals.openClStop(withdrawRequest(), false)
+	await lease.recheck()
+	lease.close()
+})
+
+test('B5e S1-1: on the STOP projection the batch withdraw key is refused by the real CL STOP observation (Linux)', linuxOnly, async (t) => {
+	const { internals } = await fixture(t, { stop: true })
+	assert.throws(() => internals.openClStop(withdrawRequest(), false), (error: unknown) => /Claim STOP is active/.test((error as Error).message))
+})
+
+// B5e S2-1 (r2.7): with config.gasKeeper.enabled false, no cluster wallet is leased and no withdraw is admitted.
+test('B5e S2-1: with the gas keeper disabled a withdraw is refused at intake as POLICY_DENIED with reason policy, and nothing is queued or signed', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t, { keeper: false })
+	openStopForTest(internals)
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(90)]) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'policy'))
+	assert.equal(internals.clWithdrawPending, 0)
+	assert.equal(internals.clCluster!.pendingRequests(), 0)
+	assert.equal(signatures.count, 0)
+	assert.equal(raws.length, 0)
+	assert.ok((svc.clReadinessStatus() as { reasons: string[] }).reasons.includes('gas-keeper-disabled'), 'the readiness reason is kept')
+})
+
+test('B5e S2-1: with the gas keeper disabled no cluster wallet is leased, so a queued job waits', async (t) => {
+	const { internals } = await fixture(t, { keeper: false })
+	let leased = false
+	void internals.clCluster!.run('b5e-probe-off', async () => { leased = true })
+	await sleep(300)
+	assert.equal(leased, false)
+})
+
+test('B5e S2-1 control: with the gas keeper enabled the same cluster probe is leased', async (t) => {
+	const { internals } = await fixture(t, { keeper: true })
+	let leased = false
+	void internals.clCluster!.run('b5e-probe-on', async () => { leased = true })
+	await waitUntil(() => leased, 5000)
+})
+
+// B5e S2-6 (r2.7): the canonical batch rule needs the 0.03 Gwei fee ceiling on chain 224422, or batch is not canonical.
+test('B5e S2-6: without a fee ceiling on chain 224422 the batch rule is not canonical: withdraw is refused as policy and readiness says so', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t, { price: null })
+	openStopForTest(internals)
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(91)]) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'policy'))
+	assert.equal(internals.clWithdrawPending, 0)
+	assert.equal(signatures.count, 0)
+	assert.equal(raws.length, 0)
+	const readiness = svc.clReadinessStatus() as { withdrawReady: boolean; withdrawMaxItems: number; reasons: string[] }
+	assert.equal(readiness.withdrawReady, false)
+	assert.equal(readiness.withdrawMaxItems, 0)
+	assert.ok(readiness.reasons.includes('batch-policy-not-canonical'))
+})
+
+test('B5e S2-6: a fee ceiling above 0.03 Gwei, or of zero, does not make the batch rule canonical', async (t) => {
+	for (const price of [0.031, 0]) {
+		const { svc, internals, signatures } = await fixture(t, { price })
+		openStopForTest(internals)
+		await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(92)]) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'policy'), `fee ceiling ${price}`)
+		assert.equal(signatures.count, 0, `fee ceiling ${price}: nothing is signed`)
+		assert.equal((svc.clReadinessStatus() as { withdrawMaxItems: number }).withdrawMaxItems, 0, `fee ceiling ${price}`)
+	}
 })
 
 test('B5b: an intake whose STOP recheck reports STOP is refused, so the recheck is consulted at intake and nothing is queued', async (t) => {

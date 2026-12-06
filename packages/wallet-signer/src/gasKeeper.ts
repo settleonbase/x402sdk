@@ -305,6 +305,8 @@ export class GasKeeper {
 	private clusterArray?: string
 	/** Receives each post-use balance of a cluster wallet (r2.7 B4b1). Set by enableClusterGas; it only observes. */
 	private clusterBalance?: (address: string, balanceWei: bigint) => void
+	/** config.gasKeeper.enabled, given by enableClusterGas. False means no cluster top-up is attempted at all (r2.7 B5e, S2-1). */
+	private clusterKeeperEnabled = false
 	/**
 	 * Wallets held out of the cluster queue until their top-up is confirmed. `busy` = an attempt is queued or running; `again` = an event
 	 * arrived meanwhile, so one more attempt follows (events are coalesced, never stacked). `watch` = the unsubscribe of the terminal-record listener that waits for a broadcast top-up (r2.7 B4a-fix3).
@@ -368,10 +370,12 @@ export class GasKeeper {
 	/**
 	 * Names the CL registry array whose ACTIVE members are cluster signing wallets (r2.7 B4a). Without it, no cluster top-up runs.
 	 * `observeBalance` gets every balance this keeper reads for a cluster wallet, which is the post-use check (r2.7 B4b1, R-PET26).
+	 * `keeperEnabled` is config.gasKeeper.enabled. It defaults to false: while it is false every cluster top-up attempt defers and funds nothing (r2.7 B5e, S2-1).
 	 */
-	enableClusterGas(arrayName: string, observeBalance?: (address: string, balanceWei: bigint) => void): void {
+	enableClusterGas(arrayName: string, observeBalance?: (address: string, balanceWei: bigint) => void, keeperEnabled = false): void {
 		this.clusterArray = arrayName
 		this.clusterBalance = observeBalance
+		this.clusterKeeperEnabled = keeperEnabled
 	}
 
 	/**
@@ -482,6 +486,8 @@ export class GasKeeper {
 		try {
 			const reg = this.registry()
 			const arrayName = this.clusterArray
+			// A disabled keeper tops up no cluster wallet, so the PM funds nothing here (r2.7 B5e, S2-1).
+			if (!this.clusterKeeperEnabled) return defer('gas-keeper-disabled')
 			if (!arrayName || !reg || !this.keyring.pmAddress) return defer('registry-or-pm-unavailable')
 			if (!this.keyring.unlocked) return defer('signer-locked')
 			const provider = this.txm.provider(chainId)

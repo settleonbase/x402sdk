@@ -75,10 +75,10 @@ function fixture(members: string[] = [W1]) {
 	const alerter = { send: (level: string, code: string) => { alerts.push({ level, code }) } } as unknown as Alerter
 	const audit = { write: (event: Record<string, unknown>) => { audits.push(event) } } as unknown as AuditLog
 	const keepers: GasKeeper[] = []
-	const build = () => {
+	const build = (keeperEnabled = true) => {
 		const keeper = new GasKeeper({}, 60_000, txm as unknown as TxManager, keyring as unknown as Keyring,
 			() => registry as unknown as RegistryBody, () => denied, alerter, audit, statePath, false)
-		keeper.enableClusterGas(ARRAY)
+		keeper.enableClusterGas(ARRAY, undefined, keeperEnabled)
 		keepers.push(keeper)
 		return keeper
 	}
@@ -94,6 +94,22 @@ function fixture(members: string[] = [W1]) {
 		cleanup: () => { for (const keeper of keepers) keeper.stop(); rmSync(dir, { recursive: true, force: true }) },
 	}
 }
+
+test('B5e S2-1: with the gas keeper disabled a cluster wallet is deferred as gas-keeper-disabled, and no top-up is sent', async () => {
+	const f = fixture()
+	try {
+		const disabled = f.build(false)
+		f.balances.set(W1.toLowerCase(), LOW)
+		let released = false
+		void disabled.holdClusterWallet(W1).then(() => { released = true })
+		await drain()
+		assert.equal(released, false)
+		assert.equal(f.sends.length, 0)
+		assert.ok(f.audits.some((e) => e.event === 'cl.cluster.gas.defer' && e.reason === 'gas-keeper-disabled'), 'the defer reason is audited')
+	} finally {
+		f.cleanup()
+	}
+})
 
 test('B4a top-up: a wallet below 0.001 CNET is topped up to 0.1 and released only after the top-up is confirmed', async () => {
 	const f = fixture()

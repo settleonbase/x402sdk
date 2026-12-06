@@ -1,6 +1,6 @@
 import { AbiCoder, Interface, getAddress, isAddress, keccak256 } from 'ethers'
 import { ErrorCode, SignerError, denied } from './errors'
-import { CL_WITHDRAW_BATCH_SELECTOR, CL_WITHDRAW_MAX_ITEMS, CL_WITHDRAW_RECIPIENTS } from './clAdmission'
+import { CL_CHAIN_ID, CL_WITHDRAW_BATCH_SELECTOR, CL_WITHDRAW_MAX_ITEMS, CL_WITHDRAW_RECIPIENTS, isClWithdrawBatchCall } from './clAdmission'
 
 /**
  * cl-withdraw-v1 batch intake (r2.7 B5b, outline v2.1 problem 2). One request pays one VDR.withdrawNativeBatch call. recipients[i] and
@@ -31,6 +31,25 @@ export function withdrawDenied(reason: ClWithdrawDenialReason, error: unknown): 
 	}
 	if (reason === 'stop' && error instanceof Error) return denied(error.message, { reason })
 	return error
+}
+
+/** The CL pool route the STOP observation is bound to: the configured client, key array and settlement contract. */
+export type ClPoolStopRoute = { client: string; keyArray: string; contract: string }
+
+/**
+ * The STOP observation identity of one batch withdraw request (r2.7 B5e, S1-1). The observation reads the pool's CL projection and accepts only the
+ * `vdr-settle:` key family, so a withdraw key has no identity of its own. The exact batch call on the configured route maps to the pool's STOP-check
+ * identity, which is the one the redeem-admin check uses. Any other request (another key, another target, another route or selector) maps to nothing and
+ * keeps its own identity, so the observation's checks for other keys are unchanged.
+ */
+export function clWithdrawStopIdentity(
+	request: { client: string; array: string; chainId: number; to: string; idempotencyKey?: string; data?: string },
+	pool: ClPoolStopRoute,
+): { client: string; array: string; chainId: number; idempotencyKey: string } | undefined {
+	if (typeof request.data !== 'string' || typeof request.idempotencyKey !== 'string' || !request.idempotencyKey.startsWith('vdr-withdraw:')) return undefined
+	if (!isClWithdrawBatchCall(request.chainId, request.to, request.data) || request.to.toLowerCase() !== pool.contract.toLowerCase()) return undefined
+	if (request.client !== pool.client || request.array !== pool.keyArray || request.chainId !== CL_CHAIN_ID) return undefined
+	return { client: pool.client, array: pool.keyArray, chainId: CL_CHAIN_ID, idempotencyKey: 'vdr-settle:cl-pool-stop-check' }
 }
 
 export type ClWithdrawRow = { blockNumber: number; withdrawalIndex: number; to: string; amountWei: bigint }
