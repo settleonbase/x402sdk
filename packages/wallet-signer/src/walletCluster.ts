@@ -51,8 +51,8 @@ export class WalletCluster {
 	private readonly members = new Set<string>()
 	private readonly parked = new Set<string>()
 	private readonly completing = new Set<string>()
-	/** Membership changes (adds and forbidden removals). Read by the status interface (r2.7 B4a). */
-	private membershipEpoch = 0
+	/** Membership changes (adds and forbidden removals). Exposed as membershipVersion; it is not the readiness epoch (r2.7 B4a-fix). */
+	private membershipVersion = 0
 	private wakeTimer?: { cancel(): void }
 	private pumping = false
 	private readonly parkMs: number
@@ -73,7 +73,7 @@ export class WalletCluster {
 		if (this.isForbidden(address)) throw denied('CL wallet cluster refuses the PM, the settlement contract and denied addresses')
 		if (this.members.has(address)) return false
 		this.members.add(address)
-		this.membershipEpoch++
+		this.membershipVersion++
 		this.wallets.push(address)
 		this.pump()
 		return true
@@ -88,8 +88,8 @@ export class WalletCluster {
 		return this.wallets.length
 	}
 
-	status(): { queued: number; idle: number; members: number; parked: number; completing: number; epoch: number } {
-		return { queued: this.requests.length, idle: this.wallets.length, members: this.members.size, parked: this.parked.size, completing: this.completing.size, epoch: this.membershipEpoch }
+	status(): { queued: number; idle: number; members: number; parked: number; completing: number; membershipVersion: number } {
+		return { queued: this.requests.length, idle: this.wallets.length, members: this.members.size, parked: this.parked.size, completing: this.completing.size, membershipVersion: this.membershipVersion }
 	}
 
 	/** Re-evaluates the queue after an external change, such as STOP ending or a gate opening. */
@@ -134,7 +134,7 @@ export class WalletCluster {
 				// Fail closed: a forbidden address that reached the queue is dropped and never leased.
 				this.wallets.splice(index, 1)
 				this.members.delete(wallet)
-				this.membershipEpoch++
+				this.membershipVersion++
 				this.deps.audit?.({ event: 'cl.cluster.forbidden_removed', wallet })
 				index--
 				continue

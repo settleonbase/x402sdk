@@ -322,7 +322,7 @@ test('B4a composition: a cluster wallet stays out of the queue until its top-up 
 		await r2
 		assert.equal(second, W1)
 		assert.equal(f.sends.length, 1)
-		assert.equal(cluster.status().epoch, 1, 'the membership epoch counts the single addition')
+		assert.equal(cluster.status().membershipVersion, 1, 'the membership version counts the single addition')
 	} finally { f.cleanup() }
 })
 

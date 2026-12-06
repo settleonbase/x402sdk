@@ -10,6 +10,7 @@ import { PM_VDR_UPGRADE_OPERATION } from './pmVdrUpgrade'
 import { runPmGrantAdmin, reconcilePmGrant, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, type PmGrantDeps } from './pmGrantAdmin'
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import { FunctionFragment, Interface, Transaction, TypedDataEncoder, getAddress, isAddress, keccak256, type TypedDataField } from 'ethers'
 import { DefaultAlerter, type Alerter } from './alerts'
 import { AuditLog } from './audit'
@@ -99,6 +100,11 @@ export class SignerService {
 	private readonly p: ReturnType<typeof paths>
 	private readonly clStop: ClScopeStop
 	private readonly walletAllocator: WalletAllocator
+	/**
+	 * r2.7 B4a-fix: one random id per service start (128 bits from the crypto source). The daemon resends UNKNOWN requests only when this
+	 * changes. Cluster membership changes do not change it; they are exposed separately as membershipVersion.
+	 */
+	readonly readinessEpoch: string = randomBytes(16).toString('hex')
 
 	constructor(readonly config: Config, alerter?: Alerter, readonly guardedClIngress?: GuardedClIngress) {
 		this.p = paths(config)
@@ -317,8 +323,8 @@ export class SignerService {
 	clPoolStatus(): unknown { return this.clPool?.status() ?? { enabled: false } }
 
 	/**
-	 * Local readiness and cluster status (r2.7 B4a): per-role readiness of the active CL wallets, the cluster membership epoch and queue
-	 * counts, and the expansion placeholder (the engine is not implemented yet; B4b fills it). Read-only; no socket command yet (B5c).
+	 * Local readiness and cluster status (r2.7 B4a): per-role readiness of the active CL wallets, the per-start readiness epoch, the cluster
+	 * membershipVersion and queue counts, and the expansion placeholder (the engine is not implemented yet; B4b fills it). Read-only; no socket command yet (B5c).
 	 */
 	async clReadinessStatus(): Promise<unknown> {
 		const pool = this.clPool
@@ -327,7 +333,7 @@ export class SignerService {
 		const cluster = this.clCluster?.status()
 		return {
 			...readiness,
-			epoch: cluster?.epoch ?? 0,
+			epoch: this.readinessEpoch,
 			cluster: cluster ?? null,
 			expansion: { implemented: false, queued: this.clCluster?.pendingRequests() ?? 0, maxWallets: pool.config.maxWallets, wallets: readiness.wallets.length },
 		}
