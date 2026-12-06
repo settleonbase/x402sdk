@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs the 35-file CL suite (files.txt, 432 tests) against the source tree of this repository.
+# Runs the 37-file CL suite (files.txt, 452 tests) against the source tree of this repository.
 # Usage: OUT=<directory outside the repository> NM=<node_modules with typescript 5.8.3, ethers 6.16.0, colors 1.4.0> \
 #        bash packaging/cl-payout-v2/cl-suite/run.sh
 # Environment set by this script: CL_TEST_PROJECT_PUBKEYS_FILE (repository deployments file),

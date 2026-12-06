@@ -67,7 +67,9 @@
     "@send-stand-in",
     "MemGuardianStore",
     "setFailure",
-    "@qa-"
+    "@qa-",
+    "ALLOW_FRESH_STATE",
+    "allow_fresh_state"
   ],
   "productionAnchors": [
     {
@@ -105,6 +107,10 @@
   ],
   "extraScanFiles": [
     "../resident-entry.mjs"
+  ],
+  "staticScanFiles": [
+    "endpoint/validatorClRewardEmbeddedStart.ts",
+    "endpoint/validatorDepositRedeemListenerDaemon.ts"
   ],
   "genericPatterns": [
     {
@@ -186,6 +192,21 @@
       "file": "../resident-entry.mjs",
       "token": "RESIDENT_RUN_MS",
       "reason": "Operational switch: when set to a positive value, stops the resident process after that many milliseconds. When unset (default 0), no timer is armed and the process runs until signalled."
+    }
+  ],
+  "qaSwitches": {
+    "substrings": [
+      "ALLOW_FRESH_STATE",
+      "CLAIM_TEST",
+      "CL_TEST_"
+    ],
+    "note": "Environment names that only QA runs set. An assignment NAME=value in STARTUP.txt, or any mention in build.sh and the unit template, containing one of these substrings is a hit."
+  },
+  "switchRegistryPattern": "TEST|FRESH|ALLOW|FAKE|MOCK|STUB|HARNESS",
+  "formalSwitchExceptions": [
+    {
+      "name": "CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B",
+      "reason": "One-shot production switch that creates an empty ledger once (STARTUP section six). Not a QA switch. The daemon refuses it when a state or sidecar file exists or when ALLOW_FRESH_STATE is also set; the operator removes it after the start."
     }
   ]
 }

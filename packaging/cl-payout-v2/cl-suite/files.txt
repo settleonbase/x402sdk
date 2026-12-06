@@ -1,6 +1,8 @@
 src/endpoint/beaconHttpUnconfirmed.test.ts
 src/endpoint/checkBatchUnconsumed.test.ts
 src/endpoint/clBlockCapDaemon.test.ts
+src/endpoint/clEmbeddedRewardStart.test.ts
+src/endpoint/clFreshStart.test.ts
 src/endpoint/clGuardianDriver.test.ts
 src/endpoint/clIntervalModel.test.ts
 src/endpoint/clLedgerMigrateV3.test.ts

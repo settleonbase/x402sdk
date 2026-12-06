@@ -14,8 +14,7 @@
  * the signer enforces the 4 CNET source-block budget across wallets and beneficiary classes.
  * The existing first-batch release budget remains independent of that admission cap.
  *
- * Live cutover NOT performed here — enablement remains env-gated for
- * project-owner approval.
+ * This code does not perform a live cutover; enablement is controlled by environment configuration.
  */
 
 import { createHash, randomBytes } from 'node:crypto'
@@ -31,7 +30,6 @@ import { logger } from '../logger'
 import { CONET_VALIDATOR_NODE_ONCHAIN_LANE, enqueueOnchainTxWork } from '../onchainTxSerialQueue'
 import {
 	CONET_VALIDATOR_DEPOSIT_REDEEM,
-	CONET_VALIDATOR_DEPOSIT_REDEEM_DEPLOY_BLOCK,
 } from '../chainAddresses'
 /** Pure env config (no ../util, no ~/.master.json). Fail closed when missing or not http(s). */
 function requireClaimRpcUrlEnv(): string {
@@ -613,14 +611,14 @@ let claimStopFenceOwned = false
 function resolveClaimStopProjection(stateFile: string, required = false): ClaimStopProjectionPaths | null {
 	const configured = process.env[CLAIM_STOP_PROJECTION_ENV]?.trim() ?? ''
 	if (!configured) {
-		if (required) throw new Error('CLAIM_STOP_PROJECTION_PATH_REQUIRED')
+		if (required) throw startupRefusalError('CLAIM_STOP_PROJECTION_PATH_REQUIRED')
 		return null
 	}
-	if (!path.isAbsolute(configured)) throw new Error('CLAIM_STOP_PROJECTION_PATH_MUST_BE_ABSOLUTE')
+	if (!path.isAbsolute(configured)) throw startupRefusalError('CLAIM_STOP_PROJECTION_PATH_MUST_BE_ABSOLUTE')
 	const leaseFile = process.env[CLAIM_WRITER_LEASE_FILE_ENV]?.trim() ?? ''
 	const challengeSocket = process.env[CLAIM_STOP_CHALLENGE_SOCKET_ENV]?.trim() ?? ''
 	const gidText = process.env[CLAIM_STOP_PROJECTION_GID_ENV]?.trim() ?? ''
-	if (!path.isAbsolute(leaseFile) || !path.isAbsolute(challengeSocket) || !/^\d+$/.test(gidText)) throw new Error('CLAIM_STOP_SHARED_BINDING_REQUIRED')
+	if (!path.isAbsolute(leaseFile) || !path.isAbsolute(challengeSocket) || !/^\d+$/.test(gidText)) throw startupRefusalError('CLAIM_STOP_SHARED_BINDING_REQUIRED')
 	const ledger = path.resolve(stateFile)
 	const filePath = path.resolve(configured)
 	const parentPath = path.dirname(filePath)
@@ -1307,13 +1305,28 @@ function assertStateWriterLeaseCurrent(): void {
 	}
 }
 
-function resolveStateFile(): string {
-	if (residentStateWriterLease) return residentStateWriterLease.filePath
+/** The canonical state path: the configured file name inside its real parent directory. Performs no validation. */
+function canonicalStatePath(): string {
 	const configured = process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE?.trim() ||
 		path.join(homedir(), '.conet-validator-cl-reward-payout-state.json')
 	const absolute = path.resolve(configured)
-	const parent = fs.realpathSync(path.dirname(absolute))
-	const canonical = path.join(parent, path.basename(absolute))
+	const directory = path.dirname(absolute)
+	let parent: string
+	try {
+		parent = fs.realpathSync(directory)
+	} catch (error) {
+		// The state directory is never created here: a missing one refuses the start before any write.
+		if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+			throw startupRefusalError(`[reason=STATE_DIR_MISSING] the state directory must exist before start (it is not created): ${directory}`, { cause: error })
+		}
+		throw new Error(`[reason=STATE_PATH_UNREADABLE] cannot resolve the state directory ${directory}: ${(error as Error)?.message ?? error}`, { cause: error })
+	}
+	return path.join(parent, path.basename(absolute))
+}
+
+function resolveStateFile(): string {
+	if (residentStateWriterLease) return residentStateWriterLease.filePath
+	const canonical = canonicalStatePath()
 	try {
 		const st = fs.lstatSync(canonical)
 		if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) throw new Error('STATE_PATH_NOT_REGULAR_OR_UNIQUE')
@@ -1519,15 +1532,42 @@ function payoutEnabled(): boolean {
 	return process.env.CONET_VALIDATOR_REDEEM_LISTENER === '1'
 }
 
+const DEPLOY_BLOCK_ENV = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK'
+const DEPLOY_BLOCK_SHARED_ENV = 'CONET_VALIDATOR_DEPOSIT_REDEEM_DEPLOY_BLOCK'
+const FRESH_START_B_ENV = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B'
+/** The only accepted value of the one-shot fresh-start switch: the last settled block B. */
+export const FRESH_START_B_VALUE = 2009199
+
+/**
+ * A configuration refusal raised before any write at start. The embedded listener helper reads only the startupRefusal
+ * property, never the message text.
+ */
+function startupRefusalError(message: string, options?: { cause?: unknown }): Error & { startupRefusal: true } {
+	return Object.assign(new Error(message, options), { startupRefusal: true as const })
+}
+
+/** A plain decimal block number. Signs, decimal points, hex, exponents, spaces and unsafe integers are refused. */
+function parseBlockNumberStrict(raw: string, reason: string): number {
+	if (!/^\d+$/.test(raw)) throw startupRefusalError(`[reason=${reason}] not a plain decimal block number: ${JSON.stringify(raw)}`)
+	const n = Number(raw)
+	if (!Number.isSafeInteger(n)) throw startupRefusalError(`[reason=${reason}] block number out of range: ${raw}`)
+	return n
+}
+
+/**
+ * Deploy floor from the environment only. There is no default: a missing or invalid value refuses the start.
+ * CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK takes precedence over the shared variable.
+ */
+export function deployBlockFloorFrom(env: NodeJS.ProcessEnv): number {
+	const primary = (env[DEPLOY_BLOCK_ENV] ?? '').trim()
+	const shared = (env[DEPLOY_BLOCK_SHARED_ENV] ?? '').trim()
+	const raw = primary || shared
+	if (!raw) throw startupRefusalError(`[reason=DEPLOY_BLOCK_MISSING] ${DEPLOY_BLOCK_ENV} is required; there is no default floor`)
+	return parseBlockNumberStrict(raw, 'DEPLOY_BLOCK_INVALID')
+}
+
 function resolveDeployBlockFloor(): number {
-	const env =
-		process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK?.trim() ||
-		process.env.CONET_VALIDATOR_DEPOSIT_REDEEM_DEPLOY_BLOCK?.trim()
-	if (env) {
-		const n = Number(env)
-		if (Number.isFinite(n) && n >= 0) return Math.floor(n)
-	}
-	return CONET_VALIDATOR_DEPOSIT_REDEEM_DEPLOY_BLOCK
+	return deployBlockFloorFrom(process.env)
 }
 
 function entryToJson(e: PayoutEntry): PendingEntryJson {
@@ -1601,21 +1641,120 @@ export function freshStateV3(deployFloor: number, nowIso: string): DualCursorSta
 	}, deployFloor)
 }
 
-/** Fail-closed state load: any read/parse/schema failure refuses (reason code in message). Never resets. */
-function loadState(): DualCursorState {
+/** Where the state of the current start came from. Written to the start receipt and to the start log. */
+let stateLoadSource: 'file'
+	// @qa-begin
+	| 'allow_fresh_state'
+	// @qa-end
+	| 'fresh_start_b' | null = null
+
+/** Source of the state loaded at start, or null before any load. */
+export function currentStateLoadSource(): 'file'
+	// @qa-begin
+	| 'allow_fresh_state'
+	// @qa-end
+	| 'fresh_start_b' | null {
+	return stateLoadSource
+}
+
+/**
+ * The one-shot fresh-start switch. Null when the switch is not set. Refuses on any inconsistency with the rest of the
+ * configuration. The state files themselves are checked by loadState.
+ */
+export function freshStartPlanFrom(env: NodeJS.ProcessEnv): { b: number; deployFloor: number; source: 'fresh_start_b' } | null {
+	const raw = env[FRESH_START_B_ENV]
+	if (raw === undefined) return null
+	// @qa-begin
+	if (env.CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE === '1') {
+		throw startupRefusalError(`[reason=FRESH_START_WITH_ALLOW_FRESH_STATE] ${FRESH_START_B_ENV} and ALLOW_FRESH_STATE=1 cannot be set together`)
+	}
+	// @qa-end
+	if (raw !== String(FRESH_START_B_VALUE)) {
+		throw startupRefusalError(`[reason=FRESH_START_B_INVALID] ${FRESH_START_B_ENV} accepts only ${FRESH_START_B_VALUE}: ${JSON.stringify(raw)}`)
+	}
+	const deployFloor = FRESH_START_B_VALUE + 1
+	const primary = (env[DEPLOY_BLOCK_ENV] ?? '').trim()
+	if (!primary) {
+		throw startupRefusalError(`[reason=FRESH_START_DEPLOY_BLOCK_REQUIRED] ${DEPLOY_BLOCK_ENV} must be set explicitly to ${deployFloor}`)
+	}
+	const shared = (env[DEPLOY_BLOCK_SHARED_ENV] ?? '').trim()
+	const primaryValue = parseBlockNumberStrict(primary, 'DEPLOY_BLOCK_INVALID')
+	const sharedMismatch = shared !== '' && parseBlockNumberStrict(shared, 'DEPLOY_BLOCK_INVALID') !== deployFloor
+	if (primaryValue !== deployFloor || sharedMismatch) {
+		throw startupRefusalError(`[reason=FRESH_START_DEPLOY_BLOCK_MISMATCH] the deploy floor must equal ${deployFloor} (B + 1) when the fresh-start switch is used`)
+	}
+	return { b: FRESH_START_B_VALUE, deployFloor, source: 'fresh_start_b' }
+}
+
+/** True only when nothing exists at the path. Only ENOENT means absent; any other error refuses the start. */
+function pathAbsentOrRefuse(target: string): boolean {
+	try {
+		fs.lstatSync(target)
+		return false
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return true
+		throw new Error(`[reason=STATE_PATH_UNREADABLE] ${(error as Error)?.message ?? error} path=${target}`)
+	}
+}
+
+/**
+ * Names that make the state directory non-empty for a fresh start: anything named after the state file followed by a dot,
+ * plus the known sidecars. A directory that cannot be listed refuses the start.
+ */
+function stateSidecarsPresent(file: string): string[] {
+	const dir = path.dirname(file)
+	const base = path.basename(file)
+	let names: string[]
+	try {
+		names = fs.readdirSync(dir)
+	} catch (error) {
+		throw new Error(`[reason=STATE_PATH_UNREADABLE] cannot list ${dir}: ${(error as Error)?.message ?? error}`)
+	}
+	const present = new Set(names.filter((name) => name.startsWith(`${base}.`)))
+	for (const known of [stopAuditFile(file), unresolvedSidecarPath(file)]) {
+		if (!pathAbsentOrRefuse(known)) present.add(path.basename(known))
+	}
+	return [...present].sort()
+}
+
+/** Fail-closed state load. Never resets: an absent file becomes a fresh state only through the one-shot switch or the ALLOW flag. */
+export function loadState(): DualCursorState {
 	assertStateWriterLeaseCurrent()
-	const file = resolveStateFile()
 	const floor = resolveDeployBlockFloor()
-	if (!fs.existsSync(file)) {
+	const plan = freshStartPlanFrom(process.env)
+	// Existence is decided on the state path itself, before the path is validated: an entry that exists (a symlink,
+	// dangling or not, included) counts as present. Only ENOENT means absent; any other lstat error refuses the start.
+	const file = residentStateWriterLease ? residentStateWriterLease.filePath : canonicalStatePath()
+	if (pathAbsentOrRefuse(file)) {
+		if (plan) {
+			const present = stateSidecarsPresent(file)
+			if (present.length) {
+				throw startupRefusalError(`[reason=FRESH_START_SIDECAR_EXISTS] a fresh start needs no state sidecars; present: ${present.join(', ')} beside ${file}`)
+			}
+			logger(Colors.yellow(`[validatorClRewardPayout] fresh start B=${plan.b} source=${plan.source} deployFloor=${plan.deployFloor} file=${file}`))
+			const fresh = freshStateV3(plan.deployFloor, new Date().toISOString())
+			durableDiskView = null
+			assertStateWriterLeaseCurrent()
+			stateLoadSource = plan.source
+			return fresh
+		}
+		// @qa-begin
 		if (process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE === '1') {
 			logger(Colors.yellow(`[validatorClRewardPayout] fresh state allowed (ALLOW_FRESH_STATE=1) file=${file}`))
 			const fresh = freshStateV3(floor, new Date().toISOString())
 			durableDiskView = null
 			assertStateWriterLeaseCurrent()
+			stateLoadSource = 'allow_fresh_state'
 			return fresh
 		}
-		throw new Error(`[reason=STATE_MISSING] state file missing (ALLOW_FRESH_STATE not set): ${file}`)
+		// @qa-end
+		throw new Error(`[reason=STATE_MISSING] state file missing: ${file}`)
 	}
+	if (plan) {
+		throw startupRefusalError(`[reason=FRESH_START_STATE_EXISTS] the fresh-start switch is set but the state file exists; remove the one-shot switch before any restart: ${file}`)
+	}
+	// Validates the entry (regular, unique, not a symlink) before it is read; refuses here as before.
+	resolveStateFile()
 	let text: string
 	try {
 		text = fs.readFileSync(file, 'utf8')
@@ -1638,6 +1777,7 @@ function loadState(): DualCursorState {
 	durableDiskView = { file, view: diskViewV3(loaded) }
 	noteLedgerBytes(Buffer.byteLength(text))
 	assertStateWriterLeaseCurrent()
+	stateLoadSource = 'file'
 	return loaded
 }
 
@@ -5387,6 +5527,9 @@ export function startValidatorClRewardPayoutReporter(): void {
 		logger(Colors.yellow('[validatorClRewardPayout] disabled (set CONET_VALIDATOR_CL_REWARD_PAYOUT=1)'))
 		return
 	}
+	// Refuses before any write: a missing or invalid deploy floor, or an inconsistent one-shot fresh-start switch.
+	resolveDeployBlockFloor()
+	freshStartPlanFrom(process.env)
 	const stateFile = resolveStateFile()
 	const projection = resolveClaimStopProjection(stateFile, true)
 	if (!projection) throw new Error('CLAIM_STOP_PROJECTION_REQUIRED')
@@ -5396,14 +5539,17 @@ export function startValidatorClRewardPayoutReporter(): void {
 	try {
 		requireClaimRpcUrlEnv()
 	} catch (e) {
-		logger(Colors.red(`[validatorClRewardPayout] refusing to start: ${(e as Error).message}`))
-		return
+		const message = (e as Error).message
+		logger(Colors.red(`[validatorClRewardPayout] refusing to start: ${message}`))
+		// A marked refusal, so the embedded helper returns false. The stand-alone entry checks the same variable before it loads
+		// this module and exits non-zero, so its exit code does not change.
+		throw startupRefusalError(`[reason=${/is required/.test(message) ? 'DEPOSIT_RPC_URL_MISSING' : 'DEPOSIT_RPC_URL_INVALID'}] ${message}`)
 	}
 	assertKernelFlockHeld(projection.writerLeaseFile, process.pid, currentUid(), projection.gid)
 	// The writer identity is needed at the first release. A unit that cannot give it is refused now, before any state.
 	linuxProcessStartTicks(process.pid)
 	const opsSocket = resolveOpsSocketPath(process.env[OPS_SOCKET_ENV])
-	// Fail closed when the state file is missing (unless ALLOW_FRESH_STATE=1) or unreadable/corrupt.
+	// Fail closed when the state file is missing or unreadable/corrupt.
 	// Throws so the resident entry exits non-zero; the state file is never written on this path.
 	const lease = acquireStateWriterLease(stateFile)
 	residentStateWriterLease = lease
@@ -5411,10 +5557,12 @@ export function startValidatorClRewardPayoutReporter(): void {
 	residentStopReleased = false
 	let startupReport: Record<string, unknown> = {}
 	try {
+		// The read-only state and start checks run before the fence is installed. A refusal here leaves no fence behind,
+		// so the next start is not stopped by CLAIM_STOP_FENCE_ACTIVE. The lease acquired above is held here.
+		const initialState = loadState()
 		// Startup remains stopped until the durable ledger and the external projection agree.
 		installProjectionFence(projection)
 		writeStopProjection(projection, true)
-		const initialState = loadState()
 		const retired = retireAvailablePermit({ ...(initialState.signerControl ?? {}), stop: true })
 		const held = applyStartupHolds({ ...initialState, signerControl: retired.control }, OPEN_INTENT_STATUSES)
 		let stoppedState = initialState
@@ -5427,7 +5575,7 @@ export function startValidatorClRewardPayoutReporter(): void {
 			writeLedgerIfChanged(lease.filePath, stoppedState)
 			lease.updateLedgerIdentity()
 		}
-		startupReport = { previousStop: initialState.signerControl?.stop ?? null, retiredPermit: retired.permit, ...stopControlSummary(stoppedState) }
+		startupReport = { previousStop: initialState.signerControl?.stop ?? null, retiredPermit: retired.permit, stateSource: stateLoadSource, catchupB: initialState.catchupPaidThrough?.block ?? null, ...stopControlSummary(stoppedState) }
 		stateCache = { file: lease.filePath, state: stoppedState }
 		guardianStartAssessment = assessGuardianStoreForStart(stoppedState.historicalCursor)
 		const notReadyAlert = guardianStoreNotReadyAlert(guardianStartAssessment)
