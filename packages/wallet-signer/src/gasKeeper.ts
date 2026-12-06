@@ -56,6 +56,12 @@ export const CL_CLUSTER_CHAIN_ID = GAS_KEEPER_CHAIN_ID
 export const CL_CLUSTER_GAS_THRESHOLD_WEI = 1_000_000_000_000_000n
 export const CL_CLUSTER_GAS_TARGET_WEI = 100_000_000_000_000_000n
 export const CL_CLUSTER_GAS_MAX_FEE_WEI = 30_000_000n
+/**
+ * r2.7 B4a-fix2 (R-PET26): a broadcast top-up is watched for its receipt only, in memory, for a bounded time. No balance is read while it waits.
+ * After the bound the wallet stays held, and only the next event (request, completion, unlock) gives it another attempt.
+ */
+export const CL_CLUSTER_TOPUP_RECEIPT_POLL_MS = 1_000
+export const CL_CLUSTER_TOPUP_RECEIPT_WAIT_MS = 300_000
 
 const OWNER_CALL = '0x8da5cb5b'
 
@@ -302,7 +308,11 @@ export class GasKeeper {
 	private queue: Promise<void> = Promise.resolve()
 	private postSignActive = new Map<string, Promise<void>>()
 	private clusterArray?: string
-	private readonly clusterHolds = new Map<string, { promise: Promise<void>; resolve: () => void }>()
+	/**
+	 * Wallets held out of the cluster queue until their top-up is confirmed. `busy` = an attempt is queued or running; `again` = an event
+	 * arrived meanwhile, so one more attempt follows (events are coalesced, never stacked). `watch` = the bounded receipt watch (r2.7 B4a-fix2).
+	 */
+	private readonly clusterHolds = new Map<string, { promise: Promise<void>; resolve: () => void; busy: boolean; again: boolean; watch?: ReturnType<typeof setTimeout> }>()
 
 	constructor(
 		private readonly chains: Record<string, GasKeeperChain>,
@@ -335,6 +345,8 @@ export class GasKeeper {
 		this.stopped = true
 		if (this.timer !== undefined) clearTimeout(this.timer)
 		this.timer = undefined
+		// The bounded receipt watches of held cluster wallets end with the keeper; the next unlock requests a fresh attempt (r2.7 B4a-fix2).
+		for (const hold of this.clusterHolds.values()) this.cancelTopupWatch(hold)
 	}
 
 	private serialize<T>(task: () => Promise<T>): Promise<T> {
@@ -364,38 +376,105 @@ export class GasKeeper {
 	/**
 	 * Holds a cluster wallet out of the queue until its top-up is confirmed (R-PET23, B4a). Resolves when the balance is at least
 	 * CL_CLUSTER_GAS_THRESHOLD_WEI after confirmation. A failed or unconfirmed attempt keeps the hold: the wallet never returns early.
-	 * The periodic tick retries with the same durable row. One open row per wallet, so a repeated call never sends twice.
+	 * Each call requests one attempt (r2.7 B4a-fix2): the caller is an event (completion, unlock or a request), never a timer. One open row
+	 * per wallet, so a repeated call never sends twice.
 	 */
 	holdClusterWallet(rawAddress: string): Promise<void> {
 		const address = getAddress(rawAddress).toLowerCase()
-		const existing = this.clusterHolds.get(address)
-		if (existing) return existing.promise
-		let resolve!: () => void
-		const promise = new Promise<void>((res) => { resolve = res })
-		this.clusterHolds.set(address, { promise, resolve })
-		this.audit.write({ event: 'cl.cluster.gas.hold', chainId: CL_CLUSTER_CHAIN_ID, address })
-		void this.serialize(() => this.clusterAttempt(address)).then((funded) => this.settleClusterHold(address, funded))
-		return promise
+		let hold = this.clusterHolds.get(address)
+		if (!hold) {
+			let resolve!: () => void
+			const promise = new Promise<void>((res) => { resolve = res })
+			hold = { promise, resolve, busy: false, again: false }
+			this.clusterHolds.set(address, hold)
+			this.audit.write({ event: 'cl.cluster.gas.hold', chainId: CL_CLUSTER_CHAIN_ID, address })
+		}
+		this.attemptClusterHold(address)
+		return hold.promise
+	}
+
+	/**
+	 * Event-driven retry (r2.7 B4a-fix2, R-PET26): an admitted request, another cluster wallet's completion, or an unlock gives every held
+	 * wallet one attempt. There is no timer and no periodic balance read. `except` is the wallet whose own event this is.
+	 */
+	retryClusterHolds(except?: string): void {
+		const skip = except === undefined ? undefined : getAddress(except).toLowerCase()
+		for (const address of [...this.clusterHolds.keys()]) {
+			if (address !== skip) this.attemptClusterHold(address)
+		}
+	}
+
+	/** Runs at most one attempt per wallet at a time, on the serialized queue. A request that arrives meanwhile is coalesced into one follow-up. */
+	private attemptClusterHold(address: string): void {
+		const hold = this.clusterHolds.get(address)
+		if (!hold) return
+		if (hold.busy) {
+			hold.again = true
+			return
+		}
+		hold.busy = true
+		this.cancelTopupWatch(hold)
+		void this.serialize(() => this.clusterAttempt(address))
+			.then((funded) => this.settleClusterHold(address, funded))
+			.catch(() => undefined)
+			.finally(() => {
+				const current = this.clusterHolds.get(address)
+				if (!current) return
+				current.busy = false
+				if (current.again) {
+					current.again = false
+					this.attemptClusterHold(address)
+				}
+			})
 	}
 
 	private settleClusterHold(address: string, funded: boolean): void {
 		if (!funded) return
 		const hold = this.clusterHolds.get(address)
 		if (!hold) return
+		this.cancelTopupWatch(hold)
 		this.clusterHolds.delete(address)
 		this.audit.write({ event: 'cl.cluster.gas.ready', chainId: CL_CLUSTER_CHAIN_ID, address })
 		hold.resolve()
 	}
 
-	/** Periodic retry: visits held wallets and every ACTIVE cluster member, so a wallet below the threshold is topped up after a restart too. */
-	private async runClusterGas(reg: RegistryBody): Promise<void> {
-		if (!this.clusterArray || !this.keyring.unlocked) return
-		const members = [...activeArrayAddresses(reg, CL_CLUSTER_CHAIN_ID, this.clusterArray)]
-		const targets = new Set<string>([...this.clusterHolds.keys(), ...members])
-		for (const address of targets) {
-			if (!this.keyring.unlocked) return
-			this.settleClusterHold(address, await this.clusterAttempt(address))
+	private cancelTopupWatch(hold: { watch?: ReturnType<typeof setTimeout> }): void {
+		if (hold.watch !== undefined) clearTimeout(hold.watch)
+		hold.watch = undefined
+	}
+
+	/**
+	 * Waits for the receipt of a broadcast top-up, bounded, in memory only (r2.7 B4a-fix2). It reads the txManager record, never a balance.
+	 * When the record turns terminal it requests one attempt, which settles the durable row and reads the balance once. Past the bound it
+	 * stops: the wallet stays held and only a later event resumes it.
+	 */
+	private watchTopupReceipt(address: string, row: SpendRow): void {
+		const hold = this.clusterHolds.get(address)
+		if (!hold) return
+		this.cancelTopupWatch(hold)
+		let waited = 0
+		const check = (): void => {
+			hold.watch = undefined
+			if (this.clusterHolds.get(address) !== hold) return
+			let terminal = false
+			try {
+				terminal = this.settleOpenRow({ ...row }) === 'clear'
+			} catch {
+				terminal = false
+			}
+			if (terminal) {
+				this.attemptClusterHold(address)
+				return
+			}
+			if (waited >= CL_CLUSTER_TOPUP_RECEIPT_WAIT_MS) {
+				this.audit.write({ event: 'cl.cluster.gas.receipt_wait_ended', chainId: CL_CLUSTER_CHAIN_ID, address, idempotencyKey: row.idempotencyKey })
+				this.alerter.send('warn', `cl-gas-receipt:${CL_CLUSTER_CHAIN_ID}:${address}`, `CL wallet top-up ${address} is still unconfirmed after the bounded receipt wait`)
+				return
+			}
+			waited += CL_CLUSTER_TOPUP_RECEIPT_POLL_MS
+			hold.watch = setTimeout(check, CL_CLUSTER_TOPUP_RECEIPT_POLL_MS)
 		}
+		hold.watch = setTimeout(check, CL_CLUSTER_TOPUP_RECEIPT_POLL_MS)
 	}
 
 	/**
@@ -426,19 +505,22 @@ export class GasKeeper {
 			}
 			const state = this.loadState()
 			if (!state) return false
-			let balance = await this.readBalance(provider, address)
+			// The durable row is settled first. A busy row is watched by receipt only and reads no balance (r2.7 B4a-fix2, R-PET26).
 			let row = openRow(state, chainKey, lower)
 			let resumable = false
 			if (row) {
 				const gate = this.settleOpenRow(row)
 				this.saveState(state)
-				if (gate === 'busy') return defer('pending-topup', { idempotencyKey: row.idempotencyKey })
-				if (gate === 'resume') resumable = true
-				else {
-					row = undefined
-					balance = await this.readBalance(provider, address)
+				if (gate === 'busy') {
+					// A pending row from before (or from a broadcast that is still unconfirmed) is watched by receipt only, never re-sent.
+					this.watchTopupReceipt(lower, row)
+					return defer('pending-topup', { idempotencyKey: row.idempotencyKey })
 				}
+				if (gate === 'resume') resumable = true
+				else row = undefined
 			}
+			// Exactly one balance read per attempt, after the row is settled: a confirmed top-up is read once more here (r2.7 B4a-fix2).
+			const balance = await this.readBalance(provider, address)
 			if (balance >= CL_CLUSTER_GAS_THRESHOLD_WEI) {
 				// A resumable row was never broadcast and is no longer needed: release it so no late send can follow.
 				if (resumable && row) { row.status = 'released'; this.saveState(state) }
@@ -468,7 +550,11 @@ export class GasKeeper {
 			const sent = await this.broadcast(state, chainId, pm, address, row)
 			if (!sent) return defer('broadcast-failed', { idempotencyKey: row.idempotencyKey })
 			this.audit.write({ event: 'cl.cluster.gas.topup', chainId, address: lower, amountWei: row.amountWei, idempotencyKey: row.idempotencyKey })
-			if (row.status !== 'settled') return false
+			if (row.status !== 'settled') {
+				// Broadcast but unconfirmed: the receipt alone is watched, bounded. No balance is read until it is confirmed (R-PET26).
+				this.watchTopupReceipt(lower, row)
+				return defer('topup-unconfirmed', { idempotencyKey: row.idempotencyKey })
+			}
 			return (await this.readBalance(provider, address)) >= CL_CLUSTER_GAS_THRESHOLD_WEI
 		} catch (e) {
 			this.alerter.send('warn', `cl-gas-unavailable:${chainKey}:${lower}`, `CL wallet top-up unavailable for ${address}: ${errorMessage(e)}`)
@@ -636,9 +722,6 @@ export class GasKeeper {
 					process.stderr.write(`[gas] chain ${idStr}: ${errorMessage(e)}\n`)
 				})
 			}
-			await this.runClusterGas(reg).catch((e: unknown) => {
-				process.stderr.write(`[gas] cluster: ${errorMessage(e)}\n`)
-			})
 		} finally {
 			this.running = false
 		}

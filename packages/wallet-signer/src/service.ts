@@ -96,7 +96,6 @@ export class SignerService {
 	private readonly clActiveChildren = new Set<string>()
 	/** r2.7 B3b: FIFO lease of settlement wallets. Completion is watched in the cluster, not inside the job scope. */
 	private clCluster?: WalletCluster
-	private clSyncAt = 0
 	private readonly p: ReturnType<typeof paths>
 	private readonly clStop: ClScopeStop
 	private readonly walletAllocator: WalletAllocator
@@ -304,6 +303,8 @@ export class SignerService {
 		this.audit.write({ event: 'unlock.ok', pm: reg.pm, registryHash: canonicalHash(reg) })
 		this.alerter.send('info', 'unlocked', `wallet-signer unlocked (PM ${reg.pm})`)
 		if (this.config.gasKeeper.enabled) this.gasKeeper.start()
+		// Unlock is a one-time event for the cluster: each member is read once and parked holds get one attempt (r2.7 B4a-fix2).
+		this.syncClWallets()
 		return this.fingerprint()
 	}
 
@@ -755,6 +756,8 @@ export class SignerService {
 			}
 		})
 		if (refusal) throw refusal
+		// A newly admitted signing request is an event: parked cluster top-ups get one retry each (r2.7 B4a-fix2, R-PET26).
+		this.gasKeeper.retryClusterHolds()
 		return { admissionVersion: CL_JOB_VERSION, paymentKey: reservation.paymentKey, requestFingerprint: reservation.fingerprint, status: 'ACCEPTED' }
 	}
 
@@ -812,31 +815,36 @@ export class SignerService {
 			}
 			check()
 		})
+		// Another wallet's completion is an event: parked top-ups get one retry each (r2.7 B4a-fix2, R-PET26).
+		this.gasKeeper.retryClusterHolds(wallet)
 		await this.gasKeeper.holdClusterWallet(wallet)
 	}
 
-	/** Adds idle, eligible settlement wallets to the cluster. Wallets with an open signed transaction join after completion. */
+	/**
+	 * Admits ACTIVE settlement wallets to the cluster. It runs once per unlock (r2.7 B4a-fix2, R-PET26), never on a timer: a member not yet
+	 * in the cluster is checked once for its redeem role, then its balance is read once through the completion path. A low balance is
+	 * topped up first, and the wallet joins the queue only after that. A wallet with an open signed transaction joins after its completion.
+	 */
 	private syncClWallets(): void {
 		const pool = this.clPool
-		if (!pool || !this.clCluster || this.state !== 'unlocked' || Date.now() - this.clSyncAt < 2_000) return
-		this.clSyncAt = Date.now()
-		void pool.assessWallets().then(({ wallets }) => {
-			for (const wallet of wallets) {
-				if (this.txm.inflightCount(CL_CHAIN_ID, wallet) !== 0) continue
-				try {
-					this.clCluster?.addWallet(wallet)
-				} catch (error) {
-					this.audit.write({ event: 'cl.cluster.refused', reason: (error as Error).message } as never)
-				}
-			}
-		}).catch(() => undefined)
+		const cluster = this.clCluster
+		if (!pool || !cluster || this.state !== 'unlocked') return
+		this.gasKeeper.retryClusterHolds()
+		for (const wallet of pool.activeAddresses()) {
+			if (cluster.hasMember(wallet)) continue
+			void pool.isRedeemAdmin(wallet).then((redeemable) => {
+				if (!redeemable) return undefined
+				return this.clWalletCompletion(wallet).then(() => cluster.addWallet(wallet))
+			}).catch((error: unknown) => {
+				this.audit.write({ event: 'cl.cluster.refused', reason: (error as Error).message } as never)
+			})
+		}
 	}
 
 	private dispatchClJobs(): void {
 		if (!this.guardedClIngress?.isListening() || !this.clWorker || this.state !== 'unlocked' || !this.clPool || !this.clAdmission) return
 		// Re-evaluate the queue on every tick, so requests resume when STOP ends without any new event (r2.7 B3c).
 		this.clCluster?.wake()
-		this.syncClWallets()
 		const parallelism = Math.min(32, Math.max(this.clPool.config.maxWallets, this.clPool.config.growAtPending))
 		if (this.clActiveChildren.size >= parallelism) return
 		try {

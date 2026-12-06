@@ -214,15 +214,32 @@ export class ClSignerPool {
 		return (await this.assessWallets()).wallets
 	}
 
+	/**
+	 * ACTIVE registry members, the set `assessWallets` reads (r2.7 B4a-fix2). Synchronous and read-free: it only inspects the registry and the
+	 * enrollment rows.
+	 */
+	activeAddresses(): string[] {
+		const registry = this.registry()
+		return registry.addresses.filter((_address, index) => {
+			const row = this.enrollments.get(index)
+			return !row || (row.stage === 'active' && row.account === registry.account && row.address === registry.addresses[index])
+		})
+	}
+
+	/**
+	 * Redeem role of one member at the latest block, with the same canonical read `assessWallets` uses (r2.7 B4a-fix2). Called once per
+	 * member at unlock, never on a timer.
+	 */
+	async isRedeemAdmin(address: string): Promise<boolean> {
+		await this.checkChain()
+		return this.role(address, 'latest')
+	}
+
 	async assessWallets(): Promise<{ wallets: string[]; complete: boolean }> {
 		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
 		if (!this.deps.canManage()) throw denied('CL wallet pool is not available for signing')
 		await this.checkChain()
-		const registry = this.registry()
-		const active = registry.addresses.filter((_address, index) => {
-			const row = this.enrollments.get(index)
-			return !row || (row.stage === 'active' && row.account === registry.account && row.address === registry.addresses[index])
-		})
+		const active = this.activeAddresses()
 		const observations = await Promise.allSettled(active.map(async (address) => {
 			const [isAdmin, balance] = await Promise.all([
 				this.role(address, 'latest'),

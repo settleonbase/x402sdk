@@ -68,17 +68,20 @@ function fixture(members: string[] = [W1]) {
 	}
 	const alerter = { send: (level: string, code: string) => { alerts.push({ level, code }) } } as unknown as Alerter
 	const audit = { write: (event: Record<string, unknown>) => { audits.push(event) } } as unknown as AuditLog
+	const keepers: GasKeeper[] = []
 	const build = () => {
 		const keeper = new GasKeeper({}, 60_000, txm as unknown as TxManager, keyring as unknown as Keyring,
 			() => registry as unknown as RegistryBody, () => denied, alerter, audit, statePath, false)
 		keeper.enableClusterGas(ARRAY)
+		keepers.push(keeper)
 		return keeper
 	}
 	return {
 		dir, statePath, balances, codes, fee, records, sends, alerts, audits, flags, keyring,
 		gk: build(), build,
 		markMined: (key: string) => { records.get(key)!.status = 'mined' },
-		cleanup: () => rmSync(dir, { recursive: true, force: true }),
+		// Stops every keeper first, so no bounded receipt watch outlives the directory (r2.7 B4a-fix2).
+		cleanup: () => { for (const keeper of keepers) keeper.stop(); rmSync(dir, { recursive: true, force: true }) },
 	}
 }
 
@@ -97,13 +100,13 @@ test('B4a top-up: a wallet below 0.001 CNET is topped up to 0.1 and released onl
 		assert.equal(send.value, CL_CLUSTER_GAS_TARGET_WEI - LOW)
 		assert.equal(send.gasLimit, 21_000n)
 		assert.equal(released, false, 'the wallet is not released before the top-up is sent')
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		assert.equal(f.sends.length, 1, 'a pending row is waited on, never re-sent')
 		assert.equal(released, false, 'an unconfirmed top-up keeps the wallet held')
 		f.markMined(send.idempotencyKey)
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		await hold
 		assert.equal(released, true)
@@ -111,7 +114,7 @@ test('B4a top-up: a wallet below 0.001 CNET is topped up to 0.1 and released onl
 	} finally { f.cleanup() }
 })
 
-test('B4a failure parks: PM short means no broadcast and a critical alert; a later tick tops up once the PM is funded', async () => {
+test('B4a failure parks: PM short means no broadcast and a critical alert; a later event tops up once the PM is funded', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(PM.toLowerCase(), 0n)
@@ -124,13 +127,13 @@ test('B4a failure parks: PM short means no broadcast and a critical alert; a lat
 		assert.ok(f.alerts.some((a) => a.level === 'critical' && a.code === 'pm-empty:' + CNET_CHAIN))
 		assert.ok(f.audits.some((e) => e.event === 'cl.cluster.gas.defer' && e.reason === 'pm-short'))
 		f.balances.set(PM.toLowerCase(), 10n * ONE_CNET)
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		assert.equal(f.sends.length, 1)
 		assert.equal(released, false)
 		f.markMined(f.sends[0]!.idempotencyKey)
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		await hold
 		assert.equal(released, true)
@@ -138,7 +141,7 @@ test('B4a failure parks: PM short means no broadcast and a critical alert; a lat
 	} finally { f.cleanup() }
 })
 
-test('B4a failure parks: a refused broadcast releases its row, and the next tick uses a new attempt key', async () => {
+test('B4a failure parks: a refused broadcast releases its row, and the next event uses a new attempt key', async () => {
 	const f = fixture()
 	try {
 		f.flags.failSend = true
@@ -149,20 +152,20 @@ test('B4a failure parks: a refused broadcast releases its row, and the next tick
 		assert.equal(released, false)
 		assert.ok(f.audits.some((e) => e.event === 'cl.cluster.gas.defer' && e.reason === 'broadcast-failed'))
 		f.flags.failSend = false
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		assert.equal(f.sends.length, 1)
 		assert.equal(f.sends[0]!.idempotencyKey, gasKeeperTopupIdempotencyKey(CNET_CHAIN, W1, 2), 'the released attempt 1 is not reused')
 		f.markMined(f.sends[0]!.idempotencyKey)
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		await hold
 		assert.equal(released, true)
 	} finally { f.cleanup() }
 })
 
-test('B4a one open row per wallet: a repeated hold and repeated ticks while pending never send twice', async () => {
+test('B4a one open row per wallet: a repeated hold and repeated events while pending never send twice', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), 0n)
@@ -170,8 +173,8 @@ test('B4a one open row per wallet: a repeated hold and repeated ticks while pend
 		const second = f.gk.holdClusterWallet(W1)
 		assert.equal(first, second, 'a repeated call returns the same hold')
 		await drain()
-		await f.gk.runOnce()
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
+		f.gk.retryClusterHolds()
 		await drain()
 		assert.equal(f.sends.length, 1)
 	} finally { f.cleanup() }
@@ -188,12 +191,12 @@ test('B4a fee cap: above 0.03 Gwei no row is written and nothing is sent; at the
 		assert.equal(existsSync(f.statePath), false, 'no durable row is written before the fee is acceptable')
 		assert.ok(f.audits.some((e) => e.event === 'cl.cluster.gas.defer' && e.reason === 'fee-cap'))
 		f.fee.price = CL_CLUSTER_GAS_MAX_FEE_WEI
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		assert.equal(f.sends.length, 1)
 		f.markMined(f.sends[0]!.idempotencyKey)
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		await hold
 	} finally { f.cleanup() }
@@ -221,11 +224,11 @@ test('B4a eligibility: the PM, a denied address, a contract and a non-member are
 	const f = fixture([W1, DENIED, PM, CONTRACT])
 	try {
 		f.codes.set(CONTRACT.toLowerCase(), '0x6080604052')
-		// W1 is an eligible member; funded so the periodic tick has nothing to top up for it. Only the refused addresses may be looked at.
+		// W1 is an eligible member and funded. Only held addresses are attempted (event-driven, r2.7 B4a-fix2); W1 is never held here.
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
 		for (const wallet of [PM, DENIED, CONTRACT, OUTSIDER]) void f.gk.holdClusterWallet(wallet)
 		await drain()
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		assert.equal(f.sends.length, 0)
 		const reason = (wallet: string) => f.audits.filter((e) => e.event === 'cl.cluster.gas.defer' && e.address === wallet.toLowerCase()).map((e) => e.reason)
@@ -250,7 +253,7 @@ test('B4a restart: a pending row survives a new keeper instance and is resumed b
 		assert.equal(f.sends.length, 1, 'the new instance waits on the durable row')
 		f.markMined(f.sends[0]!.idempotencyKey)
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
-		await restarted.runOnce()
+		restarted.retryClusterHolds()
 		await drain()
 		await hold
 		assert.equal(released, true)
@@ -287,12 +290,12 @@ test('B4a locked signer: the hold waits without sending, and resumes after unloc
 		assert.equal(f.sends.length, 0)
 		assert.ok(f.audits.some((e) => e.event === 'cl.cluster.gas.defer' && e.reason === 'signer-locked'))
 		f.keyring.unlocked = true
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		assert.equal(f.sends.length, 1)
 		f.markMined(f.sends[0]!.idempotencyKey)
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		await hold
 		assert.equal(released, true)
@@ -312,13 +315,13 @@ test('B4a composition: a cluster wallet stays out of the queue until its top-up 
 		let second: string | undefined
 		const r2 = cluster.run('r2', async (wallet) => { second = wallet; return wallet })
 		await drain()
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await drain()
 		assert.equal(second, undefined, 'a wallet whose top-up is unconfirmed is never leased')
 		assert.equal(cluster.pendingRequests(), 1)
 		f.markMined(f.sends[0]!.idempotencyKey)
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
-		await f.gk.runOnce()
+		f.gk.retryClusterHolds()
 		await r2
 		assert.equal(second, W1)
 		assert.equal(f.sends.length, 1)

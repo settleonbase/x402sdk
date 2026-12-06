@@ -84,6 +84,11 @@ export class WalletCluster {
 		return this.requests.length
 	}
 
+	/** True when the address is a member in any state (queued, leased, parked or completing). Read-only (r2.7 B4a-fix2). */
+	hasMember(address: string): boolean {
+		return this.members.has(address)
+	}
+
 	idleWallets(): number {
 		return this.wallets.length
 	}
