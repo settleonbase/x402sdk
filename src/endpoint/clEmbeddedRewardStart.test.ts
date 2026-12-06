@@ -24,6 +24,7 @@ const ENV_KEYS = [
 	'CONET_VALIDATOR_CL_REWARD_PAYOUT_WRITER_LEASE_FILE',
 	'CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_CHALLENGE_SOCKET',
 	'CONET_VALIDATOR_DEPOSIT_RPC_URL',
+	'CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS',
 	'CONET_VALIDATOR_REDEEM_LISTENER',
 ] as const
 
@@ -267,6 +268,61 @@ test('embedded helper returns true on the success branch, with the reporter star
 		}
 	} finally {
 		reporter.startValidatorClRewardPayoutReporter = real
+	}
+})
+
+test('embedded helper returns false when the reporter refuses for an invalid public RPC fallback URL', () => {
+	const { dir, file } = newStateDir()
+	const projDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'cl-embedded-rpc-fb-proj-')))
+	try {
+		chmodSync(projDir, 0o2710)
+		const gid = statSync(projDir).gid
+		const lease = path.join(projDir, 'writer.lease')
+		writeFileSync(lease, '')
+		chmodSync(lease, 0o640)
+		const projection = path.join(projDir, 'stop.json')
+		const lines: string[] = []
+		const result: { value?: boolean; thrown?: unknown } = {}
+		const original = console.log
+		console.log = (...args: unknown[]): void => {
+			lines.push(args.map(String).join(' '))
+		}
+		try {
+			withEnv(
+				{
+					CONET_VALIDATOR_CL_REWARD_PAYOUT: '1',
+					CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE: file,
+					CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK: '2009200',
+					CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B: '2009199',
+					CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION: projection,
+					CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION_GID: String(gid),
+					CONET_VALIDATOR_CL_REWARD_PAYOUT_WRITER_LEASE_FILE: lease,
+					CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_CHALLENGE_SOCKET: path.join(projDir, 'challenge.sock'),
+					CONET_VALIDATOR_DEPOSIT_RPC_URL: 'http://127.0.0.1:9',
+					CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS: 'https://rpc.conet.network',
+				},
+				() => {
+					try {
+						result.value = startEmbeddedClRewardReporter()
+					} catch (error) {
+						result.thrown = error
+					}
+				},
+			)
+		} finally {
+			console.log = original
+		}
+		assert.equal(result.thrown, undefined, 'an invalid fallback URL is a marked refusal, not an unexpected throw')
+		assert.equal(result.value, false, 'the helper returns false')
+		assert.ok(
+			lines.some((line) => line.includes('[validatorClRewardPayout] refusing to start') && line.includes('CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS')),
+			'the reporter logs its refusing line for fallback URLs',
+		)
+		assert.equal(existsSync(`${projection}.fence`), false, 'no stop fence is left')
+		assert.deepEqual(readdirSync(dir), [], 'nothing is written')
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+		rmSync(projDir, { recursive: true, force: true })
 	}
 })
 

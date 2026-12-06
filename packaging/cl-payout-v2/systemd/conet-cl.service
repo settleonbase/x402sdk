@@ -13,6 +13,9 @@ Group=<SERVICE_GROUP>
 UMask=0077
 WorkingDirectory=<PACKAGE_DIR>
 EnvironmentFile=<ENV_FILE>
+# Required RPC: CONET_VALIDATOR_DEPOSIT_RPC_URL (http(s) local preferred).
+# Optional ordered public HTTPS fallbacks: CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS
+#   (comma-separated; only https://rpc1.conet.network and https://publicrpc.conet.network).
 # The only pre-start step: check the unpacked package against the release manifest.
 ExecStartPre=/usr/bin/sha256sum -c <RELEASE_MANIFEST>
 # flock holds the state writer lease for the life of the process. The node process inherits the lock

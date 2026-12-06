@@ -2,6 +2,7 @@
 //   node -r ./signer/dist/src/noWebSocket.js ./resident-entry.mjs
 // 只加载包内 reporter（dist/endpoint/validatorClRewardPayoutReporter.js）；不加载 ../util，不读 ~/.master.json。
 // RPC 必须由 CONET_VALIDATOR_DEPOSIT_RPC_URL 显式给出（http(s)），否则拒绝启动（非零退出）。
+// 可选 CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS 由 reporter 校验（https 白名单）；本入口只强制本地 URL。
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

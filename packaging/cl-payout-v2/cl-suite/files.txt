@@ -1,6 +1,7 @@
 src/endpoint/beaconHttpUnconfirmed.test.ts
 src/endpoint/checkBatchUnconsumed.test.ts
 src/endpoint/clBlockCapDaemon.test.ts
+src/endpoint/clClaimRpcFallback.test.ts
 src/endpoint/clEmbeddedRewardStart.test.ts
 src/endpoint/clFreshStart.test.ts
 src/endpoint/clGuardianDriver.test.ts
