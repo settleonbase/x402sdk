@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { validChild } from './registry'
 import { getAddress, Interface, isAddress, type JsonRpcProvider } from 'ethers'
@@ -5,18 +6,25 @@ import { ErrorCode, SignerError, denied } from './errors'
 import { ARRAY_NAME_RE } from './registry'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
+import type { DerivedEnrollmentFact } from './pmGrantAdmin'
 import type { SendRequest, TxRecord } from './txManager'
 
 export const CL_POOL_CHAIN_ID = 224422
 const GRANT_CLIENT = 'cl-pool-redeem-admin'
+/** The PM grant client of pmGrantAdmin.ts (r2.7 B4b2). Kept as a literal so this module does not import the grant path. */
+const PM_GRANT_CLIENT = 'pm-grant-admin'
 const GRANT_METHOD = 'clPool.addRedeemAdmin'
 const GRANT_GAS_CAP = 150_000n
+const DEFAULT_MAX_WALLETS = 8
 const VDR = new Interface([
 	'function addRedeemAdmin(address)',
 	'function admins(address) view returns (bool)',
 	'function redeemAdmins(address) view returns (bool)',
 	'event RedeemAdminAdded(address indexed account)',
+	// Signature per outline v2.1 problem 3 (VDR :259). Not verifiable from this worktree; the PM checks it against the deployed source.
+	'event AdminAdded(address indexed account)',
 ])
+const PM_ADD_ADMIN = new Interface(['function addAdmin(address account)'])
 
 export function isFixedClPoolGrant(request: SendRequest, pm: string, contract: string): boolean {
 	const candidate = request.clPoolGrantCandidate
@@ -32,19 +40,64 @@ export function isFixedClPoolGrant(request: SendRequest, pm: string, contract: s
 		!request.skipSimulation && request.fixedEip1559Fees === undefined && request.expectedNonce === undefined
 }
 
+/** Expansion engine settings (outline v2.1 problem 3, r2.7 B4b2). manual is the default; auto is an explicit configuration switch. */
+export type ClExpansionConfig = {
+	mode: 'manual' | 'auto'
+	/** Q_sign must be strictly above this count to trigger (r2.7 B4b2). */
+	queueAbove: number
+	/** Q_sign must stay above queueAbove for this long, by timestamp. */
+	sustainMs: number
+	/** Minimum time after the last activation before the next wallet is started. */
+	cooldownMs: number
+	targetGasWei: string
+	minGasWei: string
+}
+
 export type ClSignerPoolConfig = {
 	client: string
 	keyArray: string
 	contract: string
 	minWallets: number
 	maxWallets: number
+	/** Dispatch parallelism floor only (the growth trigger is expansion.queueAbove, r2.7 B4b2). */
 	growAtPending: number
-	growAfterMs: number
-	cooldownMs: number
 	minGasBalanceWei: string
 	maxGrantGasPriceWei: string
-	/** manual (default): no wallet is created from pressure. auto: growth runs on its own (r2.7 B4b1, outline v2.1 problem 3). */
-	expansion: { mode: 'manual' | 'auto' }
+	expansion: ClExpansionConfig
+}
+
+function expansionConfig(raw: unknown): ClExpansionConfig {
+	if (raw !== undefined && (!raw || typeof raw !== 'object' || Array.isArray(raw))) {
+		throw new Error('config: clSignerPool.expansion must be an object')
+	}
+	const e = (raw ?? {}) as Record<string, unknown>
+	const mode = e.mode ?? 'manual'
+	if (mode !== 'manual' && mode !== 'auto') throw new Error('config: clSignerPool.expansion.mode must be manual or auto')
+	const integer = (key: string, fallback: number): number => {
+		const value = e[key] ?? fallback
+		if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+			throw new Error(`config: clSignerPool.expansion.${key} must be a non-negative integer`)
+		}
+		return value
+	}
+	const wei = (key: string, fallback: string): string => {
+		const value = e[key] ?? fallback
+		if (typeof value !== 'string' || !/^[0-9]{1,78}$/.test(value) || BigInt(value) <= 0n || BigInt(value) >= 2n ** 256n) {
+			throw new Error(`config: clSignerPool.expansion.${key} must be a positive wei value`)
+		}
+		return value
+	}
+	const targetGasWei = wei('targetGasWei', '100000000000000000')
+	const minGasWei = wei('minGasWei', '1000000000000000')
+	if (BigInt(targetGasWei) < BigInt(minGasWei)) throw new Error('config: clSignerPool.expansion.targetGasWei must not be below minGasWei')
+	return {
+		mode,
+		queueAbove: integer('queueAbove', 2000),
+		sustainMs: integer('sustainMs', 30_000),
+		cooldownMs: integer('cooldownMs', 600_000),
+		targetGasWei,
+		minGasWei,
+	}
 }
 
 export function normalizeClSignerPoolConfig(raw: unknown): ClSignerPoolConfig | undefined {
@@ -75,41 +128,42 @@ export function normalizeClSignerPoolConfig(raw: unknown): ClSignerPoolConfig | 
 		return value
 	}
 	const minWallets = integer('minWallets', 2, 64)
-	const expansionRaw: unknown = r.expansion === undefined ? { mode: 'manual' } : r.expansion
-	if (!expansionRaw || typeof expansionRaw !== 'object' || Array.isArray(expansionRaw)) {
-		throw new Error('config: clSignerPool.expansion must be an object')
-	}
-	const mode = (expansionRaw as { mode?: unknown }).mode ?? 'manual'
-	if (mode !== 'manual' && mode !== 'auto') throw new Error('config: clSignerPool.expansion.mode must be manual or auto')
 	return {
 		client: r.client,
 		keyArray: r.keyArray,
 		contract: getAddress(r.contract),
 		minWallets,
-		maxWallets: integer('maxWallets', minWallets, 64),
+		maxWallets: r.maxWallets === undefined ? Math.max(DEFAULT_MAX_WALLETS, minWallets) : integer('maxWallets', minWallets, 64),
 		growAtPending: integer('growAtPending', 2),
-		growAfterMs: integer('growAfterMs', 0),
-		cooldownMs: integer('cooldownMs', 1),
 		minGasBalanceWei: wei('minGasBalanceWei'),
 		maxGrantGasPriceWei: wei('maxGrantGasPriceWei'),
-		expansion: { mode },
+		expansion: expansionConfig(r.expansion),
 	}
 }
 
 type Anchor = { number: string; hash: string }
 type GrantProof = { block: Anchor; transactionHash: string }
-type Stage = 'planned' | 'armed' | 'authorized' | 'active'
+export type Stage = 'planned' | 'armed' | 'authorized' | 'admin-armed' | 'admin-authorized' | 'funded' | 'active'
 
 // index is the position within this pool, not the HD child index.
 export type ClPoolWallet = { account: number; index: number; address: string; child?: number; requestId?: string }
-type Enrollment = ClPoolWallet & { pm: string; stage: Stage; proof?: GrantProof; activatedAt?: number }
-type GrantRecord = Pick<TxRecord, 'hash' | 'from' | 'to' | 'data' | 'value' | 'chainId' | 'array' | 'method'>
+type Enrollment = ClPoolWallet & {
+	pm: string
+	stage: Stage
+	proof?: GrantProof
+	/** The addAdmin transaction hash, once the PM has signed it (r2.7 B4b2). */
+	adminTx?: string
+	adminProof?: GrantProof
+	activatedAt?: number
+}
+type GrantRecord = Pick<TxRecord, 'hash' | 'from' | 'to' | 'data' | 'value' | 'chainId' | 'array' | 'method'> & { status?: TxRecord['status'] }
 type PoolProvider = Pick<JsonRpcProvider, 'send' | 'estimateGas' | 'getTransactionReceipt'>
 
 export type ClSignerPoolDeps = {
-	registry(): { account: number; addresses: string[] }
+	/** `children` is the HD child of each member (same order as `addresses`); it lets an existing member be re-derived (r2.7 B4b2). */
+	registry(): { account: number; addresses: string[]; children?: number[] }
 	derive(account: number, child: number): string
-	reserve(account: number, position: number, legacyAddress?: string): Promise<{ child:number; address:string; requestId:string }>
+	reserve(account: number, position: number, legacyAddress?: string): Promise<{ child: number; address: string; requestId: string }>
 	confirm(wallet: ClPoolWallet): void
 	activate(wallet: ClPoolWallet): Promise<void>
 	provider(): PoolProvider
@@ -117,17 +171,24 @@ export type ClSignerPoolDeps = {
 	/** Undefined means the trusted TxManager journal has no transaction for this key. A journal failure throws. */
 	getGrant(client: string, key: string): GrantRecord | undefined
 	sendGrant(request: SendRequest): Promise<unknown>
+	/** Signs addAdmin for a registered derived target through the PM grant path (r2.7 B4b2). `enrollment` is the pool's own fact for it. */
+	grantAdmin(address: string, enrollment: DerivedEnrollmentFact): Promise<{ hash: string | null; status: string }>
+	/** Starts a gas top-up of one cluster wallet. Resolves when the gas keeper reports it funded; it may never resolve while held (r2.7 B4b2). */
+	fund(address: string): Promise<void>
+	/** Admits an ACTIVE wallet to the cluster, the way a grant admits it (r2.7 B4b2). */
+	onActive(address: string): void
 	/** Q_sign (r2.7 B4b1): children queued for a signing wallet plus cluster requests still waiting for one. Read locally, never from the chain. */
 	signQueue(): number
 	checkEnrollment?(): Promise<void>
 	canManage(): boolean
 	audit(event: { event: string; [key: string]: unknown }): void
+	alert?(level: 'info' | 'warn' | 'critical', key: string, message: string): void
 	now?(): number
 }
 
 const QUANTITY = /^0x(?:0|[1-9a-f][0-9a-f]*)$/i
 const HASH = /^0x[0-9a-f]{64}$/i
-const STAGES: readonly Stage[] = ['planned', 'armed', 'authorized', 'active']
+const STAGES: readonly Stage[] = ['planned', 'armed', 'authorized', 'admin-armed', 'admin-authorized', 'funded', 'active']
 
 function isAnchor(value: unknown): value is Anchor {
 	const block = value as Partial<Anchor> | null
@@ -137,16 +198,92 @@ function isAnchor(value: unknown): value is Anchor {
 
 function assertUsableEnrollment(row: Enrollment): void {
 	const proof = row.proof
+	const proofOk = (p: GrantProof | undefined) => !!p && isAnchor(p.block) && HASH.test(p.transactionHash)
+	const pastRedeem = row.stage !== 'planned' && row.stage !== 'armed'
+	const pastAdmin = row.stage === 'admin-authorized' || row.stage === 'funded' || row.stage === 'active'
 	if (!Number.isSafeInteger(row.account) || row.account < 0 ||
 		!Number.isSafeInteger(row.index) || row.index < 0 || row.index >= 64 ||
 		((row.child === undefined) !== (row.requestId === undefined)) ||
 		(row.child !== undefined && (!validChild(row.child) || row.requestId !== 'cl:'+row.account+':'+row.index)) ||
 		!isAddress(row.address) || !isAddress(row.pm) || !STAGES.includes(row.stage) ||
-		((row.stage === 'active' || row.stage === 'authorized') &&
-			(!proof || !isAnchor(proof.block) || !HASH.test(proof.transactionHash))) ||
+		(pastRedeem && !proofOk(proof)) ||
+		(pastAdmin && !proofOk(row.adminProof)) ||
+		(row.adminTx !== undefined && !HASH.test(row.adminTx)) ||
 		(row.stage === 'active' && !Number.isSafeInteger(row.activatedAt))) {
 		throw new Error('CL wallet-pool journal contains an invalid enrollment')
 	}
+}
+
+/** One step the engine may take next (r2.7 B4b2). `kind` says whether it signs; `stage` is the stage it leads to. */
+type Action = {
+	kind: 'reserve' | 'redeem' | 'authorize-redeem' | 'enroll' | 'admin' | 'authorize-admin' | 'fund' | 'funded' | 'activate'
+	stage: Stage
+	address: string
+	key: string
+	/** Canonical calldata for a signing step, or null for a local step. */
+	calldata: string | null
+	signs: boolean
+	/** The enrollment row this step belongs to. Undefined for a new growth step. */
+	row?: Enrollment
+	index?: number
+	account?: number
+	legacy?: boolean
+	data?: string
+	gasLimit?: bigint
+	proof?: GrantProof
+	adminProof?: GrantProof
+	enrollment?: DerivedEnrollmentFact
+	ensure?: boolean
+	amountWei?: string
+}
+type Wait = { kind: 'wait' | 'blocked'; reason: string }
+type NextStep = Action | Wait
+
+function isWait(step: NextStep): step is Wait {
+	return step.kind === 'wait' || step.kind === 'blocked'
+}
+
+/** Step identity (r2.7 B4b2): the hash of the step's kind, stage, address, key, calldata and amount. A stale approval never matches. */
+export function clStepId(step: Pick<Action, 'kind' | 'stage' | 'address' | 'key' | 'calldata' | 'amountWei'>): string {
+	return createHash('sha256').update(JSON.stringify({
+		kind: step.kind, stage: step.stage, address: step.address.toLowerCase(), key: step.key, calldata: step.calldata, amountWei: step.amountWei ?? null,
+	})).digest('hex')
+}
+
+/** The three `pm.newAdmin` actions (r2.7 B4b2, B0 E.2). Any other key, a `target`, or a missing `approvedStepId` is refused before anything runs. */
+export type NewAdminCommand = { action: 'preview' } | { action: 'step'; approvedStepId: unknown } | { action: 'status' }
+export function parseNewAdminArgs(args: unknown): NewAdminCommand {
+	if (!args || typeof args !== 'object' || Array.isArray(args)) {
+		throw new SignerError(ErrorCode.INVALID_PARAMS, 'pm.newAdmin arguments must be an object')
+	}
+	const a = args as Record<string, unknown>
+	const keys = Object.keys(a)
+	switch (a.action) {
+		case 'preview':
+			if (keys.length !== 1) throw new SignerError(ErrorCode.INVALID_PARAMS, 'preview takes no other arguments')
+			return { action: 'preview' }
+		case 'status':
+			if (keys.length !== 1) throw new SignerError(ErrorCode.INVALID_PARAMS, 'status takes no other arguments')
+			return { action: 'status' }
+		case 'step':
+			if (keys.length !== 2 || !Object.hasOwn(a, 'approvedStepId')) throw new SignerError(ErrorCode.INVALID_PARAMS, 'step takes approvedStepId only')
+			return { action: 'step', approvedStepId: a.approvedStepId }
+		default:
+			throw new SignerError(ErrorCode.INVALID_PARAMS, 'pm.newAdmin action must be preview, step or status')
+	}
+}
+
+export type ClExpansionState = 'idle' | 'wouldExpand' | 'in-progress' | 'blocked' | 'capped'
+export type ClExpansionStatus = {
+	mode: 'manual' | 'auto'
+	state: ClExpansionState
+	stage: Stage | null
+	address: string | null
+	queue: number
+	wallets: number
+	max: number
+	nextEligibleAt: number | null
+	atMaxWallets: boolean
 }
 
 export class ClSignerPool {
@@ -154,10 +291,14 @@ export class ClSignerPool {
 	/** Known facts per member, keyed by lowercase address (r2.7 B4b1): the redeem role from an unlock or grant read, the Gas from the last post-use check. */
 	private readonly known = new Map<string, { redeemAdmin?: boolean; balance?: bigint }>()
 	private readonly enrollments = new Map<number, Enrollment>()
-	private timer?: ReturnType<typeof setInterval>
 	private managing = false
-	private pressureAt?: number
-	private lastAttemptAt?: number
+	private running = false
+	/** When Q_sign first went above queueAbove, by timestamp. Cleared the moment it does not (r2.7 B4b2). */
+	private pressureSince?: number
+	/** Set when a step reported a refusal that needs an operator (revert, or Gas still below target after a top-up). Recomputed from state. */
+	private blockedReason?: string
+	private readonly fundPending = new Set<string>()
+	private readonly fundSettled = new Set<string>()
 	private journalAvailable = true
 
 	constructor(
@@ -183,16 +324,15 @@ export class ClSignerPool {
 			chainId === CL_POOL_CHAIN_ID && getAddress(to) === this.config.contract
 	}
 
+	/** Enables event handling and runs one pass. There is no timer: each step follows an event (R-PET26, r2.7 B4b2). */
 	start(): void {
-		if (this.timer) return
-		const intervalMs = Math.min(1000, Math.max(100, this.config.growAfterMs))
-		this.timer = setInterval(() => { void this.tick() }, intervalMs)
-		this.timer.unref()
+		if (this.running) return
+		this.running = true
+		void this.kick()
 	}
 
 	stop(): void {
-		if (this.timer) clearInterval(this.timer)
-		this.timer = undefined
+		this.running = false
 	}
 
 	status(): unknown {
@@ -223,7 +363,7 @@ export class ClSignerPool {
 	}
 
 	/**
-	 * Redeem role of one member at the latest block (r2.7 B4a-fix2). Read on unlock, admission and grant events only, never on a timer.
+	 * Reads the redeem role of one member at the latest block (r2.7 B4a-fix2). Read on unlock, admission and grant events only, never on a timer.
 	 * The result is recorded for `assessWallets` (r2.7 B4b1).
 	 */
 	async isRedeemAdmin(address: string): Promise<boolean> {
@@ -287,39 +427,106 @@ export class ClSignerPool {
 		}
 	}
 
-	private async tick(): Promise<void> {
-		if (this.managing || !this.journalAvailable || !this.deps.canManage()) return
+	/**
+	 * Queue event (r2.7 B4b2): Q_sign moved. Only timestamps and local counts; no chain read happens here. A sustained crossing above queueAbove
+	 * is what starts growth in auto mode.
+	 */
+	noteQueue(): void {
+		if (!this.running) return
+		const now = this.now()
+		if (this.deps.signQueue() > this.config.expansion.queueAbove) this.pressureSince ??= now
+		else this.pressureSince = undefined
+		void this.kick()
+	}
+
+	/** Manual preview (r2.7 B4b2, admin socket): the next step and its id. It may read the chain to decide the step, and it signs nothing. */
+	async preview(): Promise<{ state: 'step'; stepId: string; step: Record<string, unknown> } | { state: 'wait' | 'blocked'; reason: string }> {
+		this.assertIdle()
 		this.managing = true
 		try {
-			const registry = this.registry()
-			const now = this.now()
-			const pressure = this.deps.signQueue()
-			if (pressure >= this.config.growAtPending) this.pressureAt ??= now
-			else this.pressureAt = undefined
-			const pending = [...this.enrollments.values()].find((row) => row.stage !== 'active' || registry.addresses.length <= row.index)
-			if (this.lastAttemptAt !== undefined && now - this.lastAttemptAt < this.config.cooldownMs) return
-			if (pending) {
-				this.lastAttemptAt = now
-				await this.advance(pending)
-				return
+			const next = await this.operatorStep()
+			if (isWait(next)) return { state: next.kind, reason: next.reason }
+			return { state: 'step', stepId: clStepId(next), step: this.describe(next) }
+		} finally {
+			this.managing = false
+		}
+	}
+
+	/**
+	 * Manual step (r2.7 B4b2, admin socket). Executes exactly one step, and only when `approvedStepId` equals the id of the step that is next now.
+	 * A missing or different id refuses before any signature.
+	 */
+	async step(approvedStepId: unknown): Promise<{ executed: Record<string, unknown> }> {
+		if (typeof approvedStepId !== 'string' || !/^[0-9a-f]{64}$/.test(approvedStepId)) {
+			throw new SignerError(ErrorCode.INVALID_PARAMS, 'approvedStepId must be the 64-hex step id from preview')
+		}
+		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
+		if (!this.deps.canManage()) throw denied('CL wallet pool is not available for signing')
+		this.assertIdle()
+		this.managing = true
+		try {
+			const next = await this.operatorStep()
+			if (isWait(next)) throw denied(`no step to execute (${next.reason}); nothing was signed`)
+			if (clStepId(next) !== approvedStepId) throw denied('approved step id does not match the next step; nothing was signed')
+			this.deps.audit({ event: 'cl.expand.approved', stepId: approvedStepId, kind: next.kind, stage: next.stage, address: next.address })
+			await this.execute(next)
+			return { executed: this.describe(next) }
+		} finally {
+			this.managing = false
+		}
+	}
+
+	/** Enrollment stage per pool index for the operator status (r2.7 B4b2). No proofs or transaction data. */
+	stages(): { index: number; address: string; stage: Stage; activatedAt?: number }[] {
+		return [...this.enrollments.values()].map(({ index, address, stage, activatedAt }) => ({
+			index, address, stage, ...(activatedAt === undefined ? {} : { activatedAt }),
+		}))
+	}
+
+	/** Operator state for the status socket (r2.7 B4b2). Read from memory and the registry only. */
+	expansionStatus(): ClExpansionStatus {
+		const now = this.now()
+		const registry = this.registry()
+		const pending = this.pendingRow()
+		const atMax = registry.addresses.length >= this.config.maxWallets
+		let state: ClExpansionState = 'idle'
+		if (this.blockedReason !== undefined) state = 'blocked'
+		else if (pending) state = 'in-progress'
+		else if (atMax && this.wantsGrowth(now)) state = 'capped'
+		else if (this.config.expansion.mode === 'manual' && this.wantsGrowth(now) && this.growthBlock(now) === undefined) state = 'wouldExpand'
+		const last = this.lastActivatedAt()
+		return {
+			mode: this.config.expansion.mode,
+			state,
+			stage: pending?.stage ?? null,
+			address: pending?.address ?? null,
+			queue: this.deps.signQueue(),
+			wallets: registry.addresses.length,
+			max: this.config.maxWallets,
+			nextEligibleAt: last === undefined ? null : last + this.config.expansion.cooldownMs,
+			atMaxWallets: atMax,
+		}
+	}
+
+	/**
+	 * One event pass (r2.7 B4b2). Auto mode advances an in-flight enrollment and starts growth when the trigger holds. Manual mode signs nothing here.
+	 * At most one wallet is in flight; a pass ends at the first wait, block or refusal.
+	 */
+	async kick(): Promise<void> {
+		if (!this.running || this.managing || !this.journalAvailable || !this.deps.canManage()) return
+		this.managing = true
+		try {
+			for (let pass = 0; pass < 32; pass++) {
+				const pending = this.pendingRow()
+				if (this.config.expansion.mode !== 'auto') return
+				if (pending === undefined && !this.mayStartGrowth()) return
+				const next = await this.nextStep(pending)
+				if (isWait(next)) {
+					this.noteWait(next)
+					return
+				}
+				await this.execute(next)
 			}
-			// Growth creates a wallet and then a grant that spends PM gas, so only the explicit auto mode grows on its own (R-PET22, r2.7 B4b1).
-			if (this.config.expansion.mode !== 'auto' || pressure === 0 || registry.addresses.length >= this.config.maxWallets) return
-			const sustained = this.pressureAt !== undefined && now - this.pressureAt >= this.config.growAfterMs
-			if (!sustained && registry.addresses.length >= this.config.minWallets) return
-			const index = registry.addresses.length
-			const pm = getAddress(this.deps.pm())
-			await this.deps.checkEnrollment?.()
-			const allocation = await this.deps.reserve(registry.account,index)
-			const address = getAddress(allocation.address)
-			if ([pm, this.config.contract, ...registry.addresses].includes(address) || BigInt(address) === 0n) {
-				throw denied('invalid derived CL signing wallet')
-			}
-			const row: Enrollment = { account:registry.account,index,...allocation,address,pm,stage:'planned' }
-			this.store(row)
-			this.lastAttemptAt = now
-			this.pressureAt = undefined
-			await this.advance(row)
 		} catch (e) {
 			this.deps.audit({ event: 'cl.pool.paused', reason: errorMessage(e) })
 		} finally {
@@ -327,23 +534,71 @@ export class ClSignerPool {
 		}
 	}
 
-	private async advance(row: Enrollment): Promise<void> {
+	private assertIdle(): void {
+		if (this.managing) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet pool is busy; retry')
+	}
+
+	/** Operator's next step: an in-flight enrollment first, then ensure roles for existing members, then growth. */
+	private async operatorStep(): Promise<NextStep> {
+		const pending = this.pendingRow()
+		if (pending !== undefined) return this.nextStep(pending)
+		const ensure = await this.ensureStep()
+		if (ensure !== undefined) return ensure
+		const block = this.growthBlock(this.now())
+		if (block !== undefined) return { kind: 'wait', reason: block }
+		return this.nextStep(undefined)
+	}
+
+	/** Existing members that lack the admin role (r2.7 B4b2 ensureRoles): only addAdmin, through the same registered-target path. */
+	private async ensureStep(): Promise<NextStep | undefined> {
 		const registry = this.registry()
+		const pm = getAddress(this.deps.pm())
+		for (let index = 0; index < registry.addresses.length; index++) {
+			const address = getAddress(registry.addresses[index]!)
+			const row = this.enrollments.get(index)
+			if (row !== undefined && row.stage !== 'active') continue
+			if (address === pm || address === this.config.contract) continue
+			if (await this.adminRole(address, 'latest')) continue
+			const key = this.adminKey(address)
+			const record = this.deps.getGrant(PM_GRANT_CLIENT, key)
+			if (record?.status === 'reverted') return { kind: 'blocked', reason: 'admin-grant-reverted' }
+			if (record !== undefined) continue
+			const child = registry.children?.[index]
+			return {
+				kind: 'admin', stage: 'active', address, key, calldata: PM_ADD_ADMIN.encodeFunctionData('addAdmin', [address]), signs: true,
+				ensure: true, account: registry.account, index,
+				enrollment: { account: registry.account, index, ...(child === undefined ? {} : { child }), address, pm, stage: 'active' },
+			}
+		}
+		return undefined
+	}
+
+	/** The next step for an enrollment row, or for a new growth wallet (row undefined). Reads the chain only to decide the step. */
+	private async nextStep(row: Enrollment | undefined): Promise<NextStep> {
+		const registry = this.registry()
+		const pm = getAddress(this.deps.pm())
+		if (row === undefined) {
+			const index = registry.addresses.length
+			const address = getAddress(this.deps.derive(registry.account, index))
+			if ([pm, this.config.contract, ...registry.addresses].includes(address) || BigInt(address) === 0n) {
+				throw denied('invalid derived CL signing wallet')
+			}
+			// The PM must hold the funds for the whole wallet: the target Gas plus three grant transactions at the price cap (r2.7 B4b2).
+			const required = BigInt(this.config.expansion.targetGasWei) + 3n * GRANT_GAS_CAP * BigInt(this.config.maxGrantGasPriceWei)
+			if (await this.balance(pm) < required) return { kind: 'wait', reason: 'pm-short' }
+			return {
+				kind: 'reserve', stage: 'planned', address, key: `cl:${registry.account}:${index}`, calldata: null, signs: false,
+				index, account: registry.account,
+			}
+		}
 		if (registry.account !== row.account || registry.addresses.length < row.index ||
 			(registry.addresses.length > row.index && registry.addresses[row.index] !== row.address) ||
-			getAddress(this.deps.derive(row.account,row.child ?? row.index)) !== row.address || getAddress(this.deps.pm()) !== row.pm) {
+			getAddress(this.deps.derive(row.account, row.child ?? row.index)) !== row.address || pm !== row.pm) {
 			throw denied('CL pool staged wallet no longer matches the signer registry')
 		}
 		if (row.requestId === undefined) {
-			await this.deps.checkEnrollment?.()
-			const allocation = await this.deps.reserve(row.account,row.index,row.address)
-			if (allocation.child !== row.index || allocation.address !== row.address) {
-				throw denied('legacy CL wallet occupation disagrees with its original coordinate')
-			}
-			row = { ...row,...allocation }
-			this.store(row)
+			return { kind: 'reserve', stage: 'planned', address: row.address, key: 'legacy', calldata: null, signs: false, row, index: row.index, account: row.account, legacy: true }
 		}
-		this.deps.confirm(row)
 		await this.checkChain()
 		const anchor = await this.finalized()
 		const key = this.grantKey(row.address)
@@ -354,48 +609,232 @@ export class ClSignerPool {
 			record.data.toLowerCase() !== data.toLowerCase() || record.value !== '0' || !HASH.test(record.hash))) {
 			throw denied('CL pool grant journal identity mismatch')
 		}
-		const onChain = await this.role(row.address, anchor)
-		const priorProof = row.proof
-		let proof: GrantProof | undefined
-		if (onChain) {
-			if (priorProof) proof = priorProof
-			else if (record && await this.finalizedGrant(record.hash, row.pm, row.address, anchor)) proof = { block: anchor, transactionHash: record.hash }
+		if (row.proof === undefined) {
+			// A grant that is on chain and finalized is the proof. Anything else waits or is refused; nothing is signed here.
+			let proof: GrantProof | undefined
+			if (record && await this.role(row.address, anchor) && await this.finalizedEvent(record.hash, row.pm, row.address, anchor, 'RedeemAdminAdded')) {
+				proof = { block: anchor, transactionHash: record.hash }
+			}
+			if (proof) return this.action('authorize-redeem', 'authorized', row, key, null, false, { proof })
+			if (record?.status === 'reverted') return { kind: 'blocked', reason: 'redeem-grant-reverted' }
+			if (record) return { kind: 'wait', reason: 'redeem-grant-pending' }
+			// A just-mined role may not yet be finalized. Wait for it, without submitting another grant.
+			if (await this.role(row.address, 'latest')) return { kind: 'wait', reason: 'redeem-role-not-final' }
+			if (!(await this.role(row.pm, anchor)) || !(await this.role(row.pm, 'latest'))) throw denied('CL signer PM lacks redeemAdmin')
+			const gasLimit = await this.deps.provider().estimateGas({ from: row.pm, to: this.config.contract, data, value: 0n })
+			if (gasLimit <= 0n || gasLimit > GRANT_GAS_CAP) throw denied('CL pool grant gas estimate outside allowed range')
+			return this.action('redeem', 'armed', row, key, data, true, { data, gasLimit })
 		}
-		if (proof) {
-			if (!priorProof) this.store({ ...row, stage: 'authorized', proof })
-			const balance = await this.balance(row.address)
-			if (balance < BigInt(this.config.minGasBalanceWei) || !this.deps.canManage()) return
-			const [latestRole, latestPmRole] = await Promise.all([this.role(row.address, 'latest'), this.role(row.pm, 'latest')])
-			if (!latestRole || !latestPmRole || !this.deps.canManage()) return
-			await this.deps.checkEnrollment?.()
-			if (registry.addresses.length === row.index) await this.deps.activate(row)
-			this.store({ ...row, stage: 'active', proof, activatedAt: row.activatedAt ?? this.now() })
-			// Activation is the event that proves the redeem role and the Gas read just above (r2.7 B4b1).
-			this.known.set(row.address.toLowerCase(), { redeemAdmin: true, balance })
-			return
+		// Array registration precedes addAdmin: the registered-target check needs the derived key in the keyring, which only a registry load gives
+		// (r2.7 B4b2, PM R-SIG1o). It signs nothing and does not change the stage; a crash after it is resumed by the length check.
+		if (registry.addresses.length === row.index) {
+			return this.action('enroll', row.stage, row, `cl-enroll:${registry.account}:${row.index}`, null, false)
 		}
-		if (record || row.stage === 'authorized' || row.stage === 'active' || this.deps.signQueue() === 0) return
-		// A just-mined role may not yet be finalized. Wait for it, without submitting another grant.
-		if (await this.role(row.address, 'latest')) return
-		if (!(await this.role(row.pm, anchor)) || !(await this.role(row.pm, 'latest'))) throw denied('CL signer PM lacks redeemAdmin')
-		const gasLimit = await this.deps.provider().estimateGas({ from: row.pm, to: this.config.contract, data, value: 0n })
-		if (gasLimit <= 0n || gasLimit > GRANT_GAS_CAP) throw denied('CL pool grant gas estimate outside allowed range')
-		if (!this.deps.canManage() || this.deps.signQueue() === 0) return
-		await this.deps.checkEnrollment?.()
-		this.deps.confirm(row)
-		if (row.stage !== 'armed') this.store({ ...row, stage: 'armed' })
-		// TxManager persists signed bytes before broadcast and owns the PM nonce. On restart
-		// a trusted journal shows whether the grant was written, regardless of its lost ACK.
-		await this.deps.sendGrant({
-			client: GRANT_CLIENT, array: 'PM', chainId: CL_POOL_CHAIN_ID, to: this.config.contract,
-			clPoolGrantCandidate: row.address,
-			candidates: [row.pm], from: row.pm, data, value: 0n, gasLimit, maxGas: GRANT_GAS_CAP,
-			idempotencyKey: key, maxInflightPerKey: 1, method: GRANT_METHOD,
-			maxGasPriceWei: BigInt(this.config.maxGrantGasPriceWei), skipPostSignCheck: true,
-		})
+		const adminKey = this.adminKey(row.address)
+		if (row.adminProof === undefined) {
+			const adminRecord = this.deps.getGrant(PM_GRANT_CLIENT, adminKey)
+			const hash = row.adminTx ?? adminRecord?.hash
+			if (hash !== undefined && await this.adminRole(row.address, anchor) && await this.finalizedEvent(hash, row.pm, row.address, anchor, 'AdminAdded')) {
+				return this.action('authorize-admin', 'admin-authorized', row, adminKey, null, false, { adminProof: { block: anchor, transactionHash: hash } })
+			}
+			if (adminRecord?.status === 'reverted') return { kind: 'blocked', reason: 'admin-grant-reverted' }
+			if (adminRecord !== undefined || row.adminTx !== undefined) return { kind: 'wait', reason: 'admin-grant-pending' }
+			if (await this.adminRole(row.address, 'latest')) return { kind: 'wait', reason: 'admin-role-not-final' }
+			return {
+				...this.action('admin', 'admin-armed', row, adminKey, PM_ADD_ADMIN.encodeFunctionData('addAdmin', [row.address]), true),
+				enrollment: this.enrollmentFact(row),
+			}
+		}
+		const balance = await this.balance(row.address)
+		// Funded means at least the cluster threshold (PM R-SIG1o): a wallet holding 0.001–0.1 is not held for the 0.1 target. Below the threshold the
+		// gas keeper's cluster path tops it up to its target (R-PET23).
+		const minimum = BigInt(this.config.expansion.minGasWei)
+		const lower = row.address.toLowerCase()
+		if (balance < minimum) {
+			if (this.fundSettled.has(lower)) return { kind: 'blocked', reason: 'gas-below-target' }
+			if (this.fundPending.has(lower)) return { kind: 'wait', reason: 'fund-pending' }
+			const target = BigInt(this.config.expansion.targetGasWei)
+			return this.action('fund', 'funded', row, `gas-topup:${lower}`, null, true, { amountWei: (target - balance).toString() })
+		}
+		if (row.stage !== 'funded') return this.action('funded', 'funded', row, 'funded', null, false)
+		const [latestRedeem, latestPm, latestAdmin, anchoredAdmin] = await Promise.all([
+			this.role(row.address, 'latest'), this.role(row.pm, 'latest'), this.adminRole(row.address, 'latest'), this.adminRole(row.address, anchor),
+		])
+		if (!latestRedeem || !latestPm || !latestAdmin || !anchoredAdmin || balance < minimum) return { kind: 'wait', reason: 'readback' }
+		return this.action('activate', 'active', row, 'activate', null, false)
 	}
 
-	private registry(): { account: number; addresses: string[] } {
+	private action(kind: Action['kind'], stage: Stage, row: Enrollment | undefined, key: string, calldata: string | null, signs: boolean, extra: Partial<Action> = {}): Action {
+		return {
+			kind, stage, address: (row?.address ?? '0x'), key, calldata, signs, row, ...extra,
+			...(row !== undefined ? {} : {}),
+		} as Action
+	}
+
+	private enrollmentFact(row: Enrollment): DerivedEnrollmentFact {
+		return { account: row.account, index: row.index, child: row.child, address: row.address, pm: row.pm, stage: row.stage }
+	}
+
+	private describe(step: Action): Record<string, unknown> {
+		return {
+			kind: step.kind, stage: step.stage, address: step.address, key: step.key, calldata: step.calldata, signs: step.signs,
+			...(step.kind === 'fund' ? { amountWei: step.amountWei } : {}),
+			...(step.kind === 'redeem' || step.kind === 'admin' ? { gasCapWei: step.kind === 'redeem' ? GRANT_GAS_CAP.toString() : undefined, maxGasPriceWei: this.config.maxGrantGasPriceWei } : {}),
+		}
+	}
+
+	private noteWait(next: Wait): void {
+		if (next.kind !== 'blocked') return
+		this.blockedReason = next.reason
+		this.deps.audit({ event: 'cl.expand.blocked', reason: next.reason })
+		this.deps.alert?.('critical', `cl-expand-blocked:${next.reason}`, `CL wallet expansion blocked: ${next.reason}`)
+	}
+
+	/** Runs one step. Every signing step is preceded by its checks; local steps only record a fact that was just read. */
+	private async execute(step: Action): Promise<void> {
+		this.blockedReason = undefined
+		switch (step.kind) {
+			case 'reserve': {
+				await this.deps.checkEnrollment?.()
+				const registry = this.registry()
+				if (step.legacy) {
+					const row = step.row!
+					const allocation = await this.deps.reserve(row.account, row.index, row.address)
+					if (allocation.child !== row.index || allocation.address !== row.address) {
+						throw denied('legacy CL wallet occupation disagrees with its original coordinate')
+					}
+					const next = { ...row, ...allocation }
+					this.store(next)
+					this.deps.confirm(next)
+					return
+				}
+				const allocation = await this.deps.reserve(registry.account, step.index!)
+				const address = getAddress(allocation.address)
+				if (address !== step.address) throw denied('derived CL wallet differs from the previewed step')
+				const pm = getAddress(this.deps.pm())
+				if ([pm, this.config.contract, ...registry.addresses].includes(address) || BigInt(address) === 0n) {
+					throw denied('invalid derived CL signing wallet')
+				}
+				const row: Enrollment = { account: registry.account, index: step.index!, ...allocation, address, pm, stage: 'planned' }
+				this.store(row)
+				this.deps.confirm(row)
+				return
+			}
+			case 'authorize-redeem':
+				this.store({ ...step.row!, stage: 'authorized', proof: step.proof })
+				return
+			case 'enroll': {
+				// Local step: the wallet enters the pool array (allocation active, keyring reloaded). The stage does not change; `activate` is the
+				// admission to the cluster (r2.7 B4b2). The walletAllocator call is idempotent for an already-active allocation.
+				const row = step.row!
+				await this.deps.checkEnrollment?.()
+				if (this.registry().addresses.length !== row.index) throw denied('CL pool enrollment is out of order with the registry')
+				await this.deps.activate(row)
+				this.deps.audit({ event: 'cl.expand.step', kind: 'enroll', address: row.address, stage: row.stage })
+				return
+			}
+			case 'redeem': {
+				const row = step.row!
+				await this.deps.checkEnrollment?.()
+				this.deps.confirm(row)
+				if (row.stage !== 'armed') this.store({ ...row, stage: 'armed' })
+				// TxManager persists signed bytes before broadcast and owns the PM nonce. On restart a trusted journal shows whether the grant was written.
+				await this.deps.sendGrant({
+					client: GRANT_CLIENT, array: 'PM', chainId: CL_POOL_CHAIN_ID, to: this.config.contract,
+					clPoolGrantCandidate: row.address,
+					candidates: [row.pm], from: row.pm, data: step.data!, value: 0n, gasLimit: step.gasLimit!, maxGas: GRANT_GAS_CAP,
+					idempotencyKey: step.key, maxInflightPerKey: 1, method: GRANT_METHOD,
+					maxGasPriceWei: BigInt(this.config.maxGrantGasPriceWei), skipPostSignCheck: true,
+				})
+				this.deps.audit({ event: 'cl.expand.step', kind: 'redeem', address: step.address, stage: 'armed' })
+				return
+			}
+			case 'authorize-admin':
+				this.store({ ...step.row!, stage: 'admin-authorized', adminProof: step.adminProof })
+				return
+			case 'admin': {
+				await this.deps.checkEnrollment?.()
+				const result = await this.deps.grantAdmin(step.address, step.enrollment!)
+				this.deps.audit({ event: 'cl.expand.step', kind: 'admin', address: step.address, stage: step.stage, hash: result.hash })
+				if (step.ensure) return
+				const row = step.row!
+				if (result.hash !== null) this.store({ ...row, stage: 'admin-armed', adminTx: result.hash })
+				return
+			}
+			case 'fund': {
+				await this.deps.checkEnrollment?.()
+				const lower = step.address.toLowerCase()
+				this.fundPending.add(lower)
+				this.deps.audit({ event: 'cl.expand.step', kind: 'fund', address: step.address, stage: step.stage, amountWei: step.amountWei })
+				void this.deps.fund(step.address).then(() => {
+					this.fundPending.delete(lower)
+					this.fundSettled.add(lower)
+					void this.kick()
+				}, (error: unknown) => {
+					this.fundPending.delete(lower)
+					this.deps.audit({ event: 'cl.expand.blocked', reason: 'fund-failed', detail: errorMessage(error) })
+				})
+				return
+			}
+			case 'funded':
+				this.store({ ...step.row!, stage: 'funded' })
+				return
+			case 'activate': {
+				const row = step.row!
+				await this.deps.checkEnrollment?.()
+				// The array entry came first (the `enroll` step). Admission to the cluster follows the readback, and only now (r2.7 B4b2).
+				if (this.registry().addresses[row.index]?.toLowerCase() !== row.address.toLowerCase()) {
+					throw denied('CL pool activation precedes its array entry')
+				}
+				const activatedAt = row.activatedAt ?? this.now()
+				this.store({ ...row, stage: 'active', activatedAt })
+				this.known.set(row.address.toLowerCase(), { redeemAdmin: true, balance: await this.balance(row.address) })
+				this.deps.onActive(row.address)
+				this.deps.audit({ event: 'cl.expand.done', address: row.address, index: row.index })
+				this.deps.alert?.('info', `cl-expand-done:${row.index}`, `CL wallet ${row.address} is active`)
+				return
+			}
+			case 'reserve':
+				return
+		}
+	}
+
+	/** Start of a growth wallet, when growth is allowed: the cap, the single in-flight wallet and the cooldown. */
+	private mayStartGrowth(): boolean {
+		const now = this.now()
+		return this.wantsGrowth(now) && this.growthBlock(now) === undefined
+	}
+
+	/** The trigger (r2.7 B4b2): registry below minWallets, or Q_sign sustained above queueAbove for sustainMs. */
+	private wantsGrowth(now: number): boolean {
+		const below = this.registry().addresses.length < this.config.minWallets
+		const sustained = this.pressureSince !== undefined && now - this.pressureSince >= this.config.expansion.sustainMs &&
+			this.deps.signQueue() > this.config.expansion.queueAbove
+		return below || sustained
+	}
+
+	private growthBlock(now: number): string | undefined {
+		if (this.registry().addresses.length >= this.config.maxWallets) return 'at-max-wallets'
+		if (this.pendingRow() !== undefined) return 'in-flight'
+		const last = this.lastActivatedAt()
+		if (last !== undefined && now - last < this.config.expansion.cooldownMs) return 'cooldown'
+		return undefined
+	}
+
+	private pendingRow(): Enrollment | undefined {
+		const registry = this.registry()
+		return [...this.enrollments.values()].find((row) => row.stage !== 'active' || registry.addresses.length <= row.index)
+	}
+
+	private lastActivatedAt(): number | undefined {
+		let last: number | undefined
+		for (const row of this.enrollments.values()) {
+			if (row.stage === 'active' && row.activatedAt !== undefined) last = Math.max(last ?? 0, row.activatedAt)
+		}
+		return last
+	}
+
+	private registry(): { account: number; addresses: string[]; children?: number[] } {
 		const registry = this.deps.registry()
 		if (registry.addresses.length > this.config.maxWallets) {
 			throw denied('CL signer registry exceeds the configured pool size')
@@ -405,6 +844,10 @@ export class ClSignerPool {
 
 	private grantKey(address: string): string {
 		return `cl-redeem-admin:${CL_POOL_CHAIN_ID}:${this.config.contract.toLowerCase()}:${address.toLowerCase()}`
+	}
+
+	private adminKey(address: string): string {
+		return `pm-grant:${CL_POOL_CHAIN_ID}:${address.toLowerCase()}`
 	}
 
 	private async checkChain(): Promise<void> {
@@ -420,7 +863,8 @@ export class ClSignerPool {
 		return { number: raw.number, hash: raw.hash }
 	}
 
-	private async finalizedGrant(hash: string, pm: string, target: string, anchor: Anchor): Promise<boolean> {
+	/** True when the receipt is canonical, finalized under `anchor`, and carries the exact event for `target`. Refuses a mismatched receipt. */
+	private async finalizedEvent(hash: string, pm: string, target: string, anchor: Anchor, event: 'RedeemAdminAdded' | 'AdminAdded'): Promise<boolean> {
 		const receipt = await this.deps.provider().getTransactionReceipt(hash)
 		if (!receipt) return false
 		if (receipt.hash.toLowerCase() !== hash.toLowerCase() || !receipt.to ||
@@ -435,10 +879,10 @@ export class ClSignerPool {
 			throw new SignerError(ErrorCode.UPSTREAM, 'CL pool grant receipt block is not canonical')
 		}
 		if (receipt.status !== 1) return false
-		const added = VDR.encodeEventLog(VDR.getEvent('RedeemAdminAdded')!, [target])
-		if (!receipt.logs.some((log) => getAddress(log.address) === this.config.contract && log.data === added.data &&
-			log.topics.length === added.topics.length && log.topics.every((topic, index) => topic.toLowerCase() === added.topics[index]))) {
-			throw new SignerError(ErrorCode.UPSTREAM, 'CL pool grant receipt omits the exact RedeemAdminAdded event')
+		const expected = VDR.encodeEventLog(VDR.getEvent(event)!, [target])
+		if (!receipt.logs.some((log) => getAddress(log.address) === this.config.contract && log.data === expected.data &&
+			log.topics.length === expected.topics.length && log.topics.every((topic, index) => topic.toLowerCase() === expected.topics[index]))) {
+			throw new SignerError(ErrorCode.UPSTREAM, `CL pool grant receipt omits the exact ${event} event`)
 		}
 		return true
 	}
@@ -496,7 +940,6 @@ export class ClSignerPool {
 				throw new Error('CL wallet-pool journal enrollment mismatch')
 			}
 			this.enrollments.set(row.index, row)
-			if (row.stage === 'active') this.lastAttemptAt = row.activatedAt
 		}
 	}
 

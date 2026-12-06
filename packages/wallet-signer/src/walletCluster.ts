@@ -26,6 +26,8 @@ export type WalletClusterDeps = {
 	priceBackoffMs?: number
 	completionRetryMs?: number
 	random?(): number
+	/** Called after the request queue changes, on enqueue and on lease (r2.7 B4b2). Q_sign is evaluated on these events only; no timer. */
+	queueChanged?(): void
 }
 
 type Request = {
@@ -105,6 +107,7 @@ export class WalletCluster {
 	run<T>(key: string, run: (wallet: string, lease: ClusterLease) => Promise<T>, accepts: (wallet: string) => boolean = () => true): Promise<T> {
 		return new Promise<T>((resolve, reject) => {
 			this.requests.push({ key, accepts, run, resolve: resolve as (value: unknown) => void, reject, notBefore: 0 })
+			this.deps.queueChanged?.()
 			this.pump()
 		})
 	}
@@ -125,6 +128,7 @@ export class WalletCluster {
 				if (index < 0) return
 				const [wallet] = this.wallets.splice(index, 1)
 				this.requests.shift()
+				this.deps.queueChanged?.()
 				void this.execute(head, wallet!)
 			}
 		} finally {

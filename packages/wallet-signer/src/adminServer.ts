@@ -94,6 +94,8 @@ async function exec(svc: SignerService, cmd: string, a: Record<string, unknown>)
 			return svc.pmVdrUpgradeSign()
 		case 'pm.grantAdmin':
 			return svc.pmGrantAdmin(a.target)
+		case 'pm.newAdmin':
+			return svc.pmNewAdmin(a)
 		case 'pm.labInitialGas':
 			if (Object.keys(a).length !== 0) throw new SignerError(ErrorCode.INVALID_PARAMS, 'Lab initial Gas takes no arguments')
 			return svc.pmLabInitialGas()

@@ -7,7 +7,7 @@ import {
 	PM_VDR_IMPLEMENTATION_OPERATION, type FixedPmOperation,
 } from './pmRewardLibCreate'
 import { PM_VDR_UPGRADE_OPERATION } from './pmVdrUpgrade'
-import { runPmGrantAdmin, reconcilePmGrant, grantedAdminTarget, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, PM_GRANT_SELECTOR, PM_GRANT_VDR, type PmGrantDeps } from './pmGrantAdmin'
+import { runPmGrantAdmin, runRegisteredPmGrantAdmin, reconcilePmGrant, grantedAdminTarget, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, PM_GRANT_SELECTOR, PM_GRANT_VDR, type PmGrantDeps } from './pmGrantAdmin'
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -45,7 +45,7 @@ import { TypedDataReplayLog, resolveTypedDataNonce } from './typedDataReplay'
 import { openVault, readVaultFile } from './vault'
 
 import { openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
-import { ClSignerPool } from './clSignerPool'
+import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { WalletCluster, type ClusterLease } from './walletCluster'
 import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_VERSION, clWithdrawRequeues, parseClWithdrawRequest } from './clWithdrawAdmission'
 
@@ -189,6 +189,21 @@ export class SignerService {
 				getGrant: (client, key) => this.txm.getTrustedTransaction(client, key),
 				sendGrant: (request) => this.txm.send(request),
 				signQueue: () => this.signQueueDepth(),
+				// addAdmin for a registered derived target, through the PM grant path (r2.7 B4b2). The facts are the pool's enrollment row and local keyring
+				// facts only; no chain read here, and the grant path keeps its own checks.
+				grantAdmin: async (address, enrollment) => {
+					const result = await runRegisteredPmGrantAdmin(this.pmGrantDeps(), address, () => ({
+						enrollment,
+						deriveAddress: (account, child) => this.mutable().hd.address(account, child),
+						keyRole: (addr) => this.keyring.info(addr)?.role,
+						inPoolArray: (addr) => this.keyring.info(addr)?.array === pool.keyArray,
+					}))
+					return { hash: result.hash, status: result.status }
+				},
+				// The gas keeper's cluster top-up (R-PET23). It resolves once the wallet holds at least the cluster threshold.
+				fund: (address) => this.gasKeeper.holdClusterWallet(address),
+				// Admission of an ACTIVE wallet, the way a grant admits it (r2.7 B4b2). It reads the redeem role once and tops up before queueing.
+				onActive: (address) => this.admitClWallet(address),
 				checkEnrollment,
 				canManage: () => {
 					if (!this.guardedClIngress?.isListening() || !this.clAdmission || this.state !== 'unlocked' || this.config.claimStopObservation?.client !== pool.client ||
@@ -349,7 +364,7 @@ export class SignerService {
 			reasons,
 			epoch: this.readinessEpoch,
 			cluster: cluster ?? null,
-			expansion: { implemented: false, queued: this.clCluster?.pendingRequests() ?? 0, maxWallets: pool.config.maxWallets, wallets: readiness.wallets.length },
+			expansion: pool.expansionStatus(),
 		}
 	}
 
@@ -648,6 +663,20 @@ export class SignerService {
 		return addrs[0]!
 	}
 
+	/**
+	 * Admin-socket only (r2.7 B4b2): `pm.newAdmin`. `preview` and `status` take no other key; `step` takes `approvedStepId` only. Any `target` or other
+	 * key is refused. Needs the unlocked signer. A step is signed only when its id matches the next step (see ClSignerPool.step).
+	 */
+	async pmNewAdmin(args: unknown): Promise<unknown> {
+		const command = parseNewAdminArgs(args)
+		this.requireUnlocked()
+		const pool = this.clPool
+		if (!pool) throw denied('CL wallet pool is not configured')
+		if (command.action === 'preview') return pool.preview()
+		if (command.action === 'step') return pool.step(command.approvedStepId)
+		return { expansion: pool.expansionStatus(), enrollments: pool.stages() }
+	}
+
 	/** Dependencies for PM grant commands. Admin-socket only. */
 	private pmGrantDeps(): PmGrantDeps {
 		const reg = this.requireUnlocked()
@@ -763,6 +792,7 @@ export class SignerService {
 		const refusal = await work.effect('cl-admission:' + reservation.paymentKey, () => {
 			try {
 				this.clAdmission!.acceptJob(reservation,call,rows,() => this.takeRate(client,p.keyArray,decision.grant.rate),authentication)
+				this.clPool?.noteQueue()
 				return null
 			} catch (error) {
 				// A policy or rate refusal returned by the database is already rolled back.
@@ -920,6 +950,8 @@ export class SignerService {
 			// Queued requests are not leased while the CL scope is stopped. The admission generation is null unless the fence is open (r2.7 B3c).
 			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined && this.clStop.admissionGeneration() !== null,
 			audit: (event) => this.audit.write(event as never),
+			// Q_sign is evaluated on queue events only (r2.7 B4b2): every enqueue and lease of a cluster request reports here.
+			queueChanged: () => pool.noteQueue(),
 			parkMs: 60_000,
 			priceBackoffMs: 1_000,
 		})
@@ -997,6 +1029,8 @@ export class SignerService {
 		if (this.clActiveChildren.size >= parallelism) return
 		try {
 			const jobs = this.clAdmission.nextJobs(parallelism,this.clWorkerCursor)
+			// Settlement children leave the admission queue here: a queue event for Q_sign (r2.7 B4b2).
+			if (jobs.length > 0) this.clPool.noteQueue()
 			if (jobs.length === 0) this.clWorkerCursor = 0
 			for (const { sequence, job } of jobs) {
 				if (this.clActiveChildren.size >= parallelism) break

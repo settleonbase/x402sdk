@@ -10,16 +10,26 @@ import type { SendRequest } from '../src/txManager'
 
 const VDR = new Interface([
 	'function redeemAdmins(address) view returns (bool)',
+	'function admins(address) view returns (bool)',
 	'function addRedeemAdmin(address)',
 	'event RedeemAdminAdded(address indexed account)',
+	'event AdminAdded(address indexed account)',
 ])
+const REDEEM_CLIENT = 'cl-pool-redeem-admin'
+const ADMIN_CLIENT = 'pm-grant-admin'
 const [PM, CONTRACT, FIRST, SECOND, STAGED, NEXT] = Array.from({ length: 6 }, (_, index) => getAddress(zeroPadValue(`0x${(index + 16).toString(16)}`, 20))) as [string, string, string, string, string, string]
 const BLOCK = `0x${'6'.repeat(64)}`
 const GRANT = `0x${'7'.repeat(64)}`
+const ADMIN_GRANT = `0x${'8'.repeat(64)}`
+
+function receiptFor(hash: string, event: 'RedeemAdminAdded' | 'AdminAdded', target: string) {
+	const log = VDR.encodeEventLog(VDR.getEvent(event)!, [target])
+	return { hash, from: PM, to: CONTRACT, status: 1, blockNumber: 10, blockHash: BLOCK, logs: [{ address: CONTRACT, ...log }] }
+}
 
 /**
- * `mode` is the expansion mode under test. Growth tests use auto (r2.7 B4b1, the default is manual). The queue depth (Q_sign) is set by the
- * test through `setSign`; there is no request map and no withCandidates (r2.7 B4b1).
+ * Fixture for the enrollment engine (r2.7 B4b2). Queue pressure is set by the test and reported with `noteQueue()`; the pool has no timer.
+ * `mode` is the expansion mode under test. Growth uses queueAbove 1 and sustainMs 0 so that a queue of 2 or 3 counts as pressure here.
  */
 function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 	const directory = mkdtempSync(join(tmpdir(), 'cl-pool-unit-'))
@@ -28,26 +38,34 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 	const addresses = [...active, STAGED, NEXT]
 	const latest = new Set([PM, ...active])
 	const finalized = new Set(latest)
-	const balances = new Map(active.map((address) => [address, 100n]))
+	const adminLatest = new Set(active)
+	const adminFinal = new Set(active)
+	const balances = new Map<string, bigint>([...active.map((address) => [address, 100n] as const), [PM, 10n ** 30n]])
 	const failReads = new Set<string>()
 	const grants: SendRequest[] = []
+	const adminGrants: string[] = []
+	const funds: string[] = []
+	const activated: string[] = []
 	const audit: string[] = []
 	const calls: string[] = []
 	let sign = 0
 	let grant: ReturnType<ClSignerPoolDeps['getGrant']>
+	let adminGrant: ReturnType<ClSignerPoolDeps['getGrant']>
 	let receiptIsFinal = false
 	let correctGrantLog = true
+	let adminReceiptIsFinal = false
 	const config = normalizeClSignerPoolConfig({
 		client: 'vdr-payout', keyArray: 'cl_test', contract: CONTRACT,
-		minWallets: 2, maxWallets: 3, growAtPending: 2, growAfterMs: 0, cooldownMs: 1,
-		minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000', expansion: { mode },
+		minWallets: 2, maxWallets: 3, growAtPending: 2,
+		minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000',
+		expansion: { mode, queueAbove: 1, sustainMs: 0, cooldownMs: 1, targetGasWei: '1000', minGasWei: '10' },
 	})!
 	let stopped = false
 	const deps: ClSignerPoolDeps = {
-		registry: () => ({ account: 10, addresses: [...active] }),
+		registry: () => ({ account: 10, addresses: [...active], children: active.map((_address, index) => index) }),
 		derive: (_account, index) => addresses[index]!,
-		reserve: async (account,index) => ({ child:index,address:addresses[index]!,requestId:'cl:'+account+':'+index }),
-		confirm: (wallet) => { assert.equal(wallet.address,addresses[wallet.child ?? wallet.index]) },
+		reserve: async (account, index) => ({ child: index, address: addresses[index]!, requestId: 'cl:' + account + ':' + index }),
+		confirm: (wallet) => { assert.equal(wallet.address, addresses[wallet.child ?? wallet.index]) },
 		activate: async (wallet) => {
 			assert.equal(wallet.index, active.length)
 			assert.equal(wallet.address, addresses[wallet.index])
@@ -61,11 +79,13 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 						case 'eth_chainId': return toQuantity(CL_POOL_CHAIN_ID)
 						case 'eth_getBlockByNumber': return { number: '0xa', hash: BLOCK }
 						case 'eth_call': {
-							const address = getAddress(VDR.decodeFunctionData('redeemAdmins', params[0].data)[0] as string)
-							if (failReads.has(address)) throw new Error('mock read failed')
+							const parsed = VDR.parseTransaction({ data: params[0].data })!
+							const address = getAddress(parsed.args[0] as string)
+							if (parsed.name === 'redeemAdmins' && failReads.has(address)) throw new Error('mock read failed')
 							if (params[1] !== 'latest') assert.deepEqual(params[1], { blockHash: BLOCK, requireCanonical: true })
-							const found = (params[1] === 'latest' ? latest : finalized).has(address)
-							return `0x${'0'.repeat(63)}${found ? '1' : '0'}`
+							const atFinal = params[1] !== 'latest'
+							const set = parsed.name === 'redeemAdmins' ? (atFinal ? finalized : latest) : (atFinal ? adminFinal : adminLatest)
+							return `0x${'0'.repeat(63)}${set.has(address) ? '1' : '0'}`
 						}
 						case 'eth_getBalance': return toQuantity(balances.get(params[0] as string) ?? 0n)
 					}
@@ -73,20 +93,31 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 				throw new Error('unexpected fixture RPC')
 			},
 			estimateGas: async () => 45_000n,
-			getTransactionReceipt: (async () => {
-				if (!receiptIsFinal) return null
-				const added = VDR.encodeEventLog(VDR.getEvent('RedeemAdminAdded')!, [correctGrantLog ? STAGED : NEXT])
-				return { hash: GRANT, from: PM, to: CONTRACT, status: 1, blockNumber: 10, blockHash: BLOCK, logs: [{ address: CONTRACT, ...added }] }
+			getTransactionReceipt: (async (hash: string) => {
+				if (hash === GRANT && receiptIsFinal) return receiptFor(GRANT, 'RedeemAdminAdded', correctGrantLog ? STAGED : NEXT)
+				if (hash === ADMIN_GRANT && adminReceiptIsFinal) return receiptFor(ADMIN_GRANT, 'AdminAdded', STAGED)
+				return null
 			}) as ReturnType<ClSignerPoolDeps['provider']>['getTransactionReceipt'],
 		}),
 		pm: () => PM,
-		getGrant: () => grant,
+		getGrant: (client) => (client === REDEEM_CLIENT ? grant : client === ADMIN_CLIENT ? adminGrant : undefined),
 		sendGrant: async (request) => {
 			grants.push(request)
 			grant = { hash: GRANT, from: PM, to: CONTRACT, chainId: request.chainId, array: request.array, method: request.method, data: request.data, value: request.value.toString() }
 			latest.add(STAGED)
 			throw new Error('test loses the grant ACK after its transaction was recorded')
 		},
+		grantAdmin: async (address) => {
+			adminGrants.push(address)
+			adminLatest.add(address)
+			adminGrant = { hash: ADMIN_GRANT, from: PM, to: CONTRACT, chainId: CL_POOL_CHAIN_ID, array: 'PM', method: 'pm.grantAdmin', data: '0x', value: '0' }
+			return { hash: ADMIN_GRANT, status: 'sent' }
+		},
+		fund: async (address) => {
+			funds.push(address)
+			balances.set(address, 100n)
+		},
+		onActive: (address) => { activated.push(address) },
 		signQueue: () => sign,
 		checkEnrollment: async () => { if (stopped) throw new Error('fixture STOP') },
 		canManage: () => true,
@@ -100,13 +131,17 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 	}
 	t.after(() => rmSync(directory, { recursive: true, force: true }))
 	return {
-		create, path, grants, audit, active, latest, finalized, balances, failReads, calls,
+		create, path, grants, adminGrants, funds, activated, audit, active, latest, finalized, adminLatest, adminFinal, balances, failReads, calls,
 		setSign(value: number) { sign = value },
 		setStop(value: boolean) { stopped = value },
 		confirm(wrongTarget = false) {
 			receiptIsFinal = true
 			correctGrantLog = !wrongTarget
 			finalized.add(STAGED)
+		},
+		confirmAdmin() {
+			adminReceiptIsFinal = true
+			adminFinal.add(STAGED)
 		},
 	}
 }
@@ -131,11 +166,12 @@ async function seed(pool: ClSignerPool, addresses: string[] = [FIRST, SECOND]): 
 	}
 }
 
-test('CL pool stages one grant, reconciles a lost response after restart, and waits for exact chain proof plus Gas', async (t) => {
+test('CL pool stages one grant, reconciles a lost response after restart, and admits only after exact chain proof and Gas', async (t) => {
 	const f = fixture(t)
 	const first = f.create()
 	await seed(first)
 	f.setSign(3)
+	first.noteQueue()
 	await waitFor(() => f.grants.length === 1 && f.audit.includes('cl.pool.paused'))
 	// Old assertion (withCandidates observed [FIRST, SECOND] per request) is replaced by: the set is read with no chain access (r2.7 B4b1).
 	const reads = f.calls.length
@@ -150,23 +186,32 @@ test('CL pool stages one grant, reconciles a lost response after restart, and wa
 
 	const resumed = f.create()
 	await seed(resumed)
-	f.confirm(true)
-	await waitFor(() => f.audit.filter((event) => event === 'cl.pool.paused').length >= 2)
-	assert.deepEqual(f.active, [FIRST, SECOND])
-	f.confirm()
-	await waitFor(() => f.audit.includes('cl.pool.authorized'))
-	assert.deepEqual(f.active, [FIRST, SECOND])
-	const pauses = f.audit.filter((event) => event === 'cl.pool.paused').length
 	f.setStop(true)
-	f.balances.set(STAGED, 100n)
+	f.confirm(true)
+	resumed.noteQueue()
+	await waitFor(() => f.audit.filter((event) => event === 'cl.pool.paused').length >= 2)
+	assert.deepEqual(f.active, [FIRST, SECOND], 'a wrong grant log is refused before the array entry')
+	f.confirm()
+	const pauses = f.audit.filter((event) => event === 'cl.pool.paused').length
+	resumed.noteQueue()
 	await waitFor(() => f.audit.filter((event) => event === 'cl.pool.paused').length > pauses)
-	assert.deepEqual(f.active, [FIRST, SECOND], 'a previously granted wallet cannot activate under STOP')
+	assert.deepEqual(f.active, [FIRST, SECOND], 'a granted wallet cannot enter the array under STOP')
+	assert.equal(f.adminGrants.length, 0, 'no addAdmin under STOP')
 	assert.equal(f.grants.length, 1)
 	f.setStop(false)
+	resumed.noteQueue()
+	await waitFor(() => f.adminGrants.length === 1)
+	// Old assertion (the wallet joined the array only after readback) is replaced: the array entry now precedes addAdmin (r2.7 B4b2, R-SIG1o).
+	assert.deepEqual(f.active, [FIRST, SECOND, STAGED])
+	assert.deepEqual(f.adminGrants, [STAGED])
+	f.confirmAdmin()
+	resumed.noteQueue()
 	await waitFor(() => f.audit.includes('cl.pool.active'))
+	assert.deepEqual(f.activated, [STAGED])
 	// Old assertion (withCandidates returned [FIRST, SECOND, STAGED]) is kept; activation records the new member's redeem role and Gas (r2.7 B4b1).
 	assert.deepEqual(await resumed.eligibleWallets(), [FIRST, SECOND, STAGED])
 	assert.equal(f.grants.length, 1)
+	assert.equal(f.adminGrants.length, 1)
 })
 
 test('CL pool eligibility reads no chain state and isolates a wallet with failed role reads', async (t) => {
@@ -216,6 +261,7 @@ test('CL pool does not admit a derived address from an unrelated role grant', as
 	const pool = f.create()
 	await seed(pool)
 	f.setSign(2)
+	pool.noteQueue()
 	await waitFor(() => f.audit.includes('cl.pool.planned'))
 	assert.deepEqual(await pool.eligibleWallets(), [FIRST, SECOND])
 	f.setSign(0)
@@ -230,7 +276,8 @@ test('CL pool creates no wallet from queue pressure in the default manual mode',
 	const pool = f.create()
 	await seed(pool)
 	f.setSign(5)
-	// Several ticks at 100 ms: a growth branch that ignored the mode would have planned and granted by now (R-PET22, r2.7 B4b1).
+	pool.noteQueue()
+	// Several queue events: a growth branch that ignored the mode would have planned and granted by now (R-PET22, r2.7 B4b1).
 	await new Promise((resolve) => setTimeout(resolve, 400))
 	assert.equal(f.audit.includes('cl.pool.planned'), false)
 	assert.equal(f.grants.length, 0)
