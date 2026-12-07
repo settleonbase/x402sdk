@@ -791,7 +791,7 @@ export class ClSignerPool {
 			}
 		}
 		const balance = await this.balance(row.address)
-		// Funded means at least the cluster threshold, the one rule the gas keeper also uses. A wallet below it is topped up by the gas keeper to the shared target.
+		// Funded means at least the cluster threshold, the one rule the gas keeper also uses. A wallet below it is topped up by the gas keeper with the fixed top-up amount.
 		const lower = row.address.toLowerCase()
 		if (clusterTopUpNeeded(balance)) {
 			if (this.fundSettled.has(lower)) return { kind: 'blocked', reason: 'gas-below-target' }

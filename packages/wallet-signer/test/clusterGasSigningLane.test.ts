@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -35,8 +35,9 @@ function fixture(members: string[] = [W1]) {
 	const statePath = join(dir, 'gas-state.json')
 	const balances = new Map<string, bigint>([[PM.toLowerCase(), 10n * ONE_CNET]])
 	const fee = { price: 10_000_000n }
-	const records = new Map<string, { status: string; hash?: string }>()
+	const records = new Map<string, { status: string; hash?: string; createdAt?: string }>()
 	const terminalListeners = new Set<(rec: unknown) => void>()
+	const inflightListeners = new Set<(chainId: number, address: string) => void>()
 	const sends: Sent[] = []
 	const alerts: { level: string; code: string }[] = []
 	const audits: Record<string, unknown>[] = []
@@ -59,6 +60,10 @@ function fixture(members: string[] = [W1]) {
 			return { status: 'sent', hash, duplicate: false }
 		},
 		inflightCount: () => 0,
+		onInflightRelease: (listener: (chainId: number, address: string) => void) => {
+			inflightListeners.add(listener)
+			return () => { inflightListeners.delete(listener) }
+		},
 		onTerminal: (listener: (rec: unknown) => void) => {
 			terminalListeners.add(listener)
 			return () => { terminalListeners.delete(listener) }
@@ -76,6 +81,14 @@ function fixture(members: string[] = [W1]) {
 	}
 	return {
 		statePath, balances, fee, records, sends, alerts, audits, build,
+		/**
+		 * Marks a record stuck. With notify, the PM in-flight release reaches the lane listeners, as the transaction manager announces a stuck mark.
+		 * Without notify, the record is stuck but no release notice arrives.
+		 */
+		stuck: (key: string, notify = true) => {
+			records.get(key)!.status = 'stuck'
+			if (notify) for (const listener of [...inflightListeners]) listener(CNET_CHAIN, PM)
+		},
 		/** Saves a terminal record for a key and announces it to every listener, as the transaction manager does. */
 		settle: (key: string, status = 'mined') => {
 			const rec = records.get(key)!
@@ -402,6 +415,20 @@ test('a terminal row frees the lane at once, and a released row holds no lane', 
 	} finally {
 		released.cleanup()
 	}
+	const settledHeld = fixture([W1, W2, W3])
+	try {
+		writeState(settledHeld.statePath, [pendingRow(W2, 1, `0x${'3b'.repeat(32)}`), pendingRow(W3, 1, `0x${'3c'.repeat(32)}`)])
+		settledHeld.records.set(gasKeeperTopupIdempotencyKey(CNET_CHAIN, W2, 1), { status: 'mined', hash: `0x${'3b'.repeat(32)}` })
+		settledHeld.records.set(gasKeeperTopupIdempotencyKey(CNET_CHAIN, W3, 1), { status: 'sent', hash: `0x${'3c'.repeat(32)}` })
+		settledHeld.balances.set(W1.toLowerCase(), LOW)
+		void settledHeld.build().holdClusterWallet(W1)
+		await drain()
+		assert.equal(settledHeld.sends.length, 0, 'W3 still holds the lane, so W1 waits')
+		const rows = JSON.parse(readFileSync(settledHeld.statePath, 'utf8')) as { spend: Array<{ address: string; status: string }> }
+		assert.equal(rows.spend.find((row) => row.address === W2.toLowerCase())?.status, 'settled', 'the terminal row is recorded as settled in the state file')
+	} finally {
+		settledHeld.cleanup()
+	}
 })
 
 test('repeated requests for one wallet while its attempt is queued coalesce into one follow-up attempt', async () => {
@@ -417,6 +444,145 @@ test('repeated requests for one wallet while its attempt is queued coalesce into
 		const defers = f.audits.filter((e) => e.event === 'cl.cluster.gas.defer' && e.address === W1.toLowerCase())
 		assert.equal(defers.length, 2, 'three requests give two attempts, not one per request')
 		assert.equal(f.sends.length, 1, 'the wallet sends one top-up')
+	} finally {
+		f.cleanup()
+	}
+})
+
+test('a stuck top-up alerts when only its own wallet asks, and that wallet is not sent again', async () => {
+	const f = fixture([W1, W2])
+	try {
+		const hash = `0x${'38'.repeat(32)}`
+		writeState(f.statePath, [pendingRow(W1, 1, hash)])
+		f.records.set(gasKeeperTopupIdempotencyKey(CNET_CHAIN, W1, 1), { status: 'stuck', hash })
+		f.balances.set(W1.toLowerCase(), LOW)
+		void f.build().holdClusterWallet(W1)
+		await drain()
+		assert.ok(f.alerts.some((a) => a.level === 'critical' && a.code === `cl-gas-topup-stuck:${CNET_CHAIN}:${W1.toLowerCase()}`), 'the stuck row alerts with no other wallet asking')
+		assert.equal(f.sends.length, 0, 'the stuck wallet is not sent again')
+	} finally {
+		f.cleanup()
+	}
+})
+
+test('an unrecorded top-up alerts when only its own wallet asks, and that wallet is not sent again', async () => {
+	const f = fixture([W1, W2])
+	try {
+		writeState(f.statePath, [pendingRow(W1, 1, `0x${'34'.repeat(32)}`)])
+		f.balances.set(W1.toLowerCase(), LOW)
+		void f.build().holdClusterWallet(W1)
+		await drain()
+		assert.ok(f.alerts.some((a) => a.level === 'critical' && a.code === `cl-gas-topup-unrecorded:${CNET_CHAIN}:${W1.toLowerCase()}`), 'the unrecorded row alerts with no other wallet asking')
+		assert.equal(f.sends.length, 0, 'the unrecorded wallet is not sent again')
+	} finally {
+		f.cleanup()
+	}
+})
+
+test('a stuck mark of the holding top-up wakes the waiting request, which is then topped up', async () => {
+	const f = fixture([W1, W2])
+	try {
+		f.balances.set(W1.toLowerCase(), LOW)
+		f.balances.set(W2.toLowerCase(), LOW)
+		const keeper = f.build()
+		void keeper.holdClusterWallet(W1)
+		await drain()
+		void keeper.holdClusterWallet(W2)
+		await drain()
+		assert.equal(f.sends.length, 1, 'W2 waits while W1 holds the lane')
+		f.stuck(f.sends[0]!.idempotencyKey)
+		await drain()
+		assert.equal(f.sends.length, 2, 'the stuck mark releases the lane and wakes W2')
+		assert.equal(f.sends[1]!.to, W2)
+		assert.equal(f.records.get(f.sends[0]!.idempotencyKey)?.status, 'stuck', 'W1 stays stuck and is not sent again')
+	} finally {
+		f.cleanup()
+	}
+})
+
+test('a request that still waits after a new top-up is sent watches that top-up, so its confirmation wakes it', async () => {
+	const f = fixture([W1, W2, W3])
+	try {
+		for (const wallet of [W1, W2, W3]) f.balances.set(wallet.toLowerCase(), LOW)
+		const keeper = f.build()
+		void keeper.holdClusterWallet(W1)
+		await drain()
+		void keeper.holdClusterWallet(W3)
+		await drain()
+		assert.equal(f.sends.length, 1, 'W3 waits behind the first top-up')
+		// The first top-up turns stuck with no release notice, so W3 still watches it. W2 then sends on its own request.
+		f.stuck(f.sends[0]!.idempotencyKey, false)
+		void keeper.holdClusterWallet(W2)
+		await drain()
+		assert.equal(f.sends.length, 2, 'the stuck first top-up no longer holds the lane')
+		assert.equal(f.sends[1]!.to, W2)
+		f.balances.set(W2.toLowerCase(), TOPUP)
+		f.settle(f.sends[1]!.idempotencyKey)
+		await drain()
+		assert.equal(f.sends.length, 3, 'the confirmation of the new top-up wakes W3')
+		assert.equal(f.sends[2]!.to, W3)
+	} finally {
+		f.cleanup()
+	}
+})
+
+test('the lane-blocked alert ages the holding top-up from the creation time of its record', async () => {
+	const now = 1_800_000_000_000
+	const f = fixture([W1, W2])
+	try {
+		const hash = `0x${'3d'.repeat(32)}`
+		writeState(f.statePath, [pendingRow(W2, 1, hash, new Date(now).toISOString())])
+		f.records.set(gasKeeperTopupIdempotencyKey(CNET_CHAIN, W2, 1), { status: 'sent', hash, createdAt: new Date(now - CL_CLUSTER_LANE_BLOCKED_MS - 60_000).toISOString() })
+		f.balances.set(W1.toLowerCase(), LOW)
+		void f.build(() => now).holdClusterWallet(W1)
+		await drain()
+		assert.ok(f.alerts.some((a) => a.level === 'critical' && a.code === `cl-gas-lane-blocked:${CNET_CHAIN}:${W2.toLowerCase()}`), 'the age counts from the record creation time, not from the row')
+		assert.equal(f.sends.length, 0, 'the lane stays held')
+	} finally {
+		f.cleanup()
+	}
+})
+
+test('a waiting request with a resumable row does not broadcast while another wallet holds the lane', async () => {
+	const f = fixture([W1, W2])
+	try {
+		const holderKey = gasKeeperTopupIdempotencyKey(CNET_CHAIN, W1, 1)
+		const hash = `0x${'39'.repeat(32)}`
+		writeState(f.statePath, [pendingRow(W1, 1, hash), pendingRow(W2, 1, undefined)])
+		f.records.set(holderKey, { status: 'sent', hash })
+		f.balances.set(W2.toLowerCase(), LOW)
+		void f.build().holdClusterWallet(W2)
+		await drain()
+		assert.equal(f.sends.length, 0, 'the resumable row of W2 waits behind the sent top-up of W1')
+		assert.ok(f.audits.some((e) => e.event === 'cl.cluster.gas.defer' && e.reason === 'serial-wait' && e.address === W2.toLowerCase()), 'the wait is audited as serial-wait')
+		f.settle(holderKey)
+		await drain()
+		assert.equal(f.sends.length, 1, 'once W1 is terminal, W2 resumes its own row')
+		assert.equal(f.sends[0]!.to, W2)
+		assert.equal(f.sends[0]!.idempotencyKey, gasKeeperTopupIdempotencyKey(CNET_CHAIN, W2, 1))
+	} finally {
+		f.cleanup()
+	}
+})
+
+test('a top-up record in an unknown status raises the unknown alert, holds no lane, and stops only its own wallet', async () => {
+	const f = fixture([W1, W2])
+	try {
+		const hash = `0x${'3a'.repeat(32)}`
+		writeState(f.statePath, [pendingRow(W1, 1, hash)])
+		f.records.set(gasKeeperTopupIdempotencyKey(CNET_CHAIN, W1, 1), { status: 'weird', hash })
+		f.balances.set(W1.toLowerCase(), LOW)
+		f.balances.set(W2.toLowerCase(), LOW)
+		const keeper = f.build()
+		let w1Funded = false
+		void keeper.holdClusterWallet(W1).then(() => { w1Funded = true })
+		void keeper.holdClusterWallet(W2)
+		await drain()
+		assert.equal(f.sends.length, 1, 'the unknown row holds no lane: W2 is topped up')
+		assert.equal(f.sends[0]!.to, W2)
+		assert.equal(w1Funded, false, 'W1 is not funded by its unknown row')
+		assert.ok(f.alerts.some((a) => a.level === 'critical' && a.code === `cl-gas-topup-unknown:${CNET_CHAIN}:${W1.toLowerCase()}`), 'the unknown status raises its critical alert')
+		assert.ok(!f.alerts.some((a) => a.code.startsWith('cl-gas-lane-blocked')), 'no lane-blocked alert: the unknown row holds nothing')
 	} finally {
 		f.cleanup()
 	}

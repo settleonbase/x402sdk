@@ -22,6 +22,7 @@ const coverage = async () => ({ pending: 0, unknown: 0 })
 const noop = () => undefined
 const now = new Date().toISOString()
 const SIGNER_KEY = '0x' + '61'.repeat(32)
+const BLOCK = `0x${'66'.repeat(32)}`
 
 type Counters = { signs: number; broadcasts: string[] }
 type Funds = { balance: bigint | Error }
@@ -36,7 +37,7 @@ function managerFor(dir: string, signer: Wallet, counters: Counters, funds: Fund
 			return tx.serialized
 		},
 	}
-	const txm = new TxManager({ [CHAIN]: { rpcUrls: ['http://127.0.0.1:1'], resendAfterMs: 0, maxResends: 0, receiptPollMs: 1000 } },
+	const txm = new TxManager({ [CHAIN]: { rpcUrls: ['http://127.0.0.1:1'], resendAfterMs: 0, maxResends: 2, receiptPollMs: 1000 } },
 		key as unknown as Keyring, { write: noop } as unknown as AuditLog, { send: noop } as unknown as Alerter, join(dir, 'journal'), 0, stop as never)
 	Object.assign(txm.provider(CHAIN), {
 		getBalance: async () => {
@@ -101,6 +102,59 @@ test('a failed balance read reaches no observer and fails the payment before any
 	assert.equal(calls, 0, 'no balance was read, so the observer is not called')
 	assert.equal(counters.signs, 0)
 	assert.equal(counters.broadcasts.length, 0)
+})
+
+test('a reserved settlement refused at its first broadcast stays sent, replays only its original raw, and is mined once its receipt is seen', async (t: TestContext) => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-observer-first-'))
+	t.after(() => rmSync(dir, { recursive: true, force: true }))
+	const signer = new Wallet(SIGNER_KEY)
+	// As in the replay case below: the fence is a pass-through that runs the callback with a work object.
+	const fence = { withWork: async (_route: unknown, callback: (work: ScopeWork) => unknown) => callback({ effect: (_key: string, run: () => unknown) => run() } as unknown as ScopeWork) }
+	const counters: Counters = { signs: 0, broadcasts: [] }
+	const txm = managerFor(dir, signer, counters, { balance: CNET }, fence)
+	const ledger = { isQueued: () => false, beginSigning: noop, recordSigned: noop, walletHasUncertainClaim: () => false }
+	txm.setClAdmission(ledger as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), undefined, true)
+	const provider = txm.provider(CHAIN)
+	let refuse = true
+	let receipt: unknown = null
+	Object.assign(provider, {
+		broadcastTransaction: async (raw: string) => {
+			counters.broadcasts.push(raw)
+			if (refuse) throw new Error('insufficient funds for gas * price + value')
+			return { hash: Transaction.from(raw).hash! }
+		},
+		getTransaction: async () => null,
+		getTransactionReceipt: async () => receipt,
+		getBlock: async (tag: unknown) => (tag === 'finalized' ? { number: 10 } : { number: 10, hash: BLOCK }),
+	})
+	const data = guarded.encodeFunctionData('settleNodeRewardsGuarded', [[5n], [1n], [keccak256('0x02')], [signer.address]])
+	const reservation = { client: 'claim', paymentKey: `vdr-settle:${keccak256(data)}`, fingerprint: keccak256(data) }
+	const current = () => txm.get({ idempotencyKey: reservation.paymentKey, client: 'claim' })
+	const tick = () => (txm as unknown as { tick(): Promise<void> }).tick()
+	const request: SendRequest = {
+		client: 'claim', method: 'settleNodeRewardsGuarded', array: 'cl', chainId: CHAIN, candidates: [signer.address], to: CL_TARGET, data, value: 0n,
+		gasLimit: 200_000n, maxInflightPerKey: 1, skipSimulation: true, skipPostSignCheck: true, idempotencyKey: reservation.paymentKey, clReservation: reservation,
+		clGasLimits: new Map([[signer.address, 200_000n]]),
+	}
+	await assert.rejects(txm.send(request), /remains reserved after broadcast rejection/)
+	assert.equal(current()?.status, 'sent', 'a refused first broadcast leaves the reserved record sent')
+	assert.equal(counters.signs, 1, 'the payment is signed once')
+	assert.equal(counters.broadcasts.length, 1, 'the first broadcast was refused')
+	const nonce = current()?.nonce
+	const raw = counters.broadcasts[0]!
+	await tick()
+	assert.equal(counters.broadcasts.length, 2, 'the tick replays the refused payment once')
+	assert.equal(counters.broadcasts[1], raw, 'the replay carries the original raw')
+	assert.equal(counters.signs, 1, 'the replay signs nothing')
+	assert.equal(current()?.nonce, nonce, 'the nonce is unchanged')
+	refuse = false
+	await tick()
+	assert.equal(counters.broadcasts.length, 3, 'once the node accepts, the same raw is replayed again')
+	assert.equal(counters.broadcasts[2], raw)
+	receipt = { hash: Transaction.from(raw).hash!, from: signer.address, to: CL_TARGET, status: 1, blockNumber: 10, blockHash: BLOCK, logs: [], gasUsed: 21_000n, gasPrice: 4n }
+	await tick()
+	assert.equal(current()?.status, 'mined', 'the receipt of the original transaction mines the record')
+	assert.equal(counters.signs, 1, 'no payment is signed at any step')
 })
 
 test('a settlement replay refused for insufficient funds stays sent and replays only the original raw, with no new signature or nonce', async (t: TestContext) => {

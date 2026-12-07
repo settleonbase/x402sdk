@@ -456,6 +456,9 @@ test('admission reads a member balance once: at or above the minimum it joins at
 
 test('with the cluster top-up switch off, admission reads no balance, requests no top-up and adds no wallet', async (t) => {
 	const { internals, members } = await fixture(t, { wallets: false, topUp: false })
+	const audits: Record<string, unknown>[] = []
+	const audited = internals as unknown as { audit: { write(event: Record<string, unknown>): void } }
+	audited.audit = { write: (event) => { audits.push(event) } }
 	const pool = { config: { minGasBalanceWei: (10n ** 15n).toString() } }
 	const added: string[] = []
 	const cluster = { addWallet: (wallet: string) => { added.push(wallet.toLowerCase()); return true } }
@@ -469,6 +472,7 @@ test('with the cluster top-up switch off, admission reads no balance, requests n
 	assert.equal(reads, 0, 'no balance is read')
 	assert.deepEqual(requests, [], 'no top-up is requested')
 	assert.deepEqual(added, [], 'no wallet is added to the cluster')
+	assert.ok(audits.some((e) => e.event === 'cl.cluster.topup.disabled' && e.address === members[0]!.toLowerCase()), 'the switch-off refusal is audited with its address')
 })
 
 test('a cluster member is not post-sign read after its signature, and a non-member still is', async (t) => {

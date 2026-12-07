@@ -239,7 +239,7 @@ test('CL pool eligibility reads no chain state and isolates a wallet with failed
 	assert.equal(f.grants.length, 0)
 })
 
-test('CL pool eligibility follows the recorded Gas after each use', async (t) => {
+test('CL pool eligibility follows the Gas recorded at each signing read', async (t) => {
 	const f = fixture(t)
 	const pool = f.create()
 	await seed(pool)

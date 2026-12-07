@@ -31,8 +31,8 @@ const PASSWORD = 'service-guards-password-123'
 const RECIPIENT = '0x000000000000000000000000000000000000dEaD'
 const HASH = `0x${'9'.repeat(64)}`
 const BLOCK = `0x${'6'.repeat(64)}`
-/** A cluster wallet that is held out of the queue: its top-up is refused, so the hold stays open. */
-const PARKED = '0x00000000000000000000000000000000000000c1'
+/** A cluster wallet whose top-up hold stays open: its top-up is refused, so it is not funded and not admitted to the cluster. */
+const HELD_TOPUP = '0x00000000000000000000000000000000000000c1'
 /** The gas keeper members the readiness and transaction queries must leave alone. Casts only. */
 type GasKeeperProbe = {
 	lastSweepAt?: number
@@ -381,7 +381,7 @@ test('a transaction query and a readiness query run no sweep and read no chain, 
 	const { svc } = await service(t, { pool: true })
 	const keeper = (svc as unknown as { gasKeeper: GasKeeperProbe }).gasKeeper
 	const txm = (svc as unknown as { txm: { provider(chainId: number): unknown } }).txm
-	void keeper.holdClusterWallet(PARKED)
+	void keeper.holdClusterWallet(HELD_TOPUP)
 	await settle()
 	// The window has passed since the last sweep, and one sweep was deferred inside it. A read used to run that sweep.
 	keeper.clusterTopUpEnabled = true
@@ -404,7 +404,7 @@ test('an unlock inside the sweep window still runs its sweep at once, and is not
 	const internals = internalsOf(svc)
 	internals.clCluster ??= internals.createClCluster(internals.clPool)
 	const keeper = (svc as unknown as { gasKeeper: GasKeeperProbe }).gasKeeper
-	void keeper.holdClusterWallet(PARKED)
+	void keeper.holdClusterWallet(HELD_TOPUP)
 	await settle()
 	// A sweep has just run, so the window is open when the unlock arrives.
 	keeper.retryClusterHolds()
@@ -439,7 +439,7 @@ function adminCommand(path: string, cmd: string): Promise<{ ok: boolean; error?:
 test('the admin gas run sweeps held top-ups once inside the window, with the gas keeper disabled and then enabled', async (t) => {
 	const { svc, dir } = await service(t, { pool: true })
 	const keeper = (svc as unknown as { gasKeeper: GasKeeperProbe }).gasKeeper
-	void keeper.holdClusterWallet(PARKED)
+	void keeper.holdClusterWallet(HELD_TOPUP)
 	await settle()
 	keeper.retryClusterHolds()
 	await settle()

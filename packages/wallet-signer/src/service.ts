@@ -1148,7 +1148,10 @@ export class SignerService {
 	 */
 	private async admitClusterWallet(pool: ClSignerPool, cluster: WalletCluster, wallet: string): Promise<void> {
 		// With the switch off, admission reads no balance, requests no top-up and adds no wallet.
-		if (this.config.clSignerPool?.clusterTopUp !== true) return
+		if (this.config.clSignerPool?.clusterTopUp !== true) {
+			this.audit.write({ event: 'cl.cluster.topup.disabled', chainId: CL_CLUSTER_CHAIN_ID, address: wallet.toLowerCase() })
+			return
+		}
 		await this.clWalletCompletion(wallet)
 		const balance = await this.gasKeeper.readClusterBalance(wallet)
 		if (clusterTopUpNeeded(balance)) {

@@ -95,7 +95,7 @@ function fixture(members: string[] = [W1]) {
 			rec.status = 'mined'
 			for (const listener of [...terminalListeners]) listener({ client: GAS_KEEPER_CLIENT, idempotencyKey: key, status: 'mined', hash: rec.hash })
 		},
-		// Stops every keeper first, so no bounded receipt watch outlives the directory.
+		// Stops every keeper first, so no receipt watch outlives the directory.
 		cleanup: () => { for (const keeper of keepers) keeper.stop(); rmSync(dir, { recursive: true, force: true }) },
 	}
 }

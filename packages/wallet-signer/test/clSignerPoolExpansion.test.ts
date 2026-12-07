@@ -405,14 +405,14 @@ test('CL pool does not admit a wallet to the cluster before its array entry and 
 	pool.stop()
 })
 
-test('CL pool tops up a wallet only below the cluster threshold, and a wallet holding 0.001–0.1 is funded without a top-up', async (t) => {
+test('CL pool tops up a wallet only below the 0.01 CNET threshold, and a wallet holding 0.05 CNET is funded without a top-up', async (t) => {
 	const f = fixture(t, { queueAbove: 1, startBalance: 5n * 10n ** 16n })
 	const pool = await enrollToAdmin(t, f)
 	f.confirmAdmin()
 	f.advance(5000) // 5 s after the last pass
 	pool.noteQueue()
 	await settle()
-	assert.equal(f.counts.fund, 0, 'a balance between the threshold and the target is not topped up')
+	assert.equal(f.counts.fund, 0, 'a balance at or above the 0.01 CNET threshold is not topped up')
 	assert.deepEqual(f.activated, [STAGED])
 	pool.stop()
 })
