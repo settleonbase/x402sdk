@@ -1,6 +1,6 @@
 /**
- * Settlement refusal reasons, the in-memory failure record of a parent, and the status proof answer. The ledger cases call the admission ledger
- * directly; the answer cases use a real unlocked service, with its chain endpoint closed so any chain read would fail at once.
+ * Settlement refusal reasons, the in-memory failure record of a parent, the status proof answer and the background STOP waits. The ledger cases
+ * call the admission ledger directly; the service cases use a real unlocked service, with its chain endpoint closed so any chain read would fail at once.
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -8,11 +8,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { AbiCoder, Interface, keccak256 } from 'ethers'
-import { ClAdmission, clJobFingerprint, clJobSourceRows, clParentFailureReason, clSourceRows, initializeClAdmission } from '../src/clAdmission'
+import { CL_JOB_VERSION, ClAdmission, clJobFingerprint, clJobSourceRows, clParentFailureReason, clSourceRows, initializeClAdmission } from '../src/clAdmission'
 import { loadConfig } from '../src/config'
 import { ErrorCode, SignerError, denied } from '../src/errors'
 import { HdRoot, mnemonicToEntropyBytes, newMnemonic } from '../src/hd'
 import type { GuardedClIngress } from '../src/clPaymentIngress'
+import type { ScopeWork } from '../src/clScopeStop'
 import { Keyring } from '../src/keyring'
 import { addArray, emptyRegistry, saveRegistry, signRegistry } from '../src/registry'
 import { SignerService } from '../src/service'
@@ -51,6 +52,15 @@ function admitted(r: ReturnType<typeof request>) {
 	return { call, parent, rows: clJobSourceRows(call.data, call.sources).rows }
 }
 
+/** One guarded settlement request on a fixed source set. Each source carries the beneficiary the calldata binds it to. */
+function guardedRequest(blockRows: readonly [number, number, bigint][]) {
+	const sources = blockRows.map(([blockNumber, withdrawalIndex]) => ({ blockNumber, withdrawalIndex, beneficiary: wallet }))
+	const events = sources.map(({ blockNumber, withdrawalIndex }) =>
+		keccak256(AbiCoder.defaultAbiCoder().encode(['uint256', 'uint256'], [blockNumber, withdrawalIndex])))
+	const data = iface.encodeFunctionData('settleNodeRewardsGuarded', [sources.map(() => 5n), blockRows.map((row) => row[2]), events, sources.map(() => wallet)])
+	return { data, sources, idempotencyKey: `vdr-settle:${keccak256(data)}` }
+}
+
 /** Creates a fresh ledger in the directory and returns it with its instance identity, so a restart can reopen it. */
 function fresh(dir: string) {
 	const ledgerInstanceId = initializeClAdmission(dir, ledgerConfig)
@@ -67,13 +77,39 @@ function refusedAs(error: unknown, reason: string, message: RegExp): boolean {
 	return hasReason(error, reason) && message.test((error as SignerError).message)
 }
 
-/** The casts the answer cases need: the ledger and the trust flag of the transaction manager. No production path changes. */
+/** The reason of a POLICY_DENIED refusal. Any other error comes back as itself, so a wrong code fails the comparison. */
+function reasonOfRefusal(error: unknown): unknown {
+	if (!(error instanceof SignerError) || error.code !== ErrorCode.POLICY_DENIED) return error
+	return (error.data as { reason?: unknown } | undefined)?.reason
+}
+
+/** A scope work object that runs each effect at once: these fixtures have no durable scope. */
+const passThroughWork = { effect: (_key: string, run: () => unknown) => run() } as unknown as ScopeWork
+
+/**
+ * The casts the cases need: the ledger, the transaction manager, the policy and the service internals a case replaces or drives. No production
+ * path changes; each replacement is local to one service instance.
+ */
 type Internals = {
 	clAdmission: {
-		jobStatus(reservation: unknown): unknown
+		acceptJob(reservation: unknown, call: unknown, rows: unknown): void
+		nextJobs(limit: number): { sequence: number; job: { client: string; paymentKey: string; childId: string } }[]
+		jobStatus: (reservation: unknown) => { status: string; rows: { eventKey: string; status: string; txHash?: string }[] }
+		failureOf(client: string, paymentKey: string): { failures?: string[]; lastFailure?: { hash?: string; reason: string; at?: number } }
 		noteFailure(reservation: { client: string; paymentKey: string }, reason: string, hash?: string): void
+		noteRevertedHash(reservation: { client: string; paymentKey: string }, hash: string): void
 	}
-	txm: { clJournalTrusted: boolean }
+	txm: { clJournalTrusted: boolean; getTrustedTransaction(client: string, key: string): unknown }
+	policy: { grant(client: string, array: string, chainId?: number): unknown; checkCall(request: unknown, lists: unknown): unknown }
+	hasGuardedClPolicy(): boolean
+	takeRate(client: string, array: string, rate?: unknown): void
+	openClStop(request: unknown, forSigning?: boolean): unknown
+	runClChild(job: unknown, work: unknown): Promise<unknown>
+	dispatchClJobs(): void
+	clWorker: unknown
+	clActiveChildren: Set<string>
+	clStop: { withWork(scope: unknown, run: (work: unknown) => Promise<unknown>): Promise<unknown> }
+	audit: { write(event: unknown): void }
 }
 
 /** A real unlocked service with one array on chain 224422 and the CL pool route, as the service guard tests build it. */
@@ -124,18 +160,55 @@ async function service(t: TestContext) {
 	return svc
 }
 
+/**
+ * A service for the acceptance and background cases. The guarded settlement shape is switched on for it, because the fixture policy has no
+ * guarded rule; each case replaces only the single check it exercises.
+ */
+async function routed(t: TestContext) {
+	const svc = await service(t)
+	const internal = svc as unknown as Internals
+	internal.hasGuardedClPolicy = () => true
+	return { svc, internal }
+}
+
 /** A parent identity that matches the request pattern of the proof method. */
 function parentOf() {
 	return { paymentKey: 'vdr-settle:0x' + '11'.repeat(32), requestFingerprint: '0x' + '22'.repeat(32) }
 }
 
-test('a malformed source is a format refusal, a bound key is key_conflict, a replayed nonce is policy', () => {
+/** Accepts one guarded settlement into the service's own ledger, as the service does, and returns its queued child. */
+function queuedJob(internal: Internals, r: ReturnType<typeof guardedRequest>) {
+	const call = { array: ARRAY, to: CONTRACT, data: r.data, sources: r.sources }
+	const parent = { client: CLIENT, paymentKey: r.idempotencyKey, fingerprint: clJobFingerprint(call) }
+	internal.clAdmission.acceptJob(parent, call, clJobSourceRows(call.data, call.sources).rows)
+	return internal.clAdmission.nextJobs(1)[0]!.job
+}
+
+/** Runs the service's background dispatch once, with a stand-in worker, a stand-in scope and a recorder of audit events, then waits for the child to finish. */
+async function dispatchOnce(internal: Internals): Promise<unknown[]> {
+	internal.clWorker = setInterval(() => undefined, 60_000)
+	internal.clStop = { withWork: async (_scope, run) => run(passThroughWork) }
+	const events: unknown[] = []
+	const write = internal.audit.write.bind(internal.audit)
+	internal.audit.write = (event) => {
+		events.push(event)
+		write(event)
+	}
+	internal.dispatchClJobs()
+	for (let i = 0; i < 400 && internal.clActiveChildren.size > 0; i++) await new Promise((done) => setTimeout(done, 5))
+	return events
+}
+
+test('a malformed source is a format refusal, a zero amount is a format refusal, a bound key is key_conflict, a replayed nonce is policy', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-refusal-reason-'))
 	try {
 		const { ledger } = fresh(dir)
 		const r = request([[100, 50, 2n * cnet], [100, 51, 2n * cnet]])
 		assert.throws(() => clSourceRows(r.data, [...r.sources].reverse()), (error: unknown) => refusedAs(error, 'format', /does not bind/))
 		assert.throws(() => clSourceRows(r.data, []), (error: unknown) => hasReason(error, 'format'))
+		// A row whose amount is zero is a format refusal of the request, as any other content check is.
+		const zero = request([[100, 80, 0n], [100, 81, 2n * cnet]])
+		assert.throws(() => clSourceRows(zero.data, zero.sources), (error: unknown) => refusedAs(error, 'format', /amount must be positive/))
 		// A source event already reserved by another request is refused as key_conflict at admission.
 		const reserved = request([[101, 70, 2n * cnet]])
 		assert.equal(ledger.admit(reserved.reservation, clSourceRows(reserved.data, reserved.sources)), 'queued')
@@ -159,7 +232,7 @@ test('a malformed source is a format refusal, a bound key is key_conflict, a rep
 	}
 })
 
-test('a reverted child is a failure of its parent, recorded with the reverted hash and visible as a held row', () => {
+test('a reverted child is recorded by its hash only, never as a last failure, and is visible as a held row', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-reverted-failure-'))
 	try {
 		const { ledger } = fresh(dir)
@@ -171,8 +244,7 @@ test('a reverted child is a failure of its parent, recorded with the reverted ha
 		ledger.recordChildReverted(child, wallet, 0, HASH)
 		const record = ledger.failureOf(a.parent.client, a.parent.paymentKey)
 		assert.deepEqual(record.failures, [HASH])
-		assert.equal(record.lastFailure?.reason, 'reverted')
-		assert.equal(record.lastFailure?.hash, HASH)
+		assert.equal(record.lastFailure, undefined, 'a revert sets no last failure')
 		assert.ok(ledger.jobStatus(a.parent).rows.some((row) => row.status === 'HELD' && row.txHash === HASH))
 		ledger.close()
 	} finally {
@@ -180,15 +252,15 @@ test('a reverted child is a failure of its parent, recorded with the reverted ha
 	}
 })
 
-test('the failure record keeps ten distinct hashes of a parent and drops the oldest first', () => {
+test('the failure record keeps ten distinct reverted hashes of a parent and drops the oldest first', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-failure-hashes-'))
 	try {
 		const { ledger } = fresh(dir)
 		const parent = { client: 'claim', paymentKey: 'vdr-settle:0x' + '11'.repeat(32) }
 		const hashes = Array.from({ length: 11 }, (_, i) => '0x' + i.toString(16).padStart(64, '0'))
-		for (const hash of hashes) ledger.noteFailure(parent, 'broadcast rejected', hash)
+		for (const hash of hashes) ledger.noteRevertedHash(parent, hash)
 		// A repeat of a kept hash is not a new failure hash and does not move it.
-		ledger.noteFailure(parent, 'broadcast rejected', hashes[5]!)
+		ledger.noteRevertedHash(parent, hashes[5]!)
 		assert.deepEqual(ledger.failureOf(parent.client, parent.paymentKey).failures, hashes.slice(1))
 		ledger.close()
 	} finally {
@@ -211,13 +283,34 @@ test('the failure record holds 512 parents, drops the oldest first, and cuts eac
 	}
 })
 
-test('gas price, rate and budget waits are not failures; only a refusal of the parent is', () => {
+test('gas price, rate, budget and STOP waits are not failures; a refusal of the parent is, with its reason', () => {
 	assert.equal(clParentFailureReason(new SignerError(ErrorCode.GAS_PRICE_TOO_HIGH, 'gas price above the ceiling')), undefined)
 	assert.equal(clParentFailureReason(new SignerError(ErrorCode.RATE_LIMITED, 'daily budget reached', { preSignWallet: true })), undefined)
 	assert.equal(clParentFailureReason(new SignerError(ErrorCode.UPSTREAM, 'node unavailable')), undefined)
 	assert.equal(clParentFailureReason(new Error('plain failure')), undefined)
-	assert.equal(clParentFailureReason(denied('CL route is closed', { reason: 'stop' })), 'stop')
+	assert.equal(clParentFailureReason(denied('Claim STOP is active', { reason: 'stop' })), undefined)
+	assert.equal(clParentFailureReason(denied('CL route is closed', { reason: 'route' })), 'route')
 	assert.equal(clParentFailureReason(denied('CL signer policy must define a positive maximum gas')), 'CL signer policy must define a positive maximum gas')
+})
+
+test('a last failure has the fixed keys: a hash only when it has a transaction, a reason of at most 200 characters, and a time', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-failure-shape-'))
+	try {
+		const { ledger } = fresh(dir)
+		const parent = { client: 'claim', paymentKey: 'vdr-settle:0x' + '11'.repeat(32) }
+		ledger.noteFailure(parent, 'x'.repeat(300))
+		const plain = ledger.failureOf(parent.client, parent.paymentKey).lastFailure!
+		assert.deepEqual(Object.keys(plain).sort(), ['at', 'reason'])
+		assert.equal(plain.reason.length, 200)
+		assert.equal(typeof plain.at, 'number')
+		ledger.noteFailure(parent, 'node error text', HASH)
+		const withHash = ledger.failureOf(parent.client, parent.paymentKey).lastFailure!
+		assert.deepEqual(Object.keys(withHash).sort(), ['at', 'hash', 'reason'])
+		assert.equal(withHash.hash, HASH)
+		ledger.close()
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
 })
 
 test('a successful send clears the last failure and keeps the hashes; a restart forgets the record', () => {
@@ -225,7 +318,8 @@ test('a successful send clears the last failure and keeps the hashes; a restart 
 	try {
 		const { ledgerInstanceId, ledger } = fresh(dir)
 		const parent = { client: 'claim', paymentKey: 'vdr-settle:0x' + '11'.repeat(32) }
-		ledger.noteFailure(parent, 'broadcast rejected', HASH)
+		ledger.noteRevertedHash(parent, HASH)
+		ledger.noteFailure(parent, 'node error text')
 		ledger.clearLastFailure(parent)
 		const cleared = ledger.failureOf(parent.client, parent.paymentKey)
 		assert.deepEqual(cleared.failures, [HASH])
@@ -239,7 +333,7 @@ test('a successful send clears the last failure and keeps the hashes; a restart 
 	}
 })
 
-test('the proof answers the fixed keys, reports no block field, and answers an unknown parent without a chain read', async (t) => {
+test('the proof answers the fixed keys, reports no block field, answers an unknown parent without a chain read, and rejects an extra field', async (t) => {
 	const svc = await service(t)
 	const answer = svc.getClPaymentProof(CLIENT, parentOf(), true) as Record<string, unknown>
 	assert.deepEqual(Object.keys(answer).sort(), ['admissionVersion', 'paymentKey', 'requestFingerprint', 'rows', 'status'])
@@ -247,6 +341,7 @@ test('the proof answers the fixed keys, reports no block field, and answers an u
 	assert.deepEqual(answer.rows, [])
 	assert.equal(/block/i.test(JSON.stringify(answer)), false)
 	assert.throws(() => svc.getClPaymentProof(CLIENT, { paymentKey: 'not-a-key', requestFingerprint: 'x' } as never, true), { code: ErrorCode.INVALID_PARAMS })
+	assert.throws(() => svc.getClPaymentProof(CLIENT, { ...parentOf(), extra: 1 } as never, true), { code: ErrorCode.INVALID_PARAMS })
 })
 
 test('an untrusted journal answers UNKNOWN_UNTRUSTED, and no row of it is optimistic', async (t) => {
@@ -293,11 +388,131 @@ test('the proof reports the failures of its parent, and the status answer keeps 
 	const svc = await service(t)
 	const internal = svc as unknown as Internals
 	const parent = parentOf()
-	internal.clAdmission.noteFailure({ client: CLIENT, paymentKey: parent.paymentKey }, 'broadcast rejected', HASH)
+	const key = { client: CLIENT, paymentKey: parent.paymentKey }
+	internal.clAdmission.noteRevertedHash(key, HASH)
+	internal.clAdmission.noteFailure(key, 'node error text')
 	const proof = svc.getClPaymentProof(CLIENT, parent, true) as { failures?: string[]; lastFailure?: { hash?: string; reason: string } }
 	assert.deepEqual(proof.failures, [HASH])
-	assert.equal(proof.lastFailure?.reason, 'broadcast rejected')
-	assert.equal(proof.lastFailure?.hash, HASH)
+	assert.equal(proof.lastFailure?.reason, 'node error text')
+	assert.equal(proof.lastFailure?.hash, undefined, 'the last failure has no transaction hash')
 	const status = svc.getClPayment(CLIENT, parent, true)
 	assert.deepEqual(Object.keys(status).sort(), ['admissionVersion', 'paymentKey', 'requestFingerprint', 'rows', 'status'])
+})
+
+test('a settled parent, or one whose rows are all paid or skipped, reports its failures but no last failure', async (t) => {
+	const { svc, internal } = await routed(t)
+	const parent = parentOf()
+	const key = { client: CLIENT, paymentKey: parent.paymentKey }
+	internal.clAdmission.noteRevertedHash(key, HASH)
+	internal.clAdmission.noteFailure(key, 'node error text')
+	internal.clAdmission.jobStatus = () => ({ status: 'SETTLED', rows: [{ eventKey: '0x01', status: 'PAID', txHash: HASH }] })
+	const settled = svc.getClPaymentProof(CLIENT, parent, true) as Record<string, unknown>
+	assert.deepEqual(settled.failures, [HASH])
+	assert.equal('lastFailure' in settled, false, 'a settled parent reports no last failure')
+	internal.clAdmission.jobStatus = () => ({ status: 'PENDING', rows: [{ eventKey: '0x01', status: 'PAID' }, { eventKey: '0x02', status: 'SKIPPED' }] })
+	const finished = svc.getClPaymentProof(CLIENT, parent, true) as Record<string, unknown>
+	assert.equal('lastFailure' in finished, false, 'rows that are all paid or skipped report no last failure')
+	internal.clAdmission.jobStatus = () => ({ status: 'PENDING', rows: [{ eventKey: '0x01', status: 'PENDING' }] })
+	const open = svc.getClPaymentProof(CLIENT, parent, true) as { lastFailure?: { reason: string } }
+	assert.equal(open.lastFailure?.reason, 'node error text', 'an open parent keeps its last failure')
+})
+
+test('each refusal of the settlement route carries its own reason, and a rate refusal carries none', async (t) => {
+	const r = guardedRequest([[100, 90, 2n * cnet], [100, 91, 2n * cnet]])
+	const auth = { nonce: '0x' + '02'.repeat(16), signedAt: Date.now(), generation: 'g1' }
+	const params = (over: Record<string, unknown> = {}) => ({
+		keyArray: ARRAY, to: CONTRACT, data: r.data, value: '0', chainId: CHAIN, idempotencyKey: r.idempotencyKey,
+		admissionVersion: CL_JOB_VERSION, clSourceRows: r.sources, ...over,
+	})
+	const refusalOf = async (svc: SignerService, p: Record<string, unknown>, authentication: unknown): Promise<unknown> => {
+		try {
+			await svc.acceptClPayment(CLIENT, p as never, authentication as never, passThroughWork)
+		} catch (error) {
+			return error
+		}
+		return assert.fail('the request is accepted, not refused')
+	}
+	// The authentication is checked first: without it the route refuses as policy.
+	{
+		const { svc } = await routed(t)
+		assert.equal(reasonOfRefusal(await refusalOf(svc, params(), null)), 'policy', 'no authentication is a policy refusal')
+	}
+	{
+		const { svc } = await routed(t)
+		assert.equal(reasonOfRefusal(await refusalOf(svc, params({ to: '0x' + '99'.repeat(20) }), auth)), 'route', 'a foreign target is a route refusal')
+	}
+	{
+		const { svc } = await routed(t)
+		const mismatched = params({ idempotencyKey: 'vdr-settle:0x' + '33'.repeat(32) })
+		assert.equal(reasonOfRefusal(await refusalOf(svc, mismatched, auth)), 'format', 'a key that does not match its calldata is a format refusal, not a route refusal')
+	}
+	{
+		const { svc } = await routed(t)
+		assert.equal(reasonOfRefusal(await refusalOf(svc, params(), auth)), 'policy', 'the policy check of the settlement is a policy refusal')
+	}
+	{
+		const { svc, internal } = await routed(t)
+		internal.policy.checkCall = () => ({ grant: {}, maxGas: undefined })
+		assert.equal(reasonOfRefusal(await refusalOf(svc, params(), auth)), 'policy', 'a route without a maximum gas is a policy refusal')
+	}
+	{
+		const { svc, internal } = await routed(t)
+		internal.policy.checkCall = () => ({ grant: {}, maxGas: '100000' })
+		internal.txm.getTrustedTransaction = () => ({})
+		assert.equal(reasonOfRefusal(await refusalOf(svc, params(), auth)), 'key_conflict', 'a key with legacy signer history is a key_conflict refusal')
+	}
+	{
+		const { svc, internal } = await routed(t)
+		internal.policy.checkCall = () => ({ grant: {}, maxGas: '100000' })
+		assert.equal(reasonOfRefusal(await refusalOf(svc, params(), auth)), 'stop', 'a STOP observation that cannot be bound is a stop refusal')
+	}
+	{
+		const { internal } = await routed(t)
+		// A daily allowance of one: the first take passes, the second is refused as a rate limit.
+		internal.takeRate(CLIENT, ARRAY, { perDay: 1 })
+		let error: unknown = undefined
+		try {
+			internal.takeRate(CLIENT, ARRAY, { perDay: 1 })
+		} catch (caught) {
+			error = caught
+		}
+		assert.ok(error instanceof SignerError)
+		assert.equal(error.code, ErrorCode.RATE_LIMITED)
+		assert.equal((error.data as { reason?: unknown } | undefined)?.reason, undefined, 'a rate refusal carries no reason')
+	}
+})
+
+test('a missing grant on the pool route is a policy refusal, not a stop refusal', async (t) => {
+	const { internal } = await routed(t)
+	internal.policy.grant = () => { throw denied(`client ${CLIENT} has no grant`) }
+	const r = guardedRequest([[100, 97, 2n * cnet]])
+	assert.throws(() => internal.openClStop({ client: CLIENT, array: ARRAY, chainId: CHAIN, to: CONTRACT, idempotencyKey: r.idempotencyKey, method: 'settleNodeRewardsGuarded' }, false),
+		(error: unknown) => {
+			assert.equal(reasonOfRefusal(error), 'policy')
+			return true
+		})
+})
+
+test('a STOP observation failure met in the background is a wait: the child is refused as stop, and the parent records nothing', async (t) => {
+	const { internal } = await routed(t)
+	const r = guardedRequest([[100, 95, 2n * cnet], [100, 96, 2n * cnet]])
+	const job = queuedJob(internal, r)
+	// The child passes the policy, so only the STOP observation can refuse it.
+	internal.policy.checkCall = () => ({ grant: {}, maxGas: '100000', method: 'settleNodeRewardsGuarded', args: {} })
+	await assert.rejects(internal.runClChild(job, passThroughWork), (error: unknown) => {
+		assert.equal(reasonOfRefusal(error), 'stop')
+		return true
+	})
+	const events = await dispatchOnce(internal)
+	assert.ok(events.some((event) => (event as { event?: string }).event === 'cl.job.wait'), 'the background wait is audited')
+	assert.deepEqual(internal.clAdmission.failureOf(CLIENT, r.idempotencyKey), {}, 'the parent records no failure')
+})
+
+test('a refusal of the parent met in the background is recorded with its message as the last failure', async (t) => {
+	const { internal } = await routed(t)
+	const r = guardedRequest([[100, 98, 2n * cnet], [100, 99, 2n * cnet]])
+	queuedJob(internal, r)
+	internal.policy.checkCall = () => ({ grant: {}, maxGas: undefined })
+	await dispatchOnce(internal)
+	assert.equal(internal.clAdmission.failureOf(CLIENT, r.idempotencyKey).lastFailure?.reason, 'CL signer policy must define a positive maximum gas')
 })

@@ -1124,11 +1124,7 @@ export class TxManager {
 			await this.broadcastOnce(ctx, rec)
 		if (first === 'accepted') return
 		if (first === 'absent-reject') {
-			if (rec.clReservation) {
-				// A definite node refusal is a failure of the parent. The signed child stays reserved for a later attempt.
-				this.clAdmission!.noteFailure(rec.clReservation, 'broadcast rejected', rec.hash)
-				throw new SignerError(ErrorCode.UPSTREAM, 'CL signed transaction remains reserved after broadcast rejection')
-			}
+			if (rec.clReservation) throw new SignerError(ErrorCode.UPSTREAM, 'CL signed transaction remains reserved after broadcast rejection')
 			this.abandonRejected(st, rec)
 			throw new SignerError(ErrorCode.UPSTREAM, 'broadcast rejected')
 		}

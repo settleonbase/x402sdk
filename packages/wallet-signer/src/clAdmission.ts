@@ -502,11 +502,13 @@ export type ClFailureNote = { hash?: string; reason: string; at: number }
 
 /**
  * The reason a settlement failure records, or undefined when the error is not a failure of the parent. Only a refusal (POLICY_DENIED) is one:
- * gas price, rate and budget waits are retried in the cluster and never reach the record.
+ * gas price, rate, budget and STOP observation waits are retried in the cluster and never reach the record.
  */
 export function clParentFailureReason(error: unknown): string | undefined {
 	if (!(error instanceof SignerError) || error.code !== ErrorCode.POLICY_DENIED) return undefined
 	const reason = (error.data as { reason?: unknown } | undefined)?.reason
+	// A STOP observation failure met in the background is a wait: the parent is retried, and nothing is recorded.
+	if (reason === 'stop') return undefined
 	return typeof reason === 'string' ? reason : error.message
 }
 
@@ -990,19 +992,36 @@ export class ClAdmission {
 	 * CL_FAILURE_REASON_MAX. Price, balance and budget waits are not failures and never reach this method.
 	 */
 	noteFailure(reservation: Pick<ClReservation, 'client' | 'paymentKey'>, reason: string, hash?: string): void {
+		const record = this.failureRecord(reservation)
+		if (hash !== undefined) this.keepHash(record, hash)
+		record.lastFailure = { ...(hash !== undefined ? { hash } : {}), reason: reason.slice(0, CL_FAILURE_REASON_MAX), at: Date.now() }
+	}
+
+	/**
+	 * Records the hash of a reverted child in memory. It joins the failure hashes only and never sets lastFailure: a revert is counted by its hash,
+	 * and the held row carries its reason. Only an error text of the parent is a last failure.
+	 */
+	noteRevertedHash(reservation: Pick<ClReservation, 'client' | 'paymentKey'>, hash: string): void {
+		this.keepHash(this.failureRecord(reservation), hash)
+	}
+
+	/** The failure record of one parent, created on first use. The oldest parent is dropped first, so the record stays bounded. */
+	private failureRecord(reservation: Pick<ClReservation, 'client' | 'paymentKey'>): { hashes: string[]; lastFailure?: ClFailureNote } {
 		const name = reservation.client + '\n' + reservation.paymentKey
 		let record = this.failures.get(name)
 		if (!record) {
 			record = { hashes: [] }
 			this.failures.set(name, record)
-			// The oldest parent is dropped first, so the record stays bounded.
 			while (this.failures.size > CL_FAILURE_PARENTS_MAX) this.failures.delete(this.failures.keys().next().value!)
 		}
-		if (hash !== undefined && !record.hashes.includes(hash)) {
-			record.hashes.push(hash)
-			if (record.hashes.length > CL_FAILURE_HASHES_MAX) record.hashes.shift()
-		}
-		record.lastFailure = { ...(hash !== undefined ? { hash } : {}), reason: reason.slice(0, CL_FAILURE_REASON_MAX), at: Date.now() }
+		return record
+	}
+
+	/** Keeps one distinct hash, dropping the oldest when the parent holds more than CL_FAILURE_HASHES_MAX. A repeat does not move it. */
+	private keepHash(record: { hashes: string[] }, hash: string): void {
+		if (record.hashes.includes(hash)) return
+		record.hashes.push(hash)
+		if (record.hashes.length > CL_FAILURE_HASHES_MAX) record.hashes.shift()
 	}
 
 	/** A successful send of the parent clears its lastFailure. The recorded hashes stay: they are facts of the record. */
@@ -1043,7 +1062,7 @@ export class ClAdmission {
 			}
 			this.updateChild(reservation,'held',hash)
 		})
-		this.noteFailure(reservation,'reverted',hash)
+		this.noteRevertedHash(reservation, hash)
 	}
 
 	recordChildPayments(reservation: ClReservation, wallet: string, nonce: number, hash: string, provenKeys: readonly string[], skippedKeys: readonly string[] = [], executedData?: string): void {

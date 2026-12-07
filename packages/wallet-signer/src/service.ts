@@ -803,7 +803,8 @@ export class SignerService {
 		const pool = this.config.clSignerPool
 		if (this.config.clScopeStop !== true || !observation || !pool || !this.clAdmission || (forSigning && this.state !== 'unlocked')) throw denied('CL route or STOP observation is unavailable')
 		this.authorizeClient(pool.client)
-		this.policy.grant(pool.client, pool.keyArray, CL_CHAIN_ID)
+		// A missing grant is a policy refusal, not a STOP refusal.
+		this.withdrawPolicy(() => this.policy.grant(pool.client, pool.keyArray, CL_CHAIN_ID))
 		const identity = request.method === 'clPool.addRedeemAdmin' && request.client === 'cl-pool-redeem-admin' && request.array === 'PM' &&
 			request.chainId === CL_CHAIN_ID && request.to.toLowerCase() === pool.contract.toLowerCase()
 			? { client: pool.client, array: pool.keyArray, chainId: CL_CHAIN_ID, idempotencyKey: 'vdr-settle:cl-pool-stop-check' }
@@ -838,7 +839,7 @@ export class SignerService {
 		const stopRequest = { client, array: p.keyArray, chainId, to: p.to, idempotencyKey: p.idempotencyKey }
 		// Any STOP-observation failure is refused as policy with reason stop, as on the withdraw route.
 		const stop = this.withdrawStop(() => this.openClStop(stopRequest,false))
-		try { await stop.recheck().catch((error: unknown) => { throw withdrawDenied('stop', error) }) }
+		try { await this.recheckStop(stop) }
 		finally { stop.close() }
 		const refusal = await work.effect('cl-admission:' + reservation.paymentKey, () => {
 			try {
@@ -990,9 +991,14 @@ export class SignerService {
 		while (this.clWithdrawRefusals.size > CL_WITHDRAW_REFUSAL_MAX) this.clWithdrawRefusals.delete(this.clWithdrawRefusals.keys().next().value!)
 	}
 
-	/** Runs one STOP-observation step of cl-withdraw-v1; a failure is refused as POLICY_DENIED with reason stop. */
+	/** Runs one STOP-observation step of a CL route; a failure is refused as POLICY_DENIED with reason stop. */
 	private withdrawStop<T>(step: () => T): T {
 		try { return step() } catch (error) { throw withdrawDenied('stop', error) }
+	}
+
+	/** Rechecks a STOP lease; a failure is refused as POLICY_DENIED with reason stop, the same refusal at every CL STOP check. */
+	private async recheckStop(lease: ClaimStopObservationLease): Promise<void> {
+		await lease.recheck().catch((error: unknown) => { throw withdrawDenied('stop', error) })
 	}
 
 	/** Runs the policy check of cl-withdraw-v1; a failure is refused as POLICY_DENIED with reason policy. */
@@ -1025,6 +1031,9 @@ export class SignerService {
 		}
 		const status = this.clAdmission.jobStatus({ client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint })
 		const failure = this.clAdmission.failureOf(client, p.paymentKey)
+		// A settled parent, or one whose rows are all paid or skipped, is finished: its last failure is no longer reported. A parent with no rows is not.
+		const finished = status.status === 'SETTLED' || (status.rows.length > 0 && status.rows.every((row) => row.status === 'PAID' || row.status === 'SKIPPED'))
+		const reported = finished && failure.lastFailure !== undefined ? { ...(failure.failures !== undefined ? { failures: failure.failures } : {}) } : failure
 		const trusted = this.txm.clJournalTrustedNow()
 		// A HELD row with its transaction is a reverted child, the only row reason in this method.
 		const rows = trusted
@@ -1032,7 +1041,7 @@ export class SignerService {
 			: status.rows.map((row) => ({ eventKey: row.eventKey, status: 'UNKNOWN' }))
 		const body = {
 			admissionVersion: CL_JOB_VERSION, paymentKey: p.paymentKey, requestFingerprint: p.requestFingerprint,
-			status: trusted ? status.status : 'UNKNOWN_UNTRUSTED', rows, ...failure,
+			status: trusted ? status.status : 'UNKNOWN_UNTRUSTED', rows, ...reported,
 			...(this.hasGuardedClPolicy() ? { settlementSelector: CL_GUARDED_SELECTOR } : {}),
 		}
 		// 15 KB is the bound the daemon can read (its own limit is 16 KiB, with headroom). Over it, the answer fails closed.
@@ -1301,15 +1310,16 @@ export class SignerService {
 			maxGasPriceWei: check.grant.maxGasPriceGwei?.[String(chainId)] === undefined ? undefined : BigInt(Math.round(check.grant.maxGasPriceGwei[String(chainId)]! * 1e9)),
 			dailyBudgetWei: check.grant.dailyGasBudgetWei?.[String(chainId)] === undefined ? undefined : BigInt(check.grant.dailyGasBudgetWei[String(chainId)]!),
 		}
-		const stop = this.openClStop(request)
+		// A STOP observation failure here is refused as reason stop: the parent waits and is not recorded.
+		const stop = this.withdrawStop(() => this.openClStop(request))
 		try {
-			await stop.recheck()
+			await this.recheckStop(stop)
 			// The estimate covers the eligible set; the cluster then leases one wallet from the estimated set.
 			const eligible = await this.clPool!.assessWallets()
 			const { limits, allOverCap } = await this.txm.estimateClGas(request,eligible.wallets)
 			if (!limits.size) {
 				if (eligible.complete && allOverCap && this.txm.canCloseClGas(request.clReservation!)) {
-					await stop.recheck()
+					await this.recheckStop(stop)
 					await work.effect('cl-split:' + job.childId, () => this.clAdmission!.splitOrHold(job))
 					return undefined
 				}
@@ -1325,9 +1335,9 @@ export class SignerService {
 	 */
 	private async sendClChild(job: ClJobChild, plan: ClSendPlan): Promise<void> {
 		await this.clCluster!.run(job.childId, async (wallet: string, lease: ClusterLease) => {
-			const stop = this.openClStop(plan.request)
+			const stop = this.withdrawStop(() => this.openClStop(plan.request))
 			try {
-				await stop.recheck()
+				await this.recheckStop(stop)
 				await this.txm.send({ ...plan.request, candidates: [wallet], clGasLimits: plan.limits })
 			} finally { stop.close() }
 			lease.occupy()

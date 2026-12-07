@@ -112,8 +112,12 @@ test('a reserved settlement refused at its first broadcast stays sent, replays o
 	const fence = { withWork: async (_route: unknown, callback: (work: ScopeWork) => unknown) => callback({ effect: (_key: string, run: () => unknown) => run() } as unknown as ScopeWork) }
 	const counters: Counters = { signs: 0, broadcasts: [] }
 	const txm = managerFor(dir, signer, counters, { balance: CNET }, fence)
-	// The failure record and the cleared last failure are fixture no-ops here: this case checks the send, not the record.
-	const ledger = { isQueued: () => false, beginSigning: noop, recordSigned: noop, noteFailure: noop, clearLastFailure: noop, walletHasUncertainClaim: () => false }
+	// The failure record is recorded here, not swallowed: the refused broadcast below must leave it untouched.
+	const noted: unknown[][] = []
+	const ledger = {
+		isQueued: () => false, beginSigning: noop, recordSigned: noop, walletHasUncertainClaim: () => false,
+		noteFailure: (...args: unknown[]) => { noted.push(args) }, clearLastFailure: noop,
+	}
 	txm.setClAdmission(ledger as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), true)
 	const provider = txm.provider(CHAIN)
 	let refuse = true
@@ -138,6 +142,7 @@ test('a reserved settlement refused at its first broadcast stays sent, replays o
 		clGasLimits: new Map([[signer.address, 200_000n]]),
 	}
 	await assert.rejects(txm.send(request), /remains reserved after broadcast rejection/)
+	assert.deepEqual(noted, [], 'a refused broadcast, insufficient funds included, is not recorded as a failure of its parent')
 	assert.equal(current()?.status, 'sent', 'a refused first broadcast leaves the reserved record sent')
 	assert.equal(counters.signs, 1, 'the payment is signed once')
 	assert.equal(counters.broadcasts.length, 1, 'the first broadcast was refused')
@@ -156,6 +161,43 @@ test('a reserved settlement refused at its first broadcast stays sent, replays o
 	await tick()
 	assert.equal(current()?.status, 'mined', 'the receipt of the original transaction mines the record')
 	assert.equal(counters.signs, 1, 'no payment is signed at any step')
+	assert.deepEqual(noted, [], 'no step of the replayed payment records a failure')
+})
+
+test('a payment accepted at its first broadcast clears its parent\'s last failure and records no failure', async (t: TestContext) => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-observer-clear-'))
+	t.after(() => rmSync(dir, { recursive: true, force: true }))
+	const signer = new Wallet(SIGNER_KEY)
+	const fence = { withWork: async (_route: unknown, callback: (work: ScopeWork) => unknown) => callback({ effect: (_key: string, run: () => unknown) => run() } as unknown as ScopeWork) }
+	const counters: Counters = { signs: 0, broadcasts: [] }
+	const txm = managerFor(dir, signer, counters, { balance: CNET }, fence)
+	const noted: unknown[][] = []
+	const cleared: unknown[][] = []
+	const ledger = {
+		isQueued: () => false, beginSigning: noop, recordSigned: noop, walletHasUncertainClaim: () => false,
+		noteFailure: (...args: unknown[]) => { noted.push(args) }, clearLastFailure: (...args: unknown[]) => { cleared.push(args) },
+	}
+	txm.setClAdmission(ledger as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), true)
+	Object.assign(txm.provider(CHAIN), {
+		broadcastTransaction: async (raw: string) => {
+			counters.broadcasts.push(raw)
+			return { hash: Transaction.from(raw).hash! }
+		},
+		getTransaction: async () => null,
+		getTransactionReceipt: async () => null,
+	})
+	const data = guarded.encodeFunctionData('settleNodeRewardsGuarded', [[5n], [1n], [keccak256('0x03')], [signer.address]])
+	const reservation = { client: 'claim', paymentKey: `vdr-settle:${keccak256(data)}`, fingerprint: keccak256(data) }
+	const sent = await txm.send({
+		client: 'claim', method: 'settleNodeRewardsGuarded', array: 'cl', chainId: CHAIN, candidates: [signer.address], to: CL_TARGET, data, value: 0n,
+		gasLimit: 200_000n, maxInflightPerKey: 1, skipSimulation: true, skipPostSignCheck: true, idempotencyKey: reservation.paymentKey, clReservation: reservation,
+		clGasLimits: new Map([[signer.address, 200_000n]]),
+	})
+	assert.equal(sent.status, 'sent')
+	assert.equal(counters.broadcasts.length, 1, 'the node accepts the first broadcast')
+	assert.equal(cleared.length, 1, 'the accepted send clears the last failure of its parent once')
+	assert.deepEqual(cleared[0]?.[0], reservation, 'and clears the record of this parent')
+	assert.deepEqual(noted, [], 'an accepted send records no failure')
 })
 
 test('a settlement replay refused for insufficient funds stays sent and replays only the original raw, with no new signature or nonce', async (t: TestContext) => {

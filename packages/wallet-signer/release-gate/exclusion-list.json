@@ -98,7 +98,7 @@
 			"file": "txManager.ts",
 			"spans": 2,
 			"removedLines": 8,
-			"sha256": "bb20e7351ba21a6253bb547113a798577048be72d6e8f52f719390a22adaf34c",
+			"sha256": "675f9c0c3ab862c5907d959e23d174a6e3fb8e97769c2bc72eec78b083f5ad81",
 			"reason": "QA-only reward library test sender and test pool terminals: the two constructor option fields and the two assignments that read them, each in a marker range. Stripped as pure deletion; the formal build keeps the fixed reward library sender and the finalized pool terminals."
 		}
 	],
