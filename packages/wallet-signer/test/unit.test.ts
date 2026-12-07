@@ -498,7 +498,7 @@ test('locked restart checks receipts without rebroadcast; unlock resumes the sam
 		req.on('end', () => {
 			const msg = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: number; method: string; params?: string[] }
 			methods.push(msg.method)
-				if (msg.method === 'eth_sendRawTransaction') broadcastRaws.push(String(msg.params?.[0]))
+			if (msg.method === 'eth_sendRawTransaction') broadcastRaws.push(String(msg.params?.[0]))
 			let result: string | null = null
 			if (msg.method === 'eth_getTransactionCount') result = '0x1'
 			if (msg.method === 'eth_chainId') result = '0x36ca6'

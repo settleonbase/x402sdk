@@ -476,7 +476,7 @@ export class ClSignerPool {
 	/**
 	 * Reads the admin role of one member at the latest block and records it. It runs on admission and grant events only, for a member that
 	 * holds the redeem role or is already in the cluster. A failed read records the member as not admin (fail closed). The Gas balance is not read here:
-	 * the cluster completion path reads it once.
+	 * each signing read and the admission read record it.
 	 */
 	async readAdmin(address: string): Promise<boolean> {
 		try {

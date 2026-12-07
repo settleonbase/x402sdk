@@ -31,7 +31,7 @@ const PASSWORD = 'service-guards-password-123'
 const RECIPIENT = '0x000000000000000000000000000000000000dEaD'
 const HASH = `0x${'9'.repeat(64)}`
 const BLOCK = `0x${'6'.repeat(64)}`
-/** A cluster wallet that is held out of the queue: its top-up is refused, so the hold stays parked. */
+/** A cluster wallet that is held out of the queue: its top-up is refused, so the hold stays open. */
 const PARKED = '0x00000000000000000000000000000000000000c1'
 /** The gas keeper members the readiness and transaction queries must leave alone. Casts only. */
 type GasKeeperProbe = {
@@ -377,7 +377,7 @@ test('a batch withdraw that becomes STUCK still announces the in-flight release 
 	assert.equal(woke, true, 'the in-flight release is announced even though the save threw')
 })
 
-test('a transaction query and a readiness query run no sweep and read no chain, even with a deferred sweep and a parked wallet', async (t) => {
+test('a transaction query and a readiness query run no sweep and read no chain, even with a deferred sweep and a held wallet', async (t) => {
 	const { svc } = await service(t, { pool: true })
 	const keeper = (svc as unknown as { gasKeeper: GasKeeperProbe }).gasKeeper
 	const txm = (svc as unknown as { txm: { provider(chainId: number): unknown } }).txm
@@ -394,7 +394,7 @@ test('a transaction query and a readiness query run no sweep and read no chain, 
 	svc.getTransaction(CLIENT, { idempotencyKey: 'no-such-key' })
 	await settle()
 	assert.equal(sweeps.mock.callCount(), 0, 'neither query runs a sweep')
-	assert.equal(attempts.mock.callCount(), 0, 'neither query attempts a parked wallet')
+	assert.equal(attempts.mock.callCount(), 0, 'neither query attempts a held wallet')
 	assert.equal(chain.mock.callCount(), 0, 'neither query reads the chain')
 	assert.notEqual(keeper.deferredSweep, undefined, 'the deferred sweep waits for the next inbound event')
 })
@@ -436,7 +436,7 @@ function adminCommand(path: string, cmd: string): Promise<{ ok: boolean; error?:
 	})
 }
 
-test('the admin gas run sweeps parked top-ups once inside the window, with the gas keeper disabled and then enabled', async (t) => {
+test('the admin gas run sweeps held top-ups once inside the window, with the gas keeper disabled and then enabled', async (t) => {
 	const { svc, dir } = await service(t, { pool: true })
 	const keeper = (svc as unknown as { gasKeeper: GasKeeperProbe }).gasKeeper
 	void keeper.holdClusterWallet(PARKED)

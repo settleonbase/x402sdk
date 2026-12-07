@@ -317,6 +317,6 @@ test('service: a wallet is admitted when its PM grant is mined, never before, an
 	// The mined grant, saved through the real TxManager path, admits the wallet at once with one balance read.
 	f.internals.txm.save(grantRecord(pm, w3, 'mined'))
 	assert.ok(await waitUntil(() => cluster().hasMember(w3), 5_000), 'a mined grant admits its wallet')
-	assert.equal(touches(f.calls, w3).balance, 1, 'the admitted wallet is balance-read once, through the completion path')
+	assert.equal(touches(f.calls, w3).balance, 1, 'the admitted wallet is balance-read once, through its admission read')
 	assert.equal(touches(f.calls, w1).balance, 1, 'the wallet admitted at unlock is still read once only')
 })

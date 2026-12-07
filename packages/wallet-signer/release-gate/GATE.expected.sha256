@@ -1,4 +1,4 @@
-147a5dbedd216a7baa7d8458628015072a1275debabc43353800677445db181f  release-gate/exclusion-list.json
+90258039149c87deab51524fab5c5cd47ac195dc4fa9b505bad0555a5c0408af  release-gate/exclusion-list.json
 a0296fc92cdc878f8f8a03dceb8ee57be12b8a34ca1329310deb05e01c505396  release-gate/gate.cjs
 da5679b6627cb7601d562be5b50c17fab7f3ffd170a59fa9a6a2c671d0a0601b  release-gate/strip-marked.cjs
 8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0  release-gate/frozen-source-check.cjs

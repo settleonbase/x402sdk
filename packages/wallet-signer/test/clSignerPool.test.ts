@@ -162,7 +162,7 @@ function waitFor(check: () => boolean): Promise<void> {
 	})
 }
 
-/** What unlock does for each ACTIVE member: one redeem-role read, then the post-use Gas. */
+/** What unlock does for each ACTIVE member: one redeem-role read, then the admission Gas read. */
 async function seed(pool: ClSignerPool, addresses: string[] = [FIRST, SECOND]): Promise<void> {
 	for (const address of addresses) {
 		await pool.isRedeemAdmin(address)
@@ -245,9 +245,9 @@ test('CL pool eligibility follows the recorded Gas after each use', async (t) =>
 	await seed(pool)
 	assert.deepEqual(await pool.eligibleWallets(), [FIRST, SECOND])
 	pool.noteBalance(SECOND, 9n)
-	assert.deepEqual(await pool.eligibleWallets(), [FIRST], 'a post-use balance under the minimum removes the wallet')
+	assert.deepEqual(await pool.eligibleWallets(), [FIRST], 'a recorded balance under the minimum removes the wallet')
 	pool.noteBalance(SECOND, 10n)
-	assert.deepEqual(await pool.eligibleWallets(), [FIRST, SECOND], 'a post-use balance at the minimum admits it again')
+	assert.deepEqual(await pool.eligibleWallets(), [FIRST, SECOND], 'a recorded balance at the minimum admits it again')
 	pool.stop()
 })
 

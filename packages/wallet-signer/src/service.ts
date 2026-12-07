@@ -245,7 +245,7 @@ export class SignerService {
 			config.gasKeeper.postSignEnabled === true,
 		)
 		// CL cluster wallets are the ACTIVE members of the CL pool array. Their top-up is separate from the Lab post-sign path.
-		// Every post-use Gas read of a cluster wallet feeds the pool's recorded balance. The pool reads nothing per request.
+		// Every Gas read of a cluster wallet, at its signing read and at its admission, feeds the pool's recorded balance. The pool reads nothing per request.
 		// The cluster top-up switch gates every cluster top-up attempt (the switch is clSignerPool.clusterTopUp). Off means no
 		// wallet is funded from the PM. The switch is independent of gasKeeper.enabled and starts no timer.
 		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => this.clPool?.noteBalance(address, balance), config.clSignerPool.clusterTopUp === true)
@@ -346,7 +346,7 @@ export class SignerService {
 		this.audit.write({ event: 'unlock.ok', pm: reg.pm, registryHash: canonicalHash(reg) })
 		this.alerter.send('info', 'unlocked', `wallet-signer unlocked (PM ${reg.pm})`)
 		if (this.config.gasKeeper.enabled) this.gasKeeper.start()
-		// Unlock is a one-time event for the cluster: each member is read once and parked holds get one attempt.
+		// Unlock is a one-time event for the cluster: each member is read once and held top-ups get one attempt.
 		this.syncClWallets()
 		return this.fingerprint()
 	}
@@ -852,7 +852,7 @@ export class SignerService {
 			}
 		})
 		if (refusal) throw refusal
-		// A newly admitted signing request is an event: parked cluster top-ups get one retry each.
+		// A newly admitted signing request is an event: held cluster top-ups get one retry each.
 		this.gasKeeper.retryClusterHolds()
 		return { admissionVersion: CL_JOB_VERSION, paymentKey: reservation.paymentKey, requestFingerprint: reservation.fingerprint, status: 'ACCEPTED' }
 	}
@@ -930,7 +930,7 @@ export class SignerService {
 			this.noteWithdrawRefusal(client, identity.key, error)
 			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: (error as Error).message } as never)
 		})
-		// A new signing request arriving is an event: parked top-ups get one retry each. No timer is involved.
+		// A new signing request arriving is an event: held top-ups get one retry each. No timer is involved.
 		this.gasKeeper.retryClusterHolds()
 		return answer
 	}
@@ -1075,7 +1075,7 @@ export class SignerService {
 	private async clWalletCompletion(wallet: string): Promise<void> {
 		// Event-driven: no timer. A terminal save or a pre-signature release re-reads the wallet's in-flight count.
 		await this.clCompletion.untilIdle(wallet)
-		// Another wallet's completion is an event: parked top-ups get one retry each.
+		// Another wallet's completion is an event: held top-ups get one retry each.
 		this.gasKeeper.retryClusterHolds(wallet)
 		// No balance read and no top-up wait at completion: the signing read already requested any top-up.
 	}
@@ -1084,6 +1084,7 @@ export class SignerService {
 	 * Admits ACTIVE settlement wallets to the cluster. It runs once per unlock, never on a timer: a member not yet
 	 * in the cluster is checked once for its redeem role, then its balance is read once and recorded. A low balance requests its top-up, and
 	 * a wallet below the minimum Gas joins only after that top-up is confirmed. A wallet with an open signed transaction joins after its completion.
+	 * With the cluster top-up switch off, nothing is admitted.
 	 */
 	private syncClWallets(): void {
 		const pool = this.clPool
@@ -1146,6 +1147,8 @@ export class SignerService {
 	 * below the minimum Gas joins only once that top-up is confirmed; a wallet at or above the minimum joins at once, its top-up running beside it.
 	 */
 	private async admitClusterWallet(pool: ClSignerPool, cluster: WalletCluster, wallet: string): Promise<void> {
+		// With the switch off, admission reads no balance, requests no top-up and adds no wallet.
+		if (this.config.clSignerPool?.clusterTopUp !== true) return
 		await this.clWalletCompletion(wallet)
 		const balance = await this.gasKeeper.readClusterBalance(wallet)
 		if (clusterTopUpNeeded(balance)) {

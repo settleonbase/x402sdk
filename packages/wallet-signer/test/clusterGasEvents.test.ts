@@ -117,7 +117,7 @@ test('no tick: a periodic keeper pass reads no cluster balance and sends nothing
 	} finally { f.cleanup() }
 })
 
-test('completion: a sufficient balance is read once and releases the wallet at once', async () => {
+test('request: a sufficient balance is read once and releases the request at once', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
@@ -126,7 +126,7 @@ test('completion: a sufficient balance is read once and releases the wallet at o
 		await drain()
 		await hold
 		assert.equal(released, true)
-		assert.equal(f.readsOf(W1), 1, 'one balance read per completion event')
+		assert.equal(f.readsOf(W1), 1, 'one balance read per request')
 		assert.equal(f.sends.length, 0)
 	} finally { f.cleanup() }
 })
@@ -159,7 +159,7 @@ test('top-up: the balance is read before the top-up and once more after its conf
 	} finally { f.cleanup() }
 })
 
-test('failure parks: a parked wallet is retried by an event only, never by a timer', async (t) => {
+test('failure keeps the request open: its wallet is retried by an event only, never by a timer', async (t) => {
 	const f = fixture()
 	try {
 		f.balances.set(PM.toLowerCase(), 0n)
@@ -173,7 +173,7 @@ test('failure parks: a parked wallet is retried by an event only, never by a tim
 		f.gk.start()
 		t.mock.timers.tick(60_000 * 10)
 		await drain()
-		assert.equal(f.readsOf(W1), 1, 'no timer retries the parked wallet')
+		assert.equal(f.readsOf(W1), 1, 'no timer retries the held wallet')
 		f.balances.set(PM.toLowerCase(), 10n * ONE_CNET)
 		f.gk.retryClusterHolds()
 		await drain()
@@ -202,7 +202,7 @@ test('own completion: a wallet is not retried by its own event, but another wall
 		f.advance(CLUSTER_RETRY_MIN_INTERVAL_MS) // another wallet's event 5 s later is outside the floor
 		f.gk.retryClusterHolds(addr(0x12))
 		await drain()
-		assert.equal(f.readsOf(W1), 2, 'another wallet completing gives the parked wallet one attempt')
+		assert.equal(f.readsOf(W1), 2, 'another wallet completing gives the held wallet one attempt')
 	} finally { f.cleanup() }
 })
 

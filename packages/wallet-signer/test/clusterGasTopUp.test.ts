@@ -209,7 +209,7 @@ test('top-up: a wallet below 0.01 CNET is topped up by a fixed 0.5 CNET and rele
 	} finally { f.cleanup() }
 })
 
-test('failure parks: PM short means no broadcast and a critical alert; a later event tops up once the PM is funded', async () => {
+test('failure keeps the request open: PM short means no broadcast and a critical alert; a later event tops up once the PM is funded', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(PM.toLowerCase(), 0n)
@@ -236,7 +236,7 @@ test('failure parks: PM short means no broadcast and a critical alert; a later e
 	} finally { f.cleanup() }
 })
 
-test('failure parks: a refused broadcast releases its row, and the next event uses a new attempt key', async () => {
+test('failure keeps the request open: a refused broadcast releases its row, and the next event uses a new attempt key', async () => {
 	const f = fixture()
 	try {
 		f.flags.failSend = true
@@ -402,8 +402,8 @@ test('composition: a cluster wallet rejoins at the tail once its transaction com
 	try {
 		f.balances.set(W1.toLowerCase(), 0n)
 		// Completion is idle only, as in the service: no balance read and no top-up wait. The signing read requested the top-up unawaited.
-			const cluster = new WalletCluster({ completion: async () => undefined, forbidden: () => [PM] })
-			void f.gk.holdClusterWallet(W1)
+		const cluster = new WalletCluster({ completion: async () => undefined, forbidden: () => [PM] })
+		void f.gk.holdClusterWallet(W1)
 		cluster.addWallet(W1)
 		const first = await cluster.run('first', async (wallet, lease) => { lease.occupy(); return wallet })
 		assert.equal(first, W1)

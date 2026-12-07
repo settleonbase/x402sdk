@@ -207,7 +207,7 @@ function fixture(t: TestContext, o: Options = {}) {
 
 type Fixture = ReturnType<typeof fixture>
 
-/** What unlock does for each ACTIVE member: one redeem-role read, then the post-use Gas. */
+/** What unlock does for each ACTIVE member: one redeem-role read, then the admission Gas read. */
 async function seed(pool: ClSignerPool, addresses: string[] = [FIRST, SECOND]): Promise<void> {
 	for (const address of addresses) {
 		await pool.isRedeemAdmin(address)

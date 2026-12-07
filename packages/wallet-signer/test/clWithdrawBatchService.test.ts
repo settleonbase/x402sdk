@@ -53,9 +53,9 @@ type Internals = {
 	pmGrantDeps(): unknown
 	pmReconcile(target: unknown): Promise<unknown>
 	admitClWallet(address: string): void
-		admitClusterWallet(pool: unknown, cluster: unknown, wallet: string): Promise<void>
-		observeSigningBalance(chainId: number, from: string, balanceWei: bigint): void
-		postSignBalanceCheck(address: string): Promise<void>
+	admitClusterWallet(pool: unknown, cluster: unknown, wallet: string): Promise<void>
+	observeSigningBalance(chainId: number, from: string, balanceWei: bigint): void
+	postSignBalanceCheck(address: string): Promise<void>
 	txm: { clJournalTrusted: boolean; tick(): Promise<void>; records: Map<string, { lastSentAt: number; raw: string; nonce: number; hash: string; status: string; id: string }> }
 	clStop: { withWork(route: unknown, callback: (work: ScopeWork) => unknown): Promise<unknown> }
 }
@@ -376,7 +376,7 @@ test('a plain sendTransaction of the batch selector is refused before any signin
 	assert.equal(signatures.count, 0)
 })
 
-test('an accepted withdraw request retries parked top-ups through the gas keeper (acceptClPayment → retryClusterHolds)', async (t) => {
+test('an accepted withdraw request retries held top-ups through the gas keeper (acceptClPayment → retryClusterHolds)', async (t) => {
 	const { svc, internals, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const retries: unknown[] = []
@@ -452,6 +452,23 @@ test('admission reads a member balance once: at or above the minimum it joins at
 	await internals.admitClusterWallet(pool, cluster, '0x' + '77'.repeat(20))
 	assert.equal(requests.length, 2, 'no top-up is requested at 0.2 CNET')
 	assert.equal(reads, 3, 'one balance read per admission')
+})
+
+test('with the cluster top-up switch off, admission reads no balance, requests no top-up and adds no wallet', async (t) => {
+	const { internals, members } = await fixture(t, { wallets: false, topUp: false })
+	const pool = { config: { minGasBalanceWei: (10n ** 15n).toString() } }
+	const added: string[] = []
+	const cluster = { addWallet: (wallet: string) => { added.push(wallet.toLowerCase()); return true } }
+	const requests: string[] = []
+	internals.gasKeeper.holdClusterWallet = (address: string) => { requests.push(address); return new Promise<void>(() => undefined) }
+	let reads = 0
+	internals.gasKeeper.readClusterBalance = async () => { reads++; return 5n * 10n ** 15n }
+	// 0.005 CNET would join at once and request a top-up with the switch on. With the switch off, none of that happens.
+	void internals.admitClusterWallet(pool, cluster, members[0]!)
+	await flushTicks()
+	assert.equal(reads, 0, 'no balance is read')
+	assert.deepEqual(requests, [], 'no top-up is requested')
+	assert.deepEqual(added, [], 'no wallet is added to the cluster')
 })
 
 test('a cluster member is not post-sign read after its signature, and a non-member still is', async (t) => {

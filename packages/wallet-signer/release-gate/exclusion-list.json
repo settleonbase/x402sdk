@@ -173,7 +173,7 @@
 			"id": "inject",
 			"line": "Injected by tests; the default is the wall clock.",
 			"count": 1,
-			"sha256": "13cfba80ed223dd3ca64621b6016fcb84f845167a5ff2d12dd1e13db0b9eeff3",
+			"sha256": "5fccfcd8c65b7a00b04af356f2e5db09c3ef96b3c884b52b78d0f6fc531d4ce9",
 			"reason": "生产时钟的依赖注入接缝，不是 QA 分支。重试扫描间隔的时钟是构造参数，默认为墙钟（Date.now），生产构造（service.ts）不传入；命中的 Injected 指该参数可被替换，文件内没有 QA 分支，也没有测试替身符号。与 pmLabInitialGas.ts 的依赖注入接缝相同，属于门禁无法自动证明的已知限制。"
 		}
 	],

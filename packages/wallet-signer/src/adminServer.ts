@@ -140,7 +140,7 @@ async function exec(svc: SignerService, cmd: string, a: Record<string, unknown>)
 		case 'gas.run': {
 			const refusal = adminGasRunRefusal(a)
 			if (refusal) throw new SignerError(ErrorCode.INVALID_PARAMS, 'gas run does not accept a caller or a target')
-			// An operator event: parked cluster top-ups get one attempt at once, even inside the sweep window. It runs before the enabled check, because
+			// An operator event: held cluster top-ups get one attempt at once, even inside the sweep window. It runs before the enabled check, because
 			// the cluster top-up switch is a separate setting, and a disabled switch refuses each attempt itself.
 			svc.gasKeeper.retryClusterHoldsNow()
 			if (svc.config.gasKeeper.enabled !== true) throw new SignerError(ErrorCode.POLICY_DENIED, 'gas keeper is disabled')

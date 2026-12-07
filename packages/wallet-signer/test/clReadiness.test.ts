@@ -125,7 +125,7 @@ test('readiness: fullyReady holds only when every member holds both roles and mi
 	try {
 		await seed(f.pool, [A, B, C, D], all)
 		assert.equal((await f.pool.readiness()).fullyReady, true)
-		// A post-use Gas check is the event that records the lower balance.
+		// A signing-time Gas read is the event that records the lower balance.
 		f.pool.noteBalance(D, FUNDED - 1n)
 		assert.equal((await f.pool.readiness()).fullyReady, false, 'one wei under the minimum breaks full readiness')
 	} finally { f.cleanup() }

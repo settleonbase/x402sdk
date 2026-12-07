@@ -337,8 +337,11 @@ export class GasKeeper {
 	 */
 	private deferredSweep?: { unscoped: boolean; excepts: Set<string> }
 	/**
-	 * The cluster top-up requests not yet funded, in request order. A request does not hold its wallet out of the queue: the wallet keeps signing while its request waits. `laneWait` = the attempt waits for the PM lane, and the lane's release retries it. `busy` = an attempt is queued or running; `again` = an event
-	 * arrived meanwhile, so one more attempt follows (events are coalesced, never stacked). `watch` = the unsubscribe of the terminal-record listener that waits for a broadcast top-up.
+	 * The cluster top-up requests not yet funded, in request order. A request does not hold its wallet out of the queue: the wallet keeps signing while its request waits.
+	 * `laneWait` = the attempt waits for the PM lane, and the lane's release retries it.
+	 * `busy` = an attempt is queued or running.
+	 * `again` = an event arrived meanwhile, so one more attempt follows (events are coalesced, never stacked).
+	 * `watch` = the unsubscribe of the terminal-record listener that waits for a broadcast top-up.
 	 */
 	private readonly clusterHolds = new Map<string, { promise: Promise<void>; resolve: () => void; busy: boolean; again: boolean; watch?: () => void; laneWait?: boolean }>()
 	/** The one terminal-record listener that waits for the top-up holding the PM lane, and that top-up's key. */
@@ -479,9 +482,11 @@ export class GasKeeper {
 	}
 
 	/**
-	 * The first pending top-up row of another cluster wallet, or undefined when the PM lane is free. Only the rows of the active members of the cluster
-	 * array count: Lab and other PM rows do not. Each such row is settled from its txManager record here, so a row that has turned terminal frees the lane
-	 * at once. It reads the keeper state and memory only, never the chain.
+	 * The first in-flight top-up row of another cluster wallet, or undefined when the PM lane is free. Only the rows of the active members of the cluster
+	 * array count: Lab and other PM rows do not. Only a row whose txManager record is `sent` (broadcast, not yet terminal) holds the lane. A stuck row and a
+	 * row with a hash but no record each raise a critical alert here and hold nothing: their own wallet keeps its state and sends nothing. A row never broadcast
+	 * (no hash, no record) holds nothing either. Each row is settled from its txManager record first, so a row that has turned terminal frees the lane at once.
+	 * It reads the keeper state and memory only, never the chain.
 	 */
 	private laneHolder(state: KeeperState, chainKey: string, self: string): SpendRow | undefined {
 		const reg = this.registry()
@@ -490,27 +495,36 @@ export class GasKeeper {
 		let settled = false
 		for (const row of state.spend) {
 			if (row.chainId !== chainKey || row.address === self || row.status !== 'pending' || !members.has(row.address)) continue
-			if (this.settleOpenRow(row) === 'clear') {
+			const gate = this.settleOpenRow(row)
+			if (gate === 'clear') {
 				settled = true
 				continue
 			}
-			holder ??= row
+			// Never broadcast: no hash and no record. Its own wallet resumes it, and it holds nothing meanwhile.
+			if (gate === 'resume') continue
+			const record = this.lookup(row)
+			if (record === undefined) {
+				this.alerter.send('critical', `cl-gas-topup-unrecorded:${row.chainId}:${row.address}`, `CL top-up ${row.idempotencyKey} for ${row.address} has a hash but no transaction record. Top-ups of that wallet stop, other cluster wallets continue, and no existing command clears the row. Handle it as a PM key or journal anomaly.`)
+				continue
+			}
+			if (record.status === 'stuck') {
+				this.alerter.send('critical', `cl-gas-topup-stuck:${row.chainId}:${row.address}`, `CL top-up ${row.idempotencyKey} for ${row.address} is stuck. Top-ups of that wallet stop, other cluster wallets continue, and no existing command clears the row. Handle it as a PM key anomaly.`)
+				continue
+			}
+			if (record.status === 'sent') holder ??= row
 		}
 		if (settled) this.saveState(state)
 		return holder
 	}
 
 	/**
-	 * The PM lane is held by `holder`: this request waits for the lane, the release watch is armed, and the lane alerts are raised when due.
+	 * The PM lane is held by `holder`, a top-up in flight: this request waits for the lane, the release watch is armed, and the lane-blocked alert is raised when due.
 	 * It sends nothing and mints nothing. A wait has no deadline and no timer.
 	 */
 	private holdForLane(self: string, holder: SpendRow): void {
 		const hold = this.clusterHolds.get(self)
 		if (hold) hold.laneWait = true
 		this.watchLane(holder)
-		if (this.lookup(holder)?.status === 'stuck') {
-			this.alerter.send('critical', `cl-gas-topup-stuck:${holder.chainId}:${holder.address}`, `CL top-up ${holder.idempotencyKey} is stuck; the PM top-up lane stays held until an operator clears it`)
-		}
 		// Age is measured on the clock of the event that deferred this request. Nothing re-checks it later.
 		if (this.clock() - Date.parse(holder.recordedAt) > CL_CLUSTER_LANE_BLOCKED_MS) {
 			this.alerter.send('critical', `cl-gas-lane-blocked:${holder.chainId}:${holder.address}`, `the PM top-up lane has been held by ${holder.address} for more than ten minutes`)
@@ -631,7 +645,7 @@ export class GasKeeper {
 
 	/**
 	 * One top-up step for one cluster wallet. Returns true only when the balance is at least the threshold. A pending row is waited on, never
-	 * re-sent. Every refusal or failure returns false, parks the wallet (through its hold), and raises an audit event and an alert.
+	 * re-sent. Every refusal or failure returns false: the request stays open for a later event, the wallet keeps signing meanwhile, and an audit event is written.
 	 */
 	private async clusterAttempt(rawAddress: string): Promise<boolean> {
 		const chainId = CL_CLUSTER_CHAIN_ID
