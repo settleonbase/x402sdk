@@ -346,7 +346,7 @@ test('a successful send clears the last failure and keeps the hashes; a restart 
 test('the proof answers the fixed keys, reports no block field, answers an unknown parent without a chain read, and rejects an extra field', async (t) => {
 	const svc = await service(t)
 	const answer = svc.getClPaymentProof(CLIENT, parentOf(), true) as Record<string, unknown>
-	assert.deepEqual(Object.keys(answer).sort(), ['admissionVersion', 'paymentKey', 'requestFingerprint', 'rows', 'status'])
+	assert.deepEqual(Object.keys(answer).sort(), ['admissionVersion', 'cancelledFailures', 'failures', 'paymentKey', 'requestFingerprint', 'rows', 'status'])
 	assert.equal(answer.status, 'UNKNOWN')
 	assert.deepEqual(answer.rows, [])
 	assert.equal(/block/i.test(JSON.stringify(answer)), false)

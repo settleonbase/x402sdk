@@ -19,7 +19,8 @@ function decodePayment(data: string) {
 	return abi.decodeFunctionData(name,data)
 }
 const legacyLabSelector = id('withdrawNative(address,uint256)').slice(0, 10)
-const legacyLabTarget = '0xc71e246dd78b37c2fabc905d340932f28f503433'
+export const CL_WITHDRAW_TARGET = '0xc71e246dd78b37c2fabc905d340932f28f503433'
+const legacyLabTarget = CL_WITHDRAW_TARGET
 export const CL_CHAIN_ID = 224422
 const CL_REWARD_WEI = 400_000_000_000_000_000n
 
@@ -521,7 +522,7 @@ export function clParentFailureReason(error: unknown): string | undefined {
 export class ClAdmission {
 	private readonly db: DatabaseSync
 	/** Failure record per parent, keyed by client and payment key. Memory only: a restart forgets it. */
-	private readonly failures = new Map<string, { hashes: string[]; lastFailure?: ClFailureNote }>()
+	private readonly failures = new Map<string, { hashes: string[]; cancelledHashes: string[]; lastFailure?: ClFailureNote }>()
 	private migrationWrite = false
 	private readonly importMode: boolean
 	private readonly legacyFloor?: number
@@ -736,6 +737,7 @@ export class ClAdmission {
 			const prior = this.prior(reservation)
 			if (prior) {
 				if (!this.jobOwned(reservation.client, reservation.paymentKey)) throw refusal('key_conflict', 'CL key belongs to a legacy signer request')
+				this.requeueTerminalChildren(reservation)
 				return
 			}
 			if (this.preflightState(reservation)) throw refusal('key_conflict', 'CL key has a legacy preflight requiring review')
@@ -799,6 +801,26 @@ export class ClAdmission {
 		if (!this.prior(reservation)) return undefined
 		return this.db.prepare('SELECT child_id,indexes,state,wallet,nonce,hash FROM children WHERE client=? AND payment_key=? AND child_id=?')
 			.get(reservation.client,reservation.paymentKey,reservation.childId!) as ClChildRow | undefined
+	}
+
+	private requeueTerminalChildren(reservation: ClReservation): void {
+		const failure = this.failures.get(reservation.client + '\n' + reservation.paymentKey)
+		if (!failure?.hashes.length) return
+		const parent = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)
+		if (!parent) return
+		const call = JSON.parse(String(parent.payload)) as ClJobCall
+		const [, , eventKeys] = decodePayment(call.data)
+		const children = this.db.prepare("SELECT child_id,indexes,hash FROM children WHERE client=? AND payment_key=? AND state='held'")
+			.all(reservation.client,reservation.paymentKey) as { child_id: string; indexes: string; hash: string | null }[]
+		for (const child of children) {
+			if (typeof child.hash !== 'string' || !failure.hashes.includes(child.hash)) continue
+			const keys = (JSON.parse(child.indexes) as number[]).map((index) => String(eventKeys[index]).toLowerCase())
+			const resolved = keys.some((eventKey) => this.db.prepare('SELECT 1 FROM paid_events WHERE event_key=? UNION ALL SELECT 1 FROM skipped_events WHERE event_key=? LIMIT 1')
+				.get(eventKey,eventKey) !== undefined)
+			if (resolved) continue
+			this.db.prepare("UPDATE children SET state='queued',wallet=NULL,nonce=NULL,hash=NULL WHERE client=? AND payment_key=? AND child_id=?")
+				.run(reservation.client,reservation.paymentKey,child.child_id)
+		}
 	}
 
 	splitOrHold(job: ClJobChild): boolean {
@@ -967,7 +989,9 @@ export class ClAdmission {
 
 	state(reservation: ClReservation): Prior['state'] | undefined { return this.prior(reservation)?.state }
 
-	isQueued(reservation: ClReservation): boolean { return this.state(reservation) === 'queued' }
+	isQueued(reservation: ClReservation): boolean {
+		return reservation.childId ? this.child(reservation)?.state === 'queued' : this.state(reservation) === 'queued'
+	}
 
 	walletHasUncertainClaim(wallet: string): boolean {
 		const normalized = wallet.toLowerCase()
@@ -1011,12 +1035,18 @@ export class ClAdmission {
 		this.keepHash(this.failureRecord(reservation), hash)
 	}
 
+	noteCancelledHash(reservation: Pick<ClReservation, 'client' | 'paymentKey'>, hash: string): void {
+		const record = this.failureRecord(reservation)
+		this.keepHash(record, hash)
+		if (record.hashes.includes(hash) && !record.cancelledHashes.includes(hash)) record.cancelledHashes.push(hash)
+	}
+
 	/** The failure record of one parent, created on first use. The oldest parent is dropped first, so the record stays bounded. */
-	private failureRecord(reservation: Pick<ClReservation, 'client' | 'paymentKey'>): { hashes: string[]; lastFailure?: ClFailureNote } {
+	private failureRecord(reservation: Pick<ClReservation, 'client' | 'paymentKey'>): { hashes: string[]; cancelledHashes: string[]; lastFailure?: ClFailureNote } {
 		const name = reservation.client + '\n' + reservation.paymentKey
 		let record = this.failures.get(name)
 		if (!record) {
-			record = { hashes: [] }
+			record = { hashes: [], cancelledHashes: [] }
 			this.failures.set(name, record)
 			while (this.failures.size > CL_FAILURE_PARENTS_MAX) this.failures.delete(this.failures.keys().next().value!)
 		}
@@ -1024,10 +1054,13 @@ export class ClAdmission {
 	}
 
 	/** Keeps one distinct hash, dropping the oldest when the parent holds more than CL_FAILURE_HASHES_MAX. A repeat does not move it. */
-	private keepHash(record: { hashes: string[] }, hash: string): void {
+	private keepHash(record: { hashes: string[]; cancelledHashes: string[] }, hash: string): void {
 		if (record.hashes.includes(hash)) return
 		record.hashes.push(hash)
-		if (record.hashes.length > CL_FAILURE_HASHES_MAX) record.hashes.shift()
+		if (record.hashes.length > CL_FAILURE_HASHES_MAX) {
+			const removed = record.hashes.shift()!
+			record.cancelledHashes = record.cancelledHashes.filter((value) => value !== removed)
+		}
 	}
 
 	/** A successful send of the parent clears its lastFailure. The recorded hashes stay: they are facts of the record. */
@@ -1037,11 +1070,12 @@ export class ClAdmission {
 	}
 
 	/** The failure record of one parent. Each field is present only when it has a value. */
-	failureOf(client: string, paymentKey: string): { failures?: string[]; lastFailure?: ClFailureNote } {
+	failureOf(client: string, paymentKey: string): { failures?: string[]; cancelledFailures?: string[]; lastFailure?: ClFailureNote } {
 		const record = this.failures.get(client + '\n' + paymentKey)
 		if (!record) return {}
 		return {
 			...(record.hashes.length > 0 ? { failures: [...record.hashes] } : {}),
+			...(record.cancelledHashes.length > 0 ? { cancelledFailures: [...record.cancelledHashes] } : {}),
 			...(record.lastFailure ? { lastFailure: { ...record.lastFailure } } : {}),
 		}
 	}
@@ -1069,6 +1103,18 @@ export class ClAdmission {
 			this.updateChild(reservation,'held',hash)
 		})
 		this.noteRevertedHash(reservation, hash)
+	}
+
+	recordChildCancelled(reservation: ClReservation, wallet: string, nonce: number, paymentHash: string): void {
+		this.write(() => {
+			const child = this.child(reservation)
+			if (!child || (child.state !== 'signing' && child.state !== 'signed' && child.state !== 'held') ||
+				child.wallet !== wallet.toLowerCase() || child.nonce !== nonce || (child.hash && child.hash !== paymentHash)) {
+				throw new SignerError(ErrorCode.UPSTREAM,'CL cancelled transaction does not match its durable child')
+			}
+			this.updateChild(reservation,'held',paymentHash)
+		})
+		this.noteCancelledHash(reservation, paymentHash)
 	}
 
 	recordChildPayments(reservation: ClReservation, wallet: string, nonce: number, hash: string, provenKeys: readonly string[], skippedKeys: readonly string[] = [], executedData?: string): void {

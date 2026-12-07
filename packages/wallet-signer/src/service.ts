@@ -899,15 +899,39 @@ export class SignerService {
 		if (this.clWithdrawPending >= CL_WITHDRAW_PENDING_MAX) throw new SignerError(ErrorCode.QUEUE_FULL, 'CL withdraw queue is full; retry the same key later')
 		const ceiling = BigInt(decision.maxGas)
 		const price = decision.grant.maxGasPriceGwei?.[String(chainId)]
+		const priorRecord = this.txm.clWithdrawRecord(client, identity.key).record
+		const priorFailure = this.txm.clWithdrawFailureOf(client, identity.key)
+		const retryableTerminal = Boolean(priorRecord && priorRecord.hash && priorFailure.failures.includes(priorRecord.hash) &&
+			(priorRecord.status === 'cancelled' || priorRecord.status === 'reverted'))
+		if (priorRecord && (priorRecord.status === 'cancelled' || priorRecord.status === 'reverted') && !retryableTerminal) {
+			throw denied('CL withdraw terminal history has no retained retry proof', { reason: 'key_conflict' })
+		}
 		const request: SendRequest = {
 			client, array: identity.array, chainId, to: identity.to, data: identity.data, value: 0n, gasLimit: ceiling, maxGas: ceiling, candidates: [],
 			idempotencyKey: identity.key, maxInflightPerKey: decision.grant.maxInflightPerKey ?? 1, method: decision.method, args: decision.args,
 			maxGasPriceWei: price === undefined ? undefined : BigInt(Math.round(price * 1e9)),
+			dailyBudgetWei: decision.grant.dailyGasBudgetWei?.[String(chainId)] === undefined ? undefined : BigInt(decision.grant.dailyGasBudgetWei[String(chainId)]!),
 		}
 		const entry: { fingerprint: string; phase: 'queued' | 'signing' } = { fingerprint: identity.fingerprint, phase: 'queued' }
 		this.clWithdrawQueued.set(seen, entry)
+		this.clWithdrawRefusals.delete(seen)
 		this.clWithdrawPending++
 		let waiting = true
+		let acceptsWallet: (wallet: string) => boolean = () => true
+		if (retryableTerminal && priorRecord?.status === 'cancelled') {
+			acceptsWallet = () => false
+			try {
+				const eligible = await this.clPool.assessWallets()
+				const alternatives = eligible.wallets.filter((wallet) => wallet.toLowerCase() !== priorRecord.from.toLowerCase())
+				if (alternatives.length) acceptsWallet = (wallet) => wallet.toLowerCase() !== priorRecord.from.toLowerCase()
+				else if (eligible.complete && eligible.wallets.some((wallet) => wallet.toLowerCase() === priorRecord.from.toLowerCase())) {
+					this.alerter.send('warn', `cl-cancel-wallet-reuse:${identity.key}`, `no other eligible CL wallet is available; reusing ${priorRecord.from} after terminal cancellation`)
+					acceptsWallet = () => true
+				}
+			} catch {
+				acceptsWallet = () => false
+			}
+		}
 		void cluster.run(identity.key, async (wallet: string, lease: ClusterLease) => {
 			if (waiting) { waiting = false; this.clWithdrawPending-- }
 			entry.phase = 'signing'
@@ -929,7 +953,7 @@ export class SignerService {
 				throw error
 			}
 			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
-		}).catch((error: unknown) => {
+		}, acceptsWallet).catch((error: unknown) => {
 			this.noteWithdrawRefusal(client, identity.key, error)
 			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: (error as Error).message } as never)
 		})
@@ -975,6 +999,37 @@ export class SignerService {
 	private withdrawRefusalField(client: string, paymentKey: string): { refusal?: { code: number; reason: string } } {
 		const refusal = this.clWithdrawRefusals.get(client + '\n' + paymentKey)
 		return refusal === undefined ? {} : { refusal: { ...refusal } }
+	}
+
+	getClWithdrawProof(client: string, p: { paymentKey: unknown }, trustedUnix: boolean) {
+		if (!trustedUnix || this.config.clSignerPool?.client !== client) throw denied('CL withdraw proof is unavailable', { reason: 'route' })
+		if (!this.clPool || this.config.clWithdrawBatch !== true) throw denied('CL withdraw proof is unavailable', { reason: 'policy' })
+		this.authorizeClient(client)
+		if (!p || Object.keys(p).join() !== 'paymentKey' || typeof p.paymentKey !== 'string' || !/^vdr-withdraw:0x[0-9a-f]{64}$/.test(p.paymentKey)) {
+			throw new SignerError(ErrorCode.INVALID_PARAMS, 'invalid CL withdraw identity')
+		}
+		const { trusted, record } = this.txm.clWithdrawRecord(client, p.paymentKey)
+		const failure = trusted ? this.txm.clWithdrawFailureOf(client, p.paymentKey) : { failures: [], cancelledFailures: [] }
+		const queued = this.clWithdrawQueued.get(client + '\n' + p.paymentKey)
+		let status: string
+		if (!trusted) status = 'UNKNOWN_UNTRUSTED'
+		else if (record?.status === 'sent') status = 'SENT'
+		else if (record?.status === 'mined') status = 'MINED'
+		else if (record?.status === 'stuck') status = 'STUCK'
+		else if (queued) status = queued.phase === 'signing' ? 'SIGNING' : 'QUEUED'
+		else if (record?.status === 'cancelled' || record?.status === 'reverted' || record?.status === 'rejected') status = 'UNKNOWN'
+		else status = 'UNKNOWN'
+		const body = {
+			admissionVersion: CL_WITHDRAW_VERSION, paymentKey: p.paymentKey, epoch: this.readinessEpoch, status,
+			failures: failure.failures, cancelledFailures: failure.cancelledFailures,
+			...(trusted && record && (status === 'SENT' || status === 'MINED' || status === 'STUCK')
+				? { hash: record.hash, from: record.from, nonce: record.nonce } : {}),
+			...(trusted && status === 'UNKNOWN' && failure.failures.length === 0 ? this.withdrawRefusalField(client, p.paymentKey) : {}),
+		}
+		if (Buffer.byteLength(JSON.stringify(body), 'utf8') > 15 * 1024) {
+			throw new SignerError(ErrorCode.INTERNAL, 'CL withdraw proof exceeds its size limit', { reason: 'proof_too_large' })
+		}
+		return body
 	}
 
 	/**
@@ -1031,18 +1086,24 @@ export class SignerService {
 		}
 		const status = this.clAdmission.jobStatus({ client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint })
 		const failure = this.clAdmission.failureOf(client, p.paymentKey)
+		const cancelledSet = new Set(failure.cancelledFailures ?? [])
 		const trusted = this.txm.clJournalTrustedNow()
 		// A settled parent, or one whose rows are all paid or skipped, is finished on a trusted journal: its last failure is no longer reported.
 		// An untrusted journal reports its last failure, and a parent with no rows is not finished.
 		const finished = trusted && (status.status === 'SETTLED' || (status.rows.length > 0 && status.rows.every((row) => row.status === 'PAID' || row.status === 'SKIPPED')))
-		const reported = finished && failure.lastFailure !== undefined ? { ...(failure.failures !== undefined ? { failures: failure.failures } : {}) } : failure
+		const reported = finished && failure.lastFailure !== undefined ? {
+			...(failure.failures !== undefined ? { failures: failure.failures } : {}),
+			...(failure.cancelledFailures !== undefined ? { cancelledFailures: failure.cancelledFailures } : {}),
+		} : failure
 		// A HELD row with its transaction is a reverted child, the only row reason in this method.
 		const rows = trusted
-			? status.rows.map((row) => row.status === 'HELD' && row.txHash !== undefined ? { ...row, reason: 'reverted' } : row)
+			? status.rows.map((row) => row.status === 'HELD' && row.txHash !== undefined
+				? { ...row, reason: cancelledSet.has(row.txHash) ? 'cancelled' : 'reverted' } : row)
 			: status.rows.map((row) => ({ eventKey: row.eventKey, status: 'UNKNOWN' }))
 		const body = {
 			admissionVersion: CL_JOB_VERSION, paymentKey: p.paymentKey, requestFingerprint: p.requestFingerprint,
 			status: trusted ? status.status : 'UNKNOWN_UNTRUSTED', rows, ...reported,
+			failures: reported.failures ?? [], cancelledFailures: reported.cancelledFailures ?? [],
 			...(this.hasGuardedClPolicy() ? { settlementSelector: CL_GUARDED_SELECTOR } : {}),
 		}
 		// 15 KB is the bound the daemon can read (its own limit is 16 KiB, with headroom). Over it, the answer fails closed.
@@ -1287,8 +1348,10 @@ export class SignerService {
 		// Never carry an incomplete legacy parent across the guarded boundary.
 		const legacy = !isGuardedClSettlement(job.call.data)
 		const prior = this.txm.getTrustedTransaction(job.client,job.childId)
+		const retryingTerminal = Boolean(prior && (prior.status === 'cancelled' || prior.status === 'reverted') &&
+			this.clAdmission?.isQueued({ client: job.client, paymentKey: job.paymentKey, fingerprint: job.fingerprint, childId: job.childId }))
 		try {
-			if (prior || !isClSettlement(job.call.data) || clJobFingerprint(job.call) !== job.fingerprint) {
+			if ((prior && !retryingTerminal) || !isClSettlement(job.call.data) || clJobFingerprint(job.call) !== job.fingerprint) {
 				throw denied('CL child has unresolved history or an incomplete original intent')
 			}
 			clJobSourceRows(job.call.data,job.call.sources)
@@ -1317,9 +1380,19 @@ export class SignerService {
 			await this.recheckStop(stop)
 			// The estimate covers the eligible set; the cluster then leases one wallet from the estimated set.
 			const eligible = await this.clPool!.assessWallets()
-			const { limits, allOverCap } = await this.txm.estimateClGas(request,eligible.wallets)
+			const estimated = await this.txm.estimateClGas(request,eligible.wallets)
+			let limits = estimated.limits
+			if (prior?.status === 'cancelled') {
+				const alternatives = new Map([...limits].filter(([wallet]) => wallet.toLowerCase() !== prior.from.toLowerCase()))
+				if (alternatives.size) limits = alternatives
+				else if (eligible.complete && limits.has(prior.from)) {
+					this.alerter.send('warn', `cl-cancel-wallet-reuse:${job.childId}`, `no other eligible CL wallet is available; reusing ${prior.from} after terminal cancellation`)
+				} else {
+					limits = new Map()
+				}
+			}
 			if (!limits.size) {
-				if (eligible.complete && allOverCap && this.txm.canCloseClGas(request.clReservation!)) {
+				if (eligible.complete && estimated.allOverCap && this.txm.canCloseClGas(request.clReservation!)) {
 					await this.recheckStop(stop)
 					await work.effect('cl-split:' + job.childId, () => this.clAdmission!.splitOrHold(job))
 					return undefined

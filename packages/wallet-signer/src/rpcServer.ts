@@ -371,6 +371,11 @@ async function dispatch(svc: SignerService, client: string, r: RpcRequest, via: 
 				throw new SignerError(ErrorCode.INVALID_PARAMS,'CL withdraw status requires a correlated request object')
 			}
 			return svc.getClWithdraw(client,obj as never,via === 'unix' && rpcPath)
+		case 'signer_getClWithdrawProof':
+			if (!obj || r.jsonrpc !== '2.0' || (typeof r.id !== 'string' && typeof r.id !== 'number') || Array.isArray(p)) {
+				throw new SignerError(ErrorCode.INVALID_PARAMS,'CL withdraw proof requires a correlated request object')
+			}
+			return svc.getClWithdrawProof(client,obj as never,via === 'unix' && rpcPath)
 			case 'signer_getClReadiness':
 				if (!obj || Object.keys(obj).length !== 0 || r.jsonrpc !== '2.0' || (typeof r.id !== 'string' && typeof r.id !== 'number') || Array.isArray(p)) {
 					throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL readiness requires a correlated request with empty params')
