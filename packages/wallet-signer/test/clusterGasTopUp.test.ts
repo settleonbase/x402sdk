@@ -7,7 +7,7 @@ import { getAddress, zeroPadValue } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import {
-	CL_CLUSTER_GAS_MAX_FEE_WEI, CL_CLUSTER_GAS_TARGET_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, GAS_KEEPER_CLIENT, GasKeeper, CLUSTER_RETRY_MIN_INTERVAL_MS,
+	CL_CLUSTER_GAS_MAX_FEE_WEI, CL_CLUSTER_GAS_TOPUP_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, GAS_KEEPER_CLIENT, GasKeeper, CLUSTER_RETRY_MIN_INTERVAL_MS,
 	LAB_POSTSIGN_MAX_FEE_WEI, LAB_POSTSIGN_TARGET_WEI, LAB_POSTSIGN_THRESHOLD_WEI, gasKeeperTopupIdempotencyKey,
 } from '../src/gasKeeper'
 import type { Keyring } from '../src/keyring'
@@ -117,9 +117,9 @@ test('with the cluster top-up switch off a cluster wallet is deferred as cluster
 	}
 })
 
-// The cluster top-up switch is on while the gas keeper is never started (no periodic loop). The post-use top-up runs with no timer.
+// The cluster top-up switch is on while the gas keeper is never started (no periodic loop). The signing-time top-up runs with no timer.
 // Negative control: a switch that also starts the keeper loop turns this test red, because a timer is then created.
-test('with the cluster top-up switch on and the gas keeper never started, a post-use top-up runs with zero timers', async () => {
+test('with the cluster top-up switch on and the gas keeper never started, a signing-time top-up runs with zero timers', async () => {
 	const f = fixture()
 	const realSetTimeout = globalThis.setTimeout
 	const realSetInterval = globalThis.setInterval
@@ -132,11 +132,11 @@ test('with the cluster top-up switch on and the gas keeper never started, a post
 		let released = false
 		const hold = keeper.holdClusterWallet(W1).then(() => { released = true })
 		await drain()
-		assert.equal(f.sends.length, 1, 'the post-use balance below 0.001 CNET sends one top-up')
-		assert.equal(f.sends[0]!.value, CL_CLUSTER_GAS_TARGET_WEI - LOW)
+		assert.equal(f.sends.length, 1, 'the balance a signing read finds below 0.01 CNET sends one top-up')
+		assert.equal(f.sends[0]!.value, CL_CLUSTER_GAS_TOPUP_WEI, 'the fixed 0.5 CNET, not the gap to a target')
 		assert.equal(released, false, 'the wallet waits for the confirmed top-up')
 		f.markMined(f.sends[0]!.idempotencyKey)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		keeper.retryClusterHolds()
 		await hold
 		assert.equal(released, true, 'the wallet is released after the confirmed top-up')
@@ -180,7 +180,7 @@ test('a burst of retry events inside one 5 s window reads nothing; the first eve
 	}
 })
 
-test('top-up: a wallet below 0.001 CNET is topped up to 0.1 and released only after the top-up is confirmed', async () => {
+test('top-up: a wallet below 0.01 CNET is topped up by a fixed 0.5 CNET and released only after the top-up is confirmed', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), LOW)
@@ -192,7 +192,7 @@ test('top-up: a wallet below 0.001 CNET is topped up to 0.1 and released only af
 		assert.equal(send.to, W1)
 		assert.equal(send.array, 'PM')
 		assert.equal(send.method, 'topup')
-		assert.equal(send.value, CL_CLUSTER_GAS_TARGET_WEI - LOW)
+		assert.equal(send.value, CL_CLUSTER_GAS_TOPUP_WEI)
 		assert.equal(send.gasLimit, 21_000n)
 		assert.equal(released, false, 'the wallet is not released before the top-up is sent')
 		f.gk.retryClusterHolds()
@@ -200,7 +200,7 @@ test('top-up: a wallet below 0.001 CNET is topped up to 0.1 and released only af
 		assert.equal(f.sends.length, 1, 'a pending row is waited on, never re-sent')
 		assert.equal(released, false, 'an unconfirmed top-up keeps the wallet held')
 		f.markMined(send.idempotencyKey)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		f.gk.retryClusterHolds()
 		await drain()
 		await hold
@@ -227,7 +227,7 @@ test('failure parks: PM short means no broadcast and a critical alert; a later e
 		assert.equal(f.sends.length, 1)
 		assert.equal(released, false)
 		f.markMined(f.sends[0]!.idempotencyKey)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		f.gk.retryClusterHolds()
 		await drain()
 		await hold
@@ -252,7 +252,7 @@ test('failure parks: a refused broadcast releases its row, and the next event us
 		assert.equal(f.sends.length, 1)
 		assert.equal(f.sends[0]!.idempotencyKey, gasKeeperTopupIdempotencyKey(CNET_CHAIN, W1, 2), 'the released attempt 1 is not reused')
 		f.markMined(f.sends[0]!.idempotencyKey)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		f.gk.retryClusterHolds()
 		await drain()
 		await hold
@@ -290,14 +290,14 @@ test('fee cap: above 0.03 Gwei no row is written and nothing is sent; at the cap
 		await drain()
 		assert.equal(f.sends.length, 1)
 		f.markMined(f.sends[0]!.idempotencyKey)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		f.gk.retryClusterHolds()
 		await drain()
 		await hold
 	} finally { f.cleanup() }
 })
 
-test('threshold: exactly 0.001 CNET needs no top-up, and one wei less does', async () => {
+test('threshold: exactly 0.01 CNET needs no top-up, and one wei less does', async () => {
 	const f = fixture([W1, W2])
 	try {
 		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_THRESHOLD_WEI)
@@ -310,7 +310,7 @@ test('threshold: exactly 0.001 CNET needs no top-up, and one wei less does', asy
 		assert.equal(at, true)
 		assert.equal(f.sends.length, 1, 'only the wallet below the threshold is sent')
 		assert.equal(f.sends[0]!.to, W2)
-		assert.equal(f.sends[0]!.value, CL_CLUSTER_GAS_TARGET_WEI - (CL_CLUSTER_GAS_THRESHOLD_WEI - 1n))
+		assert.equal(f.sends[0]!.value, CL_CLUSTER_GAS_TOPUP_WEI)
 		assert.equal(below, false)
 	} finally { f.cleanup() }
 })
@@ -320,7 +320,7 @@ test('eligibility: the PM, a denied address, a contract and a non-member are ref
 	try {
 		f.codes.set(CONTRACT.toLowerCase(), '0x6080604052')
 		// W1 is an eligible member and funded. Only held addresses are attempted (event-driven); W1 is never held here.
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		for (const wallet of [PM, DENIED, CONTRACT, OUTSIDER]) void f.gk.holdClusterWallet(wallet)
 		await drain()
 		f.gk.retryClusterHolds()
@@ -347,7 +347,7 @@ test('restart: a pending row survives a new keeper instance and is resumed by it
 		await drain()
 		assert.equal(f.sends.length, 1, 'the new instance waits on the durable row')
 		f.markMined(f.sends[0]!.idempotencyKey)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		restarted.retryClusterHolds()
 		await drain()
 		await hold
@@ -360,7 +360,7 @@ test('crash before broadcast: a saved but unsent row is resumed with its own key
 	const f = fixture()
 	try {
 		const key = gasKeeperTopupIdempotencyKey(CNET_CHAIN, W1, 1)
-		const amount = CL_CLUSTER_GAS_TARGET_WEI - LOW
+		const amount = CL_CLUSTER_GAS_TOPUP_WEI - LOW
 		writeFileSync(f.statePath, JSON.stringify({
 			version: 2,
 			spend: [{ idempotencyKey: key, chainId: String(CNET_CHAIN), address: W1.toLowerCase(), amountWei: amount.toString(), recordedAt: new Date().toISOString(), status: 'pending', attempt: 1 }],
@@ -389,7 +389,7 @@ test('locked signer: the hold waits without sending, and resumes after unlock', 
 		await drain()
 		assert.equal(f.sends.length, 1)
 		f.markMined(f.sends[0]!.idempotencyKey)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		f.gk.retryClusterHolds()
 		await drain()
 		await hold
@@ -397,27 +397,29 @@ test('locked signer: the hold waits without sending, and resumes after unlock', 
 	} finally { f.cleanup() }
 })
 
-test('composition: a cluster wallet stays out of the queue until its top-up is confirmed, then rejoins at the tail', async () => {
+test('composition: a cluster wallet rejoins at the tail once its transaction completes, and an unconfirmed top-up does not gate the lease', async () => {
 	const f = fixture()
 	try {
 		f.balances.set(W1.toLowerCase(), 0n)
-		const cluster = new WalletCluster({ completion: (wallet) => f.gk.holdClusterWallet(wallet), forbidden: () => [PM] })
+		// Completion is idle only, as in the service: no balance read and no top-up wait. The signing read requested the top-up unawaited.
+			const cluster = new WalletCluster({ completion: async () => undefined, forbidden: () => [PM] })
+			void f.gk.holdClusterWallet(W1)
 		cluster.addWallet(W1)
-		const first = await cluster.run('r1', async (wallet, lease) => { lease.occupy(); return wallet })
+		const first = await cluster.run('first', async (wallet, lease) => { lease.occupy(); return wallet })
 		assert.equal(first, W1)
 		await drain()
-		assert.equal(cluster.status().completing, 1)
+		assert.equal(f.sends.length, 1, 'the signing read sent one top-up, and no lease waited for it')
 		let second: string | undefined
-		const r2 = cluster.run('r2', async (wallet) => { second = wallet; return wallet })
+		const secondRun = cluster.run('second', async (wallet) => { second = wallet; return wallet })
 		await drain()
 		f.gk.retryClusterHolds()
 		await drain()
-		assert.equal(second, undefined, 'a wallet whose top-up is unconfirmed is never leased')
-		assert.equal(cluster.pendingRequests(), 1)
+		assert.equal(second, W1, 'a wallet whose top-up is unconfirmed is leased at once')
+		assert.equal(cluster.pendingRequests(), 0)
 		f.markMined(f.sends[0]!.idempotencyKey)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		f.gk.retryClusterHolds()
-		await r2
+		await secondRun
 		assert.equal(second, W1)
 		assert.equal(f.sends.length, 1)
 		assert.equal(cluster.status().membershipVersion, 1, 'the membership version counts the single addition')
@@ -428,7 +430,7 @@ test('constants: the Lab post-sign constants are unchanged and the cluster const
 	assert.equal(LAB_POSTSIGN_THRESHOLD_WEI, 10n ** 16n)
 	assert.equal(LAB_POSTSIGN_TARGET_WEI, 10n ** 17n)
 	assert.equal(LAB_POSTSIGN_MAX_FEE_WEI, 30_000_000n)
-	assert.equal(CL_CLUSTER_GAS_THRESHOLD_WEI, 10n ** 15n)
-	assert.equal(CL_CLUSTER_GAS_TARGET_WEI, 10n ** 17n)
+	assert.equal(CL_CLUSTER_GAS_THRESHOLD_WEI, 10n ** 16n)
+	assert.equal(CL_CLUSTER_GAS_TOPUP_WEI, 5n * 10n ** 17n)
 	assert.equal(CL_CLUSTER_GAS_MAX_FEE_WEI, 30_000_000n)
 })

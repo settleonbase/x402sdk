@@ -7,7 +7,7 @@ import { Interface, getAddress, toQuantity, zeroPadValue } from 'ethers'
 import { CL_POOL_CHAIN_ID, ClSignerPool, normalizeClSignerPoolConfig, type ClSignerPoolDeps } from '../src/clSignerPool'
 import { ErrorCode } from '../src/errors'
 import type { SendRequest } from '../src/txManager'
-import { CL_CLUSTER_GAS_TARGET_WEI } from '../src/gasKeeper'
+import { CL_CLUSTER_GAS_TOPUP_WEI } from '../src/gasKeeper'
 
 const VDR = new Interface([
 	'function redeemAdmins(address) view returns (bool)',
@@ -118,7 +118,7 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 		},
 		fund: async (address) => {
 			funds.push(address)
-			balances.set(address, CL_CLUSTER_GAS_TARGET_WEI)
+			balances.set(address, CL_CLUSTER_GAS_TOPUP_WEI)
 		},
 		onActive: (address) => { activated.push(address) },
 		signQueue: () => sign,
@@ -264,7 +264,7 @@ test('CL pool does not admit a derived address from an unrelated role grant', as
 	const f = fixture(t)
 	f.latest.add(STAGED)
 	f.finalized.add(STAGED)
-	f.balances.set(STAGED, CL_CLUSTER_GAS_TARGET_WEI)
+	f.balances.set(STAGED, CL_CLUSTER_GAS_TOPUP_WEI)
 	const pool = f.create()
 	await seed(pool)
 	f.setSign(2)

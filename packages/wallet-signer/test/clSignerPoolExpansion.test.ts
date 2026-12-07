@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { AbiCoder, Interface, getAddress, keccak256, toQuantity, zeroPadValue } from 'ethers'
 import { CL_POOL_CHAIN_ID, ClSignerPool, clStepId, normalizeClSignerPoolConfig, parseNewAdminArgs, type ClSignerPoolDeps, type PreviewStep } from '../src/clSignerPool'
-import { CL_CLUSTER_GAS_TARGET_WEI } from '../src/gasKeeper'
+import { CL_CLUSTER_GAS_TOPUP_WEI } from '../src/gasKeeper'
 import { ErrorCode } from '../src/errors'
 import type { SendRequest } from '../src/txManager'
 import { WalletCluster } from '../src/walletCluster'
@@ -162,7 +162,7 @@ function fixture(t: TestContext, o: Options = {}) {
 		fund: async (address) => {
 			counts.fund++
 			funds.push(address)
-			balances.set(address, CL_CLUSTER_GAS_TARGET_WEI)
+			balances.set(address, CL_CLUSTER_GAS_TOPUP_WEI)
 		},
 		fundOpenAmountWei: () => o.openAmount,
 		onActive: (address) => {
@@ -200,6 +200,8 @@ function fixture(t: TestContext, o: Options = {}) {
 		setBalanceDown(value: boolean) { balanceDown = value },
 		/** Moves a Gas balance between a preview and a step, to test the fund amount binding. */
 		setBalance(address: string, value: bigint) { balances.set(address, value) },
+		/** Sets or clears the open top-up row amount, to test the fund amount binding after a preview. */
+		setOpenAmount(value: string | undefined) { o.openAmount = value },
 	}
 }
 
@@ -573,14 +575,14 @@ async function previewFund(pool: ClSignerPool): Promise<PreviewStep> {
 
 const fundRefusedFor = (reason: string) => (error: unknown) => (error as { data?: { reason?: unknown } }).data?.reason === reason
 
-test('a preview shows the amount of an open top-up row when that row is reused, and the target less the balance otherwise', async (t) => {
+test('a preview shows the amount of an open top-up row when that row is reused, and the fixed 0.5 CNET top-up otherwise', async (t) => {
 	const reused = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n, openAmount: '777' })
 	const reusedPool = await fundHead(reused)
 	assert.equal((await previewFund(reusedPool)).amountWei, '777', 'the open row amount is the amount the keeper would send')
 	reusedPool.stop()
 	const fresh = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 5n })
 	const freshPool = await fundHead(fresh)
-	assert.equal((await previewFund(freshPool)).amountWei, (CL_CLUSTER_GAS_TARGET_WEI - 5n).toString(), 'no open row: the target less the balance')
+	assert.equal((await previewFund(freshPool)).amountWei, CL_CLUSTER_GAS_TOPUP_WEI.toString(), 'no open row: the fixed top-up, whatever the balance')
 	freshPool.stop()
 })
 
@@ -588,24 +590,24 @@ test('a fund step signs once when the balance still gives the previewed amount',
 	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
 	const pool = await fundHead(f)
 	const fund = await previewFund(pool)
-	assert.equal(fund.amountWei, CL_CLUSTER_GAS_TARGET_WEI.toString(), 'the shared target minus balance 0')
+	assert.equal(fund.amountWei, CL_CLUSTER_GAS_TOPUP_WEI.toString(), 'the fixed top-up, balance 0')
 	await pool.step(fund.stepId)
 	assert.deepEqual(f.funds, [STAGED])
 	assert.equal(f.counts.fund, 1)
 	pool.stop()
 })
 
-test('a fund step whose balance moved after preview is refused and signs nothing; preview again, then it matches', async (t) => {
+test('a fund step whose open top-up row changed after preview is refused and signs nothing; preview again, then it matches', async (t) => {
 	const f = fixture(t, { mode: 'manual', queueAbove: 1, startBalance: 0n })
 	const pool = await fundHead(f)
 	const stale = await previewFund(pool)
-	assert.equal(stale.amountWei, CL_CLUSTER_GAS_TARGET_WEI.toString())
-	// Still below the threshold, so the step stays a fund step, now for the target less 5.
-	f.setBalance(STAGED, 5n)
+	assert.equal(stale.amountWei, CL_CLUSTER_GAS_TOPUP_WEI.toString())
+	// An open top-up row appears after the preview: the amount the keeper would send is now that row's 777, not the fixed top-up.
+	f.setOpenAmount('777')
 	await assert.rejects(pool.step(stale.stepId), fundRefusedFor('fund-amount-changed'))
 	assert.equal(f.counts.fund, 0, 'nothing was funded or signed for the stale amount')
 	const fresh = await previewFund(pool)
-	assert.equal(fresh.amountWei, (CL_CLUSTER_GAS_TARGET_WEI - 5n).toString())
+	assert.equal(fresh.amountWei, '777')
 	await pool.step(fresh.stepId)
 	assert.equal(f.counts.fund, 1)
 	pool.stop()

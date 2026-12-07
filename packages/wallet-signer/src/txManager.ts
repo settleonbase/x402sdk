@@ -225,6 +225,8 @@ export class TxManager {
 	private ownsWallet?: (array:string,address:string,recovery:boolean) => boolean
 	private walletSigning?: <T>(array:string,address:string,sign:()=>T) => T
 	private postSignHook?: (client: string, address: string, internal: boolean) => Promise<void>
+	/** Receives the balance that a signing read found, before the worst-case check. It only observes and never blocks a send. */
+	private balanceObserver?: (chainId: number, from: string, balanceWei: bigint) => void
 	/** Terminal-save listeners. In memory only: no timer, no chain read. */
 	private readonly terminalListeners = new Set<(rec: TxRecord) => void>()
 	private readonly inflightReleaseListeners = new Set<(chainId: number, address: string) => void>()
@@ -306,6 +308,10 @@ export class TxManager {
 
 	setPostSignHook(hook: (client: string, address: string, internal: boolean) => Promise<void>): void {
 		this.postSignHook = hook
+	}
+
+	setBalanceObserver(observer: (chainId: number, from: string, balanceWei: bigint) => void): void {
+		this.balanceObserver = observer
 	}
 
 	private async notifyPostSign(client: string, address: string, internal = false): Promise<void> {
@@ -944,6 +950,12 @@ export class TxManager {
 				balance = await ctx.provider.getBalance(from)
 			} catch (e) {
 				throw new SignerError(ErrorCode.UPSTREAM, `balance read failed: ${errorMessage(e)}`)
+			}
+			// The observer sees the balance this signing read found, before the worst-case check. Its failure is contained and never blocks the payment.
+			try {
+				this.balanceObserver?.(req.chainId, from, balance)
+			} catch {
+				// Observation only: a failing observer leaves the payment as it was.
 			}
 			if (balance < worstCaseWei) {
 				const reason = `skip: balance ${balance} below worst-case gas ${worstCaseWei} (gasLimit ${gasLimit} * gasPrice ${priceForBudget} + value ${req.value})`

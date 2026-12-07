@@ -40,7 +40,7 @@ const AUTH = {} as VerifiedClRequest
 
 type Cluster = { addWallet(address: string): boolean; pendingRequests(): number }
 type Internals = {
-	clPool: { readiness: () => unknown }
+	clPool: { readiness: () => unknown; noteBalance(address: string, balanceWei: bigint): void }
 	clCluster?: Cluster
 	clWorker?: unknown
 	clWithdrawPending: number
@@ -49,10 +49,13 @@ type Internals = {
 	activeAddresses(array: string): string[]
 	clWalletCompletion(wallet: string): Promise<void>
 	openClStop(request: unknown, forSigning?: boolean): { recheck(): Promise<void>; close(): void }
-	gasKeeper: { holdClusterWallet(address: string): Promise<void>; retryClusterHolds(except?: string): void }
+	gasKeeper: { holdClusterWallet(address: string): Promise<void>; retryClusterHolds(except?: string): void; readClusterBalance(address: string): Promise<bigint> }
 	pmGrantDeps(): unknown
 	pmReconcile(target: unknown): Promise<unknown>
 	admitClWallet(address: string): void
+		admitClusterWallet(pool: unknown, cluster: unknown, wallet: string): Promise<void>
+		observeSigningBalance(chainId: number, from: string, balanceWei: bigint): void
+		postSignBalanceCheck(address: string): Promise<void>
 	txm: { clJournalTrusted: boolean; tick(): Promise<void>; records: Map<string, { lastSentAt: number; raw: string; nonce: number; hash: string; status: string; id: string }> }
 	clStop: { withWork(route: unknown, callback: (work: ScopeWork) => unknown): Promise<unknown> }
 }
@@ -383,12 +386,84 @@ test('an accepted withdraw request retries parked top-ups through the gas keeper
 	await waitUntil(() => signatures.count === 1, 5000)
 })
 
-test('a completed wallet is held by the gas keeper before it rejoins the cluster (clWalletCompletion → holdClusterWallet)', async (t) => {
+test('a completed wallet rejoins the cluster with no balance read and no top-up request (clWalletCompletion only waits for idle)', async (t) => {
 	const { internals, members } = await fixture(t, { wallets: false })
 	const held: string[] = []
 	internals.gasKeeper.holdClusterWallet = async (address: string) => { held.push(address.toLowerCase()) }
+	let reads = 0
+	internals.gasKeeper.readClusterBalance = async () => { reads++; return 0n }
 	await internals.clWalletCompletion(members[0]!)
-	assert.deepEqual(held, [members[0]!.toLowerCase()], 'the completed wallet is checked once for its gas')
+	assert.deepEqual(held, [], 'the completed wallet requests no top-up: its signing read already did')
+	assert.equal(reads, 0, 'and reads no balance at completion')
+})
+
+const flushTicks = async () => { for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve)) }
+
+test('the signing read records a cluster member balance and requests its top-up without awaiting it', async (t) => {
+	const { internals, members } = await fixture(t)
+	const outsider = '0x' + '77'.repeat(20)
+	const noted: Array<[string, bigint]> = []
+	internals.clPool.noteBalance = (address, balance) => { noted.push([address.toLowerCase(), balance]) }
+	const requested: string[] = []
+	// The top-up never confirms here: the observer must still return at once.
+	internals.gasKeeper.holdClusterWallet = (address: string) => {
+		requested.push(address.toLowerCase())
+		return new Promise<void>(() => undefined)
+	}
+	let returned = false
+	void Promise.resolve(internals.observeSigningBalance(224422, members[0]!, 5n * 10n ** 15n)).then(() => { returned = true })
+	await flushTicks()
+	assert.equal(returned, true, 'the observer returns while the top-up is pending: the payment never waits for it')
+	assert.deepEqual(noted, [[members[0]!.toLowerCase(), 5n * 10n ** 15n]])
+	assert.deepEqual(requested, [members[0]!.toLowerCase()], 'a balance below 0.01 CNET requests one top-up')
+	internals.observeSigningBalance(224422, members[1]!, 10n ** 16n)
+	assert.equal(requested.length, 1, 'a balance of exactly 0.01 CNET requests nothing')
+	internals.observeSigningBalance(224422, outsider, 0n)
+	assert.equal(noted.length, 2, 'a non-member is not recorded')
+	assert.equal(requested.length, 1, 'and requests nothing')
+})
+
+test('admission reads a member balance once: at or above the minimum it joins at once, below the minimum it waits for its top-up', async (t) => {
+	const { internals, members } = await fixture(t, { wallets: false })
+	const pool = { config: { minGasBalanceWei: (10n ** 15n).toString() } }
+	const added: string[] = []
+	const cluster = { addWallet: (wallet: string) => { added.push(wallet.toLowerCase()); return true } }
+	const requests: Array<{ wallet: string; release: () => void }> = []
+	internals.gasKeeper.holdClusterWallet = (address: string) => new Promise<void>((release) => { requests.push({ wallet: address.toLowerCase(), release }) })
+	let balance = 0n
+	let reads = 0
+	internals.gasKeeper.readClusterBalance = async () => { reads++; return balance }
+	// 0.005 CNET: below 0.01 and at or above the 0.001 minimum. It joins at once and requests its top-up.
+	balance = 5n * 10n ** 15n
+	void internals.admitClusterWallet(pool, cluster, members[0]!)
+	await flushTicks()
+	assert.deepEqual(added, [members[0]!.toLowerCase()], 'it joins without waiting for the top-up')
+	assert.equal(requests.length, 1, 'and its 0.5 CNET top-up is requested')
+	// 0.0005 CNET: below the minimum. It waits until the top-up is confirmed.
+	balance = 5n * 10n ** 14n
+	const waiting = internals.admitClusterWallet(pool, cluster, members[1]!)
+	await flushTicks()
+	assert.deepEqual(added, [members[0]!.toLowerCase()], 'it has not joined before its top-up is confirmed')
+	requests[1]!.release()
+	await waiting
+	assert.deepEqual(added, [members[0]!.toLowerCase(), members[1]!.toLowerCase()])
+	// 0.2 CNET: no top-up is requested.
+	balance = 2n * 10n ** 17n
+	await internals.admitClusterWallet(pool, cluster, '0x' + '77'.repeat(20))
+	assert.equal(requests.length, 2, 'no top-up is requested at 0.2 CNET')
+	assert.equal(reads, 3, 'one balance read per admission')
+})
+
+test('a cluster member is not post-sign read after its signature, and a non-member still is', async (t) => {
+	const { internals, members } = await fixture(t)
+	const checked: string[] = []
+	internals.postSignBalanceCheck = async (address: string) => { checked.push(address) }
+	const txm = internals.txm as unknown as { notifyPostSign(client: string, address: string, internal: boolean): Promise<void> }
+	const outsider = '0x' + '77'.repeat(20)
+	await txm.notifyPostSign('cl-client', members[0]!, false)
+	await txm.notifyPostSign('cl-client', outsider, false)
+	await txm.notifyPostSign('cl-client', outsider, true)
+	assert.deepEqual(checked, [outsider], 'only the non-member is read; internal sends are never read')
 })
 
 // The readiness gate is clSignerPool.clusterTopUp.

@@ -6,7 +6,7 @@ import { ARRAY_NAME_RE } from './registry'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
 import type { DerivedEnrollmentFact } from './pmGrantAdmin'
-import { CL_CLUSTER_GAS_TARGET_WEI, clusterTopUpAmountWei, clusterTopUpNeeded } from './gasKeeper'
+import { CL_CLUSTER_GAS_TOPUP_WEI, clusterTopUpAmountWei, clusterTopUpNeeded } from './gasKeeper'
 import type { SendRequest, TxRecord } from './txManager'
 
 export const CL_POOL_CHAIN_ID = 224422
@@ -63,7 +63,7 @@ export type ClSignerPoolConfig = {
 	maxGrantGasPriceWei: string
 	expansion: ClExpansionConfig
 	/**
-	 * The cluster post-use Gas top-up switch. Off by default: while it is off no cluster wallet is leased, admitted or topped up.
+	 * The cluster Gas top-up switch. Off by default: while it is off no cluster wallet is leased, admitted or topped up.
 	 * It is independent of config.gasKeeper.enabled and starts no timer.
 	 */
 	clusterTopUp: boolean
@@ -353,7 +353,7 @@ export class ClSignerPool {
 	private readonly route: string
 	/**
 	 * Known facts per member, keyed by lowercase address: the admin and redeem roles from an unlock, grant or activation event, and the
-	 * Gas from the last event read or post-use check. The readiness answer reads only these facts, never the chain.
+	 * Gas from the last event read or signing-time record. The readiness answer reads only these facts, never the chain.
 	 */
 	private readonly known = new Map<string, { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }>()
 	private readonly enrollments = new Map<number, Enrollment>()
@@ -446,14 +446,14 @@ export class ClSignerPool {
 		return redeemAdmin
 	}
 
-	/** Records the Gas balance of one member after its use. The gas keeper reports each post-use read here; this reads nothing. */
+	/** Records the Gas balance of one member as its signing read found it, or at admission. The gas keeper reports each such read here; this reads nothing. */
 	noteBalance(address: string, balanceWei: bigint): void {
 		this.known.set(address.toLowerCase(), { ...this.known.get(address.toLowerCase()), balance: balanceWei })
 	}
 
 	/**
 	 * Signing wallets for one settlement estimate. Read-free: the redeem role comes from the unlock or grant event and the Gas from
-	 * the last post-use check, both already recorded. Only the estimate itself reads the chain. `complete` means every ACTIVE member has both facts,
+	 * the last signing-time record, both already recorded. Only the estimate itself reads the chain. `complete` means every ACTIVE member has both facts,
 	 * so a split is decided only on a full picture.
 	 */
 	async assessWallets(): Promise<{ wallets: string[]; complete: boolean }> {
@@ -729,7 +729,7 @@ export class ClSignerPool {
 				throw denied('invalid derived CL signing wallet')
 			}
 			// The PM must hold the funds for the whole wallet: the target Gas plus three grant transactions at the price cap.
-			const required = CL_CLUSTER_GAS_TARGET_WEI + 3n * GRANT_GAS_CAP * BigInt(this.config.maxGrantGasPriceWei)
+			const required = CL_CLUSTER_GAS_TOPUP_WEI + 3n * GRANT_GAS_CAP * BigInt(this.config.maxGrantGasPriceWei)
 			if (await this.balance(pm) < required) return { kind: 'wait', reason: 'pm-short' }
 			return {
 				kind: 'reserve', stage: 'planned', address, key: `cl:${registry.account}:${index}`, calldata: null, signs: false,
@@ -797,7 +797,7 @@ export class ClSignerPool {
 			if (this.fundSettled.has(lower)) return { kind: 'blocked', reason: 'gas-below-target' }
 			if (this.fundPending.has(lower)) return { kind: 'wait', reason: 'fund-pending' }
 			// The same function the gas keeper uses for its transfer, so the approved amount is the transferred amount (no configured value).
-			const amount = clusterTopUpAmountWei(balance, this.deps.fundOpenAmountWei?.(row.address))
+			const amount = clusterTopUpAmountWei(this.deps.fundOpenAmountWei?.(row.address))
 			return this.action('fund', 'funded', row, `gas-topup:${lower}`, null, true, { amountWei: amount.toString() })
 		}
 		if (row.stage !== 'funded') return this.action('funded', 'funded', row, 'funded', null, false)

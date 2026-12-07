@@ -17,7 +17,7 @@ import { AuditLog } from './audit'
 import { canonicalHash } from './canonical'
 import { paths, type Config } from './config'
 import { ErrorCode, SignerError, denied } from './errors'
-import { GasKeeper } from './gasKeeper'
+import { CL_CLUSTER_CHAIN_ID, clusterTopUpNeeded, GasKeeper } from './gasKeeper'
 import { createLabInitialGasReadProvider, PM_LAB_INITIAL_GAS_CHAIN_ID, readLabInitialGasPendingNonce, readLabInitialGasSnapshot, runPmLabInitialGas } from './pmLabInitialGas'
 import { HdRoot } from './hd'
 import { Keyring } from './keyring'
@@ -249,12 +249,15 @@ export class SignerService {
 		// The cluster top-up switch gates every cluster top-up attempt (the switch is clSignerPool.clusterTopUp). Off means no
 		// wallet is funded from the PM. The switch is independent of gasKeeper.enabled and starts no timer.
 		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => this.clPool?.noteBalance(address, balance), config.clSignerPool.clusterTopUp === true)
+		// The payment path reports each balance its signing read finds, before the signature. A cluster member's top-up is requested unawaited there.
+		this.txm.setBalanceObserver((chainId, from, balanceWei) => this.observeSigningBalance(chainId, from, balanceWei))
 		// A PM grant mined on chain admits its wallet at once, as an unlock would. Memory-only listener: no timer, no chain read here.
 		// Both events are memory-only: a terminal save, or a pre-signature release, may end a cluster wallet's in-flight transactions.
 		this.txm.onTerminal((rec) => { this.onPmGrantTerminal(rec); this.clCompletion.notify() })
 		this.txm.onInflightRelease(() => this.clCompletion.notify())
 		this.txm.setPostSignHook(async (_client, address, internal) => {
-			if (!internal) await this.postSignBalanceCheck(address)
+			// A cluster member is not read after its signature: its balance was recorded at the signing read.
+			if (!internal && !this.isClusterMember(address)) await this.postSignBalanceCheck(address)
 		})
 		this.audit.write({ event: 'service.start', version: VERSION, policyHash: this.policy.hash })
 	}
@@ -1066,21 +1069,21 @@ export class SignerService {
 	}
 
 	/**
-	 * Resolves once the wallet has no unfinished signed transaction (the txManager record is terminal and the receipt finalized), and then its
-	 * gas is confirmed: a balance below 0.001 CNET is topped up to 0.1 first. The wallet stays out of the queue until then.
+	 * Resolves once the wallet has no unfinished signed transaction (the txManager record is terminal and the receipt finalized).
+	 * The wallet then returns to the queue. Its Gas is not read here: a low balance was requested at its signing read.
 	 */
 	private async clWalletCompletion(wallet: string): Promise<void> {
 		// Event-driven: no timer. A terminal save or a pre-signature release re-reads the wallet's in-flight count.
 		await this.clCompletion.untilIdle(wallet)
 		// Another wallet's completion is an event: parked top-ups get one retry each.
 		this.gasKeeper.retryClusterHolds(wallet)
-		await this.gasKeeper.holdClusterWallet(wallet)
+		// No balance read and no top-up wait at completion: the signing read already requested any top-up.
 	}
 
 	/**
 	 * Admits ACTIVE settlement wallets to the cluster. It runs once per unlock, never on a timer: a member not yet
-	 * in the cluster is checked once for its redeem role, then its balance is read once through the completion path. A low balance is
-	 * topped up first, and the wallet joins the queue only after that. A wallet with an open signed transaction joins after its completion.
+	 * in the cluster is checked once for its redeem role, then its balance is read once and recorded. A low balance requests its top-up, and
+	 * a wallet below the minimum Gas joins only after that top-up is confirmed. A wallet with an open signed transaction joins after its completion.
 	 */
 	private syncClWallets(): void {
 		const pool = this.clPool
@@ -1100,7 +1103,7 @@ export class SignerService {
 
 	/**
 	 * Admits one ACTIVE pool member to the cluster, the way the unlock sync does: a member not yet in the cluster is checked once
-	 * for its redeem role; if it has the role, its balance is read once through the completion path, topped up when low, and only then joins the
+	 * for its redeem role; if it has the role, its balance is recorded and a low balance requests its top-up. It then joins the
 	 * queue. Other addresses, and members already in the cluster, are ignored. It runs on an event (unlock or a mined grant), never on a timer.
 	 */
 	private admitClWallet(wallet: string): void {
@@ -1117,7 +1120,7 @@ export class SignerService {
 			if (!redeemable) return undefined
 			// The admin fact is read once the wallet holds the redeem role.
 			this.noteClAdmin(pool, wallet)
-			return this.clWalletCompletion(wallet).then(() => cluster.addWallet(wallet))
+			return this.admitClusterWallet(pool, cluster, wallet)
 		}).catch((error: unknown) => {
 			this.audit.write({ event: 'cl.cluster.refused', reason: (error as Error).message } as never)
 		})
@@ -1136,6 +1139,65 @@ export class SignerService {
 		const target = grantedAdminTarget(rec.data)
 		if (target === null || target.toLowerCase() === pm.toLowerCase()) return
 		this.admitClWallet(target)
+	}
+
+	/**
+	 * Admits one member whose wallet has no unfinished transaction. Its Gas is read once and recorded. Below the threshold a top-up is requested. A wallet
+	 * below the minimum Gas joins only once that top-up is confirmed; a wallet at or above the minimum joins at once, its top-up running beside it.
+	 */
+	private async admitClusterWallet(pool: ClSignerPool, cluster: WalletCluster, wallet: string): Promise<void> {
+		await this.clWalletCompletion(wallet)
+		const balance = await this.gasKeeper.readClusterBalance(wallet)
+		if (clusterTopUpNeeded(balance)) {
+			const funded = this.gasKeeper.holdClusterWallet(wallet)
+			if (balance < BigInt(pool.config.minGasBalanceWei)) await funded
+		}
+		cluster.addWallet(wallet)
+	}
+
+	/**
+	 * Observes a balance that the payment path read for a signing wallet, before its signature. A cluster member's balance is recorded, and below the
+	 * threshold its top-up is requested without awaiting it, so the payment never waits for the PM. It acts only for an unlocked signer with the cluster
+	 * top-up switch on, on the CL chain, and only for cluster members.
+	 */
+	private observeSigningBalance(chainId: number, from: string, balanceWei: bigint): void {
+		const pool = this.clPool
+		const cluster = this.clCluster
+		if (!pool || !cluster || this.state !== 'unlocked' || chainId !== CL_CLUSTER_CHAIN_ID || this.config.clSignerPool?.clusterTopUp !== true) return
+		const wallet = this.clusterMemberOf(from)
+		if (wallet === undefined) return
+		pool.noteBalance(wallet, balanceWei)
+		if (!clusterTopUpNeeded(balanceWei)) return
+		this.audit.write({ event: 'cl.cluster.gas.low', chainId, address: wallet.toLowerCase(), balanceWei: balanceWei.toString() } as never)
+		void this.gasKeeper.holdClusterWallet(wallet)
+	}
+
+	/**
+	 * The cluster member that this address names, in the exact form the cluster holds it: the registry form, found by a case-insensitive match. Undefined
+	 * when the address is not a member in any state. Reads memory only.
+	 */
+	private clusterMemberOf(address: string): string | undefined {
+		const pool = this.clPool
+		const cluster = this.clCluster
+		if (!pool || !cluster) return undefined
+		let members: string[]
+		try {
+			members = pool.activeAddresses()
+		} catch {
+			return undefined
+		}
+		const lower = address.toLowerCase()
+		const member = members.find((candidate) => candidate.toLowerCase() === lower)
+		return member !== undefined && cluster.hasMember(member) ? member : undefined
+	}
+
+	/** True when the address is a cluster member in any state. Reads memory only. */
+	private isClusterMember(address: string): boolean {
+		try {
+			return this.clusterMemberOf(address) !== undefined
+		} catch {
+			return false
+		}
 	}
 
 	private dispatchClJobs(): void {

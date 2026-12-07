@@ -244,6 +244,10 @@ test('service: unlock reads each ACTIVE member once, and later dispatch ticks an
 	assert.deepEqual([touches(f.calls, w1).balance, touches(f.calls, w2).balance], [1, 1], 'each admitted member is read exactly once at unlock')
 	assert.equal(touches(f.calls, w3).balance, 0, 'a member without the redeem role is not balance-read at all')
 	assert.equal(touches(f.calls, w3).role, 1, 'a member without the redeem role is checked once at unlock')
+	const settle = Date.now() + 5_000
+	// Admission also reads each member's admin fact without awaiting it. Wait until both admission role reads of each member have landed, so the baseline is complete.
+	while (!([w1, w2].every((w) => touches(f.calls, w).role >= 2)) && Date.now() < settle) await sleep(25)
+	assert.deepEqual([touches(f.calls, w1).role, touches(f.calls, w2).role], [2, 2], 'each admitted member has its two admission role reads: the redeem check and the admin fact')
 	const before = [touches(f.calls, w1), touches(f.calls, w2), touches(f.calls, w3)]
 	// Several dispatch ticks (500 ms worker) and a keeper pass, with no request and no completion event.
 	await sleep(1_600)

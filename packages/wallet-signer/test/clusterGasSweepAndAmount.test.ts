@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { getAddress } from 'ethers'
 import {
-	CL_CLUSTER_GAS_TARGET_WEI,
+	CL_CLUSTER_GAS_TOPUP_WEI,
 	CL_CLUSTER_GAS_THRESHOLD_WEI,
 	CLUSTER_RETRY_MIN_INTERVAL_MS,
 	GasKeeper,
@@ -190,10 +190,11 @@ test('a deferred event that names no wallet makes the next sweep cover every hel
 	assert.equal(attempts(f.events, B) - before[1]!, 1, 'and B is retried')
 })
 
-test('the top-up amount is the target less the balance, or a reused row amount, and a top-up is needed only below the threshold', () => {
-	assert.equal(clusterTopUpAmountWei(0n), CL_CLUSTER_GAS_TARGET_WEI)
-	assert.equal(clusterTopUpAmountWei(5n), CL_CLUSTER_GAS_TARGET_WEI - 5n)
-	assert.equal(clusterTopUpAmountWei(5n, '777'), 777n, 'a reused row keeps its own amount whatever the balance')
+test('the top-up amount is the fixed 0.5 CNET, or a reused row amount, and a top-up is needed only below 0.01 CNET', () => {
+	assert.equal(clusterTopUpAmountWei(), CL_CLUSTER_GAS_TOPUP_WEI)
+	assert.equal(CL_CLUSTER_GAS_TOPUP_WEI, 5n * 10n ** 17n)
+	assert.equal(CL_CLUSTER_GAS_THRESHOLD_WEI, 10n ** 16n)
+	assert.equal(clusterTopUpAmountWei('777'), 777n, 'a reused row keeps its own amount')
 	assert.equal(clusterTopUpNeeded(CL_CLUSTER_GAS_THRESHOLD_WEI - 1n), true)
 	assert.equal(clusterTopUpNeeded(CL_CLUSTER_GAS_THRESHOLD_WEI), false)
 })

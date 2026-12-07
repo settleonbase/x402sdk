@@ -11,7 +11,7 @@ import { getAddress, zeroPadValue } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import {
-	CL_CLUSTER_GAS_TARGET_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, CLUSTER_RETRY_MIN_INTERVAL_MS, GAS_KEEPER_CLIENT, GasKeeper,
+	CL_CLUSTER_GAS_TOPUP_WEI, CL_CLUSTER_GAS_THRESHOLD_WEI, CLUSTER_RETRY_MIN_INTERVAL_MS, GAS_KEEPER_CLIENT, GasKeeper,
 } from '../src/gasKeeper'
 import type { Keyring } from '../src/keyring'
 import type { RegistryBody } from '../src/registry'
@@ -120,7 +120,7 @@ test('no tick: a periodic keeper pass reads no cluster balance and sends nothing
 test('completion: a sufficient balance is read once and releases the wallet at once', async () => {
 	const f = fixture()
 	try {
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		let released = false
 		const hold = f.gk.holdClusterWallet(W1).then(() => { released = true })
 		await drain()
@@ -149,7 +149,7 @@ test('top-up: the balance is read before the top-up and once more after its conf
 		assert.equal(f.lookups.count, lookupsBefore, 'no timer polls the record: the wait is a terminal listener')
 		assert.equal(f.listenerCount(), 1, 'exactly one terminal listener waits for the broadcast top-up')
 		assert.equal(released, false)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		f.markMined(key)
 		await drain()
 		await hold
@@ -180,7 +180,7 @@ test('failure parks: a parked wallet is retried by an event only, never by a tim
 		assert.equal(f.readsOf(W1), 2, 'one event gives one attempt')
 		assert.equal(f.sends.length, 1)
 		f.markMined(f.sends[0]!.idempotencyKey)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		f.gk.retryClusterHolds()
 		await drain()
 		await hold
@@ -242,7 +242,7 @@ test('no deadline: a top-up confirmed long after the former 300 s bound still re
 		assert.equal(f.readsOf(W1), 1, 'no balance is read while waiting')
 		assert.equal(f.listenerCount(), 1, 'the wait stays open with no deadline')
 		assert.equal(released, false)
-		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TARGET_WEI)
+		f.balances.set(W1.toLowerCase(), CL_CLUSTER_GAS_TOPUP_WEI)
 		f.markMined(key)
 		await drain()
 		await hold

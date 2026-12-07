@@ -491,12 +491,14 @@ test('settle allow accepts one listed selector and rejects an unlisted selector 
 test('locked restart checks receipts without rebroadcast; unlock resumes the same raw tx', async () => {
 	const dir = mkdtempSync(join(tmpdir(), 'ws-locked-restart-'))
 	const methods: string[] = []
+	const broadcastRaws: string[] = []
 	const server = createServer((req, res) => {
 		const chunks: Buffer[] = []
 		req.on('data', (c) => chunks.push(c as Buffer))
 		req.on('end', () => {
-			const msg = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: number; method: string }
+			const msg = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: number; method: string; params?: string[] }
 			methods.push(msg.method)
+				if (msg.method === 'eth_sendRawTransaction') broadcastRaws.push(String(msg.params?.[0]))
 			let result: string | null = null
 			if (msg.method === 'eth_getTransactionCount') result = '0x1'
 			if (msg.method === 'eth_chainId') result = '0x36ca6'
@@ -557,6 +559,8 @@ test('locked restart checks receipts without rebroadcast; unlock resumes the sam
 		assert.equal(methods.includes('eth_sendRawTransaction'), false)
 		gate.unlocked = true
 		await waitFor(() => methods.includes('eth_sendRawTransaction'), 1000)
+		await delay(80)
+		assert.ok(broadcastRaws.length >= 1 && broadcastRaws.every((r) => r === raw), 'every broadcast after unlock is the durable original raw: never a new signature')
 	} finally {
 		txm.stop()
 		server.close()
