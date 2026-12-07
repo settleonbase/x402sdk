@@ -60,6 +60,6 @@ test('the CL policy fragment in deploy/ is the canonical batch rule and carries 
 	assert.equal(rule.maxValueWei, '0')
 	assert.deepEqual(rule.equalArrays, [0, 1])
 	assert.equal(rule.args['0']!.maxItems, 50)
-	assert.equal(rule.args['0']!.itemsIn?.length, 2)
+	assert.equal(rule.args['0']!.itemsIn, undefined, 'the fragment carries no recipient list')
 	assert.equal(JSON.stringify(fragment).includes('withdrawNative(address,uint256)'), false, 'no single-recipient selector')
 })

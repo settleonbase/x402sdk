@@ -212,7 +212,6 @@ export class TxManager {
 	private clJournalTrusted = true
 	private clAdmission?: ClAdmission
 	private protectedClSettlements = false
-	private checkClBeneficiaries?: (request: SendRequest) => Promise<void>
 	private openClStop?: (request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method'>) => ClaimStopObservationLease
 	private spent = new Map<string, bigint>()
 	/** Today's pending rows whose gas price cannot be rebuilt. Key is chain:from. */
@@ -299,11 +298,10 @@ export class TxManager {
 		}
 	}
 
-	setClAdmission(ledger: ClAdmission | undefined, openClStop: NonNullable<TxManager['openClStop']>, checkClBeneficiaries?: (request: SendRequest) => Promise<void>, protectedClSettlements = false): void {
+	setClAdmission(ledger: ClAdmission | undefined, openClStop: NonNullable<TxManager['openClStop']>, protectedClSettlements = false): void {
 		this.clAdmission = ledger
 		this.protectedClSettlements = protectedClSettlements
 		this.openClStop = openClStop
-		this.checkClBeneficiaries = checkClBeneficiaries
 	}
 
 	setPostSignHook(hook: (client: string, address: string, internal: boolean) => Promise<void>): void {
@@ -349,6 +347,11 @@ export class TxManager {
 	/** Journal trust and the record of one idempotency key for a client. Read-only; used by the CL withdraw status socket. */
 	clWithdrawRecord(client: string, key: string): { trusted: boolean; record?: TxRecord } {
 		return { trusted: this.clJournalTrusted, record: this.get({ idempotencyKey: key, client }) }
+	}
+
+	/** Whether the journal is trusted now. Read-only: the CL payment proof reports UNKNOWN_UNTRUSTED while it is not. */
+	clJournalTrustedNow(): boolean {
+		return this.clJournalTrusted
 	}
 
 	/**
@@ -1020,11 +1023,6 @@ export class TxManager {
 							: { gasPrice: fees.gasPrice }),
 					})
 					await this.checkClStop(req)
-					if (req.clReservation?.childId) {
-						if (!this.checkClBeneficiaries) throw new SignerError(ErrorCode.POLICY_DENIED, 'CL child beneficiary check is unavailable')
-						await this.checkClBeneficiaries(req)
-						await this.checkClStop(req)
-					}
 					if (fixedPoolGrant) await this.confirmPoolNonce(ctx.provider, from, nonce)
 					const persistSigned = (): TxRecord => {
 						if (req.clReservation) {
@@ -1088,6 +1086,8 @@ export class TxManager {
 					const signed = work ? await work.effect(`tx:${req.chainId}:${from.toLowerCase()}:${nonce}`,seal) : seal()
 					await this.notifyPostSign(req.client, from, signed.skipPostSignCheck === true)
 					await this.broadcastOrRecover(ctx, st, signed, work)
+					// Broadcast accepted: the successful send clears the parent's lastFailure.
+					if (req.clReservation) this.clAdmission!.clearLastFailure(req.clReservation)
 					return signed
 				})
 				this.audit.write({
@@ -1124,7 +1124,11 @@ export class TxManager {
 			await this.broadcastOnce(ctx, rec)
 		if (first === 'accepted') return
 		if (first === 'absent-reject') {
-			if (rec.clReservation) throw new SignerError(ErrorCode.UPSTREAM, 'CL signed transaction remains reserved after broadcast rejection')
+			if (rec.clReservation) {
+				// A definite node refusal is a failure of the parent. The signed child stays reserved for a later attempt.
+				this.clAdmission!.noteFailure(rec.clReservation, 'broadcast rejected', rec.hash)
+				throw new SignerError(ErrorCode.UPSTREAM, 'CL signed transaction remains reserved after broadcast rejection')
+			}
 			this.abandonRejected(st, rec)
 			throw new SignerError(ErrorCode.UPSTREAM, 'broadcast rejected')
 		}

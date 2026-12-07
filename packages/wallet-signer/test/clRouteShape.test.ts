@@ -5,20 +5,19 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { CL_WITHDRAW_BATCH_SIGNATURE, CL_WITHDRAW_RECIPIENTS, clRouteShape, type ClPolicyRuleShape } from '../src/clAdmission'
+import { CL_WITHDRAW_BATCH_SIGNATURE, clRouteShape, type ClPolicyRuleShape } from '../src/clAdmission'
 
 const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
-const POOL = CL_WITHDRAW_RECIPIENTS[0]!
-const PROJECT = CL_WITHDRAW_RECIPIENTS[1]!
 const SETTLE = 'settleNodeRewardsGuarded(uint256[],uint256[],bytes32[],address[])'
 const WITHDRAW_NATIVE = 'withdrawNative(address,uint256)'
-// Synthetic third recipient (0x...dead), not a real account.
+// Synthetic recipients (0x...dEaD, 0x...bEEF), not real accounts.
 const OUTSIDER = '0x000000000000000000000000000000000000dEaD'
+const SECOND = '0x000000000000000000000000000000000000bEEF'
 
 function batch(over: Record<string, unknown> = {}): ClPolicyRuleShape {
 	return {
 		to: CONTRACT, selectors: [CL_WITHDRAW_BATCH_SIGNATURE], maxValueWei: '0', maxGas: 1000000, equalArrays: [0, 1],
-		args: { '0': { itemsIn: [POOL, PROJECT], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } },
+		args: { '0': { minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } },
 		...over,
 	} as ClPolicyRuleShape
 }
@@ -47,15 +46,12 @@ test('route shape: a single-recipient withdrawNative rule closes the whole route
 	assert.deepEqual(shape([batch(), single]), { guarded: false, batch: false })
 })
 
-test('route shape: a third recipient in itemsIn is not canonical and closes the route', () => {
-	const third = batch({ args: { '0': { itemsIn: [POOL, PROJECT, OUTSIDER], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } } })
-	assert.deepEqual(shape([third]), { guarded: false, batch: false })
-	assert.deepEqual(shape([settle(), third]), { guarded: false, batch: false })
-})
-
-test('route shape: a recipient list missing either fixed address is not canonical', () => {
-	const onlyPool = batch({ args: { '0': { itemsIn: [POOL], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } } })
-	assert.deepEqual(shape([onlyPool]), { guarded: false, batch: false })
+test('route shape: any itemsIn list closes the route, whatever it names (the signer checks no recipient set)', () => {
+	const listed = batch({ args: { '0': { itemsIn: [OUTSIDER], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } } })
+	assert.deepEqual(shape([listed]), { guarded: false, batch: false })
+	assert.deepEqual(shape([settle(), listed]), { guarded: false, batch: false })
+	const pair = batch({ args: { '0': { itemsIn: [OUTSIDER, SECOND], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } } })
+	assert.deepEqual(shape([pair]), { guarded: false, batch: false })
 })
 
 test('route shape: a batch rule without equalArrays [0,1] is not canonical (negative control)', () => {
@@ -73,12 +69,12 @@ test('route shape: a batch rule with no positive gas cap closes the route', () =
 })
 
 test('route shape: maxItems above the gas-bounded cap of 50, or missing, is not canonical', () => {
-	assert.deepEqual(shape([batch({ args: { '0': { itemsIn: [POOL, PROJECT], minItems: 1, maxItems: 51 }, '1': { minItems: 1, maxItems: 50 } } })]), { guarded: false, batch: false })
-	assert.deepEqual(shape([batch({ args: { '0': { itemsIn: [POOL, PROJECT], minItems: 1 }, '1': { minItems: 1, maxItems: 50 } } })]), { guarded: false, batch: false })
+	assert.deepEqual(shape([batch({ args: { '0': { minItems: 1, maxItems: 51 }, '1': { minItems: 1, maxItems: 50 } } })]), { guarded: false, batch: false })
+	assert.deepEqual(shape([batch({ args: { '0': { minItems: 1 }, '1': { minItems: 1, maxItems: 50 } } })]), { guarded: false, batch: false })
 })
 
 test('route shape: a batch rule that uses in instead of itemsIn is not canonical', () => {
-	const viaIn = batch({ args: { '0': { in: [POOL, PROJECT], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } } })
+	const viaIn = batch({ args: { '0': { in: [OUTSIDER], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } } })
 	assert.deepEqual(shape([viaIn]), { guarded: false, batch: false })
 })
 

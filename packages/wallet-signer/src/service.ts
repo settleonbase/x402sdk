@@ -11,7 +11,7 @@ import { runPmGrantAdmin, runRegisteredPmGrantAdmin, reconcilePmGrant, grantedAd
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { FunctionFragment, Interface, Transaction, TypedDataEncoder, getAddress, isAddress, keccak256, type TypedDataField } from 'ethers'
+import { FunctionFragment, Transaction, TypedDataEncoder, getAddress, isAddress, keccak256, type TypedDataField } from 'ethers'
 import { DefaultAlerter, type Alerter } from './alerts'
 import { AuditLog } from './audit'
 import { canonicalHash } from './canonical'
@@ -51,7 +51,7 @@ import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, 
 
 /** A settlement child prepared inside the job scope and ready for a cluster lease. */
 type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint> }
-import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
+import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 import { ClCompletionWaiters } from './clCompletionWaiters'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
@@ -72,7 +72,6 @@ export type SendParams = {
 
 export const VERSION = '0.1.0'
 const CL_OBSERVATION_VERSION = 'claim-p4-observation-v1'
-const CL_BENEFICIARY = new Interface(['function guardianIdBeneficiary(uint256) view returns (address)'])
 
 export class SignerService {
 	private readonly rewardLibInstance = newRewardLibInstance()
@@ -146,11 +145,7 @@ export class SignerService {
 			try { this.clAdmission = new ClAdmission(config.dataDir, config.clAdmission) }
 			catch (error) { this.audit.write({ event: 'cl.admission.unavailable', reason: (error as Error).message }) }
 		}
-		this.txm.setClAdmission(this.clAdmission, (request) => this.openClStop(request), async (request) => {
-			if (!request.clReservation?.childId) return
-			const verified = await this.readCurrentJobPayees(request.clReservation,request.to)
-			if (verified.some((row) => row.state !== 'same')) throw denied('CL beneficiary changed or cannot be verified at signing')
-		}, config.clScopeStop === true)
+		this.txm.setClAdmission(this.clAdmission, (request) => this.openClStop(request), config.clScopeStop === true)
 		const pool = config.clSignerPool
 		if (pool) {
 			const activeArray = () => {
@@ -821,22 +816,29 @@ export class SignerService {
 
 	async acceptClPayment(client: string, p: SendParams & { admissionVersion: unknown }, authentication: VerifiedClRequest | null, work?: ScopeWork) {
 		if (p.admissionVersion === CL_WITHDRAW_VERSION) return this.acceptClWithdraw(client, p, authentication, work)
-		if (!authentication || !this.guardedClIngress || !work || p.admissionVersion !== CL_JOB_VERSION || !this.clAdmission || !this.clPool || !this.hasGuardedClPolicy()) throw denied('unified CL admission is unavailable')
+		if (!authentication || !this.guardedClIngress || !work || p.admissionVersion !== CL_JOB_VERSION || !this.clAdmission || !this.clPool || !this.hasGuardedClPolicy()) throw denied('unified CL admission is unavailable', { reason: 'policy' })
 		this.authorizeClient(client)
 		const chainId = p.chainId === undefined ? CL_CHAIN_ID : Number(p.chainId)
 		const value = BigInt(p.value ?? '0')
 		if (typeof p.keyArray !== 'string' || typeof p.to !== 'string' || typeof p.data !== 'string' ||
-			!isGuardedClSettlement(p.data) || value !== 0n || p.from !== undefined || !this.clPool.matches(client,p.keyArray,chainId,p.to) ||
-			p.idempotencyKey !== `vdr-settle:${keccak256(p.data)}`) throw denied('CL intent does not match the configured settlement route')
-		const decision = this.policy.checkCall({ client, array: p.keyArray, chainId, to: p.to, data: p.data, value },
-			{ denied: this.denied, registry: this.registrySet() })
-		if (!decision.maxGas) throw denied('CL signer policy must define a positive maximum gas')
+			!isGuardedClSettlement(p.data) || value !== 0n || p.from !== undefined || !this.clPool.matches(client,p.keyArray,chainId,p.to)) {
+			throw denied('CL intent does not match the configured settlement route', { reason: 'route' })
+		}
+		// The key is the hash of the calldata. A key that does not match its calldata is a malformed request, which regrouping can fix.
+		if (p.idempotencyKey !== `vdr-settle:${keccak256(p.data)}`) throw denied('CL intent does not match the configured settlement route', { reason: 'format' })
+		const policyRequest = { client, array: p.keyArray, chainId, to: p.to, data: p.data, value }
+		// A policy refusal of a settlement is tagged `policy`, as the withdraw route tags its own.
+		const decision = this.withdrawPolicy(() => this.policy.checkCall(policyRequest,
+			{ denied: this.denied, registry: this.registrySet() }))
+		if (!decision.maxGas) throw denied('CL signer policy must define a positive maximum gas', { reason: 'policy' })
 		const { rows, sources } = clJobSourceRows(p.data,p.clSourceRows)
 		const call: ClJobCall = { array: p.keyArray, to: getAddress(p.to), data: p.data.toLowerCase(), sources }
 		const reservation = { client, paymentKey: p.idempotencyKey, fingerprint: clJobFingerprint(call) }
-		if (this.txm.getTrustedTransaction(client,reservation.paymentKey)) throw denied('CL payment key has legacy signer history')
-		const stop = this.openClStop({ client, array: p.keyArray, chainId, to: p.to, idempotencyKey: p.idempotencyKey },false)
-		try { await stop.recheck() }
+		if (this.txm.getTrustedTransaction(client,reservation.paymentKey)) throw denied('CL payment key has legacy signer history', { reason: 'key_conflict' })
+		const stopRequest = { client, array: p.keyArray, chainId, to: p.to, idempotencyKey: p.idempotencyKey }
+		// Any STOP-observation failure is refused as policy with reason stop, as on the withdraw route.
+		const stop = this.withdrawStop(() => this.openClStop(stopRequest,false))
+		try { await stop.recheck().catch((error: unknown) => { throw withdrawDenied('stop', error) }) }
 		finally { stop.close() }
 		const refusal = await work.effect('cl-admission:' + reservation.paymentKey, () => {
 			try {
@@ -1007,6 +1009,37 @@ export class SignerService {
 		// A route that does not offer the canonical batch (including a missing fee ceiling) has no bound to report.
 		if (!this.clPolicyShape().batch) return 0
 		return Math.min(CL_WITHDRAW_MAX_ITEMS, clBatchMaxItems(grant.allow, route.contract))
+	}
+
+	/**
+	 * signer_getClPaymentProof: the status of a parent request with its failure record. It reads no chain and reports no
+	 * block number or hash. An untrusted journal answers UNKNOWN_UNTRUSTED with no optimistic row. An answer over 15 KB fails closed and is never cut.
+	 */
+	getClPaymentProof(client: string, p: { paymentKey: unknown; requestFingerprint: unknown }, trustedUnix: boolean) {
+		if (!trustedUnix || this.config.clSignerPool?.client !== client || !this.clAdmission) throw denied('unified CL observation is unavailable')
+		this.authorizeClient(client)
+		if (!p || Object.keys(p).sort().join() !== 'paymentKey,requestFingerprint' ||
+			typeof p.paymentKey !== 'string' || !/^vdr-settle:0x[0-9a-f]{64}$/.test(p.paymentKey) ||
+			typeof p.requestFingerprint !== 'string' || !/^0x[0-9a-f]{64}$/.test(p.requestFingerprint)) {
+			throw new SignerError(ErrorCode.INVALID_PARAMS,'invalid CL parent request identity')
+		}
+		const status = this.clAdmission.jobStatus({ client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint })
+		const failure = this.clAdmission.failureOf(client, p.paymentKey)
+		const trusted = this.txm.clJournalTrustedNow()
+		// A HELD row with its transaction is a reverted child, the only row reason in this method.
+		const rows = trusted
+			? status.rows.map((row) => row.status === 'HELD' && row.txHash !== undefined ? { ...row, reason: 'reverted' } : row)
+			: status.rows.map((row) => ({ eventKey: row.eventKey, status: 'UNKNOWN' }))
+		const body = {
+			admissionVersion: CL_JOB_VERSION, paymentKey: p.paymentKey, requestFingerprint: p.requestFingerprint,
+			status: trusted ? status.status : 'UNKNOWN_UNTRUSTED', rows, ...failure,
+			...(this.hasGuardedClPolicy() ? { settlementSelector: CL_GUARDED_SELECTOR } : {}),
+		}
+		// 15 KB is the bound the daemon can read (its own limit is 16 KiB, with headroom). Over it, the answer fails closed.
+		if (Buffer.byteLength(JSON.stringify(body), 'utf8') > 15 * 1024) {
+			throw new SignerError(ErrorCode.INTERNAL, 'CL payment proof exceeds its size limit', { reason: 'proof_too_large' })
+		}
+		return body
 	}
 
 	getClPayment(client: string, p: { paymentKey: unknown; requestFingerprint: unknown }, trustedUnix: boolean) {
@@ -1227,27 +1260,15 @@ export class SignerService {
 					if (!work) throw denied('CL background work requires the durable stop scope')
 					return this.runClChild(job, work)
 				}).then((plan) => plan ? this.sendClChild(job, plan) : undefined).catch((error: unknown) => {
+					// Only a refusal of the parent is a failure: price, balance and budget waits are retried in the cluster and are not recorded.
+					const failure = clParentFailureReason(error)
+					if (failure !== undefined) this.clAdmission?.noteFailure(job, failure)
 					this.audit.write({ event: 'cl.job.wait', paymentKey: job.paymentKey, child: job.childId, reason: (error as Error).message })
 				}).finally(() => this.clActiveChildren.delete(job.childId))
 			}
 		} catch (error) {
 			this.audit.write({ event: 'cl.job.unavailable', reason: (error as Error).message })
 		}
-	}
-
-	private async readCurrentJobPayees(reservation: ClReservation, contract: string): Promise<{ index: number; state: 'same' | 'changed' | 'unknown' }[]> {
-		const rows = this.clAdmission!.childPayees(reservation)
-		const provider = this.txm.provider(CL_CHAIN_ID)
-		return Promise.all(rows.map(async (row) => {
-			try {
-				const raw = await provider.call({ to: contract, data: CL_BENEFICIARY.encodeFunctionData('guardianIdBeneficiary',[row.guardianId]) })
-				if (!/^0x0{24}[0-9a-f]{40}$/i.test(raw)) return { index: row.index, state: 'unknown' as const }
-				const observed = CL_BENEFICIARY.decodeFunctionResult('guardianIdBeneficiary',raw)[0]
-				return { index: row.index, state: observed.toLowerCase() === row.beneficiary.toLowerCase() ? 'same' as const : 'changed' as const }
-			} catch {
-				return { index: row.index, state: 'unknown' as const }
-			}
-		}))
 	}
 
 	/** Prepares one settlement child inside the job scope. Returns the cluster send plan, or undefined when the child finished here. */
@@ -1283,14 +1304,6 @@ export class SignerService {
 		const stop = this.openClStop(request)
 		try {
 			await stop.recheck()
-			const payees = await this.readCurrentJobPayees(job,to)
-			if (payees.some((row) => row.state !== 'same')) {
-				await stop.recheck()
-				const byState = (state: typeof payees[number]['state']) => payees.filter((row) => row.state === state).map((row) => row.index)
-				await work.effect('cl-partition:' + job.childId, () =>
-					this.clAdmission!.partitionChild(job, byState('same'), byState('unknown'), byState('changed')))
-				return
-			}
 			// The estimate covers the eligible set; the cluster then leases one wallet from the estimated set.
 			const eligible = await this.clPool!.assessWallets()
 			const { limits, allOverCap } = await this.txm.estimateClGas(request,eligible.wallets)

@@ -38,13 +38,12 @@ export function isClWithdrawBatchCall(chainId: number, to: string, data: string)
 }
 
 /**
- * Batch withdraw route: one VDR.withdrawNativeBatch call pays an array of recipients and amounts. The
- * recipients are the two reviewed fixed addresses (mining pool and project wallet). N_max is the gas-bounded cap of one batch.
+ * Batch withdraw route: one VDR.withdrawNativeBatch call pays an array of recipients and amounts. The signer checks no recipient
+ * set on this route: the policy rule must carry no itemsIn list. N_max is the gas-bounded cap of one batch.
  */
 const batchIface = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
 export const CL_WITHDRAW_BATCH_SIGNATURE = 'withdrawNativeBatch(address[],uint256[])'
 export const CL_WITHDRAW_BATCH_SELECTOR = batchIface.getFunction('withdrawNativeBatch')!.selector
-export const CL_WITHDRAW_RECIPIENTS: readonly string[] = ['0x32bE583C8e778FFfC5107BF34820c2B225336201', '0x12621b7b90d2a8b1911eEA9B1755C78D7D213464']
 export const CL_WITHDRAW_MAX_ITEMS = 50
 
 /** Structural view of one policy rule, as the route shape check reads it. Rules come from the compiled policy. */
@@ -75,7 +74,7 @@ function ruleFamily(rule: ClPolicyRuleShape): 'guarded' | 'batch' | null {
 	return null
 }
 
-/** The canonical batch rule: exactly the batch selector, zero value, positive gas, [0,1] equal lengths, the two fixed recipients, bounded items. */
+/** The canonical batch rule: exactly the batch selector, zero value, positive gas, [0,1] equal lengths, no recipient list (itemsIn), bounded items. */
 function isCanonicalBatchRule(rule: ClPolicyRuleShape): boolean {
 	if (rule.selectors.length !== 1 || selectorOfSignature(rule.selectors[0]!) === null) return false
 	let value: bigint
@@ -89,9 +88,8 @@ function isCanonicalBatchRule(rule: ClPolicyRuleShape): boolean {
 	const amounts = args['1']
 	if (!recipients || !amounts) return false
 	if (recipients.eq !== undefined || recipients.in !== undefined || amounts.eq !== undefined || amounts.in !== undefined) return false
-	const want = new Set(CL_WITHDRAW_RECIPIENTS.map((a) => a.toLowerCase()))
-	const got = new Set((recipients.itemsIn ?? []).map((a) => a.toLowerCase()))
-	if (got.size !== want.size || [...want].some((a) => !got.has(a))) return false
+	// The signer checks no recipient set on this route (CL line rule): a rule that still lists recipients is not the canonical rule.
+	if (recipients.itemsIn !== undefined) return false
 	for (const bound of [recipients, amounts]) {
 		if (!(Number.isSafeInteger(bound.minItems) && bound.minItems! >= 1)) return false
 		if (!(Number.isSafeInteger(bound.maxItems) && bound.maxItems! >= 1 && bound.maxItems! <= CL_WITHDRAW_MAX_ITEMS)) return false
@@ -231,18 +229,18 @@ export function clJobFingerprint(call: ClJobCall): string {
 }
 
 export function clJobSourceRows(data: string, raw: unknown): { rows: Row[]; sources: JobSourceRow[] } {
-	if (!Array.isArray(raw)) throw refusal('CL source rows and beneficiaries are required')
+	if (!Array.isArray(raw)) throw refusal('format', 'CL source rows and beneficiaries are required')
 	const sources = raw.map((row: Partial<JobSourceRow> | null) => {
 		if (!row || Object.keys(row).sort().join(',') !== 'beneficiary,blockNumber,withdrawalIndex' ||
 			typeof row.beneficiary !== 'string' || !/^0x[0-9a-f]{40}$/i.test(row.beneficiary) || BigInt(row.beneficiary) === 0n) {
-			throw refusal('valid CL source beneficiary is required')
+			throw refusal('format', 'valid CL source beneficiary is required')
 		}
 		return { blockNumber: row.blockNumber!, withdrawalIndex: row.withdrawalIndex!, beneficiary: getAddress(row.beneficiary.toLowerCase()) }
 	})
 	if (isGuardedClSettlement(data)) {
 		const addresses = decodePayment(data)[3]
 		if (addresses.length !== sources.length || !sources.every((row,i) => getAddress(addresses[i]) === row.beneficiary)) {
-			throw refusal('guarded CL calldata beneficiary does not match the authenticated source row')
+			throw refusal('format', 'guarded CL calldata beneficiary does not match the authenticated source row')
 		}
 	}
 	return { rows: clSourceRows(data,sources.map(({ blockNumber,withdrawalIndex }) => ({ blockNumber,withdrawalIndex }))), sources }
@@ -280,8 +278,14 @@ export function normalizeClAdmission(raw: unknown): ClAdmissionConfig | undefine
 		...(c.checkpointSha256 !== undefined ? { checkpointSha256: c.checkpointSha256 } : {}) }
 }
 
-function refusal(reason: string, blocks: readonly number[] = []): SignerError {
-	return new SignerError(ErrorCode.POLICY_DENIED, reason, { clAdmissionRejected: true, sourceBlocks: blocks })
+/**
+ * Reason of a settlement refusal, as the daemon classifies it. format: the request is malformed and may succeed when regrouped. key_conflict: the
+ * key is bound to other content. policy: the policy or the nonce rule refused it. route: the route does not match. stop: the STOP observation refused it.
+ */
+export type ClSettlementRefusalReason = 'format' | 'key_conflict' | 'policy' | 'route' | 'stop'
+
+function refusal(reason: ClSettlementRefusalReason, message: string, blocks: readonly number[] = []): SignerError {
+	return new SignerError(ErrorCode.POLICY_DENIED, message, { clAdmissionRejected: true, sourceBlocks: blocks, reason })
 }
 
 export function clGasCapRefusal(reservation: ClReservation): SignerError {
@@ -291,29 +295,29 @@ export function clGasCapRefusal(reservation: ClReservation): SignerError {
 }
 
 export function clSourceRows(data: string, source: unknown): Row[] {
-	if (!Array.isArray(source) || source.length < 1 || source.length > 29) throw refusal('CL source rows are required')
+	if (!Array.isArray(source) || source.length < 1 || source.length > 29) throw refusal('format', 'CL source rows are required')
 	try {
 		const columns = decodePayment(data)
 		const [ids,amounts,keys] = columns
 		const { abi,name } = paymentAbi(data)
 		if (ids.length !== source.length || amounts.length !== source.length || keys.length !== source.length ||
 			abi.encodeFunctionData(name,columns).toLowerCase() !== data.toLowerCase()) {
-			throw refusal('noncanonical CL calldata or source row count')
+			throw refusal('format', 'noncanonical CL calldata or source row count')
 		}
 		const seen = new Set<string>()
 		return source.map((row: SourceRow, i) => {
 			if (!row || typeof row !== 'object' || Object.keys(row).sort().join(',') !== 'blockNumber,withdrawalIndex' ||
 				!Number.isSafeInteger(row.blockNumber) || row.blockNumber < 0 ||
-				!Number.isSafeInteger(row.withdrawalIndex) || row.withdrawalIndex < 0) throw refusal('invalid CL source row')
+				!Number.isSafeInteger(row.withdrawalIndex) || row.withdrawalIndex < 0) throw refusal('format', 'invalid CL source row')
 			const eventKey = keccak256(AbiCoder.defaultAbiCoder().encode(['uint256', 'uint256'], [row.blockNumber, row.withdrawalIndex]))
-			if (eventKey !== keys[i].toLowerCase() || seen.has(eventKey)) throw refusal('CL event key does not bind a unique source row', [row.blockNumber])
-			if (amounts[i] <= 0n) throw refusal('CL calldata amount must be positive', [row.blockNumber])
+			if (eventKey !== keys[i].toLowerCase() || seen.has(eventKey)) throw refusal('format', 'CL event key does not bind a unique source row', [row.blockNumber])
+			if (amounts[i] <= 0n) throw refusal('format', 'CL calldata amount must be positive', [row.blockNumber])
 			seen.add(eventKey)
 			return { blockNumber: row.blockNumber, eventKey, amount: amounts[i] }
 		})
 	} catch (error) {
 		if (error instanceof SignerError) throw error
-		throw refusal('invalid CL settlement calldata')
+		throw refusal('format', 'invalid CL settlement calldata')
 	}
 }
 
@@ -489,8 +493,27 @@ export function bindClAdmissionInstance(dataDir: string, legacy: ClAdmissionConf
 	}
 }
 
+/** Caps of the in-memory failure record of settlement parents. */
+export const CL_FAILURE_PARENTS_MAX = 512
+export const CL_FAILURE_HASHES_MAX = 10
+export const CL_FAILURE_REASON_MAX = 200
+/** The last failure of a parent. `hash` is present only for a failure that has a transaction. */
+export type ClFailureNote = { hash?: string; reason: string; at: number }
+
+/**
+ * The reason a settlement failure records, or undefined when the error is not a failure of the parent. Only a refusal (POLICY_DENIED) is one:
+ * gas price, rate and budget waits are retried in the cluster and never reach the record.
+ */
+export function clParentFailureReason(error: unknown): string | undefined {
+	if (!(error instanceof SignerError) || error.code !== ErrorCode.POLICY_DENIED) return undefined
+	const reason = (error.data as { reason?: unknown } | undefined)?.reason
+	return typeof reason === 'string' ? reason : error.message
+}
+
 export class ClAdmission {
 	private readonly db: DatabaseSync
+	/** Failure record per parent, keyed by client and payment key. Memory only: a restart forgets it. */
+	private readonly failures = new Map<string, { hashes: string[]; lastFailure?: ClFailureNote }>()
 	private migrationWrite = false
 	private readonly importMode: boolean
 	private readonly legacyFloor?: number
@@ -655,7 +678,7 @@ export class ClAdmission {
 	private prior(reservation: ClReservation): Prior | undefined {
 		const row = this.db.prepare('SELECT fingerprint,state,wallet,nonce,hash FROM requests WHERE client=? AND payment_key=?')
 			.get(reservation.client, reservation.paymentKey) as Prior | undefined
-		if (row && row.fingerprint !== reservation.fingerprint) throw refusal('CL payment key already binds a different request')
+		if (row && row.fingerprint !== reservation.fingerprint) throw refusal('key_conflict', 'CL payment key already binds a different request')
 		return row
 	}
 
@@ -700,14 +723,14 @@ export class ClAdmission {
 		this.write(() => {
 			if (authentication) {
 				const added = this.db.prepare('INSERT OR IGNORE INTO request_nonces VALUES (?,?)').run(authentication.nonce, authentication.signedAt)
-				if (added.changes !== 1) throw refusal('CL payment request nonce was already used')
+				if (added.changes !== 1) throw refusal('policy', 'CL payment request nonce was already used')
 			}
 			const prior = this.prior(reservation)
 			if (prior) {
-				if (!this.jobOwned(reservation.client, reservation.paymentKey)) throw refusal('CL key belongs to a legacy signer request')
+				if (!this.jobOwned(reservation.client, reservation.paymentKey)) throw refusal('key_conflict', 'CL key belongs to a legacy signer request')
 				return
 			}
-			if (this.preflightState(reservation)) throw refusal('CL key has a legacy preflight requiring review')
+			if (this.preflightState(reservation)) throw refusal('key_conflict', 'CL key has a legacy preflight requiring review')
 			this.checkRows(rows)
 			takeRate?.()
 			const { client, paymentKey, fingerprint } = reservation
@@ -874,21 +897,21 @@ export class ClAdmission {
 	private checkRows(rows: readonly Row[]): void {
 		const blocked = this.db.prepare('SELECT 1 FROM blocked_sources WHERE block_number=?')
 		const unavailable = [...new Set(rows.map((row) => row.blockNumber))].filter((block) => blocked.get(block))
-		if (unavailable.length) throw refusal('CL source blocks have unresolved baseline reservations', unavailable)
+		if (unavailable.length) throw refusal('key_conflict', 'CL source blocks have unresolved baseline reservations', unavailable)
 		const duplicate = this.db.prepare('SELECT 1 FROM events WHERE event_key=?')
 		// The signer keeps no per-block amount cap. The daemon's block admission is the authority.
 		for (const row of rows) {
 			if (this.legacyFloor !== undefined && row.blockNumber < this.legacyFloor) {
-				throw refusal('CL legacy source prefix remains unaccounted', [row.blockNumber])
+				throw refusal('key_conflict', 'CL legacy source prefix remains unaccounted', [row.blockNumber])
 			}
-			if (duplicate.get(row.eventKey)) throw refusal('CL source event already reserved or paid', [row.blockNumber])
+			if (duplicate.get(row.eventKey)) throw refusal('key_conflict', 'CL source event already reserved or paid', [row.blockNumber])
 		}
 	}
 
 	private preflightState(reservation: ClReservation): 'open' | 'closed' | undefined {
 		const marker = this.db.prepare('SELECT fingerprint,closed FROM preflights WHERE client=? AND payment_key=?')
 			.get(reservation.client, reservation.paymentKey)
-		if (marker && marker.fingerprint !== reservation.fingerprint) throw refusal('CL payment key already binds a different preflight')
+		if (marker && marker.fingerprint !== reservation.fingerprint) throw refusal('key_conflict', 'CL payment key already binds a different preflight')
 		return marker ? (marker.closed === 1 ? 'closed' : 'open') : undefined
 	}
 
@@ -962,6 +985,42 @@ export class ClAdmission {
 		})
 	}
 
+	/**
+	 * Records one failure of a settlement parent in memory. The hash is kept only when the failure has a transaction, and the reason is cut to
+	 * CL_FAILURE_REASON_MAX. Price, balance and budget waits are not failures and never reach this method.
+	 */
+	noteFailure(reservation: Pick<ClReservation, 'client' | 'paymentKey'>, reason: string, hash?: string): void {
+		const name = reservation.client + '\n' + reservation.paymentKey
+		let record = this.failures.get(name)
+		if (!record) {
+			record = { hashes: [] }
+			this.failures.set(name, record)
+			// The oldest parent is dropped first, so the record stays bounded.
+			while (this.failures.size > CL_FAILURE_PARENTS_MAX) this.failures.delete(this.failures.keys().next().value!)
+		}
+		if (hash !== undefined && !record.hashes.includes(hash)) {
+			record.hashes.push(hash)
+			if (record.hashes.length > CL_FAILURE_HASHES_MAX) record.hashes.shift()
+		}
+		record.lastFailure = { ...(hash !== undefined ? { hash } : {}), reason: reason.slice(0, CL_FAILURE_REASON_MAX), at: Date.now() }
+	}
+
+	/** A successful send of the parent clears its lastFailure. The recorded hashes stay: they are facts of the record. */
+	clearLastFailure(reservation: Pick<ClReservation, 'client' | 'paymentKey'>): void {
+		const record = this.failures.get(reservation.client + '\n' + reservation.paymentKey)
+		if (record) delete record.lastFailure
+	}
+
+	/** The failure record of one parent. Each field is present only when it has a value. */
+	failureOf(client: string, paymentKey: string): { failures?: string[]; lastFailure?: ClFailureNote } {
+		const record = this.failures.get(client + '\n' + paymentKey)
+		if (!record) return {}
+		return {
+			...(record.hashes.length > 0 ? { failures: [...record.hashes] } : {}),
+			...(record.lastFailure ? { lastFailure: { ...record.lastFailure } } : {}),
+		}
+	}
+
 	/** Accept only the same durable transaction's first signature or its same-nonce replacement. */
 	recordSigned(reservation: ClReservation, wallet: string, nonce: number, hash: string): void {
 		this.write(() => {
@@ -984,6 +1043,7 @@ export class ClAdmission {
 			}
 			this.updateChild(reservation,'held',hash)
 		})
+		this.noteFailure(reservation,'reverted',hash)
 	}
 
 	recordChildPayments(reservation: ClReservation, wallet: string, nonce: number, hash: string, provenKeys: readonly string[], skippedKeys: readonly string[] = [], executedData?: string): void {

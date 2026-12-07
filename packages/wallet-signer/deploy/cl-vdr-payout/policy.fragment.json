@@ -16,10 +16,6 @@
             "maxGas": 1000000,
             "args": {
               "0": {
-                "itemsIn": [
-                  "0x32bE583C8e778FFfC5107BF34820c2B225336201",
-                  "0x12621b7b90d2a8b1911eEA9B1755C78D7D213464"
-                ],
                 "minItems": 1,
                 "maxItems": 50
               },

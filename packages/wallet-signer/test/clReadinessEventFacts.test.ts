@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Interface, getAddress, toQuantity, zeroPadValue } from 'ethers'
-import { CL_WITHDRAW_RECIPIENTS, clBatchMaxItems, type ClPolicyRuleShape } from '../src/clAdmission'
+import { clBatchMaxItems, type ClPolicyRuleShape } from '../src/clAdmission'
 import { CL_POOL_CHAIN_ID, ClSignerPool, normalizeClSignerPoolConfig, type ClSignerPoolDeps } from '../src/clSignerPool'
 
 const addr = (n: number) => getAddress(zeroPadValue(`0x${n.toString(16)}`, 20))
@@ -142,7 +142,7 @@ const batchRule = (maxItems: [number, number], extra: Partial<ClPolicyRuleShape>
 	maxValueWei: '0',
 	maxGas: 1000000,
 	args: {
-		'0': { itemsIn: [...CL_WITHDRAW_RECIPIENTS], minItems: 1, maxItems: maxItems[0] },
+		'0': { minItems: 1, maxItems: maxItems[0] },
 		'1': { minItems: 1, maxItems: maxItems[1] },
 	},
 	equalArrays: [0, 1],
@@ -156,6 +156,8 @@ test('withdrawMaxItems: the route bound is the smaller of the two canonical maxI
 	assert.equal(clBatchMaxItems([], CONTRACT), 0, 'no rule')
 	assert.equal(clBatchMaxItems([{ ...batchRule([20, 20]), selectors: ['withdrawNative(address,uint256)'] }], CONTRACT), 0, 'a single-recipient rule is not batch')
 	const noItemsIn: ClPolicyRuleShape = { ...batchRule([20, 20]), args: { '0': { minItems: 1, maxItems: 20 }, '1': { minItems: 1, maxItems: 20 } } }
-	assert.equal(clBatchMaxItems([noItemsIn], CONTRACT), 0, 'a rule without the fixed recipient set is not canonical')
+	const listed: ClPolicyRuleShape = { ...batchRule([20, 20]), args: { '0': { itemsIn: ['0x000000000000000000000000000000000000dEaD'], minItems: 1, maxItems: 20 }, '1': { minItems: 1, maxItems: 20 } } }
+	assert.equal(clBatchMaxItems([listed], CONTRACT), 0, 'a rule that still lists recipients is not canonical')
+	assert.equal(clBatchMaxItems([noItemsIn], CONTRACT), 20, 'a rule without a recipient list is canonical')
 	assert.equal(clBatchMaxItems([batchRule([20, 20])], addr(0x99)), 0, 'a rule on another contract does not count')
 })

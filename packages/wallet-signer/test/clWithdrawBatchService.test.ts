@@ -162,7 +162,7 @@ const batchRule = {
 	selectors: ['withdrawNativeBatch(address[],uint256[])'],
 	maxValueWei: '0',
 	maxGas: 1000000,
-	args: { '0': { itemsIn: [POOL, PROJECT], minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } },
+	args: { '0': { minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } },
 	equalArrays: [0, 1],
 }
 

@@ -1,6 +1,6 @@
 import { AbiCoder, Interface, getAddress, isAddress, keccak256 } from 'ethers'
 import { ErrorCode, SignerError, denied } from './errors'
-import { CL_CHAIN_ID, CL_WITHDRAW_BATCH_SELECTOR, CL_WITHDRAW_MAX_ITEMS, CL_WITHDRAW_RECIPIENTS, isClWithdrawBatchCall } from './clAdmission'
+import { CL_CHAIN_ID, CL_WITHDRAW_BATCH_SELECTOR, CL_WITHDRAW_MAX_ITEMS, isClWithdrawBatchCall } from './clAdmission'
 
 /**
  * cl-withdraw-v1 batch intake. One request pays one VDR.withdrawNativeBatch call. recipients[i] and
@@ -14,7 +14,7 @@ export const CL_WITHDRAW_PENDING_MAX = 512
 export const CL_WITHDRAW_REFUSAL_MAX = 512
 /**
  * Reason of a POLICY_DENIED answer on cl-withdraw-v1. `stop` is the STOP observation (including an unknown STOP state); `route`
- * is the chain, target or wallet route; `policy` is the configuration, the canonical batch rule or the reviewed recipient set; `key_conflict` is a
+ * is the chain, target or wallet route; `policy` is the configuration or the canonical batch rule; `key_conflict` is a
  * key already bound to a different request.
  */
 export type ClWithdrawDenialReason = 'stop' | 'route' | 'policy' | 'key_conflict'
@@ -70,7 +70,6 @@ const batchIface = new Interface(['function withdrawNativeBatch(address[] recipi
 const ALLOWED_FIELDS: ReadonlySet<string> = new Set(['admissionVersion', 'keyArray', 'chainId', 'to', 'data', 'value', 'idempotencyKey', 'clWithdrawRows'])
 const ROW_FIELDS = 'amountWei,blockNumber,to,withdrawalIndex'
 const UINT256_MAX = (1n << 256n) - 1n
-const reviewed: ReadonlySet<string> = new Set(CL_WITHDRAW_RECIPIENTS.map((address) => address.toLowerCase()))
 
 const invalid = (message: string): SignerError => new SignerError(ErrorCode.INVALID_PARAMS, message)
 
@@ -107,8 +106,8 @@ function precedes(a: ClWithdrawRow, b: ClWithdrawRow): boolean {
 
 /**
  * Parses and checks one cl-withdraw-v1 request without any state. A refusal throws before a wallet is leased, so nothing is signed.
- * Checks: the field set; value 0 and no from; the VDR target; rows within [1, CL_WITHDRAW_MAX_ITEMS], strictly ascending and unique, with
- * reviewed recipients; calldata that decodes and re-encodes to itself; array length equal to the row count; each array element equal to its row;
+ * Checks: the field set; value 0 and no from; the VDR target; rows within [1, CL_WITHDRAW_MAX_ITEMS], strictly ascending and unique, each
+ * recipient a valid address; calldata that decodes and re-encodes to itself; array length equal to the row count; each array element equal to its row;
  * and the business key.
  */
 export function parseClWithdrawRequest(body: unknown, vdr: string, chainId: number): ClWithdrawIdentity {
@@ -130,9 +129,6 @@ export function parseClWithdrawRequest(body: unknown, vdr: string, chainId: numb
 	for (let i = 1; i < rows.length; i++) {
 		if (!precedes(rows[i - 1]!, rows[i]!)) throw invalid('CL withdraw rows must be strictly ascending and unique')
 	}
-	for (const row of rows) {
-		if (!reviewed.has(row.to.toLowerCase())) throw denied('CL withdraw row recipient is outside the reviewed set', { reason: 'policy' })
-	}
 	const data = p.data.toLowerCase()
 	let recipients: string[]
 	let amounts: bigint[]
@@ -149,7 +145,6 @@ export function parseClWithdrawRequest(body: unknown, vdr: string, chainId: numb
 	}
 	for (let i = 0; i < rows.length; i++) {
 		const row = rows[i]!
-		if (!reviewed.has(recipients[i]!.toLowerCase())) throw denied('CL withdraw array element is outside the reviewed set', { reason: 'policy' })
 		if (recipients[i] !== row.to || amounts[i] !== row.amountWei || amounts[i]! <= 0n) {
 			throw invalid('CL withdraw array element does not match its row')
 		}

@@ -152,7 +152,7 @@ const batchRule = (maxItems = 50) => ({
 	selectors: ['withdrawNativeBatch(address[],uint256[])'],
 	maxValueWei: '0',
 	maxGas: 1000000,
-	args: { '0': { itemsIn: [POOL, PROJECT], minItems: 1, maxItems }, '1': { minItems: 1, maxItems } },
+	args: { '0': { minItems: 1, maxItems }, '1': { minItems: 1, maxItems } },
 	equalArrays: [0, 1],
 })
 const singleRule = { to: CONTRACT, selectors: ['withdrawNative(address,uint256)'], maxValueWei: '0', maxGas: 200000, args: { '0': { in: [POOL, PROJECT] } } }
@@ -381,11 +381,16 @@ test('waiting requests above the limit are refused with QUEUE_FULL and nothing i
 	assert.equal(signatures.count, 0, 'no keyring signature for a queue-full refusal')
 })
 
-test('an array element outside the reviewed set is refused before any signature', async (t) => {
+test('a recipient outside the old reviewed set is accepted and handed over once (the signer checks no recipient set)', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const rows = [rowAt(20), rowAt(21)]
-	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor(rows, {}, [POOL, OUTSIDE]) as never, AUTH, WORK), refusal(ErrorCode.POLICY_DENIED))
+	const request = requestFor([{ ...rows[0]!, to: OUTSIDE }, rows[1]!])
+	const sends = recordSends(internals)
+	const result = await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
+	assert.equal((result as { status?: unknown }).status, 'ACCEPTED')
+	await waitUntil(() => sends.length >= 1, 5000)
+	assert.equal(sends.length, 1, 'exactly one hand-off to the transaction manager')
 	assert.equal(signatures.count, 0, 'keyring signature count stays 0')
 	assert.equal(raws.length, 0)
 	assert.equal(internals.clWithdrawPending, 0)
@@ -583,11 +588,11 @@ test('a request whose target is not the configured VDR is POLICY_DENIED with rea
 	assert.equal(internals.clWithdrawPending, 0)
 })
 
-test('an array element outside the reviewed set is POLICY_DENIED with reason policy, and nothing is signed', async (t) => {
+test('an array element that differs from its row is INVALID_PARAMS at intake, and nothing is signed', async (t) => {
 	const { svc, internals, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const rows = [rowAt(20), rowAt(21)]
-	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor(rows, {}, [POOL, OUTSIDE]) as never, AUTH, WORK), reasonOf(ErrorCode.POLICY_DENIED, 'policy'))
+	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor(rows, {}, [POOL, OUTSIDE]) as never, AUTH, WORK), refusal(ErrorCode.INVALID_PARAMS))
 	assert.equal(signatures.count, 0)
 	assert.equal(internals.clWithdrawPending, 0)
 })

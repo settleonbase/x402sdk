@@ -112,8 +112,9 @@ test('a reserved settlement refused at its first broadcast stays sent, replays o
 	const fence = { withWork: async (_route: unknown, callback: (work: ScopeWork) => unknown) => callback({ effect: (_key: string, run: () => unknown) => run() } as unknown as ScopeWork) }
 	const counters: Counters = { signs: 0, broadcasts: [] }
 	const txm = managerFor(dir, signer, counters, { balance: CNET }, fence)
-	const ledger = { isQueued: () => false, beginSigning: noop, recordSigned: noop, walletHasUncertainClaim: () => false }
-	txm.setClAdmission(ledger as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), undefined, true)
+	// The failure record and the cleared last failure are fixture no-ops here: this case checks the send, not the record.
+	const ledger = { isQueued: () => false, beginSigning: noop, recordSigned: noop, noteFailure: noop, clearLastFailure: noop, walletHasUncertainClaim: () => false }
+	txm.setClAdmission(ledger as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), true)
 	const provider = txm.provider(CHAIN)
 	let refuse = true
 	let receipt: unknown = null
@@ -178,7 +179,7 @@ test('a settlement replay refused for insufficient funds stays sent and replays 
 	writeFileSync(join(dir, 'journal'), `${JSON.stringify(row)}\n`)
 	const counters: Counters = { signs: 0, broadcasts: [] }
 	const txm = managerFor(dir, signer, counters, { balance: 0n }, fence)
-	txm.setClAdmission({ recordSigned: () => undefined } as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), undefined, true)
+	txm.setClAdmission({ recordSigned: () => undefined } as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), true)
 	const provider = txm.provider(CHAIN)
 	const refuse = async (raw: string) => {
 		counters.broadcasts.push(raw)

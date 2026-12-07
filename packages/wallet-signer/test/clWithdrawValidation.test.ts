@@ -55,14 +55,28 @@ test('the business key follows the rows, not the array, so a restart or another 
 	assert.notEqual(first.key, changed, 'one changed amount changes the key')
 })
 
-test('an array element outside the reviewed set is refused, even when the rows are reviewed', () => {
-	// The rows name the reviewed recipients; only the array element is replaced, so the array check is the one that fails.
-	refused(() => parseClWithdrawRequest(body([R1, R2], {}, [POOL, OUTSIDE]), VDR, CHAIN), ErrorCode.POLICY_DENIED)
+test('an array element that differs from its row is refused as INVALID_PARAMS, whatever the recipient set', () => {
+	// The rows name POOL and PROJECT; only the array element is replaced, so the element-to-row check is the one that fails.
+	refused(() => parseClWithdrawRequest(body([R1, R2], {}, [POOL, OUTSIDE]), VDR, CHAIN), ErrorCode.INVALID_PARAMS)
 })
 
-test('a row outside the reviewed set is refused', () => {
+test('a row recipient outside the old reviewed set is accepted, in its row and in its array element alike', () => {
 	const outside = { ...R2, to: OUTSIDE }
-	refused(() => parseClWithdrawRequest(body([R1, outside]), VDR, CHAIN), ErrorCode.POLICY_DENIED)
+	const identity = parseClWithdrawRequest(body([R1, outside]), VDR, CHAIN)
+	assert.equal(identity.recipients[1]!.toLowerCase(), OUTSIDE)
+	assert.equal(identity.rows[1]!.to.toLowerCase(), OUTSIDE)
+})
+
+test('a malformed recipient in a row is still refused as INVALID_PARAMS', () => {
+	const rows = [R1, R2].map((row) => ({ blockNumber: row.blockNumber, withdrawalIndex: row.withdrawalIndex, to: row.to, amountWei: row.amountWei.toString() }))
+	rows[1] = { ...rows[1]!, to: 'not-an-address' }
+	refused(() => parseClWithdrawRequest({ ...body([R1, R2]), clWithdrawRows: rows }, VDR, CHAIN), ErrorCode.INVALID_PARAMS)
+})
+
+test('a zero recipient is accepted: the signer adds no recipient rule on the CL line', () => {
+	const zero = '0x0000000000000000000000000000000000000000'
+	const identity = parseClWithdrawRequest(body([R1, { ...R2, to: zero }]), VDR, CHAIN)
+	assert.equal(identity.rows[1]!.to, zero)
 })
 
 test('the array length differing from the row count is refused', () => {
