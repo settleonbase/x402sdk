@@ -500,6 +500,9 @@ export const CL_FAILURE_REASON_MAX = 200
 /** The last failure of a parent. `hash` is present only for a failure that has a transaction. */
 export type ClFailureNote = { hash?: string; reason: string; at: number }
 
+/** The message prefixes of the STOP observation refusals. The send path raises them with no reason, so the message is what names them. */
+const CL_STOP_MESSAGE_PREFIXES = ['Claim STOP', 'CL STOP', 'CL route or STOP'] as const
+
 /**
  * The reason a settlement failure records, or undefined when the error is not a failure of the parent. Only a refusal (POLICY_DENIED) is one:
  * gas price, rate, budget and STOP observation waits are retried in the cluster and never reach the record.
@@ -509,7 +512,10 @@ export function clParentFailureReason(error: unknown): string | undefined {
 	const reason = (error.data as { reason?: unknown } | undefined)?.reason
 	// A STOP observation failure met in the background is a wait: the parent is retried, and nothing is recorded.
 	if (reason === 'stop') return undefined
-	return typeof reason === 'string' ? reason : error.message
+	if (typeof reason === 'string') return reason
+	// A STOP observation failure met on the send path carries no reason, but its message names the observation: the same wait.
+	if (CL_STOP_MESSAGE_PREFIXES.some((prefix) => error.message.startsWith(prefix))) return undefined
+	return error.message
 }
 
 export class ClAdmission {

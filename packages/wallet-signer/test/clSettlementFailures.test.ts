@@ -105,8 +105,10 @@ type Internals = {
 	takeRate(client: string, array: string, rate?: unknown): void
 	openClStop(request: unknown, forSigning?: boolean): unknown
 	runClChild(job: unknown, work: unknown): Promise<unknown>
+	sendClChild(job: unknown, plan: unknown): Promise<void>
 	dispatchClJobs(): void
 	clWorker: unknown
+	clCluster: { run(id: string, send: (wallet: string, lease: { occupy(): void }) => Promise<void>): Promise<void>; wake(): void }
 	clActiveChildren: Set<string>
 	clStop: { withWork(scope: unknown, run: (work: unknown) => Promise<unknown>): Promise<unknown> }
 	audit: { write(event: unknown): void }
@@ -290,6 +292,14 @@ test('gas price, rate, budget and STOP waits are not failures; a refusal of the 
 	assert.equal(clParentFailureReason(new Error('plain failure')), undefined)
 	assert.equal(clParentFailureReason(denied('Claim STOP is active', { reason: 'stop' })), undefined)
 	assert.equal(clParentFailureReason(denied('CL route is closed', { reason: 'route' })), 'route')
+	assert.equal(clParentFailureReason(denied('CL signer policy must define a positive maximum gas')), 'CL signer policy must define a positive maximum gas')
+})
+
+test('a STOP observation failure met on the send path is a wait even without a reason, and a refusal naming no STOP observation is still recorded', () => {
+	// The send path raises these refusals without a reason. Their messages name the STOP observation, so they are waits and never reach the record.
+	for (const message of ['Claim STOP state unavailable', 'CL STOP observation unavailable', 'CL route or STOP observation is unavailable', 'CL STOP state binding is unknown']) {
+		assert.equal(clParentFailureReason(denied(message)), undefined, message)
+	}
 	assert.equal(clParentFailureReason(denied('CL signer policy must define a positive maximum gas')), 'CL signer policy must define a positive maximum gas')
 })
 
@@ -515,4 +525,69 @@ test('a refusal of the parent met in the background is recorded with its message
 	internal.policy.checkCall = () => ({ grant: {}, maxGas: undefined })
 	await dispatchOnce(internal)
 	assert.equal(internal.clAdmission.failureOf(CLIENT, r.idempotencyKey).lastFailure?.reason, 'CL signer policy must define a positive maximum gas')
+})
+
+test('a STOP recheck that fails after the lease is refused as stop when the child is prepared', async (t) => {
+	const { internal } = await routed(t)
+	const r = guardedRequest([[100, 101, 2n * cnet], [100, 102, 2n * cnet]])
+	const job = queuedJob(internal, r)
+	internal.policy.checkCall = () => ({ grant: {}, maxGas: '100000', method: 'settleNodeRewardsGuarded', args: {} })
+	internal.openClStop = () => ({ recheck: async () => { throw denied('Claim STOP state unavailable') }, close: () => undefined })
+	await assert.rejects(internal.runClChild(job, passThroughWork), (error: unknown) => {
+		assert.equal(reasonOfRefusal(error), 'stop')
+		return true
+	})
+})
+
+test('a STOP failure at the send step is refused as stop, and the background send records nothing', async (t) => {
+	const { internal } = await routed(t)
+	const r = guardedRequest([[100, 103, 2n * cnet], [100, 104, 2n * cnet]])
+	const job = queuedJob(internal, r)
+	const plan = { request: {} as never, limits: new Map() }
+	internal.clCluster = { run: async (_id, send) => send(wallet, { occupy: () => undefined }), wake: () => undefined }
+	internal.openClStop = () => ({ recheck: async () => { throw denied('Claim STOP state unavailable') }, close: () => undefined })
+	await assert.rejects(internal.sendClChild(job, plan), (error: unknown) => {
+		assert.equal(reasonOfRefusal(error), 'stop')
+		return true
+	})
+	// A STOP binding that cannot be made at the send step is the same wait.
+	internal.openClStop = () => { throw denied('CL STOP state binding is unknown') }
+	await assert.rejects(internal.sendClChild(job, plan), (error: unknown) => {
+		assert.equal(reasonOfRefusal(error), 'stop')
+		return true
+	})
+	// Through the background dispatch the child is prepared by a stand-in, and the real send step refuses it as a wait.
+	internal.openClStop = () => ({ recheck: async () => { throw denied('Claim STOP state unavailable') }, close: () => undefined })
+	internal.runClChild = async () => plan
+	const events = await dispatchOnce(internal)
+	assert.ok(events.some((event) => (event as { event?: string }).event === 'cl.job.wait'), 'the background wait is audited')
+	assert.deepEqual(internal.clAdmission.failureOf(CLIENT, r.idempotencyKey), {}, 'the parent records no failure')
+})
+
+test('a STOP recheck that fails on the acceptance path is refused as stop, and nothing is admitted', async (t) => {
+	const { svc, internal } = await routed(t)
+	internal.policy.checkCall = () => ({ grant: {}, maxGas: '100000' })
+	internal.openClStop = () => ({ recheck: async () => { throw denied('Claim STOP state unavailable') }, close: () => undefined })
+	const r = guardedRequest([[100, 105, 2n * cnet], [100, 106, 2n * cnet]])
+	const params = {
+		keyArray: ARRAY, to: CONTRACT, data: r.data, value: '0', chainId: CHAIN, idempotencyKey: r.idempotencyKey,
+		admissionVersion: CL_JOB_VERSION, clSourceRows: r.sources,
+	}
+	const authentication = { nonce: '0x' + '03'.repeat(16), signedAt: Date.now(), generation: 'g1' }
+	await assert.rejects(svc.acceptClPayment(CLIENT, params as never, authentication as never, passThroughWork), (error: unknown) => {
+		assert.equal(reasonOfRefusal(error), 'stop')
+		return true
+	})
+	assert.equal(internal.clAdmission.nextJobs(1).length, 0, 'a refused request is not admitted')
+})
+
+test('an untrusted journal keeps the last failure of a parent whose rows are all paid, since no row of it is trusted', async (t) => {
+	const { svc, internal } = await routed(t)
+	const parent = parentOf()
+	internal.clAdmission.noteFailure({ client: CLIENT, paymentKey: parent.paymentKey }, 'node error text')
+	internal.clAdmission.jobStatus = () => ({ status: 'SETTLED', rows: [{ eventKey: '0x01', status: 'PAID', txHash: HASH }] })
+	internal.txm.clJournalTrusted = false
+	const untrusted = svc.getClPaymentProof(CLIENT, parent, true) as { status: string; lastFailure?: { reason: string } }
+	assert.equal(untrusted.status, 'UNKNOWN_UNTRUSTED')
+	assert.equal(untrusted.lastFailure?.reason, 'node error text', 'an untrusted parent keeps its last failure')
 })

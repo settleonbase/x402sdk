@@ -1031,10 +1031,11 @@ export class SignerService {
 		}
 		const status = this.clAdmission.jobStatus({ client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint })
 		const failure = this.clAdmission.failureOf(client, p.paymentKey)
-		// A settled parent, or one whose rows are all paid or skipped, is finished: its last failure is no longer reported. A parent with no rows is not.
-		const finished = status.status === 'SETTLED' || (status.rows.length > 0 && status.rows.every((row) => row.status === 'PAID' || row.status === 'SKIPPED'))
-		const reported = finished && failure.lastFailure !== undefined ? { ...(failure.failures !== undefined ? { failures: failure.failures } : {}) } : failure
 		const trusted = this.txm.clJournalTrustedNow()
+		// A settled parent, or one whose rows are all paid or skipped, is finished on a trusted journal: its last failure is no longer reported.
+		// An untrusted journal reports its last failure, and a parent with no rows is not finished.
+		const finished = trusted && (status.status === 'SETTLED' || (status.rows.length > 0 && status.rows.every((row) => row.status === 'PAID' || row.status === 'SKIPPED')))
+		const reported = finished && failure.lastFailure !== undefined ? { ...(failure.failures !== undefined ? { failures: failure.failures } : {}) } : failure
 		// A HELD row with its transaction is a reverted child, the only row reason in this method.
 		const rows = trusted
 			? status.rows.map((row) => row.status === 'HELD' && row.txHash !== undefined ? { ...row, reason: 'reverted' } : row)
