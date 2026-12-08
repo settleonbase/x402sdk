@@ -195,13 +195,12 @@ function assertSafeObjectTree(dir) {
 	}
 	visit(dir)
 }
-function prepareIsolatedGitRepo(base, storage) {
+async function prepareIsolatedGitRepo(base, storage, env) {
 	assertSafeObjectTree(storage.objects)
 	const isolated = path.join(base, 'isolated-object-repo.git')
-	fs.mkdirSync(isolated, { mode: 0o700 })
+	await checked('git', ['init', '--bare', '--initial-branch=frozen-qa-isolated', '--object-format=sha1', isolated], { cwd: base, env, category: 'git-init-isolated', stage: 'isolated-repository-init', timeoutMs: CHILD_TIMEOUT_MS, path: 'tree-out/isolated-object-repo.git' })
+	fs.rmSync(path.join(isolated, 'objects'), { recursive: true, force: true })
 	fs.symlinkSync(storage.objects, path.join(isolated, 'objects'), 'dir')
-	fs.writeFileSync(path.join(isolated, 'config'), '[core]\n\trepositoryformatversion = 0\n\tbare = true\n', { mode: 0o600, flag: 'wx' })
-	fs.writeFileSync(path.join(isolated, 'HEAD'), 'ref: refs/heads/frozen-qa-isolated\n', { mode: 0o600, flag: 'wx' })
 	return isolated
 }
 function canonicalExistingOrParent(input) {
@@ -672,11 +671,11 @@ async function main(argv) {
 	if (!args.work) fs.mkdirSync(base, { recursive: false })
 	activeBase = base
 	activeBaseCreated = !args.work
-	const isolatedRepo = prepareIsolatedGitRepo(base, storage)
 	const envRoot = path.join(base, 'git-home')
 	fs.mkdirSync(envRoot)
 	fs.writeFileSync(path.join(envRoot, 'gitconfig-empty'), '')
 	const env = gitConfigEnv(envRoot)
+	const isolatedRepo = await prepareIsolatedGitRepo(base, storage, env)
 	const commitType = (await git(isolatedRepo, ['cat-file', '-t', args.commit], env)).toString('utf8').trim()
 	if (commitType !== 'commit') throw new Error(`requested OID is not directly a commit object: type=${commitType || 'missing'}`)
 	const commitBytes = await git(isolatedRepo, ['cat-file', 'commit', args.commit], env)
