@@ -13,6 +13,7 @@ const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawn } = require('node:child_process')
+const { REF_CODES, validateRemoteRef } = require('./release-gate/report-contract.cjs')
 
 const say = (s) => process.stdout.write(`[frozen-qa] ${s}\n`)
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex')
@@ -410,13 +411,14 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 	{
 		const mismatchRef = 'refs/heads/main'
 		if (args.ref === mismatchRef) throw new Error('NC-D facility cannot use the same main ref as the positive input')
-		const remoteSha = await gitRemote(args.remote, mismatchRef, remoteHome, remoteEnv)
-		if (!/^[0-9a-f]{40}$/.test(remoteSha) || remoteSha === args.commit) throw new Error(`NC-D facility requires an existing different main commit; got ${remoteSha}`)
+		const probe = validateRemoteRef({ remote: args.remote, ref: mismatchRef, expectedOid: args.commit }, await gitRemoteReadback(args.remote, mismatchRef, remoteHome, remoteEnv))
+		if (probe.code !== REF_CODES.MISMATCH || !/^[0-9a-f]{40}$/.test(probe.actualOid)) throw new Error(`NC-D facility requires an existing different main commit; got code=${probe.code}`)
+		const remoteSha = probe.actualOid
 		const childWork = path.join(tempRoot, 'fixture-NC-D-work')
 		fs.mkdirSync(childWork)
 		const r = await run(process.execPath, [__filename, args.commit, '--remote', args.remote, '--ref', mismatchRef, '--work', childWork], { cwd: repo, env, category: 'checker-entry-negative-control', stage: 'NC-D-main-ref-mismatch', timeoutMs: 30000, path: mismatchRef })
 		const out = `${r.stdout.toString('utf8')}${r.stderr.toString('utf8')}`
-		const expected = `remote ref mismatch: remote=${args.remote} ref=${mismatchRef} reads=${remoteSha} requested=${args.commit}`
+		const expected = `REF_MISMATCH: remote ref mismatch: ${mismatchRef} expected ${args.commit}, got ${remoteSha}`
 		const caught = r.status === 1 && !r.timedOut && out.includes(expected) && out.includes('[frozen-qa] RESULT FAIL')
 		printControl('NC-D', `main-entry ${mismatchRef} requested=${args.commit}`, 'FAIL with exact ref mismatch after commit/checker validation', r.timedOut ? 'TIMEOUT facility failure' : `exit=${r.status}; diagnostic=${out.includes(expected) ? expected : 'MISSING'}`, caught)
 		controls.push(caught)
@@ -641,12 +643,19 @@ async function git(repo, args, env, cwd) {
 	const result = await checked('git', [`--git-dir=${repo}`, ...args], { cwd: cwd || repo, env, category: 'isolated-git', stage: args[0], timeoutMs: CHILD_TIMEOUT_MS })
 	return result
 }
-async function gitRemote(remote, ref, cwd, env) {
-	const result = await checked('git', ['ls-remote', '--exit-code', remote, ref], { cwd, env, category: 'git-ls-remote-anonymous', stage: 'anonymous-remote-readback', path: ref, timeoutMs: 60000 })
-	const rows = result.toString('utf8').trim().split(/\r?\n/).filter(Boolean).map((line) => line.split(/\s+/))
-	const exact = rows.filter((row) => row.length === 2 && row[1] === ref)
-	if (exact.length !== 1) throw new Error(`remote ref does not have exactly one exact row: ${ref}`)
-	return exact[0][0]
+// 匿名读回只取原始进程结果；分类统一交给共用模块 validateRemoteRef，
+// 拒因以结构化 code 前缀输出（REF_MISMATCH / REF_ABSENT / REF_UNREADABLE 等）。
+async function gitRemoteReadback(remote, ref, cwd, env) {
+	const remoteEnv = { ...env, GIT_CEILING_DIRECTORIES: path.dirname(cwd), GIT_ALLOW_PROTOCOL: 'https' }
+	return run('git', ['-c', 'credential.helper=', '-c', 'http.sslVerify=true', '-c', 'http.followRedirects=false', 'ls-remote', '--exit-code', '--refs', remote, ref], { cwd, env: remoteEnv, category: 'git-ls-remote-anonymous', stage: 'anonymous-remote-readback', path: ref, timeoutMs: 60000 })
+}
+function remoteVerdictError(verdict) {
+	return Object.assign(new Error(`${verdict.code}: ${verdict.message}`), { code: verdict.code })
+}
+async function gitRemote(remote, ref, expectedOid, cwd, env) {
+	const verdict = validateRemoteRef({ remote, ref, expectedOid }, await gitRemoteReadback(remote, ref, cwd, env))
+	if (!verdict.ok) throw remoteVerdictError(verdict)
+	return verdict.actualOid
 }
 async function main(argv) {
 	const args = parseArgs(argv)
@@ -688,6 +697,9 @@ async function main(argv) {
 	if (!/\.git$/.test(args.remote) || !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.git$/.test(args.remote)) throw new Error('registered remote must be a public HTTPS GitHub repository URL')
 	const refCheck = await git(isolatedRepo, ['check-ref-format', args.ref], env)
 	if (!refCheck) throw new Error(`invalid Git branch ref: ${args.ref}`)
+	// 联网前预检：非完整 refs/heads（如 tag）及非登记远端在共用模块内即拒绝，不进入传输。
+	const preflight = validateRemoteRef({ remote: args.remote, ref: args.ref, expectedOid: args.commit }, null)
+	if (preflight.code === REF_CODES.INVALID || preflight.code === REF_CODES.UNREGISTERED) throw remoteVerdictError(preflight)
 
 	const remoteHome = path.join(base, 'remote-home')
 	fs.mkdirSync(remoteHome)
@@ -703,8 +715,7 @@ async function main(argv) {
 	}, TOTAL_TIMEOUT_MS)
 	try {
 		fs.mkdirSync(handoff)
-		const refSha = await gitRemote(args.remote, args.ref, remoteHome, remoteEnv)
-		if (refSha !== args.commit) throw new Error(`remote ref mismatch: remote=${args.remote} ref=${args.ref} reads=${refSha} requested=${args.commit}`)
+		const refSha = await gitRemote(args.remote, args.ref, args.commit, remoteHome, remoteEnv)
 		say(`CHECKER_VERSION=${CHECKER_VERSION} remote=${args.remote} full-ref=${args.ref} OID=${args.commit}`)
 		const commitTree = (await git(isolatedRepo, ['rev-parse', `${args.commit}^{tree}`], env)).toString('utf8').trim()
 		if (commitTree !== commitTreeLine[1]) throw new Error('commit tree header differs from the resolved commit tree; object replacement or repository corruption suspected')
