@@ -225,6 +225,7 @@ export class ClGasStandbyGate {
 	 * Higher gates are judged first: a request they hold back is not judged for standby and changes nothing.
 	 * Entry to standby is judged on the request's own market price. Release needs the head,
 	 * no higher gate held and, in standby, an unused window that has come due.
+	 * In standby an uncapped head is released at once, without a window (J985 H5③).
 	 */
 	decideLease(input: {
 		now: number
@@ -254,6 +255,13 @@ export class ClGasStandbyGate {
 		}
 
 		if (!this.active) {
+			this.lease(input.requestId)
+			return { action: 'lease', slot: 'none', relaxes: [], alerts: [] }
+		}
+
+		// J985 H5③: an uncapped head (capWei null, stored at admit) is released in standby at once.
+		// It takes no window and changes no state. Vetoes above and the FIFO check already came first.
+		if (this.waiting[0].capWei === null) {
 			this.lease(input.requestId)
 			return { action: 'lease', slot: 'none', relaxes: [], alerts: [] }
 		}
@@ -313,6 +321,9 @@ export class ClGasStandbyGate {
 			return { action: 'sign', slot: 'none', relaxes: [], alerts: [] }
 		}
 
+		// J985 H5③: an uncapped leased request signs in standby at once, without a window.
+		// The vetoes above (locked, line standby) still come first.
+		if (this.leased.get(input.requestId)?.capWei === null) return { action: 'sign', slot: 'none', relaxes: [], alerts: [] }
 		if (own !== null) return { action: 'sign', slot: 'reserved', relaxes: ['gas_price_cap'], alerts: [] }
 		this.requeue(input.requestId)
 		return { action: 'requeue', reason: 'gas_standby', consumesNonce: false, countsFailure: false, withdrawn: false, alerts: [] }
