@@ -202,6 +202,121 @@ export function clReceiptSkippedKeys(to: string, data: string, logs: readonly { 
 	}
 	return [...skipped]
 }
+export type ClEvidenceReason = 'duplicate' | 'conflict' | 'decode_failure' | 'field_mismatch' | 'suspicious_attribution' |
+	'durable_child_conflict' | 'duplicate_terminal_settled' | 'missing_evidence' | 'key_set_unavailable' | 'transaction_mismatch' | 'journal_untrusted' | 'commit_failed' | 'legacy_reason_missing'
+function isClEvidenceReason(value: unknown): value is ClEvidenceReason {
+	switch (value) {
+		case 'duplicate': case 'conflict': case 'decode_failure': case 'field_mismatch': case 'suspicious_attribution':
+		case 'durable_child_conflict': case 'duplicate_terminal_settled': case 'missing_evidence': case 'key_set_unavailable':
+		case 'transaction_mismatch': case 'journal_untrusted': case 'commit_failed': case 'legacy_reason_missing': return true
+		default: return false
+	}
+}
+const REPAIRABLE_CL_EVIDENCE_REASONS = new Set<ClEvidenceReason>([
+	'decode_failure','field_mismatch','suspicious_attribution','missing_evidence','key_set_unavailable',
+])
+export type ClRowClassification =
+	| { eventKey: string; result: 'PAID'; source: 'settled' | 'no_event' }
+	| { eventKey: string; result: 'SKIPPED'; source: 'beneficiary_mismatch' }
+	| { eventKey: string; result: 'UNPROVEN'; source: 'unproven'; reason: string; diagnosis?: string }
+
+/** Keep raw stored evidence, this observation's diagnosis, and an irreversible conflict as separate facts. */
+function decodeClEvidenceReason(storedValue: unknown, currentValue: unknown) {
+	const storedReason = typeof storedValue === 'string' ? storedValue : undefined
+	const currentReason = typeof currentValue === 'string' ? currentValue : undefined
+	return {
+		storedReason,
+		storedValue,
+		storedWasNull: storedValue === null,
+		knownStoredReason: isClEvidenceReason(storedReason) ? storedReason : undefined,
+		currentReason,
+		confirmedConflict: storedReason === 'duplicate_terminal_settled' || currentReason === 'duplicate_terminal_settled',
+	}
+}
+type ClReceiptLog = { address: string; topics: readonly string[]; data: string; removed?: boolean; transactionHash?: string; blockNumber?: number; blockHash?: string }
+export type ClReceiptIdentity = { hash: string; blockNumber: number; blockHash: string }
+export type ClExpectedChildRow = { eventKey: string; guardianId: bigint; amount: bigint; beneficiary: string }
+type ClStoredChildRow = { eventKey: string; blockNumber: number; amount: bigint }
+export type ClObservedTransactionIdentity = { chainId: number; from: string; to: string; nonce: number; value: string; data: string; hash: string }
+export type ClObservationRecordIdentity = { recordId: string; originalHash: string; signedByProcess: boolean }
+export type ClSettlementObservation = {
+	status: 'waiting' | 'proven' | 'classified' | 'reverted' | 'evidence_conflict' | 'commit_failed'
+	recordId: string
+	originalHash: string
+	signedByProcess: boolean
+	parent: { client: string; paymentKey: string; fingerprint: string }
+	child: { childId: string; indexes: number[] } | null
+	transaction: ClObservedTransactionIdentity
+	rows: readonly ClRowClassification[]
+	disputedKeys: readonly string[]
+	reason?: string
+	keySetReason?: 'key_set_unavailable'
+	conflicts?: readonly { client: string; paymentKey: string; childId: string; eventKey: string; transaction: ClObservedTransactionIdentity }[]
+}
+
+/** Pure classifier for one already-guarded, durable child execution. It never interprets a filtered log set as proof of silence. */
+export function classifyClChildReceipt(
+	to: string, data: string, logs: readonly ClReceiptLog[], expected: readonly ClExpectedChildRow[], receipt: ClReceiptIdentity,
+): ClRowClassification[] {
+	const failAll = (reason: ClEvidenceReason) => expected.map(({ eventKey }) => ({ eventKey, result: 'UNPROVEN' as const, source: 'unproven' as const, reason }))
+	let ids: readonly bigint[], amounts: readonly bigint[], keys: readonly string[], recipients: readonly string[]
+	try {
+		if (!isGuardedClSettlement(data)) return failAll('field_mismatch')
+		;[ids,amounts,keys,recipients] = decodePayment(data) as unknown as [readonly bigint[],readonly bigint[],readonly string[],readonly string[]]
+	} catch { return failAll('decode_failure') }
+	if (ids.length !== expected.length || amounts.length !== expected.length || keys.length !== expected.length || recipients.length !== expected.length ||
+		expected.some((row,i) => String(keys[i]).toLowerCase() !== row.eventKey.toLowerCase() || ids[i] !== row.guardianId || amounts[i] !== row.amount ||
+			String(recipients[i]).toLowerCase() !== row.beneficiary.toLowerCase())) return failAll('field_mismatch')
+	const byKey = new Map(expected.map((row) => [row.eventKey.toLowerCase(),row]))
+	const candidates = new Map<string,{ settled: Array<{ valid: boolean; reason?: ClEvidenceReason }>; skipped: Array<{ valid: boolean; reason?: ClEvidenceReason }> }>()
+	const suspicious = new Set<string>()
+	let unattributedSuspicion = false
+	for (const log of logs) {
+		if (log.address.toLowerCase() !== to.toLowerCase() || (log.topics[0]?.toLowerCase() !== settledTopic.toLowerCase() &&
+			log.topics[0]?.toLowerCase() !== skippedTopic.toLowerCase())) continue
+		const isSettled = log.topics[0]?.toLowerCase() === settledTopic.toLowerCase()
+		const key = log.topics[isSettled ? 3 : 2]?.toLowerCase()
+		if (!key || !byKey.has(key)) { unattributedSuspicion = true; continue }
+		const row = byKey.get(key)!
+		const eventRows = candidates.get(key) ?? { settled: [], skipped: [] }
+		const bucket = isSettled ? eventRows.settled : eventRows.skipped
+		candidates.set(key,eventRows)
+		if (log.removed === true || log.transactionHash?.toLowerCase() !== receipt.hash.toLowerCase() ||
+			log.blockNumber !== receipt.blockNumber || log.blockHash?.toLowerCase() !== receipt.blockHash.toLowerCase()) {
+			suspicious.add(key)
+			bucket.push({ valid:false,reason:'suspicious_attribution' })
+			continue
+		}
+		try {
+			if (isSettled) {
+				const event = settledEvent.decodeEventLog('NodeRewardSettled',log.data,log.topics)
+				const valid = event.guardianId === row.guardianId && event.amount === row.amount && BigInt(event.beneficiary) !== 0n &&
+					String(event.beneficiary).toLowerCase() === row.beneficiary.toLowerCase()
+				bucket.push(valid ? { valid:true } : { valid:false,reason:'field_mismatch' })
+			} else {
+				const event = skippedEvent.decodeEventLog('NodeRewardBeneficiaryMismatch',log.data,log.topics)
+				const valid = event.guardianId === row.guardianId && String(event.expectedBeneficiary).toLowerCase() === row.beneficiary.toLowerCase() &&
+					String(event.actualBeneficiary).toLowerCase() !== row.beneficiary.toLowerCase()
+				bucket.push(valid ? { valid:true } : { valid:false,reason:'field_mismatch' })
+			}
+		} catch { bucket.push({ valid:false,reason:'decode_failure' }) }
+	}
+	return expected.map(({ eventKey }): ClRowClassification => {
+		const key = eventKey.toLowerCase(), evidence = candidates.get(key)
+		if (suspicious.has(key)) return { eventKey,result:'UNPROVEN',source:'unproven',reason:'suspicious_attribution' }
+		if (!evidence) return unattributedSuspicion
+			? {eventKey,result:'UNPROVEN',source:'unproven',reason:'suspicious_attribution'}
+			: { eventKey,result:'PAID',source:'no_event' }
+		if (evidence.settled.length && evidence.skipped.length) return { eventKey,result:'UNPROVEN',source:'unproven',reason:'conflict' }
+		const bucket = evidence.settled.length ? evidence.settled : evidence.skipped
+		if (bucket.length > 1) return { eventKey,result:'UNPROVEN',source:'unproven',reason:'duplicate' }
+		if (!bucket[0]!.valid) return { eventKey,result:'UNPROVEN',source:'unproven',reason:bucket[0]!.reason ?? 'field_mismatch' }
+		return evidence.settled.length
+			? { eventKey,result:'PAID',source:'settled' }
+			: { eventKey,result:'SKIPPED',source:'beneficiary_mismatch' }
+	})
+}
+
 export function clReceiptMatches(to: string, data: string, logs: readonly { address: string; topics: readonly string[]; data: string }[]): boolean {
 	const proven = clReceiptPaymentKeys(to,data,logs)
 	return proven !== undefined && proven.length === decodePayment(data)[2].length
@@ -328,6 +443,29 @@ export function clSourceRows(data: string, source: unknown): Row[] {
 }
 
 const location = (dataDir: string): string => join(dataDir, 'cl-admission.sqlite')
+const CREATE_CL_REQUEST_ROWS = `CREATE TABLE cl_request_rows (
+	client TEXT NOT NULL, payment_key TEXT NOT NULL, event_key TEXT NOT NULL, block_number INTEGER NOT NULL, amount TEXT NOT NULL,
+	result TEXT CHECK(result IN ('PAID','SKIPPED','UNPROVEN')), source TEXT, tx_hash TEXT, reason TEXT,
+	PRIMARY KEY(client,payment_key,event_key), FOREIGN KEY(client,payment_key) REFERENCES requests(client,payment_key))`
+const CREATE_CL_REQUEST_ROWS_MARKER = `CREATE TABLE cl_request_rows_migration (
+	marker INTEGER NOT NULL PRIMARY KEY CHECK(marker=1))`
+const CREATE_CL_REQUEST_ROW_CONFLICTS = `CREATE TABLE cl_request_row_conflicts (
+	candidate_client TEXT NOT NULL, candidate_payment_key TEXT NOT NULL, candidate_fingerprint TEXT NOT NULL, candidate_child_id TEXT NOT NULL,
+	event_key TEXT NOT NULL, candidate_hash TEXT NOT NULL, candidate_transaction TEXT NOT NULL,
+	prior_client TEXT NOT NULL, prior_payment_key TEXT NOT NULL, prior_fingerprint TEXT NOT NULL, prior_child_id TEXT NOT NULL,
+	prior_hash TEXT NOT NULL, prior_transaction TEXT NOT NULL,
+	PRIMARY KEY(candidate_client,candidate_payment_key,candidate_child_id,event_key,prior_client,prior_payment_key,prior_child_id,prior_hash,candidate_hash))`
+const CREATE_CL_REQUEST_ROW_CONFLICTS_SEAL = `CREATE TABLE cl_request_row_conflicts_seal (
+	marker INTEGER NOT NULL PRIMARY KEY CHECK(marker=1), row_count INTEGER NOT NULL CHECK(row_count>0), content_hash TEXT NOT NULL)`
+const CONFLICT_COLUMNS = ['candidate_client','candidate_payment_key','candidate_fingerprint','candidate_child_id','event_key','candidate_hash','candidate_transaction',
+	'prior_client','prior_payment_key','prior_fingerprint','prior_child_id','prior_hash','prior_transaction'] as const
+const CONFLICT_PRIMARY_KEY = ['candidate_client','candidate_payment_key','candidate_child_id','event_key','prior_client','prior_payment_key','prior_child_id','prior_hash','candidate_hash'] as const
+const CONFLICT_ORDER = CONFLICT_PRIMARY_KEY.join(',')
+type ConflictRecord = Record<(typeof CONFLICT_COLUMNS)[number],string>
+type ConflictStore = {state:'pristine'|'ready'|'untrusted';rows:ConflictRecord[]}
+function conflictDigest(rows: readonly ConflictRecord[]): string {
+	return createHash('sha256').update(JSON.stringify(rows.map((row) => CONFLICT_COLUMNS.map((column) => row[column])))).digest('hex')
+}
 const CL_INSTANCE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
 export function initializeClAdmission(dataDir: string, config: ClAdmissionInitConfig, mode: ClAdmissionInitMode = 'new'): string {
@@ -364,7 +502,10 @@ export function initializeClAdmission(dataDir: string, config: ClAdmissionInitCo
 			CREATE TABLE blocked_sources (block_number INTEGER PRIMARY KEY);
 			CREATE TABLE migrated_holds (event_key TEXT PRIMARY KEY, tx_hash TEXT, FOREIGN KEY(event_key) REFERENCES events(event_key));
 			CREATE TABLE request_nonces (nonce TEXT PRIMARY KEY, signed_at INTEGER NOT NULL);
-			CREATE TABLE skipped_events (event_key TEXT PRIMARY KEY, tx_hash TEXT NOT NULL, FOREIGN KEY(event_key) REFERENCES events(event_key));`)
+			CREATE TABLE skipped_events (event_key TEXT PRIMARY KEY, tx_hash TEXT NOT NULL, FOREIGN KEY(event_key) REFERENCES events(event_key));
+			${CREATE_CL_REQUEST_ROWS};
+			${CREATE_CL_REQUEST_ROWS_MARKER};
+			INSERT INTO cl_request_rows_migration (marker) VALUES (1);`)
 		db.prepare('INSERT INTO identity VALUES (?,?,?,?,?,?)').run(config.ledgerId, CL_REWARD_WEI.toString(), null, instanceId, null,
 			mode === 'new' ? 'ready-new' : 'pending-import')
 		db.exec('COMMIT')
@@ -524,13 +665,112 @@ export function clParentFailureReason(error: unknown): string | undefined {
 	return error.message
 }
 
+function ensureClRequestRows(db: DatabaseSync, importMode: boolean): void {
+	const validate = (): { rows: boolean; marker: boolean } => {
+		const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((row) => row.name))
+		const required = ['identity','requests','preflights','events','jobs','children','paid_events',
+			...(importMode ? [] : ['migration_checkpoint','blocked_sources','migrated_holds','request_nonces','skipped_events'])]
+		if (!required.every((name) => tables.has(name))) throw new Error('CL admission accounting schema is incomplete')
+		const requestColumns = db.prepare('PRAGMA table_info(requests)').all() as { name: string; pk: number }[]
+		const requestNames = new Set(requestColumns.map((column) => column.name))
+		if (!['client','payment_key','fingerprint','state','wallet','nonce','hash'].every((name) => requestNames.has(name)) ||
+			requestColumns.find((column) => column.name === 'client')?.pk !== 1 || requestColumns.find((column) => column.name === 'payment_key')?.pk !== 2) {
+			throw new Error('CL legacy requests schema does not preserve the composite client/payment key')
+		}
+		const oldColumns: Record<string,string[]> = {
+			events:['event_key','block_number','amount','client','payment_key'], paid_events:['event_key','tx_hash'],
+			jobs:['client','payment_key','payload'], children:['client','payment_key','child_id','indexes','state','wallet','nonce','hash'],
+		}
+		for (const [table,names] of Object.entries(oldColumns)) {
+			const actual = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((column) => column.name))
+			if (!names.every((name) => actual.has(name))) throw new Error(`CL legacy ${table} schema is incomplete`)
+		}
+		const fkGroups = (table: string) => {
+			const rows = db.prepare(`PRAGMA foreign_key_list(${table})`).all() as {id:number;seq:number;table:string;from:string;to:string}[]
+			return new Map([...new Set(rows.map((row) => row.id))].map((id) => [id,rows.filter((row) => row.id === id).sort((a,b) => a.seq-b.seq)]))
+		}
+		const compositeFk = (table:string,target:string):boolean => {
+			const groups = [...fkGroups(table).values()]
+			return groups.length === 1 && groups[0]!.length === 2 && groups[0]![0]!.table === target && groups[0]![1]!.table === target &&
+				groups[0]![0]!.seq === 0 && groups[0]![1]!.seq === 1 && groups[0]![0]!.from === 'client' && groups[0]![0]!.to === 'client' &&
+				groups[0]![1]!.from === 'payment_key' && groups[0]![1]!.to === 'payment_key'
+		}
+		if (!compositeFk('events','requests') || !compositeFk('jobs','requests') || !compositeFk('children','jobs')) {
+			throw new Error('CL legacy accounting composite foreign keys are invalid')
+		}
+		const markerExists = tables.has('cl_request_rows_migration')
+		if (markerExists) {
+			const markerColumns = db.prepare('PRAGMA table_info(cl_request_rows_migration)').all() as { name: string; type: string; notnull: number; pk: number }[]
+			const markerDefinition = (db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='cl_request_rows_migration'").get() as { sql?: string } | undefined)?.sql ?? ''
+			if (markerColumns.length !== 1 || markerColumns[0]?.name !== 'marker' || markerColumns[0]?.type !== 'INTEGER' ||
+				markerColumns[0]?.notnull !== 1 || markerColumns[0]?.pk !== 1 || !markerDefinition.includes('CHECK(marker=1)') ||
+				db.prepare('PRAGMA foreign_key_list(cl_request_rows_migration)').all().length !== 0) {
+				throw new Error('CL request row migration marker schema is invalid')
+			}
+			const markerRows = db.prepare('SELECT marker FROM cl_request_rows_migration').all() as { marker: number }[]
+			if (markerRows.length !== 1 || markerRows[0]?.marker !== 1) throw new Error('CL request row migration marker schema is invalid')
+		}
+		if (!tables.has('cl_request_rows')) {
+			if (markerExists) throw new Error('CL S4 ledger has writes but its row evidence table is missing')
+			return { rows: false, marker: false }
+		}
+		const columns = db.prepare('PRAGMA table_info(cl_request_rows)').all() as { name: string; type: string; notnull: number; pk: number }[]
+		const expected = [
+			['client','TEXT',1,1],['payment_key','TEXT',1,2],['event_key','TEXT',1,3],['block_number','INTEGER',1,0],['amount','TEXT',1,0],
+			['result','TEXT',0,0],['source','TEXT',0,0],['tx_hash','TEXT',0,0],['reason','TEXT',0,0],
+		]
+		if (columns.length !== expected.length || expected.some(([name,type,notnull,pk],i) => {
+			const actual = columns[i]
+			return !actual || actual.name !== name || actual.type !== type || actual.notnull !== notnull || actual.pk !== pk
+		})) throw new Error('CL request row schema does not match the supported layout')
+		const foreignKeys = db.prepare('PRAGMA foreign_key_list(cl_request_rows)').all() as { id: number; seq: number; table: string; from: string; to: string }[]
+		const owner = foreignKeys.filter((row) => row.table === 'requests').sort((a,b) => a.seq - b.seq)
+		if (foreignKeys.length !== 2 || owner.length !== 2 || owner[0]?.id !== owner[1]?.id || owner[0]?.seq !== 0 || owner[1]?.seq !== 1 ||
+			owner[0]?.from !== 'client' || owner[0]?.to !== 'client' || owner[1]?.from !== 'payment_key' || owner[1]?.to !== 'payment_key') {
+			throw new Error('CL request row composite ownership foreign key is invalid')
+		}
+		const definition = (db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='cl_request_rows'").get() as { sql?: string } | undefined)?.sql ?? ''
+		if (!definition.includes("CHECK(result IN ('PAID','SKIPPED','UNPROVEN'))")) throw new Error('CL request row result constraint is invalid')
+		const uniqueIndexes = db.prepare('PRAGMA index_list(cl_request_rows)').all() as { name:string; unique:number; origin:string }[]
+		const primaryIndexes = uniqueIndexes.filter((index) => index.unique === 1 && index.origin === 'pk')
+		if (primaryIndexes.length !== 1) throw new Error('CL request row primary key index is invalid')
+		const primaryColumns = (db.prepare(`PRAGMA index_info("${primaryIndexes[0]!.name.replaceAll('"','""')}")`).all() as {seqno:number;name:string}[])
+			.sort((left,right) => left.seqno - right.seqno).map((column) => column.name)
+		if (primaryColumns.join(',') !== 'client,payment_key,event_key' || uniqueIndexes.some((index) => index.unique === 1 && index.origin !== 'pk')) {
+			throw new Error('CL request row has an unsupported extra unique index')
+		}
+		return { rows: true, marker: markerExists }
+	}
+	const initial = validate()
+	if (initial.rows !== initial.marker) throw new Error('CL S4 row schema is partial: row evidence and migration marker must exist together')
+	if (initial.rows && initial.marker) return
+	if (importMode) return
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		const current = validate()
+		if (current.rows !== current.marker) throw new Error('CL S4 row schema is partial inside migration lock')
+		if (!current.rows && !current.marker) {
+			db.exec(CREATE_CL_REQUEST_ROWS)
+			db.exec(CREATE_CL_REQUEST_ROWS_MARKER)
+			db.exec('INSERT INTO cl_request_rows_migration (marker) VALUES (1)')
+		}
+		db.exec('COMMIT')
+	} catch (error) { try { db.exec('ROLLBACK') } catch { /* The transaction may already have committed. */ } throw error }
+	const complete = validate()
+	if (!complete.rows || !complete.marker) throw new Error('CL request row table was not created')
+}
+
 export class ClAdmission {
 	private readonly db: DatabaseSync
 	/** Failure record per parent, keyed by client and payment key. Memory only: a restart forgets it. */
 	private readonly failures = new Map<string, { hashes: string[]; cancelledHashes: string[]; lastFailure?: ClFailureNote }>()
+	private readonly unpersistedConflictLocks = new Set<string>()
+	private readonly pendingConflictPairs = new Map<string,string[]>()
+	private readonly conflictPairsAfterCommit = new Map<string,string[]>()
+	private conflictStoreEverCommitted = false
+	private writeDepth = 0
 	private migrationWrite = false
 	private readonly importMode: boolean
-	private readonly legacyFloor?: number
 	constructor(dataDir: string, private readonly config: ClAdmissionConfig, mode: ClAdmissionOpenMode = 'runtime') {
 		this.importMode = mode === 'import'
 		const file = location(dataDir)
@@ -574,7 +814,6 @@ export class ClAdmission {
 				(typeof inheritedFloor !== 'number' || !Number.isSafeInteger(inheritedFloor) || inheritedFloor < 0)) {
 				throw new Error('CL admission legacy source boundary is malformed')
 			}
-			if (typeof inheritedFloor === 'number') this.legacyFloor = inheritedFloor
 			const migrationTables = new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[])
 				.map((row) => row.name))
 			if (!this.importMode && !['migration_checkpoint','blocked_sources','migrated_holds','request_nonces','skipped_events'].every((name) => migrationTables.has(name))) {
@@ -587,6 +826,7 @@ export class ClAdmission {
 					throw new Error('CL admission legacy identity binding is not complete')
 				}
 			}
+			ensureClRequestRows(this.db,this.importMode)
 		} catch (error) {
 			this.db.close()
 			throw error
@@ -700,17 +940,80 @@ export class ClAdmission {
 		if (this.importMode && !this.migrationWrite) throw new Error('CL migration-only handle cannot perform runtime admission')
 		try {
 			this.db.exec('BEGIN IMMEDIATE')
+			this.writeDepth++
 			try {
 				const result = action()
 				this.db.exec('COMMIT')
-				return result
+				this.writeDepth--
+				this.releaseCommittedConflictPairs()
+												return result
 			} catch (error) {
-				this.db.exec('ROLLBACK')
+				try { this.db.exec('ROLLBACK') } finally { this.writeDepth--; this.conflictPairsAfterCommit.clear() }
 				throw error
 			}
 		} catch (error) {
 			if (error instanceof SignerError) throw error
 			throw new SignerError(ErrorCode.UPSTREAM, 'CL admission ledger unavailable; retry status is unknown')
+		}
+	}
+
+	/** Called only after COMMIT: pairs persisted by that transaction leave the pending set, and a key stays locked while another pending pair holds it. */
+	private releaseCommittedConflictPairs(): void {
+		const committed = [...this.conflictPairsAfterCommit.keys()]
+		const keys = new Set([...this.conflictPairsAfterCommit.values()].flat())
+		this.conflictPairsAfterCommit.clear()
+		if (committed.length) this.conflictStoreEverCommitted = true
+		for (const pairId of committed) this.pendingConflictPairs.delete(pairId)
+		const stillHeld = new Set([...this.pendingConflictPairs.values()].flat())
+		for (const key of keys) if (!stillHeld.has(key)) this.unpersistedConflictLocks.delete(key)
+	}
+
+	private readConflictStore(): ConflictStore {
+		let ownsSnapshot = false
+		try {
+			if (!this.writeDepth) { this.db.exec('BEGIN'); ownsSnapshot = true }
+			const objects = this.db.prepare("SELECT name,type FROM sqlite_master WHERE name IN ('cl_request_row_conflicts','cl_request_row_conflicts_seal')").all() as {name:string;type:string}[]
+			const names = new Set(objects.map((object) => object.name))
+			if (!names.size) {
+				if (ownsSnapshot) this.db.exec('COMMIT')
+				return this.conflictStoreEverCommitted ? {state:'untrusted',rows:[]} : {state:'pristine',rows:[]}
+			}
+			if (objects.length !== 2 || objects.some((object) => object.type !== 'table') || !names.has('cl_request_row_conflicts') || !names.has('cl_request_row_conflicts_seal')) {
+				if (ownsSnapshot) this.db.exec('COMMIT')
+				return {state:'untrusted',rows:[]}
+			}
+			const columns = this.db.prepare('PRAGMA table_info(cl_request_row_conflicts)').all() as {name:string;type:string;notnull:number;pk:number}[]
+			const primary = columns.filter((column) => column.pk > 0).sort((a,b) => a.pk-b.pk).map((column) => column.name)
+			const sealColumns = this.db.prepare('PRAGMA table_info(cl_request_row_conflicts_seal)').all() as {name:string;type:string;notnull:number;pk:number}[]
+			if (columns.map((column) => column.name).join(',') !== CONFLICT_COLUMNS.join(',') || primary.join(',') !== CONFLICT_PRIMARY_KEY.join(',') ||
+				columns.some((column) => column.type.toUpperCase() !== 'TEXT' || column.notnull !== 1) ||
+				sealColumns.map((column) => column.name).join(',') !== 'marker,row_count,content_hash' ||
+				sealColumns.map((column) => column.type.toUpperCase()).join(',') !== 'INTEGER,INTEGER,TEXT' || sealColumns.some((column) => column.notnull !== 1) ||
+				sealColumns.filter((column) => column.pk > 0).map((column) => column.name).join(',') !== 'marker') {
+				if (ownsSnapshot) this.db.exec('COMMIT')
+				return {state:'untrusted',rows:[]}
+			}
+			const rows = this.db.prepare(`SELECT ${CONFLICT_COLUMNS.join(',')} FROM cl_request_row_conflicts ORDER BY ${CONFLICT_ORDER}`).all() as ConflictRecord[]
+			const seals = this.db.prepare('SELECT marker,row_count,content_hash FROM cl_request_row_conflicts_seal').all() as {marker:number;row_count:number;content_hash:string}[]
+			const validRows = rows.length > 0 && rows.every((row) => CONFLICT_COLUMNS.every((column) => typeof row[column] === 'string' && row[column].length > 0) && (() => {
+				try {
+					const candidate = JSON.parse(row.candidate_transaction) as ClObservedTransactionIdentity
+					const prior = JSON.parse(row.prior_transaction) as ClObservedTransactionIdentity
+					return /^0x[0-9a-f]{64}$/i.test(row.candidate_hash) && /^0x[0-9a-f]{64}$/i.test(row.prior_hash) &&
+						candidate.hash.toLowerCase() === row.candidate_hash.toLowerCase() && prior.hash.toLowerCase() === row.prior_hash.toLowerCase()
+				} catch { return false }
+			})())
+			if (!validRows || seals.length !== 1 || seals[0]!.marker !== 1 || seals[0]!.row_count !== rows.length ||
+				!/^([0-9a-f]{64})$/.test(seals[0]!.content_hash) || seals[0]!.content_hash !== conflictDigest(rows)) {
+				if (ownsSnapshot) this.db.exec('COMMIT')
+				return {state:'untrusted',rows:[]}
+			}
+			this.conflictStoreEverCommitted = true
+			if (ownsSnapshot) this.db.exec('COMMIT')
+			return {state:'ready',rows}
+		} catch {
+			if (ownsSnapshot) { try { this.db.exec('ROLLBACK') } catch { /* Snapshot was already aborted. */ } }
+			return {state:'untrusted',rows:[]}
 		}
 	}
 
@@ -722,8 +1025,8 @@ export class ClAdmission {
 			this.checkRows(rows)
 			this.db.prepare("INSERT INTO requests (client,payment_key,fingerprint,state) VALUES (?,?,?,'queued')")
 				.run(reservation.client, reservation.paymentKey, reservation.fingerprint)
-			const add = this.db.prepare('INSERT INTO events VALUES (?,?,?,?,?)')
-			for (const row of rows) add.run(row.eventKey, row.blockNumber, row.amount.toString(), reservation.client, reservation.paymentKey)
+			const add = this.db.prepare('INSERT INTO cl_request_rows (client,payment_key,event_key,block_number,amount) VALUES (?,?,?,?,?)')
+			for (const row of rows) add.run(reservation.client,reservation.paymentKey,row.eventKey,row.blockNumber,row.amount.toString())
 			this.clearPreflight(reservation)
 			return 'queued'
 		})
@@ -780,8 +1083,8 @@ export class ClAdmission {
 			const { client, paymentKey, fingerprint } = reservation
 			this.db.prepare("INSERT INTO requests (client,payment_key,fingerprint,state) VALUES (?,?,?,'queued')").run(client,paymentKey,fingerprint)
 			this.db.prepare('INSERT INTO jobs VALUES (?,?,?)').run(client,paymentKey,JSON.stringify(call))
-			const add = this.db.prepare('INSERT INTO events VALUES (?,?,?,?,?)')
-			for (const row of rows) add.run(row.eventKey,row.blockNumber,row.amount.toString(),client,paymentKey)
+			const add = this.db.prepare('INSERT INTO cl_request_rows (client,payment_key,event_key,block_number,amount) VALUES (?,?,?,?,?)')
+			for (const row of rows) add.run(client,paymentKey,row.eventKey,row.blockNumber,row.amount.toString())
 			this.addChild(reservation, rows.map((_row, i) => i))
 		})
 	}
@@ -873,8 +1176,14 @@ export class ClAdmission {
 		for (const child of children) {
 			if (typeof child.hash !== 'string' || !isCurrentTerminal(child.child_id, child.hash)) continue
 			const keys = (JSON.parse(child.indexes) as number[]).map((index) => String(eventKeys[index]).toLowerCase())
-			const resolved = keys.some((eventKey) => this.db.prepare('SELECT 1 FROM paid_events WHERE event_key=? UNION ALL SELECT 1 FROM skipped_events WHERE event_key=? LIMIT 1')
-				.get(eventKey,eventKey) !== undefined)
+			const resolved = keys.some((eventKey) => {
+				const rowEvidence = this.db.prepare("SELECT 1 FROM cl_request_rows WHERE client=? AND payment_key=? AND event_key=? AND result IS NOT NULL LIMIT 1")
+					.get(reservation.client,reservation.paymentKey,eventKey)
+				const oldOwnerEvidence = this.db.prepare(`SELECT 1 FROM events e LEFT JOIN paid_events p USING(event_key) LEFT JOIN skipped_events s USING(event_key)
+					WHERE e.client=? AND e.payment_key=? AND e.event_key=? AND (p.event_key IS NOT NULL OR s.event_key IS NOT NULL) LIMIT 1`)
+					.get(reservation.client,reservation.paymentKey,eventKey)
+				return rowEvidence !== undefined || oldOwnerEvidence !== undefined
+			})
 			if (resolved) continue
 			this.db.prepare("UPDATE children SET state='queued',wallet=NULL,nonce=NULL,hash=NULL WHERE client=? AND payment_key=? AND child_id=?")
 				.run(reservation.client,reservation.paymentKey,child.child_id)
@@ -933,20 +1242,31 @@ export class ClAdmission {
 		return matches.length === 1 ? matches[0]!.child_id : undefined
 	}
 
-	childPayees(reservation: ClReservation): { index: number; guardianId: bigint; beneficiary: string; eventKey: string }[] {
+	childPayees(reservation: ClReservation): { index: number; guardianId: bigint; amount: bigint; beneficiary: string; eventKey: string }[] {
 		const child = this.child(reservation)
 		const parent = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)
 		if (!child || !parent) throw new SignerError(ErrorCode.UPSTREAM,'CL child and parent binding unavailable')
 		const call = JSON.parse(String(parent.payload)) as ClJobCall
-		const [ids,,keys] = decodePayment(call.data)
+		const [ids,amounts,keys] = decodePayment(call.data)
 		return (JSON.parse(child.indexes) as number[]).map((index) => ({
-			index, guardianId: ids[index], beneficiary: call.sources[index]!.beneficiary, eventKey: String(keys[index]).toLowerCase(),
+			index, guardianId: ids[index], amount: amounts[index], beneficiary: call.sources[index]!.beneficiary, eventKey: String(keys[index]).toLowerCase(),
 		}))
 	}
 
 	private updateChild(reservation: ClReservation, state: ClChildRow['state'], hash?: string): void {
 		this.db.prepare('UPDATE children SET state=?,hash=COALESCE(?,hash) WHERE client=? AND payment_key=? AND child_id=?')
 			.run(state,hash ?? null,reservation.client,reservation.paymentKey,reservation.childId!)
+	}
+
+	/** Legacy rows that pair a paid and a skipped row for one key, or a local UNPROVEN row, bypass the S3 parent answer and go to S4's classification. */
+	private legacyRowsDiverge(reservation: ClReservation): boolean {
+		const migrated = this.db.prepare(`SELECT p.tx_hash AS paid_hash,s.tx_hash AS skipped_hash
+			FROM events e LEFT JOIN paid_events p USING(event_key) LEFT JOIN skipped_events s USING(event_key)
+			WHERE e.client=? AND e.payment_key=?`).all(reservation.client,reservation.paymentKey) as { paid_hash: unknown; skipped_hash: unknown }[]
+		if (migrated.some((row) => typeof row.paid_hash === 'string' && typeof row.skipped_hash === 'string')) return true
+		const local = this.db.prepare('SELECT result FROM cl_request_rows WHERE client=? AND payment_key=?')
+			.all(reservation.client,reservation.paymentKey) as { result: unknown }[]
+		return local.some((row) => row.result === 'UNPROVEN')
 	}
 
 	jobStatus(reservation: ClReservation): { status: ClJobStatus; rows: { eventKey: string; status: ClJobRowStatus; txHash?: string }[] } {
@@ -957,19 +1277,39 @@ export class ClAdmission {
 			const prior = this.prior(reservation)
 			const parentEvents = this.db.prepare('SELECT event_key FROM events WHERE client=? AND payment_key=? ORDER BY block_number,event_key')
 				.all(reservation.client,reservation.paymentKey) as { event_key: string }[]
-			if (prior && parentEvents.length && prior.hash) {
+			// A signed legacy parent is not answered as in flight here: its rows are classified below, so a row without proof stays UNKNOWN.
+			if (prior && parentEvents.length && prior.hash && prior.state !== 'signed' && !this.legacyRowsDiverge(reservation)) {
 				if (prior.state === 'queued') return { status: 'HELD', rows: parentEvents.map((row) => ({ eventKey: row.event_key, status: 'HELD' as const, txHash: prior.hash! })) }
-				if (prior.state === 'signed') return { status: 'PENDING', rows: parentEvents.map((row) => ({ eventKey: row.event_key, status: 'SIGNED' as const, txHash: prior.hash! })) }
 				if (prior.state === 'paid') return { status: 'SETTLED', rows: parentEvents.map((row) => ({ eventKey: row.event_key, status: 'PAID' as const, txHash: prior.hash! })) }
 			}
-			const migrated = this.db.prepare(`SELECT e.event_key,p.tx_hash AS paid_hash,h.event_key AS hold_key,h.tx_hash AS held_hash
-				FROM events e LEFT JOIN paid_events p USING(event_key) LEFT JOIN migrated_holds h USING(event_key)
+			const migrated = this.db.prepare(`SELECT e.event_key,p.tx_hash AS paid_hash,s.tx_hash AS skipped_hash,h.event_key AS hold_key,h.tx_hash AS held_hash
+				FROM events e LEFT JOIN paid_events p USING(event_key) LEFT JOIN skipped_events s USING(event_key) LEFT JOIN migrated_holds h USING(event_key)
 				WHERE e.client=? AND e.payment_key=? ORDER BY e.event_key`).all(reservation.client,reservation.paymentKey)
-			if (!migrated.length) return empty
-			const rows = migrated.map((row) => {
-				const hash = row.paid_hash ?? row.held_hash
-				return { eventKey: String(row.event_key), status: row.paid_hash ? 'PAID' as const : row.hold_key ? 'HELD' as const : 'UNKNOWN' as const,
-					...(typeof hash === 'string' ? { txHash: hash } : {}) }
+			const local = this.db.prepare('SELECT event_key,result,tx_hash FROM cl_request_rows WHERE client=? AND payment_key=? ORDER BY rowid')
+				.all(reservation.client,reservation.paymentKey)
+			const old = new Map(migrated.map((row) => [String(row.event_key),row]))
+			const current = new Map(local.map((row) => [String(row.event_key),row]))
+			const keys = [...new Set([...migrated.map((row) => String(row.event_key)),...local.map((row) => String(row.event_key))])]
+			if (!keys.length) return empty
+			const rows = keys.map((eventKey) => {
+				const localRow = current.get(eventKey), oldRow = old.get(eventKey)
+				const oldPaid = typeof oldRow?.paid_hash === 'string', oldSkipped = typeof oldRow?.skipped_hash === 'string'
+				if (oldPaid || oldSkipped) {
+					if (oldPaid && oldSkipped) return {eventKey,status:'UNKNOWN' as const,txHash:String(oldRow!.paid_hash)}
+					const result = oldPaid ? 'PAID' as const : 'SKIPPED' as const
+					if (localRow?.result !== result || localRow.tx_hash !== (oldPaid ? oldRow!.paid_hash : oldRow!.skipped_hash)) {
+						return {eventKey,status:result,txHash:String(oldPaid ? oldRow!.paid_hash : oldRow!.skipped_hash)}
+					}
+				}
+				if (localRow?.result === 'PAID' || localRow?.result === 'SKIPPED') return { eventKey,status:localRow.result as 'PAID'|'SKIPPED',
+					...(typeof localRow.tx_hash === 'string' ? {txHash:localRow.tx_hash} : {}) }
+				if (localRow?.result === 'UNPROVEN') return { eventKey,status:'UNKNOWN' as const,...(typeof localRow.tx_hash === 'string' ? {txHash:localRow.tx_hash} : {}) }
+				if (oldRow) {
+					const hash = oldRow.paid_hash ?? oldRow.skipped_hash ?? oldRow.held_hash
+					return { eventKey,status:oldRow.paid_hash ? 'PAID' as const : oldRow.skipped_hash ? 'SKIPPED' as const : oldRow.hold_key ? 'HELD' as const : 'UNKNOWN' as const,
+						...(typeof hash === 'string' ? {txHash:hash} : {}) }
+				}
+				return {eventKey,status:'UNKNOWN' as const}
 			})
 			return { status: rows.every((row) => row.status === 'PAID') ? 'SETTLED' : 'HELD', rows }
 		}
@@ -992,7 +1332,7 @@ export class ClAdmission {
 		}
 		for (const child of children) {
 			const state = String(child.state)
-			const status: ClJobRowStatus = state === 'paid' ? 'PAID' : state === 'signed' ? 'SIGNED' : (state === 'signing' || state === 'unknown') ? 'UNKNOWN' :
+			const status: ClJobRowStatus = state === 'paid' ? 'UNKNOWN' : state === 'signed' ? 'SIGNED' : (state === 'signing' || state === 'unknown') ? 'UNKNOWN' :
 				state === 'held' ? 'HELD' : 'PENDING'
 			for (const index of JSON.parse(String(child.indexes)) as number[]) {
 				if (projected.has(index)) return empty
@@ -1000,17 +1340,23 @@ export class ClAdmission {
 			}
 		}
 		if (projected.size !== eventKeys.length) return empty
+		const recorded = new Map(this.db.prepare('SELECT event_key,result,tx_hash FROM cl_request_rows WHERE client=? AND payment_key=?')
+			.all(reservation.client,reservation.paymentKey).map((row) => [String(row.event_key),{ result: row.result, hash: row.tx_hash }]))
+		// Historical global evidence is considered only through the original request's events ownership row.
 		const confirmed = new Map(this.db.prepare(`SELECT p.event_key,p.tx_hash FROM paid_events p JOIN events e USING(event_key)
 			WHERE e.client=? AND e.payment_key=?`).all(reservation.client,reservation.paymentKey).map((row) => [String(row.event_key),String(row.tx_hash)]))
 		const skipped = new Map(this.db.prepare(`SELECT p.event_key,p.tx_hash FROM skipped_events p JOIN events e USING(event_key)
 			WHERE e.client=? AND e.payment_key=?`).all(reservation.client,reservation.paymentKey).map((row) => [String(row.event_key),String(row.tx_hash)]))
 		const rows = Array.from(eventKeys, (key, i) => {
-			const eventKey = String(key)
-			const paidHash = confirmed.get(eventKey)
-			const skippedHash = skipped.get(eventKey)
-			if (paidHash && !skippedHash) return { eventKey, status: 'PAID' as const, txHash: paidHash }
-			if (skippedHash && !paidHash) return { eventKey, status: 'SKIPPED' as const, txHash: skippedHash }
-			return { eventKey, ...projected.get(i)! }
+			const eventKey = String(key), local = recorded.get(eventKey)
+			const paidHash = confirmed.get(eventKey), skippedHash = skipped.get(eventKey)
+			if (paidHash && skippedHash) return { eventKey,status:'UNKNOWN' as const,txHash:paidHash }
+			if (paidHash && (local?.result !== 'PAID' || local.hash !== paidHash)) return { eventKey,status:'PAID' as const,txHash:paidHash }
+			if (skippedHash && (local?.result !== 'SKIPPED' || local.hash !== skippedHash)) return { eventKey,status:'SKIPPED' as const,txHash:skippedHash }
+			if (local?.result === 'PAID') return { eventKey,status:'PAID' as const,...(typeof local.hash === 'string' ? { txHash:local.hash } : {}) }
+			if (local?.result === 'SKIPPED') return { eventKey,status:'SKIPPED' as const,...(typeof local.hash === 'string' ? { txHash:local.hash } : {}) }
+			if (local?.result === 'UNPROVEN') return { eventKey,status:'UNKNOWN' as const,...(typeof local.hash === 'string' ? { txHash:local.hash } : {}) }
+			return { eventKey,...projected.get(i)! }
 		})
 		const status = rows.every((row) => row.status === 'PAID') ? 'SETTLED' : rows.some((row) => row.status === 'UNKNOWN') ? 'UNKNOWN' :
 			rows.some((row) => row.status === 'PENDING' || row.status === 'SIGNED') ? 'PENDING' : 'HELD'
@@ -1018,16 +1364,13 @@ export class ClAdmission {
 	}
 
 	private checkRows(rows: readonly Row[]): void {
-		const blocked = this.db.prepare('SELECT 1 FROM blocked_sources WHERE block_number=?')
-		const unavailable = [...new Set(rows.map((row) => row.blockNumber))].filter((block) => blocked.get(block))
-		if (unavailable.length) throw refusal('key_conflict', 'CL source blocks have unresolved baseline reservations', unavailable)
-		const duplicate = this.db.prepare('SELECT 1 FROM events WHERE event_key=?')
-		// The signer keeps no per-block amount cap. The daemon's block admission is the authority.
+		// Cross-application source overlap is deliberately allowed. Batch-local uniqueness, amount and calldata binding are checked by clSourceRows.
+		const seen = new Set<string>()
 		for (const row of rows) {
-			if (this.legacyFloor !== undefined && row.blockNumber < this.legacyFloor) {
-				throw refusal('key_conflict', 'CL legacy source prefix remains unaccounted', [row.blockNumber])
+			if (seen.has(row.eventKey) || row.amount <= 0n || !Number.isSafeInteger(row.blockNumber) || row.blockNumber < 0) {
+				throw refusal('format','CL request rows are not a unique valid batch',[row.blockNumber])
 			}
-			if (duplicate.get(row.eventKey)) throw refusal('key_conflict', 'CL source event already reserved or paid', [row.blockNumber])
+			seen.add(row.eventKey)
 		}
 	}
 
@@ -1239,44 +1582,376 @@ export class ClAdmission {
 		else this.noteRevertedHash(reservation, paymentHash)
 	}
 
-	recordChildPayments(reservation: ClReservation, wallet: string, nonce: number, hash: string, provenKeys: readonly string[], skippedKeys: readonly string[] = [], executedData?: string): void {
-		this.write(() => {
+	private persistChildClassifications(reservation: ClReservation, child: ClChildRow, hash: string, classifications: readonly ClRowClassification[], storedRows: readonly ClStoredChildRow[], wallet: string, to: string,
+		transaction: ClObservedTransactionIdentity, conflicts: { client: string; paymentKey: string; childId: string; eventKey: string; transaction: ClObservedTransactionIdentity }[] = [], strictSettled = true): ClRowClassification[] {
+		if (child.child_id !== reservation.childId) return classifications.map(({eventKey}) => ({
+			eventKey,result:'UNPROVEN',source:'unproven',reason:'durable_child_conflict',
+		}))
+		const results: ClRowClassification[] = []
+		const conflictStore = this.readConflictStore()
+		if (conflictStore.state === 'untrusted') throw new SignerError(ErrorCode.UPSTREAM,'conflict_store_untrusted')
+		const persistConflictBindings = () => {
+			if (!conflicts.length) return
+			const pending: {row:ConflictRecord;keys:string[];pairId:string}[] = []
+			for (const other of conflicts) {
+				const candidateLock = `${reservation.client}\u0000${reservation.paymentKey}\u0000${reservation.childId}\u0000${hash.toLowerCase()}\u0000${other.eventKey.toLowerCase()}`
+				const priorLock = `${other.client}\u0000${other.paymentKey}\u0000${other.childId}\u0000${other.transaction.hash.toLowerCase()}\u0000${other.eventKey.toLowerCase()}`
+				const priorOwner = this.db.prepare('SELECT fingerprint FROM requests WHERE client=? AND payment_key=?')
+					.get(other.client,other.paymentKey) as {fingerprint:string}|undefined
+				if (!priorOwner || other.transaction.hash.toLowerCase() === hash.toLowerCase()) continue
+				pending.push({row:{candidate_client:reservation.client,candidate_payment_key:reservation.paymentKey,candidate_fingerprint:reservation.fingerprint,
+					candidate_child_id:reservation.childId!,event_key:other.eventKey.toLowerCase(),candidate_hash:hash,candidate_transaction:JSON.stringify(transaction),
+					prior_client:other.client,prior_payment_key:other.paymentKey,prior_fingerprint:priorOwner.fingerprint,prior_child_id:other.childId,
+					prior_hash:other.transaction.hash,prior_transaction:JSON.stringify(other.transaction)},keys:[candidateLock,priorLock],pairId:`${candidateLock}\u0001${priorLock}`})
+			}
+			if (!pending.length) return
+			this.db.exec(CREATE_CL_REQUEST_ROW_CONFLICTS.replace('CREATE TABLE cl_request_row_conflicts','CREATE TABLE IF NOT EXISTS cl_request_row_conflicts'))
+			this.db.exec(CREATE_CL_REQUEST_ROW_CONFLICTS_SEAL.replace('CREATE TABLE cl_request_row_conflicts_seal','CREATE TABLE IF NOT EXISTS cl_request_row_conflicts_seal'))
+			const byPrimaryKey = this.db.prepare(`SELECT ${CONFLICT_COLUMNS.join(',')} FROM cl_request_row_conflicts WHERE candidate_client=? AND candidate_payment_key=? AND candidate_child_id=? AND event_key=? AND prior_client=? AND prior_payment_key=? AND prior_child_id=? AND prior_hash=? AND candidate_hash=?`)
+			const insertConflict = this.db.prepare(`INSERT INTO cl_request_row_conflicts (${CONFLICT_COLUMNS.join(',')}) VALUES (${CONFLICT_COLUMNS.map(() => '?').join(',')})`)
+			for (const item of pending) {
+				const row = item.row
+				const existing = byPrimaryKey.get(row.candidate_client,row.candidate_payment_key,row.candidate_child_id,row.event_key,row.prior_client,row.prior_payment_key,row.prior_child_id,row.prior_hash,row.candidate_hash) as ConflictRecord|undefined
+				if (existing) {
+					if (CONFLICT_COLUMNS.some((column) => existing[column] !== row[column])) throw new Error('conflict evidence binding changed on duplicate append')
+				} else insertConflict.run(...CONFLICT_COLUMNS.map((column) => row[column]))
+				this.conflictPairsAfterCommit.set(item.pairId,item.keys)
+			}
+			const stored = this.db.prepare(`SELECT ${CONFLICT_COLUMNS.join(',')} FROM cl_request_row_conflicts ORDER BY ${CONFLICT_ORDER}`).all() as ConflictRecord[]
+			if (!stored.length) throw new Error('conflict evidence append produced an empty store')
+			this.db.prepare(`INSERT INTO cl_request_row_conflicts_seal (marker,row_count,content_hash) VALUES (1,?,?)
+				ON CONFLICT(marker) DO UPDATE SET row_count=excluded.row_count,content_hash=excluded.content_hash`).run(stored.length,conflictDigest(stored))
+		}
+		// Every cross-transaction Settled conflict is detected and locked in memory before any row is written. A failed row write rolls the rows back, but the disputed pair stays read-only until a commit persists it.
+		for (const proposed of classifications) {
+			if (!strictSettled || proposed.result !== 'PAID' || proposed.source !== 'settled') continue
+			const candidates = this.db.prepare(`SELECT r.client,r.payment_key,r.fingerprint,j.payload,c.child_id,c.indexes,c.wallet,c.nonce,c.hash,rr.tx_hash
+				FROM cl_request_rows rr JOIN requests r USING(client,payment_key) JOIN jobs j USING(client,payment_key)
+				JOIN children c ON c.client=rr.client AND c.payment_key=rr.payment_key
+				WHERE rr.event_key=? AND rr.result='PAID' AND rr.source='settled' AND rr.tx_hash<>? AND c.hash=rr.tx_hash`)
+				.all(proposed.eventKey,hash) as { client: string; payment_key: string; fingerprint: string; payload: string; child_id: string; indexes: string; wallet: string | null; nonce: number | null; hash: string; tx_hash: string }[]
+			for (const other of candidates) {
+				try {
+					const call = JSON.parse(other.payload) as ClJobCall
+					const indexes = JSON.parse(other.indexes) as number[]
+					const [, , keys] = decodePayment(call.data)
+					const belongs = indexes.some((index) => String(keys[index]).toLowerCase() === proposed.eventKey.toLowerCase())
+					if (other.nonce !== null && other.wallet && getAddress(call.to) === getAddress(to) &&
+						clJobFingerprint(call) === other.fingerprint && belongs) {
+						conflicts.push({client:other.client,paymentKey:other.payment_key,childId:other.child_id,eventKey:proposed.eventKey,
+							transaction:{chainId:CL_CHAIN_ID,from:other.wallet,to:call.to,nonce:other.nonce,value:'0',
+								data:clChildCalldata(call.data,indexes,call.sources.map((source) => source.beneficiary)),hash:other.tx_hash}})
+					}
+				} catch { /* Unverifiable stored rows are not promoted to a cross-transaction Settled conflict. */ }
+			}
+		}
+		for (const other of conflicts) {
+			const candidateLock = `${reservation.client}\u0000${reservation.paymentKey}\u0000${reservation.childId}\u0000${hash.toLowerCase()}\u0000${other.eventKey.toLowerCase()}`
+			const priorLock = `${other.client}\u0000${other.paymentKey}\u0000${other.childId}\u0000${other.transaction.hash.toLowerCase()}\u0000${other.eventKey.toLowerCase()}`
+			this.pendingConflictPairs.set(`${candidateLock}\u0001${priorLock}`,[candidateLock,priorLock])
+			this.unpersistedConflictLocks.add(candidateLock)
+			this.unpersistedConflictLocks.add(priorLock)
+		}
+		const get = this.db.prepare('SELECT result,source,tx_hash,reason FROM cl_request_rows WHERE client=? AND payment_key=? AND event_key=?')
+		const insert = this.db.prepare(`INSERT INTO cl_request_rows (client,payment_key,event_key,block_number,amount,result,source,tx_hash,reason)
+			VALUES (?,?,?,?,?,?,?,?,?)`)
+		for (const proposed of classifications) {
+			let row: ClRowClassification = { ...proposed }
+			const lockKey = `${reservation.client}\u0000${reservation.paymentKey}\u0000${reservation.childId}\u0000${hash.toLowerCase()}\u0000${row.eventKey.toLowerCase()}`
+			const lockedConflict = conflictStore.rows.find((entry) => entry.event_key.toLowerCase() === row.eventKey.toLowerCase() &&
+				((entry.candidate_client === reservation.client && entry.candidate_payment_key === reservation.paymentKey && entry.candidate_child_id === reservation.childId && entry.candidate_hash.toLowerCase() === hash.toLowerCase()) ||
+				 (entry.prior_client === reservation.client && entry.prior_payment_key === reservation.paymentKey && entry.prior_child_id === reservation.childId && entry.prior_hash.toLowerCase() === hash.toLowerCase())))
+			if (strictSettled && proposed.result === 'PAID' && proposed.source === 'settled') {
+				if (conflicts.some((entry) => entry.eventKey.toLowerCase() === row.eventKey.toLowerCase())) {
+					row = { eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',reason:'duplicate_terminal_settled' }
+				}
+			}
+			if (this.unpersistedConflictLocks.has(lockKey) || lockedConflict) {
+				row = {eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',reason:'duplicate_terminal_settled'}
+			}
+			const prior = get.get(reservation.client,reservation.paymentKey,row.eventKey) as { result: string | null; source: string | null; tx_hash: string | null; reason: string | null } | undefined
+			const legacy = this.db.prepare(`SELECT p.tx_hash AS paid_hash,s.tx_hash AS skipped_hash FROM events e
+				LEFT JOIN paid_events p USING(event_key) LEFT JOIN skipped_events s USING(event_key)
+				WHERE e.client=? AND e.payment_key=? AND e.event_key=?`).get(reservation.client,reservation.paymentKey,row.eventKey) as { paid_hash: string | null; skipped_hash: string | null } | undefined
+			const legacyTerminal = legacy && (legacy.paid_hash !== null || legacy.skipped_hash !== null)
+			if (legacyTerminal && (legacy!.paid_hash !== null && legacy!.skipped_hash !== null ||
+				(legacy!.paid_hash !== null && (row.result !== 'PAID' || row.source !== 'settled' || hash !== legacy!.paid_hash)) ||
+				(legacy!.skipped_hash !== null && (row.result !== 'SKIPPED' || hash !== legacy!.skipped_hash)))) {
+				row = {eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',reason:'durable_child_conflict'}
+			}
+			let storedSource = !strictSettled && row.result === 'PAID' && row.source === 'settled' ? 'legacy_settled' : row.source
+			const decodedReason = decodeClEvidenceReason(prior?.reason,'reason' in row ? row.reason : undefined)
+			const storedReason = decodedReason.knownStoredReason ?? decodedReason.storedReason
+			const currentReason = decodedReason.currentReason
+			const confirmedConflict = row.result === 'UNPROVEN' && (decodedReason.confirmedConflict || currentReason === 'durable_child_conflict')
+			if (prior && prior.result !== null && prior.result !== 'UNPROVEN') {
+				if (prior.result !== row.result || prior.source !== storedSource || prior.tx_hash !== hash) {
+					row = { eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',reason:confirmedConflict ? currentReason ?? 'durable_child_conflict' : 'durable_child_conflict' }
+				}
+			} else if (prior && prior.result === 'UNPROVEN') {
+				if (storedReason === 'duplicate_terminal_settled' || confirmedConflict) {
+					row = {eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',
+						reason:confirmedConflict ? currentReason ?? 'duplicate_terminal_settled' : storedReason ?? 'duplicate_terminal_settled',
+						...(currentReason && !confirmedConflict ? {diagnosis:currentReason} : {})}
+				} else if (prior.tx_hash !== hash || (!strictSettled && row.result !== 'UNPROVEN')) {
+					row = {eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',reason:'durable_child_conflict',
+						...(currentReason ? {diagnosis:currentReason} : {})}
+				} else if (!decodedReason.knownStoredReason) {
+					// NULL/missing and unknown historical reasons remain distinct from this tick's diagnosis and are never repaired by guesswork.
+					row = {eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',
+						reason:decodedReason.storedWasNull ? 'legacy_reason_missing' : storedReason!,
+						...(currentReason ? {diagnosis:currentReason} : {})}
+				} else if (row.result === 'UNPROVEN') {
+					row = {eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',reason:storedReason!,
+						...(currentReason ? {diagnosis:currentReason} : {})}
+				} else if (!REPAIRABLE_CL_EVIDENCE_REASONS.has(decodedReason.knownStoredReason)) {
+					row = {eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',reason:storedReason!,
+						...(currentReason ? {diagnosis:currentReason} : {})}
+				}
+			}
+			if (!prior) {
+				const sourceRow = this.db.prepare('SELECT block_number,amount FROM cl_request_rows WHERE client=? AND payment_key=? AND event_key=?')
+					.get(reservation.client,reservation.paymentKey,row.eventKey) as { block_number: number; amount: string } | undefined
+				const reconstructed = storedRows.find((candidate) => candidate.eventKey.toLowerCase() === row.eventKey.toLowerCase())
+				if (sourceRow && reconstructed && (sourceRow.block_number !== reconstructed.blockNumber || sourceRow.amount !== reconstructed.amount.toString())) {
+					row = {eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',reason:'durable_child_conflict'}
+					storedSource = 'unproven'
+				}
+				if (sourceRow) insert.run(reservation.client,reservation.paymentKey,row.eventKey,sourceRow.block_number,sourceRow.amount,row.result,storedSource,hash,('reason' in row ? row.reason : null) ?? null)
+				else if (reconstructed) insert.run(reservation.client,reservation.paymentKey,row.eventKey,reconstructed.blockNumber,reconstructed.amount.toString(),row.result,storedSource,hash,('reason' in row ? row.reason : null) ?? null)
+				else row = { eventKey:row.eventKey,result:'UNPROVEN',source:'unproven',reason:'durable_child_conflict' }
+			} else if (prior.result === null || (prior.result === 'UNPROVEN' && row.result !== 'UNPROVEN' && strictSettled) ||
+				(prior.result === 'UNPROVEN' && strictSettled && confirmedConflict && prior.tx_hash === hash && storedReason !== currentReason)) {
+				this.db.prepare('UPDATE cl_request_rows SET result=?,source=?,tx_hash=?,reason=? WHERE client=? AND payment_key=? AND event_key=?')
+					.run(row.result,storedSource,prior.result === 'UNPROVEN' && prior.tx_hash !== hash ? prior.tx_hash : hash,
+						('reason' in row ? row.reason : null) ?? null,reservation.client,reservation.paymentKey,row.eventKey)
+			}
+			results.push(row)
+		}
+		persistConflictBindings()
+		const all = this.db.prepare('SELECT result,tx_hash FROM cl_request_rows WHERE client=? AND payment_key=? AND event_key IN ('+
+			classifications.map(() => '?').join(',')+')').all(reservation.client,reservation.paymentKey,...classifications.map((row) => row.eventKey))
+		const complete = classifications.length > 0 && all.length === classifications.length && all.every((row) => row.result === 'PAID' && row.tx_hash === hash)
+		const resolved = classifications.length > 0 && all.length === classifications.length && all.every((row) => (row.result === 'PAID' || row.result === 'SKIPPED') && row.tx_hash === hash)
+		this.updateChild(reservation,complete ? 'paid' : resolved ? 'held' : 'unknown',hash)
+		return results
+	}
+
+	recordChildReceiptOutcome(reservation: ClReservation, wallet: string, nonce: number, hash: string, to: string, data: string, logs: readonly ClReceiptLog[], receipt: ClReceiptIdentity,
+		transaction: ClObservedTransactionIdentity, recordIdentity: ClObservationRecordIdentity = {recordId:`${CL_CHAIN_ID}:${wallet.toLowerCase()}:${nonce}`,originalHash:hash,signedByProcess:false}): ClSettlementObservation {
+		const base = {...recordIdentity,parent:{client:reservation.client,paymentKey:reservation.paymentKey,fingerprint:reservation.fingerprint},
+			child:reservation.childId ? {childId:reservation.childId,indexes:[]} : null,transaction,disputedKeys:[] as string[]}
+		const failed = (rows: readonly ClExpectedChildRow[], reason: ClEvidenceReason = 'durable_child_conflict'): ClRowClassification[] => rows.map(({eventKey}) => ({
+			eventKey,result:'UNPROVEN',source:'unproven',reason,
+		}))
+		let childIndexes: number[] = []
+		let durableRows: ClExpectedChildRow[] | undefined
+		const persistedConflicts: { client: string; paymentKey: string; childId: string; eventKey: string; transaction: ClObservedTransactionIdentity }[] = []
+		try {
+			const rows = this.write(() => {
+				const parentRow = this.db.prepare('SELECT fingerprint FROM requests WHERE client=? AND payment_key=?')
+					.get(reservation.client,reservation.paymentKey) as { fingerprint: string } | undefined
+				if (!parentRow || parentRow.fingerprint !== reservation.fingerprint) return failed([])
+				const child = this.db.prepare('SELECT child_id,indexes,state,wallet,nonce,hash FROM children WHERE client=? AND payment_key=? AND child_id=?')
+					.get(reservation.client,reservation.paymentKey,reservation.childId!) as ClChildRow | undefined
+				if (!child || !['signing','signed','paid','unknown','held'].includes(child.state) || child.wallet !== wallet.toLowerCase() ||
+					child.nonce !== nonce || (child.hash && child.hash !== hash)) return failed([])
+				const job = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey) as {payload:string}|undefined
+				if (!job) return failed([])
+				let call: ClJobCall, indexes: number[], expected: ClExpectedChildRow[], storedRows: ClStoredChildRow[], expectedData: string
+				try {
+					call = JSON.parse(String(job.payload)) as ClJobCall
+					indexes = JSON.parse(child.indexes) as number[]
+					childIndexes = indexes
+					if (!Array.isArray(indexes) || new Set(indexes).size !== indexes.length || indexes.some((index) => !Number.isSafeInteger(index) || index < 0)) throw new Error('invalid child indexes')
+					const [ids,amounts,keys] = decodePayment(call.data)
+					if (call.sources.length !== ids.length || clJobFingerprint(call) !== reservation.fingerprint || child.child_id !== childKey(reservation.paymentKey,indexes)) throw new Error('parent or child fingerprint mismatch')
+					expected = indexes.map((index) => {
+						if (index >= ids.length || !call.sources[index]) throw new Error('child index out of range')
+						return {eventKey:String(keys[index]).toLowerCase(),guardianId:ids[index],amount:amounts[index],beneficiary:call.sources[index]!.beneficiary}
+					})
+					storedRows = indexes.map((index) => ({eventKey:String(keys[index]).toLowerCase(),blockNumber:call.sources[index]!.blockNumber,amount:amounts[index]}))
+					durableRows = expected
+					expectedData = clChildCalldata(call.data,indexes,call.sources.map((row) => row.beneficiary)).toLowerCase()
+				} catch { return failed(durableRows ?? []) }
+				let signedValue = false
+				try { signedValue = BigInt(transaction.value) === 0n } catch { signedValue = false }
+				const exactExecution = transaction.chainId === CL_CHAIN_ID && transaction.from.toLowerCase() === wallet.toLowerCase() &&
+					transaction.to.toLowerCase() === to.toLowerCase() && transaction.nonce === nonce && transaction.hash.toLowerCase() === hash.toLowerCase() &&
+					signedValue && transaction.data.toLowerCase() === data.toLowerCase() && hash.toLowerCase() === receipt.hash.toLowerCase() &&
+					to.toLowerCase() === call.to.toLowerCase() && isGuardedClSettlement(data) && data.toLowerCase() === expectedData
+				if (!exactExecution) return this.persistChildClassifications(reservation,child,hash,failed(expected,'transaction_mismatch'),storedRows,wallet,to,transaction,persistedConflicts)
+				const classified = classifyClChildReceipt(to,data,logs,expected,receipt)
+				return this.persistChildClassifications(reservation,child,hash,classified,storedRows,wallet,to,transaction,persistedConflicts)
+			})
+			const disputedKeys = rows.filter((row) => row.result === 'UNPROVEN').map((row) => row.eventKey)
+			const conflictKeys = [...new Set(persistedConflicts.map((entry) => entry.eventKey.toLowerCase()))]
+			const conflicts = conflictKeys.flatMap((key) => [
+				{client:reservation.client,paymentKey:reservation.paymentKey,childId:reservation.childId!,eventKey:key,transaction},
+				...persistedConflicts.filter((entry) => entry.eventKey.toLowerCase() === key),
+			])
+			const emptyKeySet = durableRows !== undefined && durableRows.length === 0
+			return {...base,child:reservation.childId ? {childId:reservation.childId,indexes:childIndexes} : null,rows,
+				disputedKeys,status:disputedKeys.length || !durableRows || emptyKeySet ? 'evidence_conflict' : rows.every((row) => row.result === 'PAID') ? 'proven' : 'classified',
+				...(!durableRows ? {keySetReason:'key_set_unavailable' as const,reason:'durable_child_binding_unavailable'} : emptyKeySet ? {reason:'empty_child_key_set'} : {}),
+				...(conflicts.length ? {conflicts} : {})}
+		} catch (error) {
+			const rows = failed(durableRows ?? [],'commit_failed')
+			const reason = error instanceof SignerError && error.message === 'conflict_store_untrusted' ? 'conflict_store_untrusted' : 'row_commit_failed'
+			return {...base,child:reservation.childId ? {childId:reservation.childId,indexes:childIndexes} : null,rows,status:'commit_failed',reason,...(!durableRows ? {keySetReason:'key_set_unavailable' as const} : {})}
+		}
+	}
+
+	recordChildReceipt(reservation: ClReservation, wallet: string, nonce: number, hash: string, to: string, data: string, logs: readonly ClReceiptLog[], receipt: ClReceiptIdentity): ClRowClassification[] {
+		const observation = this.recordChildReceiptOutcome(reservation,wallet,nonce,hash,to,data,logs,receipt,
+			{chainId:CL_CHAIN_ID,from:wallet,to,nonce,value:'0',data,hash})
+		return [...observation.rows]
+	}
+
+	/** Compatibility seam for the legacy non-guarded child observer; guarded receipts use recordChildReceipt above. */
+	recordChildPayments(reservation: ClReservation, wallet: string, nonce: number, hash: string, provenKeys: readonly string[], skippedKeys: readonly string[] = [], executedData?: string,
+		transaction?: ClObservedTransactionIdentity): ClRowClassification[] {
+		return this.write(() => {
 			const child = this.child(reservation)
 			if (!child || !['signing','signed','paid','unknown','held'].includes(child.state) || child.wallet !== wallet.toLowerCase() ||
-				child.nonce !== nonce || (child.hash && child.hash !== hash)) {
-				throw new SignerError(ErrorCode.UPSTREAM,'CL settlement does not match the durable child')
-			}
-			const job = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)!
+				child.nonce !== nonce || (child.hash && child.hash !== hash)) throw new SignerError(ErrorCode.UPSTREAM,'CL settlement does not match the durable child')
+			const job = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)
+			if (!job) throw new SignerError(ErrorCode.UPSTREAM,'CL child parent binding unavailable')
 			const call = JSON.parse(String(job.payload)) as ClJobCall
-			const [, , keys] = decodePayment(call.data)
-			const childKeys = (JSON.parse(child.indexes) as number[]).map((index) => String(keys[index]).toLowerCase())
-			const proof = new Set(provenKeys)
-			const skips = new Set(skippedKeys)
-			if (proof.size !== provenKeys.length || skips.size !== skippedKeys.length ||
-				[...proof,...skips].some((key) => !childKeys.includes(key)) || [...proof].some((key) => skips.has(key)) ||
-				(skips.size > 0 && (!executedData || !isGuardedClSettlement(executedData) ||
-					executedData !== clChildCalldata(call.data,JSON.parse(child.indexes),call.sources.map((row) => row.beneficiary))))) {
+			const indexes = JSON.parse(child.indexes) as number[]
+			const [, amounts, keys] = decodePayment(call.data)
+			if (clJobFingerprint(call) !== reservation.fingerprint || !Array.isArray(indexes) || !indexes.length ||
+				new Set(indexes).size !== indexes.length || indexes.some((index) => !Number.isSafeInteger(index) || index < 0 || index >= keys.length || !call.sources[index])) {
+				throw new SignerError(ErrorCode.UPSTREAM,'CL child durable obligation is malformed')
+			}
+			const expectedData = clChildCalldata(call.data,indexes,isGuardedClSettlement(call.data) ? call.sources.map((row) => row.beneficiary) : undefined).toLowerCase()
+			const childKeys = indexes.map((index) => String(keys[index]).toLowerCase())
+			const storedRows = indexes.map((index) => ({eventKey:String(keys[index]).toLowerCase(),blockNumber:call.sources[index]!.blockNumber,amount:amounts[index]}))
+			const proof = new Set(provenKeys), skips = new Set(skippedKeys)
+			let zeroValue = false
+			try { zeroValue = transaction !== undefined && BigInt(transaction.value) === 0n } catch { zeroValue = false }
+			if (!transaction || transaction.chainId !== CL_CHAIN_ID || transaction.from.toLowerCase() !== wallet.toLowerCase() ||
+				transaction.to.toLowerCase() !== call.to.toLowerCase() || transaction.nonce !== nonce || transaction.hash.toLowerCase() !== hash.toLowerCase() ||
+				!zeroValue || transaction.data.toLowerCase() !== executedData?.toLowerCase() ||
+				!executedData || executedData.toLowerCase() !== expectedData ||
+				proof.size !== provenKeys.length || skips.size !== skippedKeys.length || [...proof,...skips].some((key) => !childKeys.includes(key)) ||
+				[...proof].some((key) => skips.has(key))) {
 				throw new SignerError(ErrorCode.UPSTREAM,'CL settlement evidence does not belong to this durable child')
 			}
-			const get = this.db.prepare('SELECT tx_hash FROM paid_events WHERE event_key=?')
-			const add = this.db.prepare('INSERT INTO paid_events VALUES (?,?)')
-			for (const key of proof) {
-				const prior = get.get(key)
-				if (prior && prior.tx_hash !== hash) throw new SignerError(ErrorCode.UPSTREAM,'CL event already has a different confirmed payment')
-				if (!prior) add.run(key,hash)
-			}
-			const getSkip = this.db.prepare('SELECT tx_hash FROM skipped_events WHERE event_key=?')
-			const addSkip = this.db.prepare('INSERT INTO skipped_events VALUES (?,?)')
-			for (const key of proof) if (getSkip.get(key)) throw new SignerError(ErrorCode.UPSTREAM,'CL event already has confirmed skip evidence')
-			for (const key of skips) {
-				const prior = getSkip.get(key)
-				if (get.get(key) || (prior && prior.tx_hash !== hash)) throw new SignerError(ErrorCode.UPSTREAM,'CL skip conflicts with previous finalized evidence')
-				if (!prior) addSkip.run(key,hash)
-			}
-			const complete = childKeys.every((key) => get.get(key)?.tx_hash === hash)
-			const resolved = childKeys.every((key) => get.get(key)?.tx_hash === hash || getSkip.get(key)?.tx_hash === hash)
-			this.updateChild(reservation,complete ? 'paid' : resolved ? 'held' : 'unknown',hash)
+			const classifications: ClRowClassification[] = childKeys.map((eventKey) => proof.has(eventKey)
+				? {eventKey,result:'PAID',source:'settled'} : skips.has(eventKey)
+					? {eventKey,result:'SKIPPED',source:'beneficiary_mismatch'}
+					: {eventKey,result:'UNPROVEN',source:'unproven',reason:'missing_evidence'})
+			return this.persistChildClassifications(reservation,child,hash,classifications,storedRows,wallet,call.to,transaction!,[],false)
 		})
+	}
+
+	/** Bind an old no-child receipt to the durable owner before any evidence-based branch can terminalize its journal record. */
+	legacyReceiptBinding(reservation: ClReservation, wallet: string, nonce: number, hash: string, transaction: ClObservedTransactionIdentity): boolean {
+		if (reservation.childId) return false
+		try {
+			const owner = this.db.prepare('SELECT fingerprint,state,wallet,nonce,hash FROM requests WHERE client=? AND payment_key=?')
+				.get(reservation.client,reservation.paymentKey) as {fingerprint:string;state:string;wallet:string|null;nonce:number|null;hash:string|null}|undefined
+			if (!owner || owner.fingerprint !== reservation.fingerprint || !['signing','signed','paid'].includes(owner.state) ||
+				owner.wallet !== wallet.toLowerCase() || owner.nonce !== nonce || (owner.hash !== null && owner.hash !== hash) ||
+				this.db.prepare('SELECT 1 FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey) ||
+				this.db.prepare('SELECT 1 FROM children WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)) return false
+			if (transaction.chainId !== CL_CHAIN_ID || transaction.from.toLowerCase() !== wallet.toLowerCase() ||
+				transaction.to.toLowerCase() !== CL_WITHDRAW_TARGET.toLowerCase() || transaction.nonce !== nonce || transaction.hash.toLowerCase() !== hash.toLowerCase() ||
+				BigInt(transaction.value) !== 0n || transaction.data.slice(0,10).toLowerCase() !== selector.toLowerCase() ||
+				reservation.fingerprint.toLowerCase() !== keccak256(transaction.data).toLowerCase()) return false
+			const {abi,name} = paymentAbi(transaction.data)
+			if (name !== 'settleNodeRewards' || abi.encodeFunctionData(name,decodePayment(transaction.data)).toLowerCase() !== transaction.data.toLowerCase()) return false
+			const [,amounts,keys] = decodePayment(transaction.data)
+			const rows = this.db.prepare('SELECT event_key,amount FROM events WHERE client=? AND payment_key=? ORDER BY rowid')
+				.all(reservation.client,reservation.paymentKey) as {event_key:string;amount:string}[]
+			if (rows.length !== keys.length || new Set(rows.map((row) => row.event_key.toLowerCase())).size !== rows.length) return false
+			const expected = new Map(rows.map((row) => [row.event_key.toLowerCase(),row.amount]))
+			return keys.every((key:string,index:number) => expected.get(key.toLowerCase()) === amounts[index]!.toString())
+		} catch { return false }
+	}
+
+	/** Persisted disputes and row commits not yet confirmed by a terminal journal are read-only obligations. */
+	hasUnresolvedChildEvidence(reservation: ClReservation, hash: string): boolean {
+		if (!reservation.childId) return false
+		const conflictPrefix = `${reservation.client}\u0000${reservation.paymentKey}\u0000${reservation.childId}\u0000${hash.toLowerCase()}\u0000`
+		if ([...this.unpersistedConflictLocks].some((key) => key.startsWith(conflictPrefix))) return true
+		if (this.db.prepare("SELECT 1 FROM cl_request_rows WHERE client=? AND payment_key=? AND result='UNPROVEN' AND tx_hash=? LIMIT 1")
+			.get(reservation.client,reservation.paymentKey,hash) !== undefined) return true
+		if (this.db.prepare(`SELECT 1 FROM cl_request_rows r JOIN children c USING(client,payment_key)
+			WHERE r.client=? AND r.payment_key=? AND c.child_id=? AND c.hash=? AND r.tx_hash=? AND r.result IN ('PAID','SKIPPED') LIMIT 1`)
+			.get(reservation.client,reservation.paymentKey,reservation.childId,hash,hash) !== undefined) return true
+		const store = this.readConflictStore()
+		if (store.state === 'untrusted') return true
+		if (store.state === 'pristine') return false
+		return store.rows.some((row) =>
+			(row.candidate_client === reservation.client && row.candidate_payment_key === reservation.paymentKey && row.candidate_child_id === reservation.childId && row.candidate_hash.toLowerCase() === hash.toLowerCase()) ||
+			(row.prior_client === reservation.client && row.prior_payment_key === reservation.paymentKey && row.prior_child_id === reservation.childId && row.prior_hash.toLowerCase() === hash.toLowerCase()))
+	}
+
+	/** Transaction identities backing terminal row projections, for the service to suppress rows whose journal is still nonterminal. */
+	jobTransactionBindings(reservation: ClReservation): { idempotencyKey: string; hash: string }[] {
+		if (!this.prior(reservation)) return []
+		if (!this.jobOwned(reservation.client,reservation.paymentKey)) {
+			const parent = this.db.prepare('SELECT hash FROM requests WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey) as {hash:string|null}|undefined
+			return parent?.hash ? [{idempotencyKey:reservation.paymentKey,hash:parent.hash}] : []
+		}
+		return (this.db.prepare("SELECT child_id,hash FROM children WHERE client=? AND payment_key=? AND state<>'split' AND hash IS NOT NULL")
+			.all(reservation.client,reservation.paymentKey) as {child_id:string;hash:string}[]).map((row) => ({idempotencyKey:row.child_id,hash:row.hash}))
+	}
+
+	/** Internal source and exact child owner for a terminal row; callers must not expose these fields in either proof shape. */
+	jobRowProjectionEvidence(reservation: ClReservation,eventKey: string,hash: string):
+		{source:'legacy';owner:{client:string;paymentKey:string}}|{source:'observed_legacy_parent';owner:{client:string;paymentKey:string}}|
+		{source:'row';rowSource:string|null;owner:{client:string;paymentKey:string;childId:string};childId:string}|{source:'missing'} {
+		if (!this.prior(reservation)) return {source:'missing'}
+		const local = this.db.prepare('SELECT result,source,tx_hash FROM cl_request_rows WHERE client=? AND payment_key=? AND event_key=?')
+			.get(reservation.client,reservation.paymentKey,eventKey) as {result:string|null;source:string|null;tx_hash:string|null}|undefined
+		const legacy = this.db.prepare(`SELECT p.tx_hash AS paid_hash,s.tx_hash AS skipped_hash FROM events e
+			LEFT JOIN paid_events p USING(event_key) LEFT JOIN skipped_events s USING(event_key)
+			WHERE e.client=? AND e.payment_key=? AND e.event_key=?`).get(reservation.client,reservation.paymentKey,eventKey) as
+			{paid_hash:string|null;skipped_hash:string|null}|undefined
+		if (legacy && !(legacy.paid_hash !== null && legacy.skipped_hash !== null) &&
+			((legacy.paid_hash?.toLowerCase() === hash.toLowerCase() && (!local || local.result !== 'PAID' || local.tx_hash?.toLowerCase() !== hash.toLowerCase() || local.source === 'legacy_settled')) ||
+			 (legacy.skipped_hash?.toLowerCase() === hash.toLowerCase() && (!local || local.result !== 'SKIPPED' || local.tx_hash?.toLowerCase() !== hash.toLowerCase())))) {
+			return {source:'legacy',owner:{client:reservation.client,paymentKey:reservation.paymentKey}}
+		}
+		if (!local || (local.result !== 'PAID' && local.result !== 'SKIPPED') || local.tx_hash?.toLowerCase() !== hash.toLowerCase()) return {source:'missing'}
+		const job = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey) as {payload:string}|undefined
+		if (!job) {
+			const parent = this.prior(reservation)
+			const ownedEvent = this.db.prepare('SELECT 1 FROM events WHERE client=? AND payment_key=? AND lower(event_key)=? LIMIT 1')
+				.get(reservation.client,reservation.paymentKey,eventKey.toLowerCase()) !== undefined
+			const hasChildren = this.db.prepare('SELECT 1 FROM children WHERE client=? AND payment_key=? LIMIT 1').get(reservation.client,reservation.paymentKey) !== undefined
+			const contradicted = Boolean(legacy && (legacy.skipped_hash !== null || (legacy.paid_hash !== null && legacy.paid_hash.toLowerCase() !== hash.toLowerCase())))
+			if (parent?.state === 'paid' && parent.hash?.toLowerCase() === hash.toLowerCase() && ownedEvent && !hasChildren &&
+				local.result === 'PAID' && local.source === 'legacy_settled' && local.tx_hash?.toLowerCase() === hash.toLowerCase() && !contradicted) {
+				return {source:'observed_legacy_parent',owner:{client:reservation.client,paymentKey:reservation.paymentKey}}
+			}
+			return {source:'missing'}
+		}
+		try {
+			const call = JSON.parse(job.payload) as ClJobCall
+			const [, , keys] = decodePayment(call.data)
+			const index = keys.findIndex((key:string) => key.toLowerCase() === eventKey.toLowerCase())
+			if (index < 0) return {source:'missing'}
+			const children = this.db.prepare("SELECT child_id,indexes,hash FROM children WHERE client=? AND payment_key=? AND state<>'split'")
+				.all(reservation.client,reservation.paymentKey) as {child_id:string;indexes:string;hash:string|null}[]
+			const owners = children.filter((child) => (JSON.parse(child.indexes) as number[]).includes(index))
+			if (owners.length !== 1 || owners[0]!.hash?.toLowerCase() !== hash.toLowerCase()) return {source:'missing'}
+			return {source:'row',rowSource:local.source,owner:{client:reservation.client,paymentKey:reservation.paymentKey,childId:owners[0]!.child_id},childId:owners[0]!.child_id}
+		} catch { return {source:'missing'} }
+	}
+
+	/** Only original-owner legacy paid/skipped rows may bypass a new child journal binding. */
+	isLegacyOwnedTerminalEvidence(reservation: ClReservation, eventKey: string, hash: string): boolean {
+		if (!this.prior(reservation)) return false
+		const row = this.db.prepare(`SELECT p.tx_hash AS paid_hash,s.tx_hash AS skipped_hash FROM events e
+			LEFT JOIN paid_events p USING(event_key) LEFT JOIN skipped_events s USING(event_key)
+			WHERE e.client=? AND e.payment_key=? AND e.event_key=?`).get(reservation.client,reservation.paymentKey,eventKey) as
+			{paid_hash:string|null;skipped_hash:string|null}|undefined
+		if (!row || (row.paid_hash !== null && row.skipped_hash !== null)) return false
+		return row.paid_hash === hash || row.skipped_hash === hash
 	}
 
 	recordPaid(reservation: ClReservation, wallet: string, nonce: number, hash: string): void {
@@ -1285,8 +1960,75 @@ export class ClAdmission {
 			if (!row || (row.state !== 'signing' && row.state !== 'signed' && row.state !== 'paid') || row.wallet !== wallet.toLowerCase() || row.nonce !== nonce) {
 				throw new SignerError(ErrorCode.UPSTREAM, 'CL settlement does not match its durable claim')
 			}
+			if (row.hash !== null && row.hash !== hash) throw new SignerError(ErrorCode.UPSTREAM,'CL legacy settlement conflicts with its durable claim hash')
+			const legacyRows = this.db.prepare('SELECT e.event_key,e.block_number,e.amount,p.tx_hash AS paid_hash,s.tx_hash AS skipped_hash FROM events e LEFT JOIN paid_events p USING(event_key) LEFT JOIN skipped_events s USING(event_key) WHERE e.client=? AND e.payment_key=?')
+				.all(reservation.client,reservation.paymentKey) as {event_key:string;block_number:number;amount:string;paid_hash:string|null;skipped_hash:string|null}[]
+			for (const legacy of legacyRows) {
+				if ((legacy.paid_hash !== null || legacy.skipped_hash !== null) &&
+					(legacy.paid_hash !== hash || legacy.skipped_hash !== null)) throw new SignerError(ErrorCode.UPSTREAM,'CL observed receipt conflicts with original owner evidence')
+				const prior = this.db.prepare('SELECT result,source,tx_hash FROM cl_request_rows WHERE client=? AND payment_key=? AND event_key=?')
+					.get(reservation.client,reservation.paymentKey,legacy.event_key) as {result:string|null;source:string|null;tx_hash:string|null}|undefined
+				if (prior && prior.result !== null && (prior.result !== 'PAID' || prior.source !== 'legacy_settled' || prior.tx_hash !== hash)) {
+					throw new SignerError(ErrorCode.UPSTREAM,'CL observed receipt conflicts with durable owner row evidence')
+				}
+				if (prior) this.db.prepare("UPDATE cl_request_rows SET result='PAID',source='legacy_settled',tx_hash=?,reason=NULL WHERE client=? AND payment_key=? AND event_key=? AND result IS NULL")
+					.run(hash,reservation.client,reservation.paymentKey,legacy.event_key)
+				else this.db.prepare("INSERT INTO cl_request_rows (client,payment_key,event_key,block_number,amount,result,source,tx_hash,reason) VALUES (?,?,?,?,?,'PAID','legacy_settled',?,NULL)")
+					.run(reservation.client,reservation.paymentKey,legacy.event_key,legacy.block_number,legacy.amount,hash)
+			}
+			const rows = this.db.prepare('SELECT event_key,result,source,tx_hash FROM cl_request_rows WHERE client=? AND payment_key=?')
+				.all(reservation.client,reservation.paymentKey) as { event_key: string; result: string | null; source: string | null; tx_hash: string | null }[]
+			for (const item of rows) {
+				if (item.result !== null && (item.result !== 'PAID' || item.source !== 'legacy_settled' || item.tx_hash !== hash)) {
+					throw new SignerError(ErrorCode.UPSTREAM,'CL legacy settlement conflicts with its durable row result')
+				}
+				if (item.result === null) this.db.prepare("UPDATE cl_request_rows SET result='PAID',source='legacy_settled',tx_hash=?,reason=NULL WHERE client=? AND payment_key=? AND event_key=?")
+					.run(hash,reservation.client,reservation.paymentKey,item.event_key)
+			}
 			this.db.prepare("UPDATE requests SET state='paid',hash=? WHERE client=? AND payment_key=?")
 				.run(hash, reservation.client, reservation.paymentKey)
 		})
+	}
+
+	recordLegacyPaidOutcome(reservation: ClReservation, wallet: string, nonce: number, hash: string, transaction: ClObservedTransactionIdentity,
+		recordIdentity: ClObservationRecordIdentity = {recordId:`${CL_CHAIN_ID}:${wallet.toLowerCase()}:${nonce}`,originalHash:hash,signedByProcess:false}): ClSettlementObservation {
+		const parent = {client:reservation.client,paymentKey:reservation.paymentKey,fingerprint:reservation.fingerprint}
+		try {
+			this.recordPaid(reservation,wallet,nonce,hash)
+			const stored = this.db.prepare('SELECT event_key,result,source,tx_hash,reason FROM cl_request_rows WHERE client=? AND payment_key=? ORDER BY rowid')
+				.all(reservation.client,reservation.paymentKey) as {event_key:string;result:string|null;source:string|null;tx_hash:string|null;reason:string|null}[]
+			const rows: ClRowClassification[] = stored.map((row) => row.result === 'PAID'
+				? {eventKey:row.event_key,result:'PAID',source:row.source === 'no_event' ? 'no_event' : 'settled'}
+				: row.result === 'SKIPPED' ? {eventKey:row.event_key,result:'SKIPPED',source:'beneficiary_mismatch'}
+					: {eventKey:row.event_key,result:'UNPROVEN',source:'unproven',reason:decodeClEvidenceReason(row.reason,'missing_evidence').knownStoredReason ?? decodeClEvidenceReason(row.reason,'missing_evidence').storedReason ?? 'missing_evidence'})
+			const disputedKeys = rows.filter((row) => row.result === 'UNPROVEN').map((row) => row.eventKey)
+			const status = disputedKeys.length || !rows.length ? 'evidence_conflict' : rows.every((row) => row.result === 'PAID') ? 'proven' : 'classified'
+			return {...recordIdentity,status,parent,child:null,transaction,rows,disputedKeys,
+				...(!rows.length ? {keySetReason:'key_set_unavailable' as const,reason:'key_set_unavailable'} : {})}
+		} catch (error) {
+			const conflict = error instanceof SignerError && /(conflicts with (original owner|durable owner row|its durable row|durable claim hash)|does not match its durable claim)/i.test(error.message)
+			try {
+				const keys = new Set<string>([
+					...(this.db.prepare('SELECT event_key FROM events WHERE client=? AND payment_key=?').all(reservation.client,reservation.paymentKey) as {event_key:string}[]).map((row) => row.event_key),
+					...(this.db.prepare('SELECT event_key FROM cl_request_rows WHERE client=? AND payment_key=?').all(reservation.client,reservation.paymentKey) as {event_key:string}[]).map((row) => row.event_key),
+				])
+				const disputedKeys = [...keys]
+				const storedRows = new Map((this.db.prepare('SELECT event_key,result,reason FROM cl_request_rows WHERE client=? AND payment_key=?')
+					.all(reservation.client,reservation.paymentKey) as {event_key:string;result:string|null;reason:string|null}[])
+					.map((row) => [row.event_key,row]))
+				const rows: ClRowClassification[] = disputedKeys.map((eventKey) => {
+					const prior = storedRows.get(eventKey)
+					const decoded = decodeClEvidenceReason(prior?.reason,undefined)
+					return {eventKey,result:'UNPROVEN',source:'unproven',reason:prior?.result === 'UNPROVEN'
+						? decoded.knownStoredReason ?? decoded.storedReason ?? (conflict ? 'durable_child_conflict' : 'commit_failed')
+						: conflict ? 'durable_child_conflict' : 'commit_failed'}
+				})
+				return {...recordIdentity,status:conflict ? 'evidence_conflict' : 'commit_failed',parent,child:null,transaction,rows,disputedKeys,
+					...(disputedKeys.length ? {} : {keySetReason:'key_set_unavailable' as const}),reason:conflict ? 'durable_owner_evidence_conflict' : 'row_commit_failed'}
+			} catch {
+				return {...recordIdentity,status:conflict ? 'evidence_conflict' : 'commit_failed',parent,child:null,transaction,rows:[],disputedKeys:[],
+					keySetReason:'key_set_unavailable',reason:conflict ? 'durable_owner_evidence_conflict' : 'row_commit_failed'}
+			}
+		}
 	}
 }

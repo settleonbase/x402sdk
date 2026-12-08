@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { Interface, keccak256, AbiCoder } from 'ethers'
+import { Interface, keccak256, AbiCoder, Transaction, Wallet } from 'ethers'
 import { ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, clSourceRows, initializeClAdmission } from '../src/clAdmission'
 
 const iface = new Interface([
@@ -49,10 +49,10 @@ test('mixed-block admission is atomic and cross-client retries preserve the ledg
 		assert.equal(put(first), 'queued')
 		// The signer has no per-block cap, so the request is admitted whole.
 		assert.equal(put(request('lab', [[102, 3, cnet], [100, 4, cnet + 1n]])), 'queued', 'no signer block cap; the request is admitted whole')
-		// The row admitted above is now reserved.
-		assert.throws(() => put(request('lab', [[102, 3, cnet]])), /already reserved or paid/)
-		assert.throws(() => put(request('lab', [[100, 1, cnet]])), /already reserved or paid/)
-		assert.equal(put(request('claim', [[99, 1, cnet]])), 'queued', 'a valid unblocked source below the legacy floor is independent of the global baseline')
+		// Existing source rows do not reserve a global event key across separate request IDs.
+		assert.equal(put(request('lab', [[102, 3, cnet]])), 'queued')
+		assert.equal(put(request('lab', [[100, 1, cnet]])), 'queued')
+		assert.equal(put(request('claim', [[99, 1, cnet]])), 'queued', 'a valid source below the legacy floor remains admissible')
 		ledger.beginSigning(first.reservation, wallet, 0)
 		ledger.close()
 		ledger = openLedger(dir, ledgerConfig)
@@ -67,7 +67,7 @@ test('mixed-block admission is atomic and cross-client retries preserve the ledg
 	}
 })
 
-test('an explicitly initialized empty ledger admits a valid request below the legacy source floor without a global checkpoint', () => {
+test('an empty ledger without a checkpoint admits a valid request', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-independent-source-'))
 	try {
 		const config = { ledgerId: 'b'.repeat(32) }
@@ -316,7 +316,9 @@ test('one durable autonomous parent survives restart and owns every internal chi
 		ledger.beginSigning(first,wallet,0)
 		const hash = '0x' + 'aa'.repeat(32)
 		ledger.recordSigned(first,wallet,0,hash)
-		ledger.recordChildPayments(first,wallet,0,hash,[r.events[0]!])
+		const firstData = clChildCalldata(first.call.data,first.indexes)
+		ledger.recordChildPayments(first,wallet,0,hash,[r.events[0]!],[],firstData,
+			{chainId:224422,from:wallet,to:first.call.to,nonce:0,value:'0',data:firstData,hash})
 		assert.equal(ledger.splitOrHold(second),true)
 		assert.deepEqual(ledger.jobStatus(parent), { status: 'HELD', rows: [
 			{ eventKey: r.events[0], status: 'PAID', txHash: hash },
@@ -331,7 +333,7 @@ test('one durable autonomous parent survives restart and owns every internal chi
 	}
 })
 
-test('a finalized child credits its exact paid event, keeps a different or missing beneficiary row reserved, and never signs it again', () => {
+test('a finalized child credits its exact paid event, keeps unproven rows reserved, and never signs it again', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-partial-child-'))
 	try {
 		initializeLedger(dir,ledgerConfig)
@@ -351,7 +353,9 @@ test('a finalized child credits its exact paid event, keeps a different or missi
 		const expected = new Map(ledger.childPayees(child).map((row) => [row.eventKey,row.beneficiary]))
 		assert.deepEqual(clReceiptPaymentKeys(contract,r.data,logs,expected),[r.events[0]])
 		assert.deepEqual(clReceiptPaymentKeys(contract,r.data,[logs[0]!],expected),[r.events[0]])
-		ledger.recordChildPayments(child,wallet,0,hash,clReceiptPaymentKeys(contract,r.data,logs,expected)!)
+		const childData = clChildCalldata(child.call.data,child.indexes)
+		ledger.recordChildPayments(child,wallet,0,hash,clReceiptPaymentKeys(contract,r.data,logs,expected)!,[],childData,
+			{chainId:224422,from:wallet,to:child.call.to,nonce:0,value:'0',data:childData,hash})
 		ledger.close()
 
 		ledger = openLedger(dir,ledgerConfig)
@@ -362,7 +366,8 @@ test('a finalized child credits its exact paid event, keeps a different or missi
 		assert.equal(ledger.nextJobs(2).length,0)
 		assert.throws(() => ledger.beginSigning(child,wallet,1),/already claimed/)
 		const repeated = request('lab',[[100,34,1n]])
-		assert.throws(() => ledger.admit(repeated.reservation,clSourceRows(repeated.data,repeated.sources)),/already reserved or paid/)
+		assert.equal(ledger.admit(repeated.reservation,clSourceRows(repeated.data,repeated.sources)),'queued')
+		assert.deepEqual(ledger.jobStatus(parent).rows[0],{eventKey:r.events[0],status:'PAID',txHash:hash})
 		ledger.close()
 	} finally {
 		rmSync(dir,{recursive:true,force:true})
@@ -401,7 +406,8 @@ test('guarded ABI binds authenticated recipients and keeps a finalized skipped e
 		assert.deepEqual(clReceiptPaymentKeys(contract,data,[paid,skipped,conflict]),[r.events[0]])
 		const recipients = new Map(ledger.childPayees(child).map(({ eventKey,beneficiary }) => [eventKey,beneficiary]))
 		ledger.recordChildPayments(child,wallet,0,hash,clReceiptPaymentKeys(contract,data,[paid,skipped],recipients)!,
-			clReceiptSkippedKeys(contract,data,[paid,skipped]),data)
+			clReceiptSkippedKeys(contract,data,[paid,skipped]),data,
+			{chainId:224422,from:wallet,to:call.to,nonce:0,value:'0',data,hash})
 		ledger.close()
 
 		ledger = openLedger(dir,ledgerConfig)
@@ -412,7 +418,8 @@ test('guarded ABI binds authenticated recipients and keeps a finalized skipped e
 		assert.equal(ledger.nextJobs(1).length,0)
 		const repeated = request('lab',[[100,36,1n]])
 		const excess = request('lab',[[100,37,1n]])
-		assert.throws(() => ledger.admit(repeated.reservation,clSourceRows(repeated.data,repeated.sources)),/already reserved or paid/)
+		assert.equal(ledger.admit(repeated.reservation,clSourceRows(repeated.data,repeated.sources)),'queued')
+		assert.deepEqual(ledger.jobStatus(parent).rows[1],{eventKey:r.events[1],status:'SKIPPED',txHash:hash})
 		assert.equal(ledger.admit(excess.reservation,clSourceRows(excess.data,excess.sources)),'queued','no signer block cap')
 		ledger.close()
 	} finally {
@@ -421,7 +428,7 @@ test('guarded ABI binds authenticated recipients and keeps a finalized skipped e
 })
 
 
-test('a restored legacy settlement record is checked by its original hash and never sent again', async () => {
+test('observation-path-only stand-in: a restored legacy settlement record is checked by its original hash and never sent again', async () => {
 	const { TxManager } = await import('../src/txManager')
 	const { Keyring } = await import('../src/keyring')
 	const { HdRoot } = await import('../src/hd')
@@ -429,19 +436,23 @@ test('a restored legacy settlement record is checked by its original hash and ne
 	const dir = mkdtempSync(join(tmpdir(),'cl-legacy-observe-'))
 	try {
 		const r = request('claim',[[100,38,1n]])
-		const hash = '0x' + 'cd'.repeat(32)
+		const signer = Wallet.createRandom()
+		const raw = await signer.signTransaction({chainId:224422,nonce:0,to:contract,data:r.data,value:0n,gasLimit:500_000n,gasPrice:1n})
+		const hash = Transaction.from(raw).hash!
 		const now = new Date().toISOString()
 		const root = HdRoot.fromEntropy(new Uint8Array(32))
 		const keyring = new Keyring()
 		keyring.load(root,null)
 		const journal = join(dir,'journal')
 		writeFileSync(journal,JSON.stringify({
-			id: 'legacy-observation-only', client: 'claim', array: 'cl', chainId: 224422, from: wallet, to: contract, nonce: 0,
-			data: r.data, value: '0', gasLimit: '21000', gasPrice: '1', idempotencyKey: r.reservation.paymentKey,
-			hash, hashes: [hash], raw: '0x00', status: 'sent',resends: 0,createdAt: now,updatedAt: now,lastSentAt: 0,
+			id: 'legacy-observation-only', client: 'claim', array: 'cl', chainId: 224422, from: signer.address, to: contract, nonce: 0,
+			data: r.data, value: '0', gasLimit: '500000', gasPrice: '1', idempotencyKey: r.reservation.paymentKey,
+			hash, hashes: [hash], raw, status: 'sent',resends: 0,createdAt: now,updatedAt: now,lastSentAt: 0,
 			clReservation: r.reservation,
 		})+'\n')
 		const txm = new TxManager({ 224422: { rpcUrls: ['http://127.0.0.1:1'] } },keyring,new AuditLog(join(dir,'audit')),{ send() {} },journal,1)
+		// This stand-in only isolates the observation-path guard; persistent owner/hash binding is covered by the real SQLite tick matrix in clS4Rows.test.ts.
+		txm.setClAdmission({legacyReceiptBinding:() => true} as unknown as ClAdmission,() => ({recheck:async()=>undefined,close:()=>undefined}),true)
 		const provider = txm.provider(224422)
 		const reads: string[] = []
 		let sends = 0

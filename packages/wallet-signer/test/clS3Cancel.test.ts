@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
@@ -604,6 +604,67 @@ test('an unidentified finalized nonce advance stays STUCK and does not become ca
 	const beforeStuckReview = g.broadcasts.length
 	await g.internals.track(g.txm.get({ idempotencyKey: pendingRequest.paymentKey, client: CLIENT })!)
 	assert.deepEqual(g.broadcasts.slice(beforeStuckReview), [], 'an already STUCK cancellation stays read-only even if later nonce reads disagree')
+})
+
+test('a candidate that returns through the identity gate with its nonce taken is quarantined as STUCK with a critical alarm', async (t) => {
+	const critical: string[] = []
+	const f = managerFixture(t, (level, code) => { if (level === 'critical') critical.push(code) })
+	const request = makeWithdraw()
+	const reservation = { client: CLIENT, paymentKey: request.paymentKey, fingerprint: 'fingerprint-identity' }
+	// The record's nonce disagrees with its signed raw, so the identity gate returns while the nonce is taken.
+	const rec = withdrawRecord(f.wallet, request.paymentKey, request.data, { clReservation: reservation, nonce: 5 })
+	addRecord(f.txm, rec)
+	Object.assign(f.txm.provider(CHAIN), { getTransactionCount: async () => 6 })
+	const signaturesBefore = f.signatures()
+	await f.internals.track(rec)
+	const current = f.txm.get({ idempotencyKey: request.paymentKey, client: CLIENT })!
+	assert.equal(current.status, 'stuck', 'a taken nonce quarantines the candidate on its identity-gate return')
+	assert.ok(critical.some((code) => /^(replaced|receipt):/.test(code)), 'the quarantine raises a critical alarm')
+	assert.equal(f.signatures(), signaturesBefore, 'a quarantined candidate signs nothing')
+	assert.deepEqual(f.broadcasts, [], 'a quarantined candidate broadcasts nothing')
+})
+
+test('a candidate that returns through an untrusted journal is not quarantined and the journal takes no new record', async (t) => {
+	const critical: string[] = []
+	const f = managerFixture(t, (level, code) => { if (level === 'critical') critical.push(code) })
+	const request = makeWithdraw()
+	const reservation = { client: CLIENT, paymentKey: request.paymentKey, fingerprint: 'fingerprint-untrusted-journal' }
+	// The record matches its signed raw; only the untrusted journal makes the gate return.
+	const rec = withdrawRecord(f.wallet, request.paymentKey, request.data, { clReservation: reservation })
+	addRecord(f.txm, rec)
+	const trust = f.txm as unknown as { clJournalTrusted: boolean }
+	trust.clJournalTrusted = false
+	Object.assign(f.txm.provider(CHAIN), { getTransactionCount: async () => 6 })
+	const journal = join(f.dir, 'journal')
+	const journalBefore = readFileSync(journal, 'utf8')
+	const signaturesBefore = f.signatures()
+	await f.internals.track(rec)
+	const current = f.txm.get({ idempotencyKey: request.paymentKey, client: CLIENT })!
+	assert.notEqual(current.status, 'stuck', 'an untrusted journal does not quarantine the candidate')
+	assert.equal(current.status, rec.status, 'the candidate keeps its status on the untrusted-journal return')
+	assert.ok(!critical.some((code) => /^(replaced|receipt):/.test(code)), 'the untrusted-journal return raises no STUCK critical alarm')
+	assert.equal(readFileSync(journal, 'utf8'), journalBefore, 'the untrusted-journal return appends nothing to the journal')
+	assert.equal(f.signatures(), signaturesBefore, 'the untrusted-journal return signs nothing')
+	assert.deepEqual(f.broadcasts, [], 'the untrusted-journal return broadcasts nothing')
+})
+
+test('a CL terminal record with an unfinished handoff is not published by a save or by the publish method, and a finished one is published once', (t) => {
+	const f = managerFixture(t)
+	const seen: TxRecord[] = []
+	f.txm.onTerminal((rec) => { seen.push(rec) })
+	const request = makeWithdraw()
+	const reservation = { client: CLIENT, paymentKey: request.paymentKey, fingerprint: 'fingerprint-publish-gate' }
+	const unfinished = withdrawRecord(f.wallet, request.paymentKey, request.data, { status: 'mined', clReservation: reservation, clHandoffComplete: false })
+	const publish = (f.txm as unknown as { notifyTerminal(rec: TxRecord): void }).notifyTerminal.bind(f.txm)
+	f.internals.save(unfinished)
+	assert.equal(seen.length, 0, 'a save does not publish a CL terminal record whose handoff is unfinished')
+	publish(unfinished)
+	assert.equal(seen.length, 0, 'the publish method itself refuses an unfinished CL handoff')
+	const finished = { ...unfinished, clHandoffComplete: true, updatedAt: new Date().toISOString() }
+	f.internals.save(finished)
+	assert.equal(seen.length, 1, 'the finished handoff is published once')
+	f.internals.save({ ...finished, updatedAt: new Date().toISOString() })
+	assert.equal(seen.length, 1, 'a repeated terminal save does not publish the record again')
 })
 
 test('a noncanonical or mismatched original receipt is not trusted when finalized nonce evidence advances', async (t) => {
@@ -1612,6 +1673,15 @@ async function tickTransactions(txm: TxManager): Promise<void> {
 }
 
 /**
+ * S3-era legacy parents kept their source rows in `events`, and the legacy reads of the S3 path go through that table. S4 `admit`
+ * writes only the request rows, so a fixture that stands for a legacy parent restores the event rows that legacy data always had.
+ */
+function restoreLegacyEvents(admission: unknown, paymentKey: string, rows: ReturnType<typeof clJobSourceRows>['rows']): void {
+	const db = (admission as { db: { prepare(sql: string): { run(...params: unknown[]): unknown } } }).db
+	for (const row of rows) db.prepare('INSERT INTO events VALUES (?,?,?,?,?)').run(row.eventKey, row.blockNumber, row.amount.toString(), CLIENT, paymentKey)
+}
+
+/**
  * A legal old parent, in the exact window where its signed raw is durable in the journal while SQLite still says signing/hash=NULL.
  * The real tick then observes the terminal evidence (cancelled or reverted) and hands it off; the same key is re-admitted with an
  * authenticated request; the service restarts; the real worker is the only path that may sign the continuation.
@@ -1625,7 +1695,9 @@ async function legacyParentAfterRealHandoff(t: TestContext, outcome: 'cancelled'
 	const [original, alternate] = firstInternal.activeAddresses(ARRAY)
 	const job = guardedJob(original!, `child:${randomBytes(16).toString('hex')}`)
 	const parent = { client: CLIENT, paymentKey: job.paymentKey, fingerprint: job.fingerprint }
-	firstInternal.clAdmission.admit(parent, clJobSourceRows(job.call.data, job.call.sources).rows)
+	const legacyRows = clJobSourceRows(job.call.data, job.call.sources).rows
+	firstInternal.clAdmission.admit(parent, legacyRows)
+	restoreLegacyEvents(firstInternal.clAdmission, parent.paymentKey, legacyRows)
 	firstInternal.clAdmission.beginSigning(parent, original!, 0)
 	first.svc.stop()
 
@@ -1843,6 +1915,7 @@ test('SQLite terminal success and failed journal completion retry on a real rest
 	const parent = { client: CLIENT, paymentKey: job.paymentKey, fingerprint: job.fingerprint }
 	const rows = clJobSourceRows(job.call.data, job.call.sources).rows
 	internal.clAdmission.admit(parent, rows)
+	restoreLegacyEvents(internal.clAdmission, parent.paymentKey, rows)
 	internal.clAdmission.beginSigning(parent, f.wallet.address, 0)
 	const reservation = parent
 	const terminal = withdrawRecord(f.wallet, job.paymentKey, job.call.data, {
@@ -2169,6 +2242,8 @@ test('both new proof methods expose deduplicated original failures and strict ca
 	assert.equal('lastFailure' in settlement, false, 'a finalized cancellation is not a signer lastFailure')
 	assert.equal('blockNumber' in (settlement as object), false)
 	internal.clAdmission.noteFailure({ client: CLIENT, paymentKey: parent.paymentKey }, 'transient admission failure')
+	// This shape-only case models explicitly imported legacy owner evidence; SQLite owner/hash binding is covered by the real signer matrix.
+	internal.clAdmission.jobRowProjectionEvidence = () => ({source:'legacy',owner:{client:CLIENT,paymentKey:parent.paymentKey}})
 	internal.clAdmission.jobStatus = (() => ({ status: 'SETTLED', rows: [
 		{ eventKey: `0x${'01'.repeat(32)}`, status: 'PAID', txHash: terminalHash },
 	] })) as typeof internal.clAdmission.jobStatus

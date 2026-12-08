@@ -13,7 +13,7 @@ import type { Keyring } from './keyring'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
 import type { ClaimStopObservationLease } from './claimStopObservation'
-import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation } from './clAdmission'
+import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation, type ClSettlementObservation, type ClObservedTransactionIdentity, type ClObservationRecordIdentity } from './clAdmission'
 import { isFixedClPoolGrant } from './clSignerPool'
 
 import {
@@ -271,6 +271,8 @@ export class TxManager {
 	private balanceObserver?: (chainId: number, from: string, balanceWei: bigint) => void
 	/** Terminal-save listeners. In memory only: no timer, no chain read. */
 	private readonly terminalListeners = new Set<(rec: TxRecord) => void>()
+	private readonly clObservationListeners = new Set<(observation: ClSettlementObservation) => void>()
+	private readonly processSignedClRecords = new Set<string>()
 	private readonly inflightReleaseListeners = new Set<(chainId: number, address: string) => void>()
 	private readonly clWithdrawFailures = new Map<string, { hashes: string[]; cancelled: string[] }>()
 	/** Resolves current daily-budget policy only for legacy CL records that predate the persisted field. */
@@ -364,6 +366,18 @@ export class TxManager {
 		// A CL terminal's stored limit describes its historical reservation only. Any new cancellation
 		// reservation or fee reconciliation must use the current policy; unavailable policy waits.
 		try { return this.clDailyBudgetResolver?.(record) } catch { return undefined }
+	}
+
+	/** S5 consumes complete, in-memory observations; this is not a new RPC or query response field. */
+	onClObservation(listener: (observation: ClSettlementObservation) => void): () => void {
+		this.clObservationListeners.add(listener)
+		return () => this.clObservationListeners.delete(listener)
+	}
+
+	private emitClObservation(observation: ClSettlementObservation): void {
+		for (const listener of this.clObservationListeners) {
+			try { listener(observation) } catch (error) { process.stderr.write(`[tx] CL observation listener: ${errorMessage(error)}\n`) }
+		}
 	}
 
 	setPostSignHook(hook: (client: string, address: string, internal: boolean) => Promise<void>): void {
@@ -1304,6 +1318,7 @@ export class TxManager {
 							this.clOriginalBudgetHolds.set(signed.id, { day: budgetReservationDay, wei: budgetCost })
 						}
 						budgetHeld = 0n
+						if (req.clReservation) this.processSignedClRecords.add(`${signed.id}\\n${hash}`)
 						if (req.clReservation) this.clAdmission!.recordSigned(req.clReservation, from, nonce, hash)
 						return signed
 					}
@@ -1631,6 +1646,43 @@ export class TxManager {
 		return { type: 0, gasPrice: market }
 	}
 
+	private clObservationRecordIdentity(rec: TxRecord): ClObservationRecordIdentity {
+		const originalHash = rec.hashes[0] ?? rec.hash
+		return {recordId:rec.id,originalHash,signedByProcess:this.processSignedClRecords.has(`${rec.id}\\n${originalHash}`)}
+	}
+
+	private signedClTransaction(rec: TxRecord, hash: string): { identity: ClObservedTransactionIdentity; matches: boolean } | undefined {
+		try {
+			const signed = Transaction.from(rec.raw)
+			if (!signed.from || !signed.to || signed.chainId === 0n || !signed.hash) return undefined
+			const identity: ClObservedTransactionIdentity = {chainId:Number(signed.chainId),from:signed.from,to:signed.to,nonce:signed.nonce,
+				value:signed.value.toString(),data:signed.data,hash:signed.hash}
+			const matches = signed.hash.toLowerCase() === hash.toLowerCase() && hash.toLowerCase() === rec.hash.toLowerCase() &&
+				signed.chainId === BigInt(rec.chainId) && signed.from.toLowerCase() === rec.from.toLowerCase() &&
+				signed.to.toLowerCase() === rec.to.toLowerCase() && signed.nonce === rec.nonce && signed.value === BigInt(rec.value) &&
+				signed.data.toLowerCase() === rec.data.toLowerCase()
+			return {identity,matches}
+		} catch { return undefined }
+	}
+
+	private makeClObservation(rec: TxRecord, status: ClSettlementObservation['status'], reason: string, transaction: ClObservedTransactionIdentity | null): ClSettlementObservation {
+		const reservation = rec.clReservation!
+		const recordIdentity = this.clObservationRecordIdentity(rec)
+		transaction ??= this.signedClTransaction(rec,rec.hash)?.identity ?? {chainId:rec.chainId,from:rec.from,to:rec.to,nonce:rec.nonce,value:rec.value,data:rec.data,hash:rec.hash}
+		let indexes: number[] = [], keys: string[] = [], unavailable = false
+		if (reservation.childId && this.clAdmission) {
+			try {
+				const payees = this.clAdmission.childPayees(reservation)
+				indexes = payees.map((row) => row.index)
+				keys = payees.map((row) => row.eventKey)
+			} catch { unavailable = true }
+		} else unavailable = true
+		return {...recordIdentity,status,parent:{client:reservation.client,paymentKey:reservation.paymentKey,fingerprint:reservation.fingerprint},
+			child:reservation.childId ? {childId:reservation.childId,indexes} : null,transaction,rows:[],
+			disputedKeys:keys.length && status === 'evidence_conflict' ? keys : [],reason,
+			...(unavailable ? {keySetReason:'key_set_unavailable' as const} : {})}
+	}
+
 	private async tick(): Promise<void> {
 		if (this.ticking) return
 		this.ticking = true
@@ -1651,6 +1703,7 @@ export class TxManager {
 					if (current && (current.status === 'sent' || current.status === 'stuck' || current.status === 'cancelled' || current.status === 'reverted' || current.status === 'mined')) await this.track(current, ticket)
 				}) : this.track(rec)
 				await tracked.catch((e: unknown) => {
+					if (rec.clReservation?.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','observation_read_failed',null))
 					process.stderr.write(`[tx] track ${rec.id}: ${errorMessage(e)}\n`)
 				})
 			}
@@ -1661,7 +1714,14 @@ export class TxManager {
 
 	private async track(rec: TxRecord, ticket?: ClTicket): Promise<void> {
 		const ctx = this.chains.get(rec.chainId)
-		if (!ctx) return
+		if (!ctx) {
+			if (rec.clReservation?.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','chain_unavailable',null))
+			return
+		}
+		// Before a waiting or conflict return on a candidate record, STUCK is checked as the S3 observer did.
+		const stuckIfCandidate = async (): Promise<void> => {
+			if (this.isClCancellationCandidate(rec)) await this.markStuckIfNonceTaken(ctx, rec)
+		}
 		if (this.isClCancellationCandidate(rec) && this.clStop &&
 			typeof this.clStop.admissionGeneration === 'function' && this.clStop.admissionGeneration() === null) {
 			if (rec.cancel) await this.recoverStoppedClCancellation(ctx, rec)
@@ -1693,9 +1753,37 @@ export class TxManager {
 			await this.reconcileTerminalRecord(ctx, rec, terminalEvidence)
 			return
 		}
-		for (const h of (this.isClCancellationCandidate(rec) ? [rec.hash] : rec.hashes)) {
+		let signedRecord: {identity:ClObservedTransactionIdentity;matches:boolean}|undefined
+		if (rec.clReservation) {
+			signedRecord = this.signedClTransaction(rec,rec.hash)
+			if (!signedRecord?.matches) {
+				this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','transaction_mismatch',signedRecord?.identity ?? null))
+				this.audit.write({event:'cl.receipt.transaction_mismatch',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,hash:rec.hash,
+					chainId:signedRecord?.identity.chainId,from:signedRecord?.identity.from,to:signedRecord?.identity.to,nonce:signedRecord?.identity.nonce,value:signedRecord?.identity.value})
+				// A candidate returning here still holds its nonce: a taken nonce makes the record STUCK and raises the critical alarm.
+				await stuckIfCandidate()
+				return
+			}
+			if (!this.clJournalTrusted) {
+				this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','journal_untrusted',signedRecord!.identity))
+				this.audit.write({event:'cl.receipt.journal_untrusted',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,hash:rec.hash})
+				return
+			}
+			// Only a non-guarded parent without a child is bound through the legacy binding; a guarded one is handed off by reconcile.
+			if (!rec.clReservation.childId && !isGuardedClSettlement(rec.data) && (!this.clAdmission || !signedRecord ||
+				!this.clAdmission.legacyReceiptBinding(rec.clReservation,rec.from,rec.nonce,rec.hash,signedRecord.identity))) {
+				this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','legacy_durable_binding_mismatch',signedRecord?.identity ?? null))
+				this.audit.write({event:'cl.receipt.legacy_binding_mismatch',client:rec.client,paymentKey:rec.clReservation.paymentKey,hash:rec.hash,from:rec.from,nonce:rec.nonce})
+				return
+			}
+		}
+		let pendingProvenObservation: ClSettlementObservation | undefined
+		// A withdrawal batch candidate has no child row: it keeps the S3 observer. Every other record is read inline.
+		const withdrawCandidate = this.isClCancellationCandidate(rec) && !rec.clReservation
+		for (const h of (withdrawCandidate ? [rec.hash] : rec.hashes)) {
 			let r: TransactionReceipt | null
-			if (this.isClCancellationCandidate(rec)) {
+			let signedCandidate: {identity:ClObservedTransactionIdentity;matches:boolean}|undefined
+			if (withdrawCandidate) {
 				const observed = await this.observeClOriginal(ctx, rec)
 				if (observed.kind === 'error') return
 				if (observed.kind === 'wait') {
@@ -1710,35 +1798,202 @@ export class TxManager {
 				r = observed.receipt!
 			} else {
 				r = await ctx.provider.getTransactionReceipt(h)
-				if (!r || !receiptPassesChecks(rec, h, r)) continue
+				if (!r) {
+					if (rec.clReservation?.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','receipt_unavailable',null))
+					await stuckIfCandidate()
+					continue
+				}
+				if (r.status !== 0 && r.status !== 1) {
+					if (rec.clReservation?.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','receipt_status_unavailable',null))
+					await stuckIfCandidate()
+					return
+				}
+				if (!receiptPassesChecks(rec, h, r)) {
+					if (rec.clReservation) {
+						await stuckIfCandidate()
+						this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','receipt_identity_mismatch',null))
+						this.audit.write({event:'cl.receipt.identity_mismatch',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,hash:h})
+						return
+					}
+					continue
+				}
+				signedCandidate = rec.clReservation ? this.signedClTransaction(rec,h) : undefined
+				if (rec.clReservation && !signedCandidate?.matches) {
+					await stuckIfCandidate()
+					this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','transaction_mismatch',signedCandidate?.identity ?? null))
+					this.audit.write({event:'cl.receipt.transaction_mismatch',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,hash:h,
+						chainId:signedCandidate?.identity.chainId,from:signedCandidate?.identity.from,to:signedCandidate?.identity.to,nonce:signedCandidate?.identity.nonce,value:signedCandidate?.identity.value})
+					return
+				}
+				if (signedCandidate && this.isClCancellationCandidate(rec)) {
+					// Non-blocking cross-check: a read failure or a missing method is ignored; only a present answer that disagrees with the signed raw is a conflict.
+					let onChain: { hash?: string | null; from?: string; to?: string | null; nonce?: number; data?: string } | null | undefined
+					try { onChain = typeof ctx.provider.getTransaction === 'function' ? await ctx.provider.getTransaction(h) : undefined }
+					catch { onChain = undefined }
+					const id = signedCandidate.identity
+					if (onChain && (onChain.hash?.toLowerCase() !== h.toLowerCase() || onChain.from?.toLowerCase() !== id.from.toLowerCase() ||
+						onChain.to?.toLowerCase() !== id.to.toLowerCase() || onChain.nonce !== id.nonce || onChain.data?.toLowerCase() !== id.data.toLowerCase())) {
+						await stuckIfCandidate()
+						this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','transaction_mismatch',id))
+						this.audit.write({event:'cl.receipt.transaction_mismatch',client:rec.client,paymentKey:rec.clReservation!.paymentKey,childId:rec.clReservation!.childId,hash:h,
+							chainId:id.chainId,from:id.from,to:id.to,nonce:id.nonce,value:id.value})
+						return
+					}
+				}
 			}
 			if (!r) continue
 			if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
-				// A batch receipt is terminal only once its canonical block is finalized, so the wallet stays busy until then.
 				const finalized = await ctx.provider.getBlock('finalized')
 				if (!finalized || r.blockNumber > finalized.number) return
 				const canonical = await ctx.provider.getBlock(r.blockNumber)
-				if (!canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
+				if (canonical === null || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
 			}
 			if (rec.clReservation && (r.status === 1 || rec.clReservation.childId)) {
-				// A CL receipt is not committed until its exact canonical block is finalized and the admission store is trusted.
-				const finalized = await ctx.provider.getBlock('finalized')
-				if (!finalized || r.blockNumber > finalized.number) return
-				const canonical = await ctx.provider.getBlock(r.blockNumber)
-				if (!canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash || !this.clAdmission || !this.clJournalTrusted) return
+				let finalized
+				try { finalized = await ctx.provider.getBlock('finalized') }
+				catch {
+					await stuckIfCandidate()
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','finalized_block_read_failed',null))
+					return
+				}
+				if (!finalized) {
+					await stuckIfCandidate()
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','finalized_block_unavailable',null))
+					return
+				}
+				if (r.blockNumber > finalized.number) {
+					await stuckIfCandidate()
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','receipt_not_finalized',null))
+					return
+				}
+				let canonical
+				try { canonical = await ctx.provider.getBlock(r.blockNumber) }
+				catch {
+					await stuckIfCandidate()
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','canonical_block_read_failed',null))
+					return
+				}
+				if (!canonical) {
+					await stuckIfCandidate()
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','canonical_block_unavailable',null))
+					return
+				}
+				if (!canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) {
+					await stuckIfCandidate()
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','canonical_block_mismatch',null))
+					this.audit.write({event:'cl.receipt.canonical_mismatch',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,
+						hash:h,receiptBlock:r.blockNumber,receiptBlockHash:r.blockHash,canonicalBlock:canonical.number,canonicalBlockHash:canonical.hash})
+					return
+				}
+				if (!this.clAdmission) {
+					if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','admission_unavailable',null))
+					return
+				}
+				const guardedChild = Boolean(rec.clReservation.childId && signedCandidate && isGuardedClSettlement(signedCandidate.identity.data))
+				const guardedSigned = guardedChild ? signedCandidate : undefined
+				if (guardedChild && !this.clJournalTrusted) {
+					this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','journal_untrusted',guardedSigned!.identity))
+					this.audit.write({event:'cl.receipt.journal_untrusted',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,hash:h})
+					return
+				}
+				if (r.status === 0) {
+					try {
+						this.clAdmission.recordChildReverted(rec.clReservation,rec.from,rec.nonce,h)
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'reverted','receipt_reverted',guardedSigned?.identity ?? null))
+					} catch (error) {
+						const conflict = /does not match its durable child/i.test(errorMessage(error))
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,conflict ? 'evidence_conflict' : 'commit_failed',conflict ? 'durable_child_conflict' : 'terminal_commit_failed',guardedSigned?.identity ?? null))
+						return
+					}
+				} else if (rec.clReservation.childId) {
+					if (isGuardedClSettlement(rec.data)) {
+						const outcome = this.clAdmission.recordChildReceiptOutcome(rec.clReservation,rec.from,rec.nonce,h,rec.to,rec.data,r.logs,
+							{hash:h,blockNumber:r.blockNumber,blockHash:r.blockHash},guardedSigned!.identity,this.clObservationRecordIdentity(rec))
+						if (outcome.status === 'proven' || outcome.status === 'classified') pendingProvenObservation = outcome
+						else this.emitClObservation(outcome)
+						const unproven = outcome.rows.filter((row) => row.result === 'UNPROVEN')
+						if (unproven.length || outcome.status === 'evidence_conflict' || outcome.status === 'commit_failed') this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,
+							rows:unproven.map((row) => ({eventKey:row.eventKey,result:row.result,reason:row.result === 'UNPROVEN' ? row.reason : 'field_mismatch'})),reason:outcome.reason ?? outcome.keySetReason,
+							conflicts:outcome.conflicts})
+						if (outcome.status === 'commit_failed' || outcome.status === 'evidence_conflict') return
+					} else {
+						let payees: ReturnType<ClAdmission['childPayees']>
+						try { payees = this.clAdmission.childPayees(rec.clReservation) }
+						catch {
+							const unavailable = this.makeClObservation(rec,'evidence_conflict','key_set_unavailable',this.signedClTransaction(rec,h)?.identity ?? null)
+							this.emitClObservation(unavailable)
+							this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:'key_set_unavailable'})
+							return
+						}
+						const proven = clReceiptPaymentKeys(rec.to,rec.data,r.logs,new Map(payees.map((row) => [row.eventKey,row.beneficiary])))
+						const skipped = clReceiptSkippedKeys(rec.to,rec.data,r.logs)
+						const signed = this.signedClTransaction(rec,h)
+						const observedTransaction = signed?.identity ?? {chainId:rec.chainId,from:rec.from,to:rec.to,nonce:rec.nonce,value:rec.value,data:rec.data,hash:h}
+						let classifications: ReturnType<ClAdmission['recordChildPayments']>
+						try { classifications = this.clAdmission.recordChildPayments(rec.clReservation,rec.from,rec.nonce,h,proven ?? [],skipped,rec.data,observedTransaction) }
+						catch (error) {
+							const conflict = /does not match|binding unavailable|evidence does not belong/i.test(errorMessage(error))
+							const reason = conflict ? 'durable_child_conflict' as const : 'commit_failed' as const
+							const rows = payees.map((row) => ({eventKey:row.eventKey,result:'UNPROVEN' as const,source:'unproven' as const,reason}))
+							const observation: ClSettlementObservation = {...this.clObservationRecordIdentity(rec),status:conflict ? 'evidence_conflict' : 'commit_failed',
+								parent:{client:rec.clReservation.client,paymentKey:rec.clReservation.paymentKey,fingerprint:rec.clReservation.fingerprint},
+								child:{childId:rec.clReservation.childId,indexes:payees.map((row) => row.index)},transaction:observedTransaction,
+								rows,disputedKeys:payees.map((row) => row.eventKey),reason:conflict ? 'durable_child_conflict' : 'row_commit_failed'}
+							this.emitClObservation(observation)
+							this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,rows,reason:observation.reason})
+							return
+						}
+						const unproven = classifications.filter((row) => row.result === 'UNPROVEN')
+						const observation: ClSettlementObservation = {...this.clObservationRecordIdentity(rec),status:unproven.length || !classifications.length ? 'evidence_conflict' : classifications.every((row) => row.result === 'PAID') ? 'proven' : 'classified',
+							parent:{client:rec.clReservation.client,paymentKey:rec.clReservation.paymentKey,fingerprint:rec.clReservation.fingerprint},
+							child:{childId:rec.clReservation.childId,indexes:payees.map((row) => row.index)},transaction:observedTransaction,
+							rows:classifications,disputedKeys:unproven.map((row) => row.eventKey),
+							...(!classifications.length ? {keySetReason:'key_set_unavailable' as const,reason:'key_set_unavailable'} : {})}
+						if (observation.status === 'proven' || observation.status === 'classified') pendingProvenObservation = observation
+						else this.emitClObservation(observation)
+						if (unproven.length || !classifications.length) {
+							this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,
+								rows:unproven.map((row) => ({eventKey:row.eventKey,reason:row.result === 'UNPROVEN' ? row.reason : 'field_mismatch'})),reason:classifications.length ? undefined : 'key_set_unavailable'})
+							return
+						}
+					}
+				} else if (clReceiptMatches(rec.to,rec.data,r.logs)) {
+					const transaction = signedCandidate!.identity
+					const outcome = this.clAdmission.recordLegacyPaidOutcome(rec.clReservation,rec.from,rec.nonce,h,transaction,this.clObservationRecordIdentity(rec))
+					if (outcome.status === 'proven') pendingProvenObservation = outcome
+					else {
+						this.emitClObservation(outcome)
+						this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:outcome.reason ?? outcome.keySetReason,rows:outcome.rows})
+						return
+					}
+				} else {
+					const outcome = this.makeClObservation(rec,'evidence_conflict','missing_evidence',null)
+					this.emitClObservation({...outcome,rows:[],disputedKeys:[],keySetReason:'key_set_unavailable'})
+					this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:'missing_evidence'})
+					// Preserve the legacy no-child observer's terminal journal behavior; no PAID row or parent result is written without proof.
+				}
 			}
 			if (!this.isClCancellationCandidate(rec)) {
-				// Keep 439da056 terminal accounting for other lines: replace the reservation with the
-				// observed fee in today's bucket, regardless of the row's historical updatedAt day.
+				// Other lines keep 439da056 accounting in S4's order: the terminal is saved first, then the reservation is released and the observed fee is booked.
 				const fee = r.gasUsed * (r.gasPrice ?? 0n)
-				this.releaseCounted(rec)
+				const previous = this.records.get(rec.id)
 				const updated: TxRecord = { ...rec, hash: h, status: r.status === 1 ? 'mined' : 'reverted',
 					blockNumber: r.blockNumber, gasUsed: r.gasUsed.toString(), feeWei: fee.toString(), budgetWei: fee.toString(),
-					updatedAt: new Date().toISOString() }
-				this.state(rec.chainId, rec.from).inflight.delete(rec.id)
-				this.save(updated)
+					updatedAt: new Date().toISOString(), clHandoffComplete: true }
+				try { this.save(updated,false) }
+				catch (error) {
+					if (!rec.clReservation) throw error
+					const base = pendingProvenObservation ?? this.makeClObservation(rec,'commit_failed','journal_commit_failed',signedCandidate?.identity ?? null)
+					this.emitClObservation({...base,status:'commit_failed',reason:'journal_commit_failed'})
+					this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:'journal_commit_failed',rows:base.rows})
+					return
+				}
+				this.releaseCounted(rec)
 				this.addSpend(rec.chainId, rec.from, fee)
+				this.state(rec.chainId, rec.from).inflight.delete(rec.id)
 				this.refreshUnpriced(rec.chainId, rec.from)
+				if (this.terminalPublicationDue(previous, updated)) this.notifyTerminal(updated)
+				if (pendingProvenObservation) this.emitClObservation(pendingProvenObservation)
 				this.audit.write({ event: `tx.${updated.status}`, client: rec.client, array: rec.array, chainId: rec.chainId,
 					from: rec.from, hash: h, nonce: rec.nonce, gasUsed: updated.gasUsed, blockNumber: r.blockNumber })
 				return
@@ -1754,11 +2009,24 @@ export class TxManager {
 				budgetDay: feeSettled ? originalDay : rec.budgetDay,
 				dailyBudgetWei: rec.dailyBudgetWei,
 				cancel: rec.cancel ? { ...rec.cancel, budgetWei: feeSettled ? '0' : rec.cancel.budgetWei } : undefined,
-				clHandoffComplete: rec.clReservation ? false : true, updatedAt: new Date().toISOString(),
+				// A guarded parent without a child is not handed off here; reconcile completes its handoff. Other records hand off once their rows are saved.
+				clHandoffComplete: !rec.clReservation || (!(!rec.clReservation.childId && isGuardedClSettlement(rec.data)) && (r.status === 1 || Boolean(rec.clReservation.childId))),
+				updatedAt: new Date().toISOString(),
 			}
-			this.save(updated)
+			const previous = this.records.get(rec.id)
+			try { this.save(updated,false) }
+			catch (error) {
+				if (!rec.clReservation) throw error
+				const base = pendingProvenObservation ?? this.makeClObservation(rec,'commit_failed','journal_commit_failed',signedCandidate?.identity ?? null)
+				const failed: ClSettlementObservation = {...base,status:'commit_failed',reason:'journal_commit_failed'}
+				this.emitClObservation(failed)
+				this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:'journal_commit_failed',rows:failed.rows})
+				return
+			}
 			if (feeSettled) this.settleBudget(rec, updated, actualFee!, originalDay)
 			this.refreshUnpriced(rec.chainId, rec.from)
+			if (this.terminalPublicationDue(previous, updated)) this.notifyTerminal(updated)
+			if (pendingProvenObservation) this.emitClObservation(pendingProvenObservation)
 			this.audit.write({ event: `tx.${updated.status}`, client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, hash: h, nonce: rec.nonce, gasUsed: updated.gasUsed, blockNumber: r.blockNumber })
 			await this.reconcileTerminalRecord(ctx, updated, r)
 			if (rec.cancel && this.clStop && this.isClCancellationCandidate(rec) && typeof this.clStop.reconcileEffects === 'function') {
@@ -1780,6 +2048,11 @@ export class TxManager {
 		if (rec.status === 'stuck') {
 			// Keep a legacy non-CL STUCK marker intact while retaining its generic same-raw replay path.
 			await this.trackAfterReceipt(ctx, rec, undefined, ticket)
+			return
+		}
+		if (rec.clReservation?.childId && typeof this.clAdmission?.hasUnresolvedChildEvidence === 'function' &&
+			this.clAdmission.hasUnresolvedChildEvidence(rec.clReservation,rec.hash)) {
+			// A durable row dispute is an obligation to observe only. A later missing receipt cannot authorize cancellation or replay.
 			return
 		}
 		if (this.isClCancellationCandidate(rec)) {
@@ -2203,6 +2476,8 @@ export class TxManager {
 			}
 		}
 		if (rec.clReservation && rec.clHandoffComplete === false) {
+			// The row observation is published only after the handoff's journal save (S4's publish-after-journal order).
+			let handoffObservation: ClSettlementObservation | undefined
 			if (!this.clAdmission || !this.clJournalTrusted) return
 			if (rec.status === 'cancelled') {
 				if (rec.clReservation.childId) this.clAdmission.recordChildCancelled(rec.clReservation, rec.from, rec.nonce, rec.hash)
@@ -2219,18 +2494,39 @@ export class TxManager {
 					if (!finalized || receipt.blockNumber > finalized.number || canonical?.number !== receipt.blockNumber || canonical.hash !== receipt.blockHash) return
 				}
 				if (rec.clReservation.childId) {
-					const payees = this.clAdmission.childPayees(rec.clReservation)
+					// The child's result goes only through the S4 row model (cl_request_rows), with the signed transaction as its evidence.
+						const signed = this.signedClTransaction(rec, rec.hash)
+						if (!signed?.matches) {
+							// A signed-raw mismatch is observed and audited with S4's classification, not dropped silently.
+							this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','transaction_mismatch',signed?.identity ?? null))
+							this.audit.write({ event: 'cl.receipt.transaction_mismatch', client: rec.client, paymentKey: rec.clReservation.paymentKey, childId: rec.clReservation.childId, hash: rec.hash,
+								chainId: signed?.identity.chainId, from: signed?.identity.from, to: signed?.identity.to, nonce: signed?.identity.nonce, value: signed?.identity.value })
+							return
+						}
+						const payees = this.clAdmission.childPayees(rec.clReservation)
 					const logs = isGuardedClSettlement(rec.data) ? receipt.logs.filter((log) =>
 						!log.removed && log.transactionHash === rec.hash && log.blockNumber === receipt.blockNumber && log.blockHash === receipt.blockHash) : receipt.logs
-					const proven = clReceiptPaymentKeys(rec.to, rec.data, logs, new Map(payees.map((row) => [row.eventKey, row.beneficiary])))
+					if (isGuardedClSettlement(rec.data)) {
+							const outcome = this.clAdmission.recordChildReceiptOutcome(rec.clReservation, rec.from, rec.nonce, rec.hash, rec.to, rec.data, logs,
+								{ hash: rec.hash, blockNumber: receipt.blockNumber, blockHash: receipt.blockHash }, signed.identity, this.clObservationRecordIdentity(rec))
+							// A disputed or failed commit keeps the handoff open; the record stays UNKNOWN and is not handed off.
+							if (outcome.status === 'commit_failed' || outcome.status === 'evidence_conflict') {
+								this.emitClObservation(outcome)
+								return
+							}
+							handoffObservation = outcome
+						} else {
+						const proven = clReceiptPaymentKeys(rec.to, rec.data, logs, new Map(payees.map((row) => [row.eventKey, row.beneficiary])))
 					const skipped = clReceiptSkippedKeys(rec.to, rec.data, logs)
-					this.clAdmission.recordChildPayments(rec.clReservation, rec.from, rec.nonce, rec.hash, proven ?? [], skipped, rec.data)
+					this.clAdmission.recordChildPayments(rec.clReservation, rec.from, rec.nonce, rec.hash, proven ?? [], skipped, rec.data, signed.identity)
 					if (!proven?.length && !skipped.length) this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash })
+						}
 				} else if (clReceiptMatches(rec.to, rec.data, receipt.logs)) this.clAdmission.recordPaid(rec.clReservation, rec.from, rec.nonce, rec.hash)
 				else this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash })
 			} else return
 			const handedOff = { ...rec, clHandoffComplete: true, updatedAt: new Date().toISOString() }
 			this.save(handedOff)
+				if (handoffObservation) this.emitClObservation(handoffObservation)
 			rec = handedOff
 		}
 		if (!rec.clReservation || rec.clHandoffComplete === true) {
@@ -2488,7 +2784,7 @@ export class TxManager {
 		return run
 	}
 
-	private save(rec: TxRecord): void {
+	private save(rec: TxRecord, notifyTerminal = true): void {
 		const previous = this.records.get(rec.id)
 		// Durable intent first. A failed fsync must not publish the idempotency key or broadcast.
 		try {
@@ -2507,13 +2803,23 @@ export class TxManager {
 		if (newTerminalPublication && !rec.clReservation && (rec.status === 'cancelled' || rec.status === 'reverted')) {
 			this.noteClWithdrawFailure(rec, rec.hash, rec.status === 'cancelled')
 		}
-		const terminalHandoffCommitted = TERMINAL_TX_STATUSES.has(rec.status) && (!rec.clReservation || rec.clHandoffComplete === true) &&
+		if (TERMINAL_TX_STATUSES.has(rec.status) && rec.clReservation) this.processSignedClRecords.delete(`${rec.id}\\n${rec.hashes[0] ?? rec.hash}`)
+		// Listeners see a terminal record once, and a CL record only after its handoff has committed (terminalPublicationDue).
+		if (notifyTerminal && this.terminalPublicationDue(previous, rec)) this.notifyTerminal(rec)
+	}
+
+	/** S3's handoff gate: a terminal record is published once, and a CL record only when its handoff is complete. */
+	private terminalPublicationDue(previous: TxRecord | undefined, rec: TxRecord): boolean {
+		return TERMINAL_TX_STATUSES.has(rec.status) && (!rec.clReservation || rec.clHandoffComplete === true) &&
 			(!previous || !TERMINAL_TX_STATUSES.has(previous.status) || (rec.clReservation !== undefined && previous.clHandoffComplete !== true && rec.clHandoffComplete === true))
-		if (terminalHandoffCommitted) {
+	}
+
+	private notifyTerminal(rec: TxRecord): void {
+		// The handoff gate lives in this method too, so no direct call can publish an unfinished CL handoff.
+		if (rec.clReservation && rec.clHandoffComplete !== true) return
+		for (const listener of [...this.terminalListeners]) {
 			// A listener cannot change the saved record, so a failing listener cannot affect the journal or the receipt handling.
-			for (const listener of [...this.terminalListeners]) {
-				try { listener(rec) } catch { /* isolated: the record is already durable and in memory */ }
-			}
+			try { listener(rec) } catch { /* isolated: the record is already durable and in memory */ }
 		}
 	}
 
