@@ -1,15 +1,12 @@
-wallet-signer formal build: release notes
+wallet-signer frozen-source and formal release procedure
 
-Read this before registering a build in release/MANIFEST.expected.sha256 or deploying one.
+The release path is one source archive, one lockfile installation, one formal recipe, and one expected product manifest.
 
-1. Only a build whose BUILD-INFO reads deps=npm-ci may be registered or deployed. Its dependencies were installed by
-   npm ci from package-lock.json inside the build.
-2. A build with deps=nm links a locally installed node_modules. Its typescript and @types/node versions were checked
-   against package-lock.json. It is for local reproduction only.
-3. The manifest comparison covers the body of MANIFEST.sha256 (lines not beginning with #). BUILD-INFO records the
-   toolchain and the source commit and is not compared.
-4. The product package.json is generated from the package: name, version, main, bin, engines, dependencies and
-   devDependencies only, with no scripts. package-lock.json is copied unchanged.
-5. The source commit comes from SOURCE_COMMIT (a full 40-character lowercase commit) or from HEAD of a repository with
-   no uncommitted changes. A build with neither is refused.
-6. A build that fails at any step removes its partial output: the product directory, the manifest and BUILD-INFO.
+1. Before integration, run the same frozen-source checker and exclusion list against the current main head and the merge candidate. Compare each check ID, rule, path, and hit count; new hits must be zero. If main predates the checker, obtain a same-commit baseline by applying the reviewed checker and list without changing their semantics, and record that procedure. Do not treat an old, differently scoped scan as equivalent.
+2. After the candidate is approved for push, read it back anonymously from the registered public GitHub repository using its complete refs/heads/... name. The checker rejects local paths, tags, other refs, credential helpers, inherited Git configuration, and object replacement. A local build or a local ref is not remote proof.
+3. Run the formal entry with SOURCE_COMMIT, SOURCE_REMOTE, SOURCE_REF and an empty, owned OUT directory outside every worktree. The entry verifies one full commit archive and passes that same archive to the checker, the lock installation, the stripped-source compiler, the package assembly and the manifest comparison. It compares the executing build recipe bytes with the recipe in the archive.
+4. The frozen checker uses the archive's package.json and package-lock.json in a private tree-out npm ci directory, with npm configured only for https://registry.npmjs.org/. It reports lock SHA-256, npm ci status, Node/npm/TypeScript versions and the archive tree summary. The checker and formal compile use that installation; a caller-supplied directory or matching version string is not a toolchain proof.
+5. The formal build compiles the staged source with the unmodified release tsconfig, strips only registered marker lines from a private copy, compiles that stripped source, compares both emissions, and verifies the exact registered output path set. It does not publish partial output.
+6. The archive must contain release/MANIFEST.expected.sha256 as an ordinary in-tree file for formal output. The build fixes and hashes its bytes before compilation, refuses links or path escapes, compares the generated product manifest to that fixed input, and only then publishes the product directory, MANIFEST.sha256 and BUILD-INFO.
+7. BUILD-INFO records source commit, registered remote and full branch ref, lock hash, expected-manifest hash, generated-manifest hash, tool versions, and deps=npm-ci-frozen-archive. Product manifest comparison covers the product file bodies; BUILD-INFO is a separate provenance record.
+8. `npm run build:release` is a bare TypeScript compile, not a frozen-source check and not a formal release. `release-gate/frozen-source-check.cjs` is a directory-scoped subordinate check; by itself it does not prove a pushed commit, remote readback, unique archive, or release eligibility. Only `release/build-release.sh` is the formal build entry.

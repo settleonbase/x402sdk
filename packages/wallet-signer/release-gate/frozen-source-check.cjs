@@ -56,7 +56,8 @@ const SCENARIOS = [
 		id: 'NC3',
 		text: 'production anchor placed inside a marker is reported',
 		plant: (dir) => wrapAnchor(dir),
-		expect: (t) => t.includes('production anchor missing'),
+		checkOnly: 2,
+		expect: (t) => t.includes('check=2') && t.includes('production anchor missing') && t.includes('main.ts'),
 	},
 	{
 		id: 'NC4',
@@ -108,13 +109,14 @@ const SCENARIOS = [
 		text: 'typescript not resolvable from the export package: check 1 fails, not skipped',
 		// Planted by removing the node_modules link of the fixture. In the in-loop run the cross-check resolves
 		// typescript from an empty directory instead, so the same failure is reached without touching the export.
-		plant: (dir) => fs.rmSync(path.join(dir, 'node_modules'), { force: true }),
+		plant: (dir) => {},
+		checkOnly: 1,
 		tsFrom: (dir) => {
 			const empty = path.join(path.dirname(dir), 'nc10-no-typescript')
 			fs.mkdirSync(empty, { recursive: true })
 			return empty
 		},
-		expect: (t) => t.includes('TypeScript closure cross-check cannot run'),
+		expect: (t) => t.includes('check=1') && t.includes('TypeScript closure cross-check cannot run: typescript is not resolvable'),
 	},
 	{
 		id: 'NC11',
@@ -127,13 +129,15 @@ const SCENARIOS = [
 			const token = reg.excludedTokens.find((t) => !own.has(t))
 			fs.appendFileSync(path.join(dir, 'release-gate', 'frozen-source-check.cjs'), `\nconst nc11 = '${token}' // NCPLANT11\n`)
 		},
-		expect: (t) => /NCPLANT11/.test(t) && t.includes('unregistered detector literal'),
+		checkOnly: 1,
+		expect: (t) => t.includes('check=1') && /NCPLANT11/.test(t) && t.includes('unregistered detector literal: release-gate/frozen-source-check.cjs'),
 	},
 	{
 		id: 'NC12',
 		text: 'a registered detector literal moved into the product path is reported (waiver is bound to the detector path)',
-		plant: (dir) => fs.writeFileSync(path.join(dir, 'src', 'NCPLANT12.ts'), "export const nc12 = 'allowUnsafeTestInit' // NCPLANT12\n"),
-		expect: (t) => /NCPLANT12/.test(t) && t.includes('known test hook outside a marker'),
+		plant: (dir) => appendToSrc(dir, firstClosure(dir), "const nc12 = 'allowUnsafeTestInit' // NCPLANT12"),
+		checkOnly: 1,
+		expect: (t) => t.includes('check=1') && t.includes('NCPLANT12') && t.includes('known test hook outside a marker') && /src\/.+?:\d+/.test(t),
 	},
 	{
 		id: 'NC13',
@@ -142,7 +146,8 @@ const SCENARIOS = [
 			fs.mkdirSync(path.join(dir, 'release'), { recursive: true })
 			fs.writeFileSync(path.join(dir, 'release', 'NCPLANT13.sh'), '#!/bin/bash\nnode build.js --unsafe-test-init # NCPLANT13\n')
 		},
-		expect: (t) => /NCPLANT13/.test(t) && t.includes('carries a QA switch'),
+		checkOnly: 3,
+		expect: (t) => t.includes('check=3') && /release\/NCPLANT13\.sh:\d+/.test(t) && t.includes('carries a QA switch'),
 	},
 	{
 		id: 'NC14',
@@ -193,7 +198,8 @@ const SCENARIOS = [
 			const file = path.join(dir, 'src', firstClosure(dir))
 			fs.appendFileSync(file, `\n${reg.markers.begin}\nconst nc18 = 1 // NCPLANT18\n${reg.markers.end}\n`)
 		},
-		expect: (t) => /NCPLANT18/.test(t) || t.includes('unregistered marker segment'),
+		checkOnly: 1,
+		expect: (t) => t.includes('check=1') && /unregistered marker segment: [^ ]+ holds 1 span\(s\)/.test(t),
 	},
 	{
 		id: 'NC19',
@@ -209,7 +215,8 @@ const SCENARIOS = [
 			reg.markerSegments[0].sha256 = gate.sha256(file)
 			fs.writeFileSync(path.join(dir, 'release-gate', 'exclusion-list.json'), `${JSON.stringify(reg, null, 2)}\n`)
 		},
-		expect: (t) => t.includes('removed line count mismatch'),
+		checkOnly: 1,
+		expect: (t) => t.includes('check=1') && /removed line count mismatch: [^ ]+ registered \d+, found \d+/.test(t),
 	},
 	{
 		id: 'NC20',
@@ -311,15 +318,25 @@ function main(argv) {
 		let evidence = ''
 		try {
 			sc.plant(dir)
-			const problems = gate.runAll(dir, { tsFrom: sc.tsFrom ? sc.tsFrom(dir) : toolchain }).flatMap((r) => r.problems)
-			caught = sc.expect(problems.join('\n'))
-			evidence = problems.find((p) => sc.expect(p)) || ''
+			let checkedRows
+			if (sc.id === 'NC10') {
+				const positive = gate.checkCoverage(gate.loadContext(dir), { tsFrom: toolchain })
+				if (positive.problems.length) throw new Error(`valid lock installation baseline failed check 1: ${positive.problems.join('; ')}`)
+				checkedRows = [gate.checkCoverage(gate.loadContext(dir), { tsFrom: sc.tsFrom(dir) })]
+			} else if (sc.checkOnly === 1) checkedRows = [gate.checkCoverage(gate.loadContext(dir), { tsFrom: sc.tsFrom ? sc.tsFrom(dir) : toolchain })]
+			else if (sc.checkOnly === 2) checkedRows = [gate.checkStripped(gate.loadContext(dir), { tsFrom: toolchain })]
+			else if (sc.checkOnly === 3) checkedRows = [gate.checkSwitches(gate.loadContext(dir))]
+			else checkedRows = gate.runAll(dir, { tsFrom: toolchain })
+			const problems = checkedRows.flatMap((r) => r.problems)
+			const diagnosticText = checkedRows.map((r) => `check=${r.id} ${r.label}`).concat(problems.map((p) => `check=${checkedRows.find((r) => r.problems.includes(p))?.id} ${p}`)).join('\n')
+			caught = sc.expect(diagnosticText)
+			evidence = problems.find((p) => diagnosticText.includes(p) && sc.expect(`check=${checkedRows.find((r) => r.problems.includes(p))?.id} ${p}`)) || ''
 		} catch (e) {
-			evidence = `plant or run failed: ${e.message}`
+			evidence = `facility error, not a captured defect: ${e.message}`
 		}
 		ncRows.push({ sc, caught, evidence })
-		say(`${sc.id} ${sc.text}: expected=hit actual=${caught ? 'hit' : 'miss'} hits=${caught ? 1 : 0} ${caught ? 'PASS' : 'FAIL'}`)
-		if (evidence) detail(`evidence ${sc.id}: ${evidence}`)
+		say(`${sc.id} ${sc.text}: expected=${sc.expectation || 'target diagnostic'} actual=${caught ? 'captured' : 'miss/facility-error'} diagnostics=${evidence ? 1 : 0} ${caught ? 'PASS' : 'FAIL'}`)
+		if (evidence) detail(`target diagnostic ${sc.id}: ${evidence}`)
 	}
 	const missed = ncRows.filter((r) => !r.caught).map((r) => `${r.sc.id} MISSED`)
 	record(4, 'negative controls', `${ncRows.length - missed.length} of ${SCENARIOS.length} planted defects caught`, missed)

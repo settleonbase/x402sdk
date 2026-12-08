@@ -117,7 +117,8 @@ function writeFixture(root) {
 		fs.writeFileSync(file, text)
 	}
 	for (const [rel, text] of Object.entries(FIXTURE_FILES)) put(rel, text)
-	for (const f of ['strip-marked.cjs', 'gate.cjs', 'frozen-source-check.cjs', 'tests/gate-selftest.cjs']) {
+	put('frozen-qa-check.cjs', fs.readFileSync(path.join(PKG, 'frozen-qa-check.cjs'), 'utf8'))
+	for (const f of ['strip-marked.cjs', 'gate.cjs', 'frozen-source-check.cjs', 'tests/gate-selftest.cjs', 'tests/frozen-qa-check-selftest.cjs']) {
 		put(`release-gate/${f}`, fs.readFileSync(path.join(GATE_DIR, f), 'utf8'))
 	}
 	for (const rel of ['release/build-release.sh', 'release/RELEASE-NOTES.txt', 'scripts/checkNoWebSocket.mjs']) {
@@ -138,7 +139,10 @@ function writeFixture(root) {
 	)
 	const pins = gate.PINNED.map((name) => `${sha256(path.join(pkg, name))}  ${name}`)
 	put('release-gate/GATE.expected.sha256', `${pins.join('\n')}\n`)
-	if (fs.existsSync(path.join(PKG, 'node_modules'))) fs.symlinkSync(path.join(PKG, 'node_modules'), path.join(pkg, 'node_modules'), 'dir')
+	const testNodeModules = process.env.WALLET_SIGNER_QA_TOOLCHAIN
+		? path.join(path.resolve(process.env.WALLET_SIGNER_QA_TOOLCHAIN), 'node_modules')
+		: path.join(PKG, 'node_modules')
+	if (fs.existsSync(testNodeModules)) fs.symlinkSync(testNodeModules, path.join(pkg, 'node_modules'), 'dir')
 	return root
 }
 
@@ -151,7 +155,7 @@ const findings = (out) =>
 		.split('\n')
 		.filter((l) => !/^\[frozen-source-check\] NC\d/.test(l) && !/^ {4}- evidence /.test(l))
 		.join('\n')
-const runChecker = (root, work) => spawnSync(process.execPath, [checkerPath(root), root, '--work', work], { encoding: 'utf8', timeout: 600000 })
+const runChecker = (root, work) => spawnSync(process.execPath, [checkerPath(root), root, '--work', work], { encoding: 'utf8', timeout: 600000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] })
 
 let passed = 0
 const failures = []
@@ -187,9 +191,9 @@ try {
 	}
 
 	const script = checkerPath(clean)
-	const none = spawnSync(process.execPath, [script], { encoding: 'utf8' })
+	const none = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] })
 	check('usage: no arguments rejected, rc 2', none.status === 2, `rc=${none.status}`)
-	const inside = spawnSync(process.execPath, [script, clean, '--work', path.join(clean, 'inside-export')], { encoding: 'utf8' })
+	const inside = spawnSync(process.execPath, [script, clean, '--work', path.join(clean, 'inside-export')], { encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] })
 	check('usage: --work inside the export rejected, rc 2', inside.status === 2, `rc=${inside.status}`)
 	const nonEmpty = path.join(base, 'work-nonempty')
 	fs.mkdirSync(nonEmpty)
@@ -231,6 +235,8 @@ try {
 		cwd: fixturePkg,
 		encoding: 'utf8',
 		timeout: 600000,
+		killSignal: 'SIGKILL',
+		stdio: ['ignore', 'pipe', 'pipe'],
 		env: { ...process.env, OUT: path.join(base, `out-${label}`), ...env },
 	})
 	const missingCommit = buildGuard('missing-commit', {})
@@ -271,10 +277,13 @@ try {
 		writeTree(pkg, { ...WS_FILES, ...extra })
 		fs.mkdirSync(path.join(pkg, 'scripts'), { recursive: true })
 		fs.copyFileSync(path.join(PKG, 'scripts', 'checkNoWebSocket.mjs'), path.join(pkg, 'scripts', 'checkNoWebSocket.mjs'))
-		if (fs.existsSync(path.join(PKG, 'node_modules'))) fs.symlinkSync(path.join(PKG, 'node_modules'), path.join(pkg, 'node_modules'), 'dir')
+		const testNodeModules = process.env.WALLET_SIGNER_QA_TOOLCHAIN
+			? path.join(path.resolve(process.env.WALLET_SIGNER_QA_TOOLCHAIN), 'node_modules')
+			: path.join(PKG, 'node_modules')
+		if (fs.existsSync(testNodeModules)) fs.symlinkSync(testNodeModules, path.join(pkg, 'node_modules'), 'dir')
 		return path.join(pkg, 'scripts', 'checkNoWebSocket.mjs')
 	}
-	const runNows = (script, args = []) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', timeout: 300000 })
+	const runNows = (script, args = []) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', timeout: 300000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] })
 	const nowsOut = (r) => `${r.stdout || ''}${r.stderr || ''}`
 	const coveredOf = (r) => nowsOut(r).split('\n').find((l) => l.startsWith('covered=')) || ''
 	const wsBase = wsFixture('ws-base', {})
@@ -361,7 +370,7 @@ try {
 
 	// 7. Formal product: package.json generation and shape, product tree check, strip diff, pins, TypeScript containment.
 	const GATE_CLI = path.join(GATE_DIR, 'gate.cjs')
-	const cliRun = (args) => spawnSync(process.execPath, [GATE_CLI, ...args], { encoding: 'utf8', timeout: 300000 })
+	const cliRun = (args) => spawnSync(process.execPath, [GATE_CLI, ...args], { encoding: 'utf8', timeout: 300000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] })
 	const srcPkgJson = JSON.parse(fs.readFileSync(path.join(fixturePkg, 'package.json'), 'utf8'))
 	const drafted = {
 		name: 'x',
@@ -402,16 +411,39 @@ try {
 		'package.json': gate.productPackageJson(srcPkgJson),
 		'package-lock.json': fs.readFileSync(path.join(fixturePkg, 'package-lock.json'), 'utf8'),
 		'dist/src/main.js': "'use strict'\n",
+		'dist/src/lib.js': "'use strict'\n",
 	}
 	const productOk = path.join(base, 'product-ok')
 	writeTree(productOk, productFiles)
-	check('CLI --check-product: a clean product tree passes, rc 0', cliRun(['--check-product', productOk]).status === 0, 'rc not 0')
+	check('CLI --check-product: a clean product tree matches the registered formal emit list, rc 0', cliRun(['--check-product', productOk, '--source', fixturePkg]).status === 0, 'rc not 0')
 	const productScripts = path.join(base, 'product-scripts')
 	writeTree(productScripts, { ...productFiles, 'package.json': json({ ...srcPkgJson, scripts: { postinstall: 'node x' } }) })
 	check('CLI --check-product: a product package.json carrying scripts is refused, rc 1', cliRun(['--check-product', productScripts]).status === 1, 'rc not 1')
 	const productExtra = path.join(base, 'product-extra')
 	writeTree(productExtra, { ...productFiles, 'node_modules/left/index.js': 'module.exports = 1\n' })
-	check('CLI --check-product: an unexpected file (node_modules) is refused, rc 1', cliRun(['--check-product', productExtra]).status === 1, 'rc not 1')
+	check('CLI --check-product: an unexpected file (node_modules) is refused, rc 1', cliRun(['--check-product', productExtra, '--source', fixturePkg]).status === 1, 'rc not 1')
+	const productTestPath = path.join(base, 'product-test-path')
+	writeTree(productTestPath, { ...productFiles, 'dist/src/fixture.test.js': 'test\\n' })
+	const productTestResult = cliRun(['--check-product', productTestPath, '--source', fixturePkg])
+	check('CLI --check-product: dist/src/fixture.test.js is rejected by exact product path policy', productTestResult.status === 1 && productTestResult.stdout.includes('product carries a test-shaped compiled path: dist/src/fixture.test.js'), outputOf(productTestResult).slice(-500))
+	const expectedManifest = path.join(base, 'manifest-expected.readonly')
+	const generatedManifest = path.join(base, 'manifest-generated.body')
+	const validManifestRow = `${'a'.repeat(64)}  package.json\n`
+	fs.writeFileSync(expectedManifest, `# archived expected MANIFEST\n${validManifestRow}`)
+	fs.chmodSync(expectedManifest, 0o444)
+	fs.writeFileSync(generatedManifest, validManifestRow)
+	check('MANIFEST binding: immutable regular snapshot matches the generated single-file body', gate.checkManifestFiles(expectedManifest, generatedManifest).length === 0, gate.checkManifestFiles(expectedManifest, generatedManifest).join('; '))
+	check('MANIFEST binding: missing expected file fails closed', gate.checkManifestFiles(path.join(base, 'manifest-missing'), generatedManifest).some((p) => p.includes('is missing or unreadable')))
+	fs.writeFileSync(generatedManifest, `${'b'.repeat(64)}  package.json\n`)
+	check('MANIFEST binding: one changed file hash is rejected', gate.checkManifestFiles(expectedManifest, generatedManifest).some((p) => p.includes('differs from the immutable archive-fixed expected MANIFEST')))
+	const linkedManifest = path.join(base, 'manifest-external-link')
+	fs.symlinkSync(expectedManifest, linkedManifest)
+	check('MANIFEST binding: linked expected file is rejected', gate.checkManifestFiles(linkedManifest, expectedManifest).some((p) => p.includes('ordinary regular file, not a link')))
+	const unpublished = path.join(base, 'manifest-failure-unpublished')
+	fs.mkdirSync(unpublished)
+	const failedManifest = gate.checkManifestFiles(expectedManifest, generatedManifest)
+	check('MANIFEST failure leaves no published files', failedManifest.length > 0 && fs.readdirSync(unpublished).length === 0)
+
 	const emitted = cliRun(['--emit-product-package-json', fixturePkg])
 	check(
 		'CLI --emit-product-package-json: prints the generated product package.json, rc 0',

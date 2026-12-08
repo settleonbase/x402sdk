@@ -31,6 +31,7 @@ const { stripMarked } = require('./strip-marked.cjs')
 const PIN_FILE = 'GATE.expected.sha256'
 // Pinned files, relative to the package root. Changing any of them voids the pin until it is re-registered.
 const PINNED = [
+	'frozen-qa-check.cjs',
 	'release-gate/exclusion-list.json',
 	'release-gate/gate.cjs',
 	'release-gate/strip-marked.cjs',
@@ -108,7 +109,7 @@ function walk(dir, base = dir, out = [], skip = () => false) {
 		const rel = path.relative(base, full).split(path.sep).join('/')
 		if (skip(rel)) continue
 		if (entry.isDirectory()) walk(full, base, out, skip)
-		else if (entry.isFile()) out.push(rel)
+		else if (entry.isFile() || entry.isSymbolicLink()) out.push(rel)
 	}
 	return out
 }
@@ -154,10 +155,12 @@ function loadContext(pkgDir) {
 	if (!reg) return { error: problems }
 	const srcDir = path.join(pkgDir, 'src')
 	const all = walk(srcDir)
+	const unsafeLinks = all.filter((f) => fs.lstatSync(path.join(srcDir, f)).isSymbolicLink())
 	return {
 		pkgDir,
 		srcDir,
 		reg,
+		unsafeLinks,
 		ts: all.filter((f) => f.endsWith('.ts')),
 		other: all.filter((f) => !f.endsWith('.ts')),
 		read: (rel) => fs.readFileSync(path.join(srcDir, rel), 'utf8'),
@@ -194,41 +197,108 @@ function checkPins(pkgDir) {
 	return { id: 0, label: 'release-gate pins', summary: `${pinned.size} file(s) checked against ${PIN_FILE}`, problems }
 }
 
-// The TypeScript API cross-check is mandatory. typescript must resolve from tsFrom and lie inside tsFrom/node_modules
-// (a symbolic link to a shared node_modules tree is accepted once resolved). A copy found in an ancestor directory is
-// refused. When it cannot run, the check FAILs; it is never skipped.
+// Build the TypeScript graph using the release config and frozen npm-ci installation. Marker deletion is applied
+// in the compiler host, so parsing and resolution see the same source bytes as formal compilation without changing input.
 function checkTypeScriptClosure(ctx, tsFrom) {
 	let tsPath
-	try {
-		tsPath = require.resolve('typescript', { paths: [tsFrom] })
-	} catch {
-		const problem = `TypeScript closure cross-check cannot run: typescript is not resolvable from ${tsFrom}`
-		return { note: `cannot run (typescript is not resolvable from ${tsFrom})`, problems: [problem] }
+	try { tsPath = require.resolve('typescript', { paths: [tsFrom] }) } catch {
+		return { note: `cannot run (typescript is not resolvable from ${tsFrom})`, problems: [`TypeScript closure cross-check cannot run: typescript is not resolvable from ${tsFrom}`] }
 	}
 	const nmRoot = path.join(tsFrom, 'node_modules')
-	if (!realOf(tsPath).startsWith(`${realOf(nmRoot)}${path.sep}`)) {
-		const problem = `TypeScript closure cross-check cannot run: typescript resolves to ${tsPath}, outside ${nmRoot}`
-		return { note: `cannot run (typescript resolves outside ${nmRoot})`, problems: [problem] }
+	const realNm = realOf(nmRoot)
+	if (!realOf(tsPath).startsWith(`${realNm}${path.sep}`)) {
+		return { note: `cannot run (typescript resolves outside ${nmRoot})`, problems: [`TypeScript closure cross-check cannot run: typescript resolves outside the lock installation: ${tsPath}`] }
 	}
 	const ts = require(tsPath)
 	const cfg = ts.readConfigFile(path.join(ctx.pkgDir, RELEASE_TSCONFIG), ts.sys.readFile)
 	if (cfg.error) return { note: 'failed', problems: [`TypeScript cannot read ${RELEASE_TSCONFIG}`] }
 	const parsed = ts.parseJsonConfigFileContent(cfg.config, ts.sys, ctx.pkgDir)
-	const problems = parsed.errors.map((d) => `TypeScript config error: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`)
-	const program = ts.createProgram({ rootNames: parsed.fileNames, options: parsed.options })
+	const problems = parsed.errors.map((d) => `TypeScript config/parse diagnostic: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`)
+	const options = { ...parsed.options, typeRoots: [path.join(realNm, '@types')] }
+	const host = ts.createCompilerHost(options)
+	const originalGetSourceFile = host.getSourceFile.bind(host)
 	const realSrc = realOf(ctx.srcDir)
+	host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+		let source = originalGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile)
+		const realFile = realOf(fileName)
+		if (!source || !withinPath(realFile, realSrc) || !/\.tsx?$/.test(realFile)) return source
+		try {
+			const raw = fs.readFileSync(realFile, 'utf8')
+			const stripped = stripMarked(raw, ctx.reg.markers || {}).text
+			return ts.createSourceFile(fileName, stripped, languageVersion, true, fileName.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+		} catch (e) {
+			problems.push(`formal stripped input cannot be parsed ${fileName}: ${e.message}`)
+			return source
+		}
+	}
+	const originalResolve = host.resolveModuleNames && host.resolveModuleNames.bind(host)
+	host.resolveModuleNames = (names, containingFile, _reused, redirected, opts) => names.map((name) => {
+		let resolved = originalResolve ? originalResolve([name], containingFile, _reused, redirected, opts)?.[0] : undefined
+		if (!resolved && !name.startsWith('.')) {
+			const fallback = ts.resolveModuleName(name, path.join(tsFrom, '__lock_resolution__.ts'), options, host).resolvedModule
+			if (fallback) resolved = fallback
+		}
+		return resolved
+	})
+	const program = ts.createProgram({ rootNames: parsed.fileNames, options, host })
+	const diagnostics = [
+		...program.getOptionsDiagnostics(),
+		...program.getSyntacticDiagnostics(),
+		...program.getSemanticDiagnostics(),
+	]
+	for (const d of diagnostics) {
+		const where = d.file && d.start !== undefined ? `${path.relative(ctx.pkgDir, d.file.fileName).split(path.sep).join('/')}:${d.file.getLineAndCharacterOfPosition(d.start).line + 1}` : RELEASE_TSCONFIG
+		problems.push(`TypeScript resolution/parse diagnostic ${where}: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`)
+	}
+	const lock = readJson(path.join(ctx.pkgDir, 'package-lock.json'), problems, 'package-lock.json') || { packages: {} }
+	const lockKeys = new Set(Object.keys(lock.packages || {}))
 	const reached = new Set()
+	const declarations = new Set()
+	const emitted = new Set()
+	const nonTs = new Set()
+	const externalDeclarations = new Set()
+	const externalRuntime = new Set()
 	for (const sf of program.getSourceFiles()) {
 		if (program.isSourceFileDefaultLibrary(sf)) continue
 		const file = realOf(sf.fileName)
-		if (/[\\/]node_modules[\\/]/.test(file)) continue
-		const rel = path.relative(realSrc, file).split(path.sep).join('/')
-		if (rel.startsWith('..') || path.isAbsolute(rel)) problems.push(`TypeScript program pulls in a file outside src: ${file}`)
-		else reached.add(rel)
+		if (withinPath(file, realSrc)) {
+			const rel = path.relative(realSrc, file).split(path.sep).join('/')
+			if (sf.isDeclarationFile) declarations.add(rel)
+			else if (/\.ts$/.test(rel)) { reached.add(rel); emitted.add(rel.replace(/\.tsx?$/, '.js')) }
+			else nonTs.add(rel)
+			continue
+		}
+		if (withinPath(file, realNm)) {
+			const rel = path.relative(realNm, file).split(path.sep).join('/')
+			const lockKey = lockPackageKey(rel, lockKeys)
+			if (!lockKey) problems.push(`TypeScript external input is not present in package-lock.json: ${rel}`)
+			if (sf.isDeclarationFile) externalDeclarations.add(rel)
+			else externalRuntime.add(rel)
+			continue
+		}
+		problems.push(`TypeScript program pulls in an unregistered external file: ${file}`)
 	}
-	for (const f of reached) if (!ctx.ts.includes(f)) problems.push(`TypeScript program reaches a file outside the closure: ${f}`)
-	for (const f of ctx.ts) if (!reached.has(f)) problems.push(`closure file not reached by the TypeScript program: ${f}`)
-	return { note: `ran (${reached.size} file(s) reached)`, problems }
+	for (const f of reached) if (!ctx.ts.includes(f)) problems.push(`TypeScript program reaches an unregistered project source: ${f}`)
+	for (const f of ctx.ts.filter((f) => !f.endsWith('.d.ts'))) if (!reached.has(f)) problems.push(`emittable closure file not reached by the TypeScript program: ${f}`)
+	for (const f of declarations) if (!(ctx.reg.declarationInputs || []).includes(f)) problems.push(`project declaration input is not separately registered: ${f}`)
+	for (const f of ctx.reg.declarationInputs || []) if (!declarations.has(f)) problems.push(`stale project declaration input registration: ${f}`)
+	for (const f of nonTs) if (!(ctx.reg.nonTsBuildInputs || []).includes(f)) problems.push(`project JS/JSON input is not separately registered: ${f}`)
+	for (const f of ctx.reg.nonTsBuildInputs || []) if (!nonTs.has(f)) problems.push(`stale project JS/JSON input registration: ${f}`)
+	for (const f of ctx.ts) if (!reached.has(f) && !declarations.has(f)) problems.push(`closure file not reached by the TypeScript program: ${f}`)
+	const wantedEmit = new Set(ctx.ts.filter((f) => !f.endsWith('.d.ts')).map((f) => f.replace(/\.tsx?$/, '.js')))
+	for (const f of wantedEmit) if (!emitted.has(f)) problems.push(`registered emittable input missing from compiler graph: ${f}`)
+	return { note: `ran (${reached.size} project emit input(s), ${declarations.size} project declaration(s), ${nonTs.size} project JS/JSON input(s), ${externalDeclarations.size} locked external declaration(s), ${externalRuntime.size} locked runtime input(s))`, problems, emitted: [...wantedEmit] }
+}
+function withinPath(child, parent) {
+	const rel = path.relative(parent, child)
+	return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel))
+}
+function lockPackageKey(rel, lockKeys) {
+	const keys = [...lockKeys].filter((k) => k.startsWith('node_modules/'))
+		.map((key) => key.slice('node_modules/'.length))
+		.filter((packagePath) => rel === packagePath || rel.startsWith(`${packagePath}/`))
+		.sort((a, b) => b.length - a.length)
+	return keys.length ? `node_modules/${keys[0]}` : ''
 }
 
 // Internal batch numbers. Each pattern names one form of a batch, review or case label. The batch, signal, review and fix
@@ -283,11 +353,18 @@ function checkDetectorLiterals(ctx) {
 	const problems = []
 	const keys = entries.map((e) => `${e.file}\u0000${e.literal}`)
 	if (new Set(keys).size !== keys.length) problems.push('duplicate detector literal entry in exclusion-list.json')
-	const files = walk(gateDir).filter((f) => !DATA_FILES.has(f))
+	const checkerExclusions = reg.checkerExclusions || []
+	if (canon(checkerExclusions) !== canon(['frozen-qa-check.cjs'])) problems.push('checker self-exclusion must be the exact frozen-qa-check.cjs path')
+	const files = walk(gateDir).filter((f) => !DATA_FILES.has(f)).map((rel) => ({ rel, file: path.join(gateDir, rel), registryPath: rel }))
+	for (const rel of checkerExclusions) {
+		const file = path.join(pkgDir, rel)
+		if (!fs.existsSync(file) || !fs.lstatSync(file).isFile() || fs.lstatSync(file).isSymbolicLink()) problems.push(`checker self-exclusion is not a regular exact-path file: ${rel}`)
+		else files.push({ rel, file, registryPath: rel })
+	}
 	const counted = new Set()
 	let occurrences = 0
-	for (const rel of files) {
-		const file = path.join(gateDir, rel)
+	for (const row of files) {
+		const { rel, file, registryPath } = row
 		const text = fs.readFileSync(file, 'utf8')
 		const lines = text.split('\n')
 		const actual = sha256(file)
@@ -304,7 +381,8 @@ function checkDetectorLiterals(ctx) {
 		for (const [literal, o] of found) {
 			occurrences += o.n
 			counted.add(`${rel}\u0000${literal}`)
-			const at = `release-gate/${rel} "${literal}" x${o.n} at line ${o.lines.join(' | ')}`
+			const shownPath = rel === 'frozen-qa-check.cjs' ? rel : `release-gate/${rel}`
+			const at = `${shownPath} "${literal}" x${o.n} at line ${o.lines.join(' | ')}`
 			const entry = entries.find((e) => e.file === rel && e.literal === literal)
 			if (!entry) problems.push(`unregistered detector literal: ${at}`)
 			else {
@@ -325,16 +403,19 @@ function checkDetectorLiterals(ctx) {
 	}
 }
 
-// Internal numbers across the package: every text file, node_modules and dist excluded. The release-gate files other than the
-// data files are judged by checkDetectorLiterals. The data files are scanned with the literal field of each registry entry
-// masked: those literals are verified against their files by checkDetectorLiterals, and the registry never names its own hash.
+// Internal numbers across the package: source, scripts, deployment and packaging inputs are scanned. Only the generated
+// root dist tree and the exact checker-owned node_modules symlink are excluded; ordinary committed node_modules paths are not.
+// Release-gate detector files are bound by checkDetectorLiterals, and registry literals are masked only after that binding.
 const LITERAL_FIELD = /("literal"\s*:\s*")[^"]*(")/g
 function checkInternalNumbers(ctx) {
 	const { pkgDir } = ctx
 	const problems = []
+	const nodeModules = path.join(pkgDir, 'node_modules')
+	let exactToolchainLink = false
+	try { exactToolchainLink = fs.lstatSync(nodeModules).isSymbolicLink() && ctx.tsFrom && realOf(nodeModules) === realOf(path.join(ctx.tsFrom, 'node_modules')) } catch { /* no package node_modules mount */ }
 	let files = 0
 	let hits = 0
-	for (const rel of walk(pkgDir, pkgDir, [], (r) => /^(node_modules|dist)(\/|$)/.test(r))) {
+	for (const rel of walk(pkgDir, pkgDir, [], (r) => r === 'dist' || (r === 'node_modules' && exactToolchainLink))) {
 		if (rel.startsWith('release-gate/') && !DATA_FILES.has(rel.slice('release-gate/'.length))) continue
 		let text = fs.readFileSync(path.join(pkgDir, rel), 'utf8')
 		if (rel === 'release-gate/exclusion-list.json') text = text.replace(LITERAL_FIELD, '$1$2')
@@ -350,19 +431,24 @@ function checkInternalNumbers(ctx) {
 // Check 1.
 function checkCoverage(ctx, opts = {}) {
 	const { reg, ts, other } = ctx
-	const problems = []
+	ctx.tsFrom = opts.tsFrom || ctx.pkgDir
+	const problems = (ctx.unsafeLinks || []).map((f) => `project source symlink is forbidden: src/${f}`)
 	const markers = reg.markers || {}
 	const closure = reg.closure || []
 	const srcNon = reg.srcNonCompiled || []
 	const tokens = reg.excludedTokens || []
-	const schemaSources = ['closure', 'markers', 'excludedTokens', 'genericPatterns', 'envWhitelist', 'productionAnchors', 'markerSegments', 'waivers', 'detectorLiterals', 'kdf', 'negativeControls']
+	const schemaSources = ['closure', 'markers', 'excludedTokens', 'genericPatterns', 'envWhitelist', 'productionAnchors', 'markerSegments', 'waivers', 'detectorLiterals', 'kdf', 'negativeControls', 'registeredRemotes', 'checkerExclusions', 'declarationInputs', 'nonTsBuildInputs', 'staticScanFiles']
 	const waiverFields = ['file', 'id', 'line', 'sha256', 'count', 'reason']
-	const ncIds = [...Array.from({ length: 26 }, (_unused, i) => `NC${i + 1}`), 'NC-A', 'NC-B', 'NC-C', 'NC-D', 'NC-E', 'NC-F']
+	const ncIds = [...Array.from({ length: 26 }, (_unused, i) => `NC${i + 1}`), 'NC-A', 'NC-B', 'NC-C', 'NC-D', 'NC-E1', 'NC-E2', 'NC-F1', 'NC-F2', 'NC-F3', ...'GHIJKLMNOPQRST'.split('').map((letter) => `NC-${letter}`)]
 	if (reg.schemaVersion !== 1) problems.push('exclusion-list schemaVersion must be 1')
 	for (const name of schemaSources) if (!(reg.ruleSources || []).includes(name)) problems.push(`exclusion-list ruleSources is missing ${name}`)
 	for (const name of ['test/**', 'p0/**', 'release-gate/tests/**']) if (!(reg.allowedTestPaths || []).includes(name)) problems.push(`exclusion-list allowedTestPaths is missing ${name}`)
 	for (const name of waiverFields) if (!(reg.waiverBindingFields || []).includes(name)) problems.push(`exclusion-list waiverBindingFields is missing ${name}`)
 	for (const id of ncIds) if (!(reg.negativeControls || []).some((control) => control.id === id && control.rule && control.target && control.plant && control.expect)) problems.push(`exclusion-list negativeControls is missing a complete ${id} registration`)
+	if (!Array.isArray(reg.registeredRemotes) || !reg.registeredRemotes.length || reg.registeredRemotes.some((r) => !r || !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\.git$/.test(r.url || '') || Object.keys(r).some((k) => k !== 'url'))) problems.push('registeredRemotes must contain only public GitHub repository URLs')
+	if (canon(reg.checkerExclusions || []) !== canon(['frozen-qa-check.cjs'])) problems.push('checkerExclusions must register the exact frozen-qa-check.cjs path')
+	if (!Array.isArray(reg.declarationInputs) || !Array.isArray(reg.nonTsBuildInputs)) problems.push('declarationInputs and nonTsBuildInputs must be explicit arrays')
+	if (canon(reg.staticScanFiles || []) !== canon(['scripts/checkNoWebSocket.mjs'])) problems.push('staticScanFiles must enumerate the exact build/deployment script scan surface')
 	if (markers.begin !== '// @qa-begin' || markers.end !== '// @qa-end') {
 		problems.push('marker pair in exclusion-list.json differs from the registered literals')
 	}
@@ -459,8 +545,122 @@ function applyWaivers(hits, waivers, ctx, problems) {
 	return waived
 }
 
+function foldedString(node, constants, ts, seen = new Set()) {
+	if (!node) return null
+	if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text
+	if (ts.isParenthesizedExpression(node)) return foldedString(node.expression, constants, ts, seen)
+	if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+		const left = foldedString(node.left, constants, ts, seen)
+		const right = foldedString(node.right, constants, ts, seen)
+		return left === null || right === null ? null : left + right
+	}
+	if (ts.isIdentifier(node) && !seen.has(node.text) && constants.has(node.text)) {
+		const next = new Set(seen)
+		next.add(node.text)
+		return foldedString(constants.get(node.text), constants, ts, next)
+	}
+	return null
+}
+function constStringBindings(sf, ts) {
+	const bindings = new Map()
+	const visit = (node) => {
+		if (ts.isVariableDeclaration(node) && node.initializer && ts.isIdentifier(node.name) && node.parent && (node.parent.flags & ts.NodeFlags.Const)) bindings.set(node.name.text, node.initializer)
+		ts.forEachChild(node, visit)
+	}
+	visit(sf)
+	return bindings
+}
+function checkRuntimeDependencyEdges(ctx, stripped, tsFrom, problems) {
+	const ts = require(require.resolve('typescript', { paths: [tsFrom] }))
+	const pkg = JSON.parse(fs.readFileSync(path.join(ctx.pkgDir, 'package.json'), 'utf8'))
+	const dependencies = new Set(Object.keys(pkg.dependencies || {}))
+	const builtins = new Set(require('node:module').builtinModules)
+	const closure = new Set(ctx.ts)
+	let edgeCount = 0
+	for (const [rel, text] of stripped) {
+		const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+		const constants = constStringBindings(sf, ts)
+		const check = (node, spec) => {
+			edgeCount += 1
+			const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+			if (spec.startsWith('.')) {
+				const target = path.relative(ctx.srcDir, path.resolve(path.dirname(path.join(ctx.srcDir, rel)), spec)).split(path.sep).join('/')
+				if (target.startsWith('..') || path.isAbsolute(target)) problems.push(`runtime import escapes src: ${rel}:${line}: ${spec}`)
+				else if (!resolvesInClosure(target, closure)) problems.push(`runtime relative import is not a registered closure file: ${rel}:${line}: ${spec}`)
+			} else if (spec.startsWith('node:') || builtins.has(spec)) {
+				// Locked Node runtime builtin.
+			} else {
+				const parts = spec.split('/')
+				const name = spec.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]
+				if (!dependencies.has(name)) problems.push(`runtime import is not a declared product dependency: ${rel}:${line}: ${spec}`)
+			}
+		}
+		const visit = (node) => {
+			if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Function') problems.push(`dynamic Function construction cannot be statically scanned: ${rel}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`)
+			if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && (ts.isStringLiteral(node.moduleSpecifier) || ts.isNoSubstitutionTemplateLiteral(node.moduleSpecifier))) check(node.moduleSpecifier, node.moduleSpecifier.text)
+			if (ts.isCallExpression(node)) {
+				const isImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
+				const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require'
+				const isModuleRequire = ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'require'
+				const isEval = ts.isIdentifier(node.expression) && node.expression.text === 'eval'
+				if (isEval) problems.push(`dynamic code evaluation cannot be statically scanned: ${rel}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`)
+				if (isImport || isRequire || isModuleRequire) {
+					const arg = node.arguments[0]
+					const spec = foldedString(arg, constants, ts)
+					if (spec === null) problems.push(`runtime dependency target cannot be statically confirmed: ${rel}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`)
+					else check(node, spec)
+				}
+			}
+			ts.forEachChild(node, visit)
+		}
+		visit(sf)
+	}
+	return edgeCount
+}
+function checkSplitIdentifiers(ctx, stripped, problems) {
+	const tsEntry = require.resolve('typescript', { paths: [ctx.tsFrom] })
+	const ts = require(tsEntry)
+	const tokens = ctx.reg.excludedTokens || []
+	const patterns = (ctx.reg.genericPatterns || []).map((p) => ({ ...p, re: new RegExp(p.regex, p.flags || '') }))
+	for (const [rel, text] of stripped) {
+		const sf = ts.createSourceFile(rel, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+		const declarations = []
+		const constants = new Map()
+		const visit = (node) => {
+			if (ts.isVariableDeclaration(node) && node.initializer && node.name && ts.isIdentifier(node.name)) {
+				declarations.push(node)
+				if (node.parent && node.parent.flags & ts.NodeFlags.Const) constants.set(node.name.text, node.initializer)
+			}
+			ts.forEachChild(node, visit)
+		}
+		visit(sf)
+		for (const declaration of declarations) {
+			const value = foldedString(declaration.initializer, constants, ts)
+			if (value === null) continue
+			const start = declaration.initializer.getStart(sf)
+			const end = declaration.initializer.end
+			const raw = text.slice(start, end)
+			for (const token of tokens) if (value.includes(token) && !raw.includes(token)) {
+				const line = sf.getLineAndCharacterOfPosition(declaration.getStart(sf)).line + 1
+				problems.push(`constant-folded excluded QA identifier [${token}] ${rel}:${line}`)
+			}
+			for (const p of patterns) {
+				p.re.lastIndex = 0
+				const fullMatch = p.re.test(value)
+				p.re.lastIndex = 0
+				const rawMatch = p.re.test(raw)
+				p.re.lastIndex = 0
+				if (fullMatch && !rawMatch) {
+					const line = sf.getLineAndCharacterOfPosition(declaration.getStart(sf)).line + 1
+					problems.push(`constant-folded generic QA hit [${p.id}] ${rel}:${line}`)
+				}
+			}
+		}
+	}
+}
+
 // Check 2: runs on the text that the formal build would compile (markers removed in memory).
-function checkStripped(ctx) {
+function checkStripped(ctx, opts = {}) {
 	const { reg, ts } = ctx
 	const problems = []
 	const tokens = reg.excludedTokens || []
@@ -490,6 +690,8 @@ function checkStripped(ctx) {
 		})
 	}
 	const waived = applyWaivers(hits, reg.waivers || [], ctx, problems)
+	ctx.tsFrom = opts.tsFrom || ctx.pkgDir
+	checkSplitIdentifiers(ctx, stripped, problems)
 
 	const whitelist = new Set(reg.envWhitelist || [])
 	let envReads = 0
@@ -515,29 +717,7 @@ function checkStripped(ctx) {
 		else if (!stripped.get(a.file).includes(a.text)) problems.push(`production anchor missing: ${a.file}: ${a.text}`)
 	}
 
-	const pkg = readJson(path.join(ctx.pkgDir, 'package.json'), problems, 'package.json')
-	const deps = new Set(Object.keys((pkg && pkg.dependencies) || {}))
-	const builtins = new Set(require('node:module').builtinModules)
-	const closureSet = new Set(ts)
-	let imports = 0
-	for (const [rel, text] of stripped) {
-		text.split('\n').forEach((line, i) => {
-			for (const spec of specsOf(line)) {
-				imports += 1
-				if (spec.startsWith('.')) {
-					const target = path.relative(ctx.srcDir, path.resolve(path.dirname(path.join(ctx.srcDir, rel)), spec)).split(path.sep).join('/')
-					if (target.startsWith('..') || path.isAbsolute(target)) problems.push(`import escapes src: ${rel}:${i + 1}: ${spec}`)
-					else if (!resolvesInClosure(target, closureSet)) problems.push(`relative import is not a closure file: ${rel}:${i + 1}: ${spec}`)
-				} else if (spec.startsWith('node:') || builtins.has(spec)) {
-					// Node built-in: allowed.
-				} else {
-					const parts = spec.split('/')
-					const name = spec.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]
-					if (!deps.has(name)) problems.push(`import of a package outside dependencies: ${rel}:${i + 1}: ${spec}`)
-				}
-			}
-		})
-	}
+	const imports = checkRuntimeDependencyEdges(ctx, stripped, opts.tsFrom || ctx.pkgDir, problems)
 
 	return {
 		id: 2,
@@ -610,6 +790,16 @@ function checkSwitches(ctx) {
 			if (tokens.some((t) => line.includes(t))) problems.push(`build script carries a QA switch: release/${f}:${i + 1}: ${line.trim()}`)
 		})
 	}
+	for (const rel of reg.staticScanFiles || []) {
+		const file = path.resolve(pkgDir, rel)
+		if (!withinPath(file, realOf(pkgDir)) || !fs.existsSync(file) || !fs.lstatSync(file).isFile() || fs.lstatSync(file).isSymbolicLink()) {
+			problems.push(`static scan input is not an in-package regular file: ${rel}`)
+			continue
+		}
+		fs.readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
+			if (tokens.some((t) => line.includes(t))) problems.push(`static build input carries a QA switch: ${rel}:${i + 1}: ${line.trim()}`)
+		})
+	}
 	return {
 		id: 3,
 		label: 'formal build, service switches and dependency locks',
@@ -653,17 +843,64 @@ function checkProductManifest(obj) {
 	return problems
 }
 
-// Checks a built product tree: the package.json shape, the lock, and the exact file set (dist/src/*.js, package.json,
-// package-lock.json). Any other file, including node_modules, fails.
-function checkProductDir(dir) {
+function fileBytesNoLink(file, label, problems) {
+	let stat
+	try { stat = fs.lstatSync(file) } catch (e) {
+		problems.push(`${label} is missing or unreadable: ${e.message}`)
+		return null
+	}
+	if (!stat.isFile() || stat.isSymbolicLink()) {
+		problems.push(`${label} must be an ordinary regular file, not a link`)
+		return null
+	}
+	return fs.readFileSync(file)
+}
+function manifestBody(bytes, label, problems) {
+	const rows = bytes.toString('utf8').split(/\r?\n/).filter((line) => line && !line.startsWith('#'))
+	const paths = []
+	for (let i = 0; i < rows.length; i += 1) {
+		const match = /^([0-9a-f]{64})  (.+)$/.exec(rows[i])
+		if (!match) { problems.push(`${label} has an invalid manifest row at body line ${i + 1}`); continue }
+		const rel = match[2]
+		if (path.posix.isAbsolute(rel) || rel.includes('\\') || rel.split('/').some((part) => !part || part === '.' || part === '..')) problems.push(`${label} has an unsafe product path at body line ${i + 1}: ${rel}`)
+		paths.push(rel)
+	}
+	if (!rows.length) problems.push(`${label} has an empty manifest body`)
+	if (new Set(paths).size !== paths.length) problems.push(`${label} has duplicate product paths`)
+	const sorted = [...paths].sort()
+	if (paths.some((item, i) => item !== sorted[i])) problems.push(`${label} product paths are not sorted`)
+	return Buffer.from(rows.length ? `${rows.join('\n')}\n` : '', 'utf8')
+}
+function checkManifestFiles(expectedPath, generatedPath) {
+	const problems = []
+	const expectedBytes = fileBytesNoLink(expectedPath, 'expected MANIFEST snapshot', problems)
+	const generatedBytes = fileBytesNoLink(generatedPath, 'generated MANIFEST body', problems)
+	if (expectedBytes && (fs.statSync(expectedPath).mode & 0o222)) problems.push('expected MANIFEST snapshot is not read-only')
+	if (!expectedBytes || !generatedBytes) return problems
+	const expectedBody = manifestBody(expectedBytes, 'expected MANIFEST', problems)
+	const generatedBody = manifestBody(generatedBytes, 'generated MANIFEST', problems)
+	if (!expectedBody.equals(generatedBody)) problems.push('generated manifest body differs from the immutable archive-fixed expected MANIFEST')
+	return problems
+}
+
+// Product paths are either checked against the actual registered emit list (formal build), or shape-checked by the CLI.
+function checkProductDir(dir, sourcePkg = null) {
 	const problems = []
 	const obj = readJson(path.join(dir, 'package.json'), problems, 'product package.json')
 	if (obj) problems.push(...checkProductManifest(obj))
 	const files = fs.existsSync(dir) ? walk(dir) : []
 	if (!files.includes('package-lock.json')) problems.push('product package-lock.json is missing')
-	const compiled = files.filter((f) => /^dist\/src\/[^/]+\.js$/.test(f))
+	const compiled = files.filter((f) => f.startsWith('dist/src/') && f.endsWith('.js'))
 	if (compiled.length === 0) problems.push('product has no compiled files under dist/src')
+	for (const f of compiled) if (/(?:^|\/)[^/]*\.(?:test|spec)\.js$/i.test(f)) problems.push(`product carries a test-shaped compiled path: ${f}`)
+	if (sourcePkg) {
+		const registry = readJson(path.join(sourcePkg, 'release-gate', 'exclusion-list.json'), problems, 'source exclusion-list.json')
+		const expected = new Set(((registry && registry.closure) || []).filter((f) => !f.endsWith('.d.ts')).map((f) => `dist/src/${f.replace(/\.tsx?$/, '.js')}`))
+		for (const f of expected) if (!compiled.includes(f)) problems.push(`product compiled path missing from formal emit list: ${f}`)
+		for (const f of compiled) if (!expected.has(f)) problems.push(`product compiled path set mismatch: ${f}`)
+	}
 	for (const f of files) {
+		if (fs.lstatSync(path.join(dir, f)).isSymbolicLink()) problems.push(`product symlink is forbidden: ${f}`)
 		if (f === 'package.json' || f === 'package-lock.json' || compiled.includes(f)) continue
 		problems.push(`product carries an unexpected file: ${f}`)
 	}
@@ -713,7 +950,7 @@ function runAll(pkgDir, opts = {}) {
 		return results
 	}
 	safe(1, 'QA configuration coverage', () => checkCoverage(ctx, opts))
-	safe(2, 'strip and rescan', () => checkStripped(ctx))
+	safe(2, 'strip and rescan', () => checkStripped(ctx, opts))
 	safe(3, 'formal build, service switches and dependency locks', () => checkSwitches(ctx))
 	return results
 }
@@ -740,6 +977,7 @@ module.exports = {
 	productPackageJson,
 	checkProductManifest,
 	checkProductDir,
+	checkManifestFiles,
 	checkStripDiff,
 }
 
@@ -755,6 +993,10 @@ function cli(argv) {
 		return 2
 	}
 	const mode = argv[0]
+	if (mode === '--check-manifest') {
+		if (!argv[1] || !argv[2]) return usage('usage: gate.cjs --check-manifest <read-only expected snapshot> <generated manifest body>')
+		return reportProblems('manifest', checkManifestFiles(path.resolve(argv[1]), path.resolve(argv[2])))
+	}
 	if (mode === '--emit-product-package-json') {
 		if (!argv[1]) return usage('usage: gate.cjs --emit-product-package-json <package directory>')
 		const problems = []
@@ -767,8 +1009,10 @@ function cli(argv) {
 		return 0
 	}
 	if (mode === '--check-product') {
-		if (!argv[1]) return usage('usage: gate.cjs --check-product <product directory>')
-		return reportProblems('product', checkProductDir(path.resolve(argv[1])))
+		if (!argv[1]) return usage('usage: gate.cjs --check-product <product directory> [--source <wallet-signer source package>]')
+		const sourceAt = argv.indexOf('--source')
+		if (sourceAt >= 0 && !argv[sourceAt + 1]) return usage('usage: --source requires a package directory')
+		return reportProblems('product', checkProductDir(path.resolve(argv[1]), sourceAt >= 0 ? path.resolve(argv[sourceAt + 1]) : null))
 	}
 	if (mode === '--check-strip-diff') {
 		if (!argv[1] || !argv[2] || !argv[3]) return usage('usage: gate.cjs --check-strip-diff <package directory> <plain dist/src> <stripped dist/src>')
@@ -779,7 +1023,9 @@ function cli(argv) {
 	if (!mode) return usage('usage: gate.cjs <package directory>')
 	const pkgDir = path.resolve(mode)
 	if (!fs.existsSync(path.join(pkgDir, 'src'))) return usage(`src not found under ${pkgDir}`)
-	const results = runAll(pkgDir)
+	const toolchainAt = argv.indexOf('--toolchain')
+	if (toolchainAt >= 0 && !argv[toolchainAt + 1]) return usage('--toolchain requires an npm-ci install directory')
+	const results = runAll(pkgDir, { tsFrom: toolchainAt >= 0 ? path.resolve(argv[toolchainAt + 1]) : pkgDir })
 	printResults(results, '[gate]')
 	const pass = results.every((r) => r.problems.length === 0)
 	process.stdout.write(`[gate] RESULT: ${pass ? 'PASS' : 'FAIL'}\n`)
