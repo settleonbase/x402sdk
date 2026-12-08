@@ -502,9 +502,9 @@ test('(review M4, plan 7) a lifecycle reset leaves an S3 cancel-unproven entry o
   assert.deepEqual(gate.dueFaultKeys(T0 + 10 * MIN), [])
 })
 
-// --- L. J983 ② (protocol 47): an S3 entry is released only by a persisted terminal outcome ---
+// --- L. S3 entry release (protocol 47): an S3 entry is released only by a persisted terminal outcome ---
 
-test('(J983 ②, protocol 47) an S3 entry is not released unless its terminal outcome has been persisted', () => {
+test('(S3 entry, protocol 47) an S3 entry is not released unless its terminal outcome has been persisted', () => {
   const gate = new ClLineGate()
   gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
   assert.deepEqual(
@@ -514,7 +514,7 @@ test('(J983 ②, protocol 47) an S3 entry is not released unless its terminal ou
   assert.equal(gate.isHeld(LINE), true)
 })
 
-test('(J983 ②, protocol 47) the own cancellation or the original payment final outcome releases an S3 entry once persisted', () => {
+test('(S3 entry, protocol 47) the own cancellation or the original payment final outcome releases an S3 entry once persisted', () => {
   for (const evidence of ['own_cancel_final', 'original_final'] as const) {
     const gate = new ClLineGate()
     gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
@@ -527,7 +527,7 @@ test('(J983 ②, protocol 47) the own cancellation or the original payment final
   }
 })
 
-test('(J983 ②, protocol 47) any other evidence does not release an S3 entry, even when persisted', () => {
+test('(S3 entry, protocol 47) any other evidence does not release an S3 entry, even when persisted', () => {
   const gate = new ClLineGate()
   gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
   assert.deepEqual(
@@ -537,9 +537,9 @@ test('(J983 ②, protocol 47) any other evidence does not release an S3 entry, e
   assert.equal(gate.isHeld(LINE), true)
 })
 
-// --- M. J983 ① (protocol 49): reverted holds the line until restart, however many rechecks see it ---
+// --- M. Reverted hold (protocol 49): reverted holds the line until restart, however many rechecks see it ---
 
-test('(J983 ①, protocol 49) reverted keeps the line held across repeated rechecks and cannot be confirmed as saved', () => {
+test('(reverted hold, protocol 49) reverted keeps the line held across repeated rechecks and cannot be confirmed as saved', () => {
   const gate = new ClLineGate()
   holdS5(gate, 'rec-A', T0)
   let now = T0 + MIN

@@ -68,7 +68,7 @@ export type FaultEvidence =
 
 /**
  * Settlement: only the row-level evidence conflicts of protocol 43 trigger. The tables are typed as Record over the
- * cause unions, so a cause added without a row is a compile error (ruling J983 3).
+ * cause unions, so a cause added without a row is a compile error.
  */
 const SETTLEMENT_TRIGGERS: Record<SettlementCause, boolean> = {
 	valid_paid: false,

@@ -644,7 +644,7 @@ test('[协议50·必修1] replay 同一 raw 也登记已广播，不可退回', 
 	assert.deepEqual(g.returnLease('A'), { returned: false, reason: 'already_broadcast' })
 })
 
-test('[协议50·J983②] 外部序号：S3 重提的单按集群原序号回队首；序号冲突与非法序号被拒；自动续号取已见最大值加一', () => {
+test('[协议50] 外部序号：S3 重提的单按集群原序号回队首；序号冲突与非法序号被拒；自动续号取已见最大值加一', () => {
 	const g = newGate()
 	assert.deepEqual(g.admit({ requestId: 'A', lane: 'cl_queue', capWei: CAP_003 }), { accepted: true, seq: 1 })
 	assert.deepEqual(g.admit({ requestId: 'B', lane: 'cl_queue', capWei: CAP_003 }), { accepted: true, seq: 2 })
@@ -677,22 +677,22 @@ test('[协议50·J983②] 外部序号：S3 重提的单按集群原序号回队
 	assert.deepEqual(g.waitingOrder(), ['A', 'B', 'C', 'E', 'F', 'G'])
 })
 
-test('[协议50·J983③] 未待机时 STOP、锁定、线待机挡住超限请求：先否决，不记入待机、不发进入告警、状态不变', () => {
+test('[协议50·未待机否决] 未待机时 STOP、锁定、线待机挡住超限请求：先否决，不记入待机、不发进入告警、状态不变', () => {
 	assertVetoedBeforeStandby({ stop: true }, 'stop')
 	assertVetoedBeforeStandby({ locked: true }, 'locked')
 	assertVetoedBeforeStandby({ lineStandby: true }, 'line_standby')
 })
 
-test('[协议50·J983③] 签前复核：未待机时锁定、线待机挡住超限请求，原样退回且不记入待机', () => {
+test('[协议50·未待机签前否决] 签前复核：未待机时锁定、线待机挡住超限请求，原样退回且不记入待机', () => {
 	assertRecheckVetoedBeforeStandby({ locked: true }, 'locked')
 	assertRecheckVetoedBeforeStandby({ lineStandby: true }, 'line_standby')
 })
 
-test('[协议50·J983①] 签前复核不接收 STOP：类型上不能传入 stop，gas 门不替 STOP 做决定', () => {
+test('[协议50] 签前复核不接收 STOP：类型上不能传入 stop，gas 门不替 STOP 做决定', () => {
 	const g = newGate()
 	admitCl(g, 'A', CAP_003)
 	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003), 'lease')
-	// @ts-expect-error STOP has no sign-time input in the gas gate (J983 ①); the existing checkClStop path handles it.
+	// @ts-expect-error STOP has no sign-time input in the gas gate; the existing checkClStop path handles it.
 	const r = signCl(g, T0, 'A', CAP_003, CAP_003, { stop: true })
 	assert.equal(narrow(r, 'sign').slot, 'none')
 	assert.deepEqual(g.snapshot(), { active: false, since: null })
@@ -859,9 +859,9 @@ test('[协议50·复核T13] 未待机时非队首请求不放行，队列不变'
 	assert.deepEqual(g.snapshot(), { active: false, since: null })
 })
 
-// ---- J985 H5③: an uncapped head (capWei null) is released in standby without a window. Other heads are unchanged.
+// ---- An uncapped head (capWei null) is released in standby without a window. Other heads are unchanged.
 
-test('[协议50·J985·H5③] 待机中队首为无上限请求（无名额）：直接放行，不占名额，待机状态与窗口不变', () => {
+test('[协议50·待机无上限] 待机中队首为无上限请求（无名额）：直接放行，不占名额，待机状态与窗口不变', () => {
 	const g = newGate()
 	admitCl(g, 'N', null)
 	admitCl(g, 'B', CAP_003)
@@ -881,7 +881,7 @@ test('[协议50·J985·H5③] 待机中队首为无上限请求（无名额）�
 	assert.equal(due.slot, 'reserved')
 })
 
-test('[协议50·J985·H5③] 待机中队首为无上限请求，他人持有未消耗名额：无上限队首仍直接放行，不动他人名额', () => {
+test('[协议50·待机无上限] 待机中队首为无上限请求，他人持有未消耗名额：无上限队首仍直接放行，不动他人名额', () => {
 	const g = newGate()
 	admitCl(g, 'A', CAP_003)
 	admitCl(g, 'N', null)
@@ -907,7 +907,7 @@ test('[协议50·J985·H5③] 待机中队首为无上限请求，他人持有�
 	})
 })
 
-test('[协议50·J985·H5③] 待机中队首为有上限请求：维持原行为，未到窗口待机，到窗口预留放行，名额持有时他人被挡', () => {
+test('[协议50·待机有上限] 待机中队首为有上限请求：维持原行为，未到窗口待机，到窗口预留放行，名额持有时他人被挡', () => {
 	const g = newGate()
 	admitCl(g, 'A', CAP_003)
 	admitCl(g, 'B', CAP_003)
@@ -921,7 +921,7 @@ test('[协议50·J985·H5③] 待机中队首为有上限请求：维持原行�
 	assert.equal(blocked.reason, 'slot_reserved')
 })
 
-test('[协议50·J985·H5③] 补款（无视 gas）不入本队列：待机中补款的决定与复核均 outside_gate，不占名额，待机状态与窗口不变', () => {
+test('[协议50·待机补款] 补款（无视 gas）不入本队列：待机中补款的决定与复核均 outside_gate，不占名额，待机状态与窗口不变', () => {
 	const g = newGate()
 	admitCl(g, 'X', CAP_003)
 	narrow(leaseCl(g, T0, 'X', CAP_003, CAP_003 + 1n), 'hold')
@@ -949,7 +949,7 @@ test('[协议50·J985·H5③] 补款（无视 gas）不入本队列：待机中�
 	assert.equal(due.slot, 'reserved')
 })
 
-test('[协议50·J985·H5③] 签前复核：待机中无上限已租请求直接签发，不占名额、不退回', () => {
+test('[协议50·待机无上限·签前复核] 签前复核：待机中无上限已租请求直接签发，不占名额、不退回', () => {
 	const g = newGate()
 	admitCl(g, 'N', null)
 	narrow(leaseCl(g, T0, 'N', null, CAP_005), 'lease')
@@ -962,7 +962,7 @@ test('[协议50·J985·H5③] 签前复核：待机中无上限已租请求直�
 	assert.deepEqual(g.snapshot(), { active: true, since: T0 })
 })
 
-test('[协议50·J985·H5③] 无上限队首的否决照旧优先：STOP、锁定、线待机先于待机放行，否决不改变待机状态', () => {
+test('[协议50·待机无上限·否决优先] 无上限队首的否决照旧优先：STOP、锁定、线待机先于待机放行，否决不改变待机状态', () => {
 	const g = newGate()
 	admitCl(g, 'N', null)
 	admitCl(g, 'B', CAP_003)
@@ -975,7 +975,7 @@ test('[协议50·J985·H5③] 无上限队首的否决照旧优先：STOP、锁�
 	assert.deepEqual(g.waitingOrder(), ['N', 'B'])
 })
 
-test('[协议50·J985·H5③] 无上限已租请求签前复核的否决照旧优先：锁定、线待机原样退回，不因待机放行', () => {
+test('[协议50·待机无上限·签前否决] 无上限已租请求签前复核的否决照旧优先：锁定、线待机原样退回，不因待机放行', () => {
 	const g = newGate()
 	admitCl(g, 'N1', null)
 	admitCl(g, 'N2', null)
@@ -991,7 +991,7 @@ test('[协议50·J985·H5③] 无上限已租请求签前复核的否决照旧�
 	assert.deepEqual(g.waitingOrder(), ['N1', 'N2', 'B'])
 })
 
-test('[协议50·J985·H5③] 无上限请求不在队首时不越过队首：待机中非队首的无上限请求不放行，队列不变', () => {
+test('[协议50·待机无上限·非队首] 无上限请求不在队首时不越过队首：待机中非队首的无上限请求不放行，队列不变', () => {
 	const g = newGate()
 	admitCl(g, 'A', CAP_003)
 	admitCl(g, 'N', null)
