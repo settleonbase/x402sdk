@@ -21,7 +21,7 @@ const T0 = 1_800_000_000_000
 const MIN = 60_000
 /** In-flight recheck timeout, five minutes (review M2), also a literal (review R2). */
 const CHECK_TIMEOUT = 5 * 60_000
-const SETTLE_CONFLICT: FaultEvidence = { lane: 'settlement', cause: 'conflicting_event' }
+const SETTLE_CONFLICT: FaultEvidence = { lane: 'settlement', cause: 'binding_conflict' }
 const WITHDRAW_HASH: FaultEvidence = { lane: 'withdraw', cause: 'hash_mismatch' }
 const ALLOW = { allow: true } as const
 const ACTIONS: readonly GateAction[] = ['intake', 'lease', 'sign', 'broadcast', 'replace', 'observe']
@@ -111,26 +111,43 @@ test('(protocol 49) readiness reasons carry line only for the held line, and tha
 
 // --- B. Trigger identification (protocol 43, plan case 7a and 7b) ---
 
-test('(protocol 43, case 7a) settlement evidence conflicts trigger; valid PAID, SKIPPED and no-event PAID do not', () => {
+test('(protocol 43, case 7a) settlement binding and terminal conflicts trigger; repeats, field and decode failures, suspicious attribution, valid PAID, SKIPPED and no-event PAID do not', () => {
+  for (const cause of ['binding_conflict', 'two_final_settled'] as const) {
+    assert.equal(triggersLineGate({ lane: 'settlement', cause }), true, cause)
+  }
   for (const cause of [
     'duplicate_event',
     'conflicting_event',
     'decode_or_field_invalid',
     'suspicious_attribution',
-    'binding_conflict',
-    'two_final_settled',
+    'valid_paid',
+    'no_event_paid',
+    'valid_skipped',
   ] as const) {
-    assert.equal(triggersLineGate({ lane: 'settlement', cause }), true, cause)
-  }
-  for (const cause of ['valid_paid', 'no_event_paid', 'valid_skipped'] as const) {
     assert.equal(triggersLineGate({ lane: 'settlement', cause }), false, cause)
   }
 })
 
-test('(plan case 7b) withdraw mismatches of hash, from, to and block each trigger', () => {
-  for (const cause of ['hash_mismatch', 'from_mismatch', 'to_mismatch', 'block_mismatch', 'block_field_invalid'] as const) {
+test('(plan case 7b) withdraw receipt and chain mismatches of hash, from and to trigger; a canonical block mismatch does not', () => {
+  for (const cause of ['hash_mismatch', 'from_mismatch', 'to_mismatch'] as const) {
     assert.equal(triggersLineGate({ lane: 'withdraw', cause }), true, cause)
   }
+  assert.equal(triggersLineGate({ lane: 'withdraw', cause: 'block_mismatch' }), false, 'block_mismatch is an unfinal wait, not a trigger')
+})
+
+test('(plan case 7c) a withdraw receipt field that is not a valid value is an RPC reply failure, not a receipt mismatch: it holds nothing', () => {
+  const gate = new ClLineGate()
+  assert.equal(triggersLineGate({ lane: 'withdraw', cause: 'block_field_invalid' }), false, 'block_field_invalid')
+  const opened = gate.open({
+    line: LINE,
+    evidence: { lane: 'withdraw', cause: 'block_field_invalid' },
+    recordId: 'rec-field',
+    identity: 'rec-field/evidence',
+    signedByThisProcess: true,
+    now: T0,
+  })
+  assert.deepEqual(opened, { held: false, reason: 'not_triggering', alert: false })
+  assert.equal(gate.views(LINE).length, 0, 'a field failure must not write a fault')
 })
 
 test('(plan case 7b) waiting, missing data, read failure, a successful match and a real rollback do not trigger', () => {
@@ -144,6 +161,7 @@ test('(plan case 7b) waiting, missing data, read failure, a successful match and
     'read_failure',
     'valid_rollback',
     'success_matched',
+    'block_mismatch',
   ] as const) {
     assert.equal(triggersLineGate({ lane: 'withdraw', cause }), false, cause)
     const opened = gate.open({

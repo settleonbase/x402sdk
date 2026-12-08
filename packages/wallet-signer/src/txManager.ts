@@ -36,6 +36,7 @@ const SETTLEMENT_CONFLICT_CAUSE: Readonly<Record<string, SettlementCause | undef
 	duplicate: 'duplicate_event',
 	conflict: 'conflicting_event',
 	field_mismatch: 'decode_or_field_invalid',
+	decode_failure: 'decode_or_field_invalid',
 	suspicious_attribution: 'suspicious_attribution',
 	durable_child_conflict: 'binding_conflict',
 	durable_owner_evidence_conflict: 'binding_conflict',
@@ -43,6 +44,7 @@ const SETTLEMENT_CONFLICT_CAUSE: Readonly<Record<string, SettlementCause | undef
 	receipt_identity_mismatch: 'binding_conflict',
 	transaction_mismatch: 'binding_conflict',
 	duplicate_terminal_settled: 'two_final_settled',
+	// Not listed, so no hold: commit, journal, missing-evidence, key-set and canonical-block reasons (protocol 43 no-trigger rows).
 }
 
 /** The original payment's observation result. `cause` is set only for a chain-evidence conflict of a withdrawal (protocol 43, withdraw list). */
@@ -385,6 +387,8 @@ export class TxManager {
 	private clLineGate?: ClLineGate
 	/** Record ids this process signed and saved. Only a fault on such a record holds the line; older records alert only. Memory only. */
 	private readonly clSignedHere = new Set<string>()
+	/** Record ids whose prior-process S3 STUCK was already alerted. Memory only. */
+	private readonly clPriorS3Alerted = new Set<string>()
 	/** Called when the line reopens so the cluster re-evaluates its queue (protocol 49). */
 	private clLineReopened?: () => void
 	/** Unpriced CL rows are day-scoped; non-CL legacy rows retain the original wallet-scoped gate. */
@@ -506,6 +510,14 @@ export class TxManager {
 	/** Protocol 47: a finalized nonce advance without proof that our own replacement won opens an S3 cancel-unproven entry. */
 	private openClS3Fault(rec: TxRecord): void {
 		if (!this.clLineGate || !this.isClCancellationCandidate(rec)) return
+		// Protocol 49: a record signed by an earlier process is structured alert only; a restart never re-holds it.
+		if (!this.clSignedHere.has(rec.id)) {
+			if (!this.clPriorS3Alerted.has(rec.id)) {
+				this.clPriorS3Alerted.add(rec.id)
+				this.alerter.send('warn', `cl-line-s3-prior:${rec.id}`, `CL S3 STUCK on record ${rec.id}, signed by an earlier process: finalized nonce ${rec.nonce} of ${rec.from} advanced; alert only, holds nothing`)
+			}
+			return
+		}
 		const opened = this.clLineGate.openCancelUnproven({ line: CL_PAYMENT_LINE, recordId: rec.id, identity: `${rec.from.toLowerCase()}:${rec.nonce}`, now: Date.now() })
 		if (opened.alert) this.alerter.send('critical', `cl-line-s3:${rec.id}`, `CL payment line held: finalized nonce ${rec.nonce} of ${rec.from} advanced without proof of our own replacement (record ${rec.id}); S3 must prove the terminal outcome`)
 	}
@@ -568,7 +580,8 @@ export class TxManager {
 	/** Withdrawal: a finalized successful receipt that matches the record proves the payment; the terminal save is the durable proof. */
 	private async recheckClWithdrawFault(ctx: ChainCtx, rec: TxRecord): Promise<RecheckVerdict> {
 		const observed = await this.observeClOriginal(ctx, rec)
-		if (observed.kind === 'conflict') return 'evidence_conflict'
+		// Withdraw: a block mismatch is an unfinal wait, rechecked next minute; it does not trigger.
+		if (observed.kind === 'conflict' && observed.cause !== 'block_mismatch') return 'evidence_conflict'
 		if (observed.kind !== 'finalized' || !observed.receipt) return 'pending'
 		const succeeded = observed.receipt.status === 1
 		await this.finishObservedClOriginal(ctx, rec, observed.receipt)
@@ -1826,7 +1839,7 @@ export class TxManager {
 		if (receipt === 'settles' || receipt === 'error') return true
 		const mismatch = receipt === 'mismatch'
 		// Protocol 47: a finalized nonce advance without proof of our own replacement holds the line until S3 proves the outcome.
-		// Opened on every such decision, not only on the transition, so a restart re-holds it on the next tick.
+		// Opened on every such decision; openCancelUnproven is idempotent per process, so repeats never stack or error. A record signed by an earlier process only alerts (openClS3Fault), so a restart does not re-hold it.
 		this.openClS3Fault(rec)
 		if (rec.status !== 'stuck') {
 			const updated: TxRecord = { ...rec, status: 'stuck', updatedAt: new Date().toISOString() }

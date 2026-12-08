@@ -74,15 +74,19 @@ const SETTLEMENT_TRIGGERS: Record<SettlementCause, boolean> = {
 	valid_paid: false,
 	no_event_paid: false,
 	valid_skipped: false,
-	duplicate_event: true,
-	conflicting_event: true,
-	decode_or_field_invalid: true,
-	suspicious_attribution: true,
+	// Duplicate, conflicting, field-invalid and suspicious-attribution rows are payment_unproven, not a trigger (protocol 43 narrowing).
+	duplicate_event: false,
+	conflicting_event: false,
+	decode_or_field_invalid: false,
+	suspicious_attribution: false,
 	binding_conflict: true,
 	two_final_settled: true,
 }
 
-/** Waiting, missing data, read failure and a real rollback never trigger; they are handled by the S3 path or by waiting. */
+/**
+ * Waiting, missing data, read failure, a real rollback and a canonical block mismatch (an unfinal wait, rechecked next minute) never trigger.
+ * A receipt status, block number or block hash that is not a valid value is an RPC reply field failure, not a receipt mismatch: it never triggers.
+ */
 const WITHDRAW_TRIGGERS: Record<WithdrawCause, boolean> = {
 	success_matched: false,
 	not_finalized: false,
@@ -94,8 +98,8 @@ const WITHDRAW_TRIGGERS: Record<WithdrawCause, boolean> = {
 	hash_mismatch: true,
 	from_mismatch: true,
 	to_mismatch: true,
-	block_mismatch: true,
-	block_field_invalid: true,
+	block_mismatch: false,
+	block_field_invalid: false,
 }
 
 /** True only for the evidence conflicts that protocol 43 and the withdraw mismatches list as real. */

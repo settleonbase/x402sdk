@@ -450,8 +450,11 @@ test('lease gate: a held line leases no cluster wallet, and leases again once it
 test('withdraw intake: with the payment line held a new batch is refused as line, and nothing is queued or handed over', linuxOnly, async (t) => {
 	const { svc, internals, sends } = await stopFixture(t, { rules: [batchRule], cluster: true })
 	holdLine((svc as unknown as Extra).clLineGate, 'withdraw-intake-hold')
-	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(1), rowAt(2)]) as never, AUTH, WORK),
-		refusedAs('line', /payment line is held/))
+	const refusal = await svc.acceptClPayment(CLIENT, requestFor([rowAt(1), rowAt(2)]) as never, AUTH, WORK).then(() => undefined, (error: unknown) => error)
+	assert.ok(refusedAs('line', /payment line is held/)(refusal), 'the refusal is POLICY_DENIED with reason line')
+	// External wire check: the internal line name never reaches the refusal or the readiness report (protocol 49).
+	assert.doesNotMatch(JSON.stringify({ message: (refusal as Error).message, data: (refusal as SignerError).data }), /cl-unified/)
+	assert.doesNotMatch(JSON.stringify(svc.clReadinessStatus()), /cl-unified/)
 	assert.equal(internals.clWithdrawPending, 0, 'nothing is waiting')
 	assert.equal(internals.clCluster!.pendingRequests(), 0, 'nothing is in the cluster')
 	await sleep(200)
@@ -494,6 +497,7 @@ test('a restarted service holds nothing: a line held by the previous instance is
 	const first = await service(t, { pool: true })
 	const extra = first.svc as unknown as Extra
 	holdLine(extra.clLineGate, 'restart-hold')
+	assert.equal(extra.clLineGate.isHeld(CL_PAYMENT_LINE), true, 'the first instance holds the line through its real gate entry')
 	const request = { chainId: CHAIN, to: CONTRACT, data: '0x', clReservation: {} }
 	assert.equal(extra.txm.clLineDenies('sign', request), true, 'before the restart the held line denies a signature')
 	first.svc.stop()
@@ -507,9 +511,7 @@ test('a restarted service holds nothing: a line held by the previous instance is
 		if (restarted.config.clSignerPool) restarted.config.clSignerPool.clusterTopUp = true
 		restarted.clStop.admissionGeneration = () => 'open-generation'
 		assert.equal(restarted.createClCluster(restarted.clPool).deps.mayLease(), true, 'the new instance may lease a cluster wallet')
-		// Static reference: the line gate is built per service instance, in the constructor field (service.ts:111). Nothing carries it across a restart.
-		const source = readFileSync(join(__dirname, '..', '..', 'src', 'service.ts'), 'utf8')
-		assert.ok(source.includes('private readonly clLineGate = new ClLineGate()'), 'the line gate is constructed per service instance')
+		assert.equal(restarted.clLineGate.decide(CL_PAYMENT_LINE, 'intake').allow, true, 'the new instance accepts intake on the line')
 	} finally {
 		second.stop()
 	}
