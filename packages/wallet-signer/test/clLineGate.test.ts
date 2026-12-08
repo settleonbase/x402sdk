@@ -248,6 +248,8 @@ test('(protocol 49) a result from before a service lifecycle reset is discarded;
   assert.deepEqual(gate.finishCheck(old, 'proven', T0 + MIN + 2), { kind: 'discarded' })
   assert.equal(gate.isHeld(LINE), true)
   const fresh = startCheck(gate, 'rec-A', T0 + 2 * MIN + 1)
+  // The old ticket must stay dead even while a new check of the same entry is in flight.
+  assert.deepEqual(gate.finishCheck(old, 'proven', T0 + 2 * MIN + 2), { kind: 'discarded' })
   assert.deepEqual(gate.finishCheck(fresh, 'proven', T0 + 2 * MIN + 2), { kind: 'save_required' })
   assert.deepEqual(gate.confirmSaved(fresh), { kind: 'cleared', lineReopened: true })
 })
