@@ -6,9 +6,11 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
-import { AbiCoder, Interface, keccak256 } from 'ethers'
-import { CL_JOB_VERSION, ClAdmission, clJobFingerprint, clJobSourceRows, clParentFailureReason, clSourceRows, initializeClAdmission } from '../src/clAdmission'
+import { AbiCoder, Interface, Transaction, Wallet, keccak256 } from 'ethers'
+import { CL_JOB_VERSION, ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, clParentFailureReason, clSourceRows, initializeClAdmission,
+	type ClJobChild, type ClObservedTransactionIdentity, type ClReservation, type ClSettlementObservation } from '../src/clAdmission'
 import { loadConfig } from '../src/config'
 import { ErrorCode, SignerError, denied } from '../src/errors'
 import { HdRoot, mnemonicToEntropyBytes, newMnemonic } from '../src/hd'
@@ -17,6 +19,7 @@ import type { ScopeWork } from '../src/clScopeStop'
 import { Keyring } from '../src/keyring'
 import { addArray, emptyRegistry, saveRegistry, signRegistry } from '../src/registry'
 import { SignerService } from '../src/service'
+import type { TxRecord } from '../src/txManager'
 import { createVaultJson } from '../src/vault'
 
 const CLIENT = 'vdr-payout'
@@ -28,6 +31,8 @@ const HASH = `0x${'9'.repeat(64)}`
 const iface = new Interface([
 	'function settleNodeRewards(uint256[] guardianIds,uint256[] amounts,bytes32[] eventKeys)',
 	'function settleNodeRewardsGuarded(uint256[],uint256[],bytes32[],address[])',
+	'event NodeRewardSettled(uint256 indexed guardianId,address indexed beneficiary,uint256 amount,bytes32 indexed eventKey)',
+	'event NodeRewardBeneficiaryMismatch(uint256 indexed guardianId,bytes32 indexed eventKey,address expectedBeneficiary,address actualBeneficiary)',
 ])
 const contract = '0x' + '12'.repeat(20)
 const wallet = '0x' + '13'.repeat(20)
@@ -93,13 +98,23 @@ const passThroughWork = { effect: (_key: string, run: () => unknown) => run() } 
 type Internals = {
 	clAdmission: {
 		acceptJob(reservation: unknown, call: unknown, rows: unknown): void
-		nextJobs(limit: number): { sequence: number; job: { client: string; paymentKey: string; childId: string } }[]
+		nextJobs(limit: number): { sequence: number; job: ClJobChild }[]
+		beginSigning(reservation: ClReservation, wallet: string, nonce: number): void
+		recordSigned(reservation: ClReservation, wallet: string, nonce: number, hash: string): void
+		recordChildPayments(reservation: ClReservation, wallet: string, nonce: number, hash: string, provenKeys: readonly string[], skippedKeys: readonly string[], data: string,
+			transaction: ClObservedTransactionIdentity): unknown
+		partitionChild(job: ClJobChild, approved: readonly number[], waiting: readonly number[], held: readonly number[]): void
+		recordChildReverted(reservation: ClReservation, wallet: string, nonce: number, hash: string): void
+		recordChildCancelled(reservation: ClReservation, wallet: string, nonce: number, hash: string): void
 		jobStatus: (reservation: unknown) => { status: string; rows: { eventKey: string; status: string; txHash?: string }[] }
+		jobRowProjectionEvidence: (reservation: unknown,eventKey:string,hash:string) => {source:'legacy';owner:{client:string;paymentKey:string}}|{source:'row';rowSource:string|null;owner:{client:string;paymentKey:string;childId:string};childId:string}|{source:'missing'}
 		failureOf(client: string, paymentKey: string): { failures?: string[]; lastFailure?: { hash?: string; reason: string; at?: number } }
 		noteFailure(reservation: { client: string; paymentKey: string }, reason: string, hash?: string): void
 		noteRevertedHash(reservation: { client: string; paymentKey: string }, hash: string): void
 	}
-	txm: { clJournalTrusted: boolean; getTrustedTransaction(client: string, key: string): unknown }
+	txm: { clJournalTrusted: boolean; getTrustedTransaction(client: string, key: string): unknown; save(record:TxRecord,notifyTerminal?:boolean):void;
+		provider(chainId:number): {getTransactionReceipt(hash:string):Promise<unknown>;send(method:string,params:unknown[]):Promise<unknown>};
+		onClObservation(listener:(observation:ClSettlementObservation)=>void):()=>void }
 	policy: { grant(client: string, array: string, chainId?: number): unknown; checkCall(request: unknown, lists: unknown): unknown }
 	hasGuardedClPolicy(): boolean
 	takeRate(client: string, array: string, rate?: unknown): void
@@ -201,7 +216,79 @@ async function dispatchOnce(internal: Internals): Promise<unknown[]> {
 	return events
 }
 
-test('a malformed source is a format refusal, a zero amount is a format refusal, a bound key is key_conflict, a replayed nonce is policy', () => {
+function guardedPolicy(maxItems:number) {
+	const rule = {to:CONTRACT,selectors:['settleNodeRewardsGuarded(uint256[],uint256[],bytes32[],address[])'],maxValueWei:'0',maxGas:500_000,
+		equalArrays:[0,1,2,3],args:{'0':{minItems:1,maxItems},'1':{minItems:1,maxItems:3},'2':{minItems:1,maxItems:3},'3':{minItems:1,maxItems:3}}}
+	return {version:1,clients:{[CLIENT]:{arrays:{[ARRAY]:{chains:[CHAIN],maxInflightPerKey:8,allow:[rule]}}}}}
+}
+
+function installGuardedPolicy(svc:SignerService,maxItems:number):void {
+	const configurable = svc as unknown as {config:{policyFile:string};reloadPolicy():unknown}
+	writeFileSync(configurable.config.policyFile,JSON.stringify(guardedPolicy(maxItems)))
+	configurable.reloadPolicy()
+}
+
+async function prepareRealGuardedChild(t:TestContext,specs:readonly [number,number,bigint][],split:boolean) {
+	const {svc,internal} = await routed(t)
+	installGuardedPolicy(svc,3)
+	const r = guardedRequest(specs)
+	const original = queuedJob(internal,r)
+	let child = original
+	let sibling:ClJobChild|undefined
+	if (split) {
+		internal.clAdmission.partitionChild(original,[0],[1,2],[])
+		const children = internal.clAdmission.nextJobs(10).map(({job}) => job).filter((job) => job.paymentKey === original.paymentKey)
+		child = children.find((job) => job.indexes.length === 1 && job.indexes[0] === 0)!
+		sibling = children.find((job) => job.indexes.length === 2 && job.indexes[0] === 1)!
+		installGuardedPolicy(svc,1)
+	}
+	const hooks = svc as unknown as {
+		clPool:{activeAddresses():string[];assessWallets():Promise<{wallets:string[];complete:boolean}>}
+		clCluster?:{run(id:string,send:(wallet:string,lease:{occupy():void})=>Promise<void>):Promise<void>}
+		openClStop:(request:unknown)=>unknown;withdrawStop:(open:()=>unknown)=>{close():void};recheckStop:(stop:unknown)=>Promise<void>
+	}
+	const candidate = hooks.clPool.activeAddresses()[0]!
+	hooks.clPool.assessWallets = async () => ({wallets:[candidate],complete:true})
+	hooks.clCluster ??= {run:async (_id:string,send:(wallet:string,lease:{occupy():void})=>Promise<void>) => send(candidate,{occupy:()=>undefined}),wake:()=>undefined} as never
+	hooks.clCluster.run = async (_id,send) => send(candidate,{occupy:()=>undefined})
+	const stop = {recheck:async()=>undefined,close:()=>undefined}
+	hooks.openClStop = () => stop
+	hooks.withdrawStop = () => stop
+	hooks.recheckStop = async () => undefined
+	const managerHooks = internal.txm as unknown as {clStop:{withWork(scope:unknown,run:(work:ScopeWork)=>Promise<unknown>):Promise<unknown>};openClStop:(request:unknown)=>unknown}
+	managerHooks.clStop = {withWork:async (_scope,run) => run(passThroughWork)}
+	managerHooks.openClStop = () => stop
+	const provider = internal.txm.provider(CHAIN)
+	let receiptPhase:'pending'|'settled'|'mismatch' = 'pending'
+	let uses = 0
+	Object.assign(provider,{
+		estimateGas:async () => { uses++; return 100_000n },call:async () => { uses++; return '0x' },
+		getFeeData:async () => { uses++; return {gasPrice:1n,maxFeePerGas:null,maxPriorityFeePerGas:null} },
+		getBalance:async () => { uses++; return 10n**22n },getTransactionCount:async () => { uses++; return 0 },
+		send:async (method:string) => { uses++; return method === 'eth_getTransactionCount' ? '0x0' : '0x36d66' },
+		getTransaction:async () => { uses++; return null },getTransactionReceipt:async (hash:string) => {
+			uses++
+			if (receiptPhase === 'pending') return null
+			const rowSet = clJobSourceRows(r.data,r.sources).rows
+			const encoded = receiptPhase === 'settled'
+				? [iface.encodeEventLog('NodeRewardSettled',[5n,wallet,rowSet[0]!.amount,rowSet[0]!.eventKey])]
+				: [iface.encodeEventLog('NodeRewardSettled',[5n,wallet,rowSet[0]!.amount,rowSet[0]!.eventKey]),
+					iface.encodeEventLog('NodeRewardBeneficiaryMismatch',[5n,rowSet[1]!.eventKey,wallet,'0x'+'44'.repeat(20)])]
+			return {status:1,hash,from:candidate,to:CONTRACT,blockNumber:200,blockHash:'0x'+'b'.repeat(64),gasUsed:100_000n,gasPrice:1n,
+				logs:encoded.map((log) => ({address:CONTRACT,topics:log.topics,data:log.data,transactionHash:hash,blockNumber:200,blockHash:'0x'+'b'.repeat(64),removed:false})),contractAddress:null}
+		},getBlock:async (tag:number|string) => { uses++; return tag === 'finalized' ? {number:300,hash:'0x'+'b'.repeat(64)} : {number:200,hash:'0x'+'b'.repeat(64)} },
+		broadcastTransaction:async (raw:string) => { uses++; return {hash:Transaction.from(raw).hash} },
+	})
+	const plan = await internal.runClChild(child,passThroughWork)
+	assert.ok(plan,'the real guarded child was prepared through the service policy and gas-estimate path')
+	await internal.sendClChild(child,plan)
+	const journalView = internal.txm as unknown as {get(query:{client:string;idempotencyKey:string}):TxRecord|undefined}
+	const record = journalView.get({client:CLIENT,idempotencyKey:child.childId})
+	assert.ok(record,'the real send created its signed transaction journal record')
+	return {svc,internal,r,child,sibling,record,provider,setReceiptPhase:(phase:'pending'|'settled'|'mismatch') => { receiptPhase=phase },usage:()=>uses}
+}
+
+test('a malformed source and zero amount are format refusals, same-number content conflicts, and nonce replay is policy', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-refusal-reason-'))
 	try {
 		const { ledger } = fresh(dir)
@@ -211,12 +298,11 @@ test('a malformed source is a format refusal, a zero amount is a format refusal,
 		// A row whose amount is zero is a format refusal of the request, as any other content check is.
 		const zero = request([[100, 80, 0n], [100, 81, 2n * cnet]])
 		assert.throws(() => clSourceRows(zero.data, zero.sources), (error: unknown) => refusedAs(error, 'format', /amount must be positive/))
-		// A source event already reserved by another request is refused as key_conflict at admission.
+		// A different request ID may cite the same source row; only same-number/different-content is a key conflict.
 		const reserved = request([[101, 70, 2n * cnet]])
 		assert.equal(ledger.admit(reserved.reservation, clSourceRows(reserved.data, reserved.sources)), 'queued')
 		const overlapping = request([[101, 70, cnet]])
-		assert.throws(() => ledger.admit(overlapping.reservation, clSourceRows(overlapping.data, overlapping.sources)),
-			(error: unknown) => refusedAs(error, 'key_conflict', /already reserved or paid/))
+		assert.equal(ledger.admit(overlapping.reservation,clSourceRows(overlapping.data,overlapping.sources)),'queued')
 		const first = admitted(r)
 		ledger.acceptJob(first.parent, first.call, first.rows)
 		const sameKeyOtherContent = { ...first.parent, fingerprint: '0x' + 'ab'.repeat(32) }
@@ -345,19 +431,439 @@ test('a successful send clears the last failure and keeps the hashes; a restart 
 
 test('the proof answers the fixed keys, reports no block field, answers an unknown parent without a chain read, and rejects an extra field', async (t) => {
 	const svc = await service(t)
+	const internal = svc as unknown as Internals
+	const originalProvider = internal.txm.provider.bind(internal.txm)
+	let providerAcquisitions = 0
+	internal.txm.provider = ((chainId: number) => { providerAcquisitions++; return originalProvider(chainId) }) as typeof internal.txm.provider
+	const provider = originalProvider(CHAIN)
+	let providerUses = 0, chainReads = 0
+	Object.assign(provider,{
+		getTransactionReceipt:async () => { providerUses++; return null },
+		getBlock:async () => { providerUses++; return null },
+		getBalance:async () => { providerUses++; return 0n },
+		send:async () => { chainReads++; return '0x36b' },
+	})
+	const beforeProof = {providerAcquisitions,providerUses,chainReads}
 	const answer = svc.getClPaymentProof(CLIENT, parentOf(), true) as Record<string, unknown>
+	assert.deepEqual({providerAcquisitions,providerUses,chainReads},beforeProof,'the new proof query does not acquire a provider, invoke an RPC method, or read chain state')
+	// Negative control at getClPaymentProof: inserting any provider request in that method makes this counter assertion fail.
 	assert.deepEqual(Object.keys(answer).sort(), ['admissionVersion', 'cancelledFailures', 'failures', 'paymentKey', 'requestFingerprint', 'rows', 'status'])
 	assert.equal(answer.status, 'UNKNOWN')
 	assert.deepEqual(answer.rows, [])
 	assert.equal(/block/i.test(JSON.stringify(answer)), false)
+	const beforeLegacy = {providerAcquisitions,providerUses,chainReads}
+	const legacy = svc.getClPayment(CLIENT,parentOf(),true)
+	assert.deepEqual({providerAcquisitions,providerUses,chainReads},beforeLegacy,'the legacy query also avoids provider acquisition and chain reads')
+	// Positive controls show provider acquisition and method invocation have independent counters.
+	internal.txm.provider(CHAIN)
+	assert.equal(providerAcquisitions,beforeLegacy.providerAcquisitions+1,'the acquisition counter observes txm.provider() itself')
+	await provider.getTransactionReceipt(HASH)
+	assert.deepEqual({providerAcquisitions,providerUses,chainReads},{providerAcquisitions:beforeLegacy.providerAcquisitions+1,providerUses:beforeLegacy.providerUses+1,chainReads:beforeLegacy.chainReads},'the RPC method counter observes direct provider method use')
+	await provider.send('eth_chainId',[])
+	assert.deepEqual({providerAcquisitions,providerUses,chainReads},{providerAcquisitions:beforeLegacy.providerAcquisitions+1,providerUses:beforeLegacy.providerUses+1,chainReads:beforeLegacy.chainReads+1},'RPC counter detects a raw JSON-RPC call independently')
 	assert.throws(() => svc.getClPaymentProof(CLIENT, { paymentKey: 'not-a-key', requestFingerprint: 'x' } as never, true), { code: ErrorCode.INVALID_PARAMS })
 	assert.throws(() => svc.getClPaymentProof(CLIENT, { ...parentOf(), extra: 1 } as never, true), { code: ErrorCode.INVALID_PARAMS })
+})
+
+test('both status queries keep a known row-bearing child on the local journal and make zero chain reads', async (t) => {
+	const svc = await service(t)
+	const internal = svc as unknown as Internals
+	const r = guardedRequest([[201,3,2n]])
+	const call = {array:ARRAY,to:CONTRACT,data:r.data,sources:r.sources}
+	const reservation = {client:CLIENT,paymentKey:r.idempotencyKey,fingerprint:clJobFingerprint(call)}
+	const rows = clJobSourceRows(call.data,call.sources).rows
+	internal.clAdmission.acceptJob(reservation,call,rows)
+	const child = internal.clAdmission.nextJobs(1)[0]!.job
+	const signer = Wallet.createRandom()
+	const nonce = 91
+	const executedData = clChildCalldata(call.data,child.indexes,call.sources.map((row) => row.beneficiary))
+	const raw = await signer.signTransaction({chainId:CHAIN,nonce,to:CONTRACT,data:executedData,value:0n,gasLimit:500_000n,gasPrice:1n})
+	const hash = Transaction.from(raw).hash!
+	internal.clAdmission.beginSigning(child,signer.address,nonce)
+	internal.clAdmission.recordSigned(child,signer.address,nonce,hash)
+	const eventKey = rows[0]!.eventKey
+	internal.clAdmission.recordChildPayments(child,signer.address,nonce,hash,[eventKey],[],executedData,
+		{chainId:CHAIN,from:signer.address,to:CONTRACT,nonce,value:'0',data:executedData,hash})
+	const now = new Date().toISOString()
+	internal.txm.save({id:`${CHAIN}:${signer.address.toLowerCase()}:${nonce}`,client:CLIENT,array:ARRAY,chainId:CHAIN,from:signer.address,to:CONTRACT,
+		data:executedData,value:'0',nonce,gasLimit:'500000',type:0,gasPrice:'1',hash,hashes:[hash],raw,status:'mined',resends:0,
+		createdAt:now,updatedAt:now,lastSentAt:Date.now(),idempotencyKey:child.childId,clReservation:child})
+	assert.equal((internal.txm.getTrustedTransaction(CLIENT,child.childId) as TxRecord | undefined)?.hash,hash,
+		'the known child key is published to the actual TxManager journal map')
+	const originalProvider = internal.txm.provider.bind(internal.txm)
+	let acquisitions = 0, rpcReads = 0, chainReads = 0
+	internal.txm.provider = ((chainId:number) => { acquisitions++; return originalProvider(chainId) }) as typeof internal.txm.provider
+	const provider = originalProvider(CHAIN)
+	Object.assign(provider,{
+		getTransactionReceipt:async () => { rpcReads++; return null },
+		getBlock:async () => { rpcReads++; return null },
+		getBalance:async () => { rpcReads++; return 0n },
+		send:async () => { chainReads++; return '0x1' },
+	})
+	const before = {acquisitions,rpcReads,chainReads}
+	const proof = svc.getClPaymentProof(CLIENT,{paymentKey:reservation.paymentKey,requestFingerprint:reservation.fingerprint},true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	assert.equal(proof.status,'SETTLED')
+	assert.deepEqual(proof.rows,[{eventKey,status:'PAID',txHash:hash}])
+	const legacy = svc.getClPayment(CLIENT,{paymentKey:reservation.paymentKey,requestFingerprint:reservation.fingerprint},true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	assert.equal(legacy.status,'SETTLED')
+	assert.deepEqual(legacy.rows,proof.rows)
+	assert.deepEqual({acquisitions,rpcReads,chainReads},before,'both queries use the known SQLite row and matching child journal identity only')
+	internal.txm.provider(CHAIN)
+	assert.equal(acquisitions,before.acquisitions+1)
+	await provider.getTransactionReceipt(hash)
+	assert.equal(rpcReads,before.rpcReads+1)
+	await provider.send('eth_chainId',[])
+	assert.equal(chainReads,before.chainReads+1)
+})
+
+test('a real guarded send publishes PAID beside an independently policy-refused sibling', async (t) => {
+	const fixture = await prepareRealGuardedChild(t,[[204,1,2n],[204,2,3n],[204,3,4n]],true)
+	assert.ok(fixture.sibling)
+	const rows = clJobSourceRows(fixture.r.data,fixture.r.sources).rows
+	const samples:{observation:ClSettlementObservation;journal?:TxRecord;proof?:{status:string;rows:{eventKey:string;status:string;txHash?:string}[]};legacy?:{status:string;rows:{eventKey:string;status:string;txHash?:string}[]};errors:string[];reads:[number,number]}[] = []
+	fixture.internal.txm.onClObservation((observation) => {
+		const errors:string[] = []
+		const journal = fixture.internal.txm.getTrustedTransaction(CLIENT,fixture.child.childId) as TxRecord|undefined
+		const before = fixture.usage()
+		let proof: {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}|undefined
+		let legacy: {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}|undefined
+		const identity = {paymentKey:fixture.r.idempotencyKey,requestFingerprint:clJobFingerprint({array:ARRAY,to:CONTRACT,data:fixture.r.data,sources:fixture.r.sources})}
+		try { proof = fixture.svc.getClPaymentProof(CLIENT,identity,true) as typeof proof } catch (error) { errors.push(`proof:${String(error)}`) }
+		try { legacy = fixture.svc.getClPayment(CLIENT,identity,true) as typeof legacy } catch (error) { errors.push(`legacy:${String(error)}`) }
+		samples.push({observation,journal,proof,legacy,errors,reads:[before,fixture.usage()]})
+	})
+	const events = await dispatchOnce(fixture.internal)
+	const lastFailure = fixture.internal.clAdmission.failureOf(CLIENT,fixture.r.idempotencyKey).lastFailure
+	assert.equal(lastFailure?.reason,'settleNodeRewardsGuarded arg 0 length 2 is above 1','the sibling is independently rejected by the current policy')
+	assert.ok(events.some((event) => JSON.stringify(event).includes('settleNodeRewardsGuarded arg 0 length 2 is above 1')))
+	assert.equal(fixture.internal.txm.getTrustedTransaction(CLIENT,fixture.sibling.childId),undefined,'the refused sibling creates no child journal')
+	fixture.setReceiptPhase('settled')
+	await (fixture.internal.txm as unknown as {tick():Promise<void>}).tick()
+	assert.equal(samples.length,1,'one real receipt produces one sampled callback')
+	const sample = samples[0]!
+	assert.deepEqual(sample.errors,[],'both queries were captured outside callback assertions')
+	assert.equal(sample.observation.status,'proven')
+	assert.equal(sample.observation.signedByProcess,true,'the guarded TxManager send itself generated process identity')
+	assert.equal(sample.observation.recordId,sample.journal?.id)
+	assert.equal(sample.observation.originalHash,fixture.record.hash)
+	assert.equal(sample.journal?.status,'mined','the callback sample sees the durable child journal commit')
+	assert.deepEqual(sample.reads,[sample.reads[0],sample.reads[0]],'the two status queries make no provider or chain reads')
+	assert.equal(sample.proof?.status,'PENDING')
+	assert.deepEqual(sample.proof?.rows.map(({eventKey,status,txHash}) => ({eventKey,status,...(txHash ? {txHash} : {})})),
+		[{eventKey:rows[0]!.eventKey,status:'PAID',txHash:fixture.record.hash},{eventKey:rows[1]!.eventKey,status:'PENDING'},{eventKey:rows[2]!.eventKey,status:'PENDING'}])
+	assert.equal(sample.legacy?.status,'PENDING')
+	assert.deepEqual(sample.legacy?.rows,sample.proof?.rows)
+	assert.deepEqual(Object.keys(sample.proof!.rows[0]!).sort(),['eventKey','status','txHash'])
+	assert.equal(JSON.stringify(sample.proof).includes('source'),false)
+	await (fixture.internal.txm as unknown as {tick():Promise<void>}).tick()
+	assert.equal(samples.length,1,'a subsequent tick does not notify again or resubmit the completed child')
+})
+
+test('a real guarded send publishes PAID and beneficiary mismatch only after the journal commit', async (t) => {
+	const fixture = await prepareRealGuardedChild(t,[[205,1,2n],[205,2,3n]],false)
+	const rows = clJobSourceRows(fixture.r.data,fixture.r.sources).rows
+	const samples:{observation:ClSettlementObservation;journal?:TxRecord;proof?:{status:string;rows:{eventKey:string;status:string;txHash?:string;reason?:string}[]};legacy?:{status:string;rows:{eventKey:string;status:string;txHash?:string}[]};errors:string[]}[] = []
+	fixture.internal.txm.onClObservation((observation) => {
+		const errors:string[] = []
+		const journal = fixture.internal.txm.getTrustedTransaction(CLIENT,fixture.child.childId) as TxRecord|undefined
+		const identity = {paymentKey:fixture.r.idempotencyKey,requestFingerprint:clJobFingerprint({array:ARRAY,to:CONTRACT,data:fixture.r.data,sources:fixture.r.sources})}
+		let proof: {status:string;rows:{eventKey:string;status:string;txHash?:string;reason?:string}[]}|undefined
+		let legacy: {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}|undefined
+		try { proof = fixture.svc.getClPaymentProof(CLIENT,identity,true) as typeof proof } catch (error) { errors.push(`proof:${String(error)}`) }
+		try { legacy = fixture.svc.getClPayment(CLIENT,identity,true) as typeof legacy } catch (error) { errors.push(`legacy:${String(error)}`) }
+		samples.push({observation,journal,proof,legacy,errors})
+	})
+	fixture.setReceiptPhase('mismatch')
+	await (fixture.internal.txm as unknown as {tick():Promise<void>}).tick()
+	assert.equal(samples.length,1)
+	const sample = samples[0]!
+	assert.deepEqual(sample.errors,[])
+	assert.equal(sample.observation.status,'classified')
+	assert.equal(sample.observation.signedByProcess,true)
+	assert.equal(sample.journal?.status,'mined','classification cannot be observed until the child journal commits')
+	assert.equal(sample.proof?.status,'HELD')
+	assert.deepEqual(sample.proof?.rows,[{eventKey:rows[0]!.eventKey,status:'PAID',txHash:fixture.record.hash},
+		{eventKey:rows[1]!.eventKey,status:'SKIPPED',txHash:fixture.record.hash}])
+	assert.equal(sample.legacy?.status,'HELD')
+	assert.deepEqual(sample.legacy?.rows,sample.proof?.rows.map(({eventKey,status,txHash}) => ({eventKey,status,txHash})))
+	assert.equal(Object.hasOwn(sample.proof!,'lastFailure'),false)
+	assert.equal(JSON.stringify(sample.proof).includes('source'),false)
+	await (fixture.internal.txm as unknown as {tick():Promise<void>}).tick()
+	assert.equal(samples.length,1,'the classified row outcome is emitted once only')
+})
+
+test('SQLite PAID rows stay projected beside a real reverted or cancelled sibling child', async (t) => {
+	const svc = await service(t)
+	const internal = svc as unknown as Internals
+	const cases = [
+		{kind:'reverted' as const,block:202,nonceA:101,nonceB:102},
+		{kind:'cancelled' as const,block:203,nonceA:103,nonceB:104},
+	]
+	for (const item of cases) {
+		const r = guardedRequest([[item.block,1,2n],[item.block,2,3n]])
+		const call = {array:ARRAY,to:CONTRACT,data:r.data,sources:r.sources}
+		const reservation = {client:CLIENT,paymentKey:r.idempotencyKey,fingerprint:clJobFingerprint(call)}
+		const rows = clJobSourceRows(call.data,call.sources).rows
+		internal.clAdmission.acceptJob(reservation,call,rows)
+		const original = internal.clAdmission.nextJobs(10).find(({job}) => job.paymentKey === reservation.paymentKey)!.job
+		internal.clAdmission.partitionChild(original,[0],[1],[])
+		const children = internal.clAdmission.nextJobs(10).filter(({job}) => job.paymentKey === reservation.paymentKey).map(({job}) => job)
+		const first = children.find((child) => child.indexes[0] === 0)!
+		const second = children.find((child) => child.indexes[0] === 1)!
+		const signerA = Wallet.createRandom(), signerB = Wallet.createRandom()
+		const firstData = clChildCalldata(call.data,first.indexes,call.sources.map((source) => source.beneficiary))
+		const secondData = clChildCalldata(call.data,second.indexes,call.sources.map((source) => source.beneficiary))
+		const rawA = await signerA.signTransaction({chainId:CHAIN,nonce:item.nonceA,to:CONTRACT,data:firstData,value:0n,gasLimit:500_000n,gasPrice:1n})
+		const rawB = await signerB.signTransaction({chainId:CHAIN,nonce:item.nonceB,to:CONTRACT,data:secondData,value:0n,gasLimit:500_000n,gasPrice:1n})
+		const hashA = Transaction.from(rawA).hash!, hashB = Transaction.from(rawB).hash!
+		internal.clAdmission.beginSigning(first,signerA.address,item.nonceA)
+		internal.clAdmission.recordSigned(first,signerA.address,item.nonceA,hashA)
+		internal.clAdmission.recordChildPayments(first,signerA.address,item.nonceA,hashA,[rows[0]!.eventKey],[],firstData,
+			{chainId:CHAIN,from:signerA.address,to:CONTRACT,nonce:item.nonceA,value:'0',data:firstData,hash:hashA})
+		internal.clAdmission.beginSigning(second,signerB.address,item.nonceB)
+		internal.clAdmission.recordSigned(second,signerB.address,item.nonceB,hashB)
+		if (item.kind === 'reverted') internal.clAdmission.recordChildReverted(second,signerB.address,item.nonceB,hashB)
+		else internal.clAdmission.recordChildCancelled(second,signerB.address,item.nonceB,hashB)
+		const writeJournal = (child:ClJobChild, signer:ReturnType<typeof Wallet.createRandom>, nonce:number, hash:string, raw:string, data:string, status:TxRecord['status']) => {
+			const now = new Date().toISOString()
+			internal.txm.save({id:`${CHAIN}:${signer.address.toLowerCase()}:${nonce}`,client:CLIENT,array:ARRAY,chainId:CHAIN,from:signer.address,to:CONTRACT,
+				data,value:'0',nonce,gasLimit:'500000',type:0,gasPrice:'1',hash,hashes:[hash],raw,status,resends:0,createdAt:now,updatedAt:now,
+				lastSentAt:Date.now(),idempotencyKey:child.childId,clReservation:child})
+		}
+		writeJournal(first,signerA,item.nonceA,hashA,rawA,firstData,'mined')
+		writeJournal(second,signerB,item.nonceB,hashB,rawB,secondData,item.kind)
+		const proof = svc.getClPaymentProof(CLIENT,{paymentKey:reservation.paymentKey,requestFingerprint:reservation.fingerprint},true) as
+			{status:string;rows:{eventKey:string;status:string;txHash?:string;reason?:string}[]}
+		assert.equal(proof.rows[0]?.status,'PAID',`a sibling ${item.kind} journal cannot demote the SQLite-proven row`)
+		assert.equal(proof.rows[0]?.txHash,hashA)
+		assert.equal(proof.rows[1]?.status,'HELD')
+		assert.equal(proof.rows[1]?.txHash,hashB)
+		assert.equal(proof.rows[1]?.reason,item.kind)
+		assert.equal(proof.status,'HELD')
+		const legacy = svc.getClPayment(CLIENT,{paymentKey:reservation.paymentKey,requestFingerprint:reservation.fingerprint},true) as
+			{status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+		assert.equal(legacy.status,'HELD')
+		assert.deepEqual(legacy.rows.map((row) => ({eventKey:row.eventKey,status:row.status,txHash:row.txHash})),
+			proof.rows.map((row) => ({eventKey:row.eventKey,status:row.status,txHash:row.txHash})))
+	}
+})
+
+test('a committed row is not projected PAID or SETTLED until its journal record is terminal', async (t) => {
+	const svc = await service(t)
+	const internal = svc as unknown as Internals
+	internal.clAdmission.jobStatus = () => ({status:'SETTLED',rows:[{eventKey:'0x01',status:'PAID',txHash:HASH}]})
+	internal.clAdmission.jobRowProjectionEvidence = () => ({source:'row',rowSource:'settled',owner:{client:CLIENT,paymentKey:parentOf().paymentKey,childId:'child-1'},childId:'child-1'})
+	internal.txm.getTrustedTransaction = () => ({status:'sent',hash:HASH})
+	const pending = svc.getClPaymentProof(CLIENT,parentOf(),true) as {status:string;rows:{status:string}[]}
+	assert.equal(pending.status,'UNKNOWN')
+	assert.deepEqual(pending.rows,[{eventKey:'0x01',status:'UNKNOWN'}])
+	const pendingLegacy = svc.getClPayment(CLIENT,parentOf(),true) as {status:string;rows:{status:string}[]}
+	assert.equal(pendingLegacy.status,'UNKNOWN')
+	assert.deepEqual(pendingLegacy.rows,[{eventKey:'0x01',status:'UNKNOWN'}])
+	internal.txm.getTrustedTransaction = () => ({status:'mined',hash:HASH})
+	assert.equal((svc.getClPaymentProof(CLIENT,parentOf(),true) as {status:string}).status,'SETTLED','a matching terminal journal record restores the trusted terminal projection')
+})
+
+test('a reverted sibling journal record does not demote a separately mined PAID row', async (t) => {
+	const svc = await service(t)
+	const internal = svc as unknown as Internals
+	const otherHash = `0x${'8'.repeat(64)}`
+	internal.clAdmission.jobStatus = () => ({status:'HELD',rows:[
+		{eventKey:'0x01',status:'PAID',txHash:HASH},{eventKey:'0x02',status:'HELD',txHash:otherHash},
+	]})
+	internal.clAdmission.jobRowProjectionEvidence = (reservation,eventKey) => {
+		const owner = reservation as {client:string;paymentKey:string}
+		const childId = eventKey === '0x01' ? 'child-a' : 'child-b'
+		return {source:'row',rowSource:'settled',owner:{client:owner.client,paymentKey:owner.paymentKey,childId},childId}
+	}
+	internal.txm.getTrustedTransaction = (_client,key) => key === 'child-a' ? {status:'mined',hash:HASH} : {status:'reverted',hash:otherHash}
+	;(internal.clAdmission as unknown as {jobTransactionBindings:(reservation:unknown)=>{idempotencyKey:string;hash:string}[]}).jobTransactionBindings = () => [
+		{idempotencyKey:'child-a',hash:HASH},{idempotencyKey:'child-b',hash:otherHash},
+	]
+	const proof = svc.getClPaymentProof(CLIENT,parentOf(),true) as {status:string;rows:{eventKey:string;status:string}[]}
+	assert.equal(proof.status,'HELD','the parent is recomputed from the row still under review, not marked unknown by its sibling')
+	assert.deepEqual(proof.rows,[{eventKey:'0x01',status:'PAID',txHash:HASH},{eventKey:'0x02',status:'HELD',txHash:otherHash,reason:'reverted'}])
+	const legacy = svc.getClPayment(CLIENT,parentOf(),true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	assert.equal(legacy.status,'HELD')
+	assert.deepEqual(legacy.rows,[{eventKey:'0x01',status:'PAID',txHash:HASH},{eventKey:'0x02',status:'HELD',txHash:otherHash}])
+})
+
+test('legacy owner evidence survives a missing child journal while a new row still requires its exact child record, and an untrusted journal masks only journal-dependent rows', async (t) => {
+	const {svc,internal} = await routed(t)
+	const setup = async (block:number,nonce:number) => {
+		const r = guardedRequest([[block,1,2n]])
+		const call = {array:ARRAY,to:CONTRACT,data:r.data,sources:r.sources}
+		const reservation = {client:CLIENT,paymentKey:r.idempotencyKey,fingerprint:clJobFingerprint(call)}
+		internal.clAdmission.acceptJob(reservation,call,clJobSourceRows(call.data,call.sources).rows)
+		const child = internal.clAdmission.nextJobs(100).find(({job}) => job.paymentKey === r.idempotencyKey)!.job
+		const rows = clJobSourceRows(r.data,r.sources).rows
+		const signer = Wallet.createRandom(), data = clChildCalldata(r.data,child.indexes,r.sources.map((source) => source.beneficiary))
+		const raw = await signer.signTransaction({chainId:CHAIN,nonce,to:CONTRACT,data,value:0n,gasLimit:500_000n,gasPrice:1n})
+		const hash = Transaction.from(raw).hash!
+		internal.clAdmission.beginSigning(child,signer.address,nonce)
+		internal.clAdmission.recordSigned(child,signer.address,nonce,hash)
+		return {r,child,rows,signer,data,hash,raw}
+	}
+	const old = await setup(205,121)
+	const db = (internal.clAdmission as unknown as {db:DatabaseSync}).db
+	db.prepare('INSERT INTO events VALUES (?,?,?,?,?)').run(old.rows[0]!.eventKey,205,'2',CLIENT,old.r.idempotencyKey)
+	db.prepare('INSERT INTO paid_events VALUES (?,?)').run(old.rows[0]!.eventKey,old.hash)
+	const oldFingerprint = db.prepare('SELECT fingerprint FROM requests WHERE client=? AND payment_key=?').get(CLIENT,old.r.idempotencyKey)?.fingerprint as string
+	const oldProjection = {paymentKey:old.r.idempotencyKey,requestFingerprint:oldFingerprint}
+	assert.deepEqual((internal.clAdmission as unknown as {jobRowProjectionEvidence:(reservation:unknown,eventKey:string,hash:string)=>unknown})
+		.jobRowProjectionEvidence({client:CLIENT,paymentKey:oldProjection.paymentKey,fingerprint:oldProjection.requestFingerprint},old.rows[0]!.eventKey,old.hash),{source:'legacy',owner:{client:CLIENT,paymentKey:old.r.idempotencyKey}},
+		'old PAID evidence is attributed to its original request even though a same-hash child binding has no journal row')
+	const oldProof = svc.getClPaymentProof(CLIENT,oldProjection,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	const oldStatus = svc.getClPayment(CLIENT,oldProjection,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	assert.deepEqual(oldProof.rows,[{eventKey:old.rows[0]!.eventKey,status:'PAID',txHash:old.hash}])
+	assert.deepEqual(oldStatus.rows,oldProof.rows)
+	assert.equal(oldProof.status,'SETTLED')
+
+	const fresh = await setup(206,122)
+	internal.clAdmission.recordChildPayments(fresh.child,fresh.signer.address,122,fresh.hash,[fresh.rows[0]!.eventKey],[],fresh.data,
+		{chainId:CHAIN,from:fresh.signer.address,to:CONTRACT,nonce:122,value:'0',data:fresh.data,hash:fresh.hash})
+	const newFingerprint = db.prepare('SELECT fingerprint FROM requests WHERE client=? AND payment_key=?').get(CLIENT,fresh.r.idempotencyKey)?.fingerprint as string
+	const newProjection = {paymentKey:fresh.r.idempotencyKey,requestFingerprint:newFingerprint}
+	assert.deepEqual((internal.clAdmission as unknown as {jobRowProjectionEvidence:(reservation:unknown,eventKey:string,hash:string)=>unknown})
+		.jobRowProjectionEvidence({client:CLIENT,paymentKey:newProjection.paymentKey,fingerprint:newProjection.requestFingerprint},fresh.rows[0]!.eventKey,fresh.hash),{source:'row',rowSource:'legacy_settled',owner:{client:CLIENT,paymentKey:fresh.r.idempotencyKey,childId:fresh.child.childId},childId:fresh.child.childId},
+		'a newly committed row identifies only the suborder that owns its index')
+	const newProof = svc.getClPaymentProof(CLIENT,newProjection,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	const newStatus = svc.getClPayment(CLIENT,newProjection,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	assert.deepEqual(newProof.rows,[{eventKey:fresh.rows[0]!.eventKey,status:'UNKNOWN'}],
+		'a missing child journal never releases a new row, even though the row and hash are durable')
+	assert.deepEqual(newStatus.rows,newProof.rows)
+	assert.equal(newProof.status,'UNKNOWN')
+	const originalGetter = internal.txm.getTrustedTransaction.bind(internal.txm)
+	const parentOnly = originalGetter(CLIENT,old.r.idempotencyKey)!
+	const sameHashParent = {...parentOnly,idempotencyKey:fresh.r.idempotencyKey,clReservation:{client:CLIENT,paymentKey:fresh.r.idempotencyKey,fingerprint:newFingerprint},
+		hash:fresh.hash,hashes:[fresh.hash],raw:fresh.raw,from:fresh.signer.address,to:CONTRACT,data:fresh.data,nonce:122,status:'mined' as const}
+	assert.equal(sameHashParent.hash,fresh.hash)
+	internal.txm.getTrustedTransaction = ((client:string,key:string) => key === fresh.r.idempotencyKey ? sameHashParent : undefined) as typeof internal.txm.getTrustedTransaction
+	const parentOnlyProof = svc.getClPaymentProof(CLIENT,newProjection,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	const parentOnlyStatus = svc.getClPayment(CLIENT,newProjection,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	assert.deepEqual({status:parentOnlyProof.status,rows:parentOnlyProof.rows},{status:'UNKNOWN',rows:[{eventKey:fresh.rows[0]!.eventKey,status:'UNKNOWN'}]},
+		'a child row cannot use the parent-key journal even when its hash is identical')
+	assert.deepEqual({status:parentOnlyStatus.status,rows:parentOnlyStatus.rows},{status:'UNKNOWN',rows:parentOnlyProof.rows})
+	internal.txm.getTrustedTransaction = originalGetter as typeof internal.txm.getTrustedTransaction
+	internal.txm.clJournalTrusted = false
+	const untrustedNew = svc.getClPaymentProof(CLIENT,newProjection,true) as {status:string;rows:{eventKey:string;status:string}[]}
+	const untrustedNewLegacy = svc.getClPayment(CLIENT,newProjection,true) as {status:string;rows:{eventKey:string;status:string}[]}
+	assert.deepEqual({status:untrustedNew.status,rows:untrustedNew.rows},{status:'UNKNOWN_UNTRUSTED',rows:[{eventKey:fresh.rows[0]!.eventKey,status:'UNKNOWN'}]})
+	assert.deepEqual({status:untrustedNewLegacy.status,rows:untrustedNewLegacy.rows},{status:'UNKNOWN',rows:[{eventKey:fresh.rows[0]!.eventKey,status:'UNKNOWN'}]},
+		'an untrusted journal never releases a new child row through the old query either')
+	const untrustedOld = svc.getClPayment(CLIENT,oldProjection,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	assert.deepEqual({status:untrustedOld.status,rows:untrustedOld.rows},{status:'SETTLED',rows:[{eventKey:old.rows[0]!.eventKey,status:'PAID',txHash:old.hash}]},
+		'the old query keeps a journal-independent legacy owner row, which does not depend on the untrusted journal')
+	internal.txm.clJournalTrusted = true
+})
+
+test('a real legacy no-child tick publishes its original PAID row through both queries', async (t) => {
+	const {svc,internal} = await routed(t)
+	const db = (internal.clAdmission as unknown as {db:DatabaseSync}).db
+	const provider = internal.txm.provider(CHAIN)
+	const phase = new Map<string,'settled'|'silent'>()
+	let providerAcquisitions = 0, rpcReads = 0, chainReads = 0
+	const originalProvider = internal.txm.provider.bind(internal.txm)
+	internal.txm.provider = ((chainId:number) => { providerAcquisitions++; return originalProvider(chainId) }) as typeof internal.txm.provider
+	Object.assign(provider,{
+		getTransactionReceipt:async (hash:string) => { rpcReads++; const kind = phase.get(hash); const encoded = kind === 'settled' ? iface.encodeEventLog('NodeRewardSettled',[5n,wallet,2n,keccak256(AbiCoder.defaultAbiCoder().encode(['uint256','uint256'],[207n,1n]))]) : undefined
+			return {status:1,hash,from:signer.address,to:CONTRACT,blockNumber:200,blockHash:'0x'+'b'.repeat(64),gasUsed:100_000n,gasPrice:1n,
+				logs:encoded ? [{address:CONTRACT,topics:encoded.topics,data:encoded.data,transactionHash:hash,blockNumber:200,blockHash:'0x'+'b'.repeat(64),removed:false}] : [],contractAddress:null} },
+		getBlock:async (tag:number|string) => { rpcReads++; return tag === 'finalized' ? {number:300,hash:'0x'+'b'.repeat(64)} : {number:200,hash:'0x'+'b'.repeat(64)} },
+		send:async () => { chainReads++; return '0x1' },
+	})
+	const signer = Wallet.createRandom()
+	const makeLegacy = async (block:number,index:number,kind:'settled'|'silent') => {
+		const eventKey = keccak256(AbiCoder.defaultAbiCoder().encode(['uint256','uint256'],[block,index]))
+		const data = iface.encodeFunctionData('settleNodeRewards',[[5n],[2n],[eventKey]])
+		const paymentKey = `vdr-settle:${keccak256(data)}`
+		const fingerprint = keccak256(data)
+		const reservation = {client:CLIENT,paymentKey,fingerprint}
+		const nonce = block
+		const raw = await signer.signTransaction({chainId:CHAIN,nonce,to:CONTRACT,data,value:0n,gasLimit:500_000n,gasPrice:1n})
+		const hash = Transaction.from(raw).hash!
+		const now = new Date().toISOString()
+		db.prepare("INSERT INTO requests (client,payment_key,fingerprint,state,wallet,nonce,hash) VALUES (?,?,?,'signed',?,?,?)")
+			.run(CLIENT,paymentKey,fingerprint,signer.address.toLowerCase(),nonce,hash)
+		db.prepare('INSERT INTO events VALUES (?,?,?,?,?)').run(eventKey,block,'2',CLIENT,paymentKey)
+		internal.txm.save({id:`${CHAIN}:${signer.address.toLowerCase()}:${nonce}`,client:CLIENT,array:ARRAY,chainId:CHAIN,from:signer.address,to:CONTRACT,
+			data,value:'0',nonce,gasLimit:'500000',type:0,gasPrice:'1',hash,hashes:[hash],raw,status:'sent',resends:0,createdAt:now,updatedAt:now,
+			lastSentAt:0,idempotencyKey:paymentKey,clReservation:reservation})
+		phase.set(hash,kind)
+		return {reservation,eventKey,hash,nonce}
+	}
+	const paid = await makeLegacy(207,1,'settled')
+	const empty = await makeLegacy(208,1,'silent')
+	await (internal.txm as unknown as {tick():Promise<void>}).tick()
+	assert.deepEqual((internal.clAdmission as unknown as {jobStatus:(reservation:unknown)=>unknown}).jobStatus(paid.reservation),
+		{status:'SETTLED',rows:[{eventKey:paid.eventKey,status:'PAID',txHash:paid.hash}]},'the real tick creates only its legacy_settled row and marks the parent journal mined')
+	const identity = {paymentKey:paid.reservation.paymentKey,requestFingerprint:paid.reservation.fingerprint}
+	const before = {providerAcquisitions,rpcReads,chainReads}
+	const proof = svc.getClPaymentProof(CLIENT,identity,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	const legacy = svc.getClPayment(CLIENT,identity,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	assert.deepEqual([proof,legacy].map((answer) => ({status:answer.status,rows:answer.rows})),[
+		{status:'SETTLED',rows:[{eventKey:paid.eventKey,status:'PAID',txHash:paid.hash}]},
+		{status:'SETTLED',rows:[{eventKey:paid.eventKey,status:'PAID',txHash:paid.hash}]},
+	],'both independent queries publish the legacy result under its original PAID row')
+	assert.deepEqual({providerAcquisitions,rpcReads,chainReads},before,'both queries project local legacy evidence with zero chain access')
+	const emptyProof = svc.getClPaymentProof(CLIENT,{paymentKey:empty.reservation.paymentKey,requestFingerprint:empty.reservation.fingerprint},true) as {status:string;rows:{status:string}[]}
+	const emptyLegacy = svc.getClPayment(CLIENT,{paymentKey:empty.reservation.paymentKey,requestFingerprint:empty.reservation.fingerprint},true) as {status:string;rows:{status:string}[]}
+	assert.notEqual(emptyProof.status,'SETTLED','a no-log legacy tick cannot invent payment')
+	assert.notEqual(emptyLegacy.status,'SETTLED')
+	assert.ok(emptyProof.rows.every((row) => row.status !== 'PAID'))
+	assert.ok(emptyLegacy.rows.every((row) => row.status !== 'PAID'))
+	const getTrusted = internal.txm.getTrustedTransaction.bind(internal.txm)
+	const realRecord = getTrusted(CLIENT,paid.reservation.paymentKey) as TxRecord
+		for (const record of [undefined,{...realRecord,status:'sent'},{...realRecord,hash:HASH},{...realRecord,client:'vdr-other'}] as const) {
+		internal.txm.getTrustedTransaction = ((client:string,key:string) => key === paid.reservation.paymentKey ? record : getTrusted(client,key)) as typeof internal.txm.getTrustedTransaction
+		const p = svc.getClPaymentProof(CLIENT,identity,true) as {status:string;rows:{status:string}[]}
+		const l = svc.getClPayment(CLIENT,identity,true) as {status:string;rows:{status:string}[]}
+		assert.notEqual(p.status,'SETTLED')
+		assert.notEqual(l.status,'SETTLED')
+		assert.ok(p.rows.every((row) => row.status !== 'PAID'))
+		assert.ok(l.rows.every((row) => row.status !== 'PAID'))
+	}
+	internal.txm.getTrustedTransaction = getTrusted as typeof internal.txm.getTrustedTransaction
+		const rawMisaligned = {...realRecord,value:'1'}
+	internal.txm.getTrustedTransaction = ((client:string,key:string) => key === paid.reservation.paymentKey ? rawMisaligned : getTrusted(client,key)) as typeof internal.txm.getTrustedTransaction
+	const rawMismatchProof = svc.getClPaymentProof(CLIENT,identity,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	const rawMismatchStatus = svc.getClPayment(CLIENT,identity,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	assert.deepEqual({status:rawMismatchProof.status,rows:rawMismatchProof.rows},{status:'UNKNOWN',rows:[{eventKey:paid.eventKey,status:'UNKNOWN'}]},
+		'a single raw-to-record value mismatch cannot publish the real legacy row')
+	assert.deepEqual({status:rawMismatchStatus.status,rows:rawMismatchStatus.rows},{status:'UNKNOWN',rows:rawMismatchProof.rows})
+	internal.txm.getTrustedTransaction = getTrusted as typeof internal.txm.getTrustedTransaction
+	const oldQueryKeys = Object.keys(legacy).sort()
+	internal.txm.clJournalTrusted = false
+	const untrusted = svc.getClPaymentProof(CLIENT,identity,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	const untrustedLegacy = svc.getClPayment(CLIENT,identity,true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
+	assert.deepEqual({status:untrusted.status,rows:untrusted.rows},{status:'UNKNOWN_UNTRUSTED',rows:[{eventKey:paid.eventKey,status:'UNKNOWN'}]})
+	assert.deepEqual({status:untrustedLegacy.status,rows:untrustedLegacy.rows},{status:'UNKNOWN',rows:[{eventKey:paid.eventKey,status:'UNKNOWN'}]},
+		'the old query masks journal-dependent legacy_settled rows without changing its status vocabulary or adding fields')
+	assert.deepEqual(Object.keys(untrustedLegacy).sort(),oldQueryKeys,'the old query retains its exact public key set')
+	assert.deepEqual(Object.keys(untrustedLegacy.rows[0]!).sort(),['eventKey','status'],'an untrusted local terminal row carries no hash')
+})
+
+test('a missing journal record cannot release a newly committed row as PAID', async (t) => {
+	const svc = await service(t)
+	const internal = svc as unknown as Internals
+	internal.clAdmission.jobStatus = () => ({status:'SETTLED',rows:[{eventKey:'0x01',status:'PAID',txHash:HASH}]})
+	internal.clAdmission.jobRowProjectionEvidence = () => ({source:'row',rowSource:'settled',owner:{client:CLIENT,paymentKey:parentOf().paymentKey,childId:'child-a'},childId:'child-a'})
+	internal.txm.getTrustedTransaction = () => undefined
+	const proof = svc.getClPaymentProof(CLIENT,parentOf(),true) as {status:string;rows:{eventKey:string;status:string}[]}
+	assert.equal(proof.status,'UNKNOWN')
+	assert.deepEqual(proof.rows,[{eventKey:'0x01',status:'UNKNOWN'}])
+	const legacy = svc.getClPayment(CLIENT,parentOf(),true) as {status:string;rows:{eventKey:string;status:string}[]}
+	assert.equal(legacy.status,'UNKNOWN')
+	assert.deepEqual(legacy.rows,[{eventKey:'0x01',status:'UNKNOWN'}])
 })
 
 test('an untrusted journal answers UNKNOWN_UNTRUSTED, and no row of it is optimistic', async (t) => {
 	const svc = await service(t)
 	const internal = svc as unknown as Internals
-	internal.clAdmission.jobStatus = () => ({ status: 'SETTLED', rows: [{ eventKey: '0x01', status: 'PAID', txHash: '0x' + 'cc'.repeat(32) }] })
+	const hash = '0x' + 'cc'.repeat(32)
+	internal.clAdmission.jobStatus = () => ({ status: 'SETTLED', rows: [{ eventKey: '0x01', status: 'PAID', txHash: hash }] })
+	internal.clAdmission.jobRowProjectionEvidence = () => ({source:'row',rowSource:'settled',owner:{client:CLIENT,paymentKey:parentOf().paymentKey,childId:'child-known'},childId:'child-known'})
+	internal.txm.getTrustedTransaction = () => ({status:'mined',hash})
 	const trusted = svc.getClPaymentProof(CLIENT, parentOf(), true) as { status: string; rows: unknown[] }
 	assert.equal(trusted.status, 'SETTLED')
 	internal.txm.clJournalTrusted = false
@@ -415,11 +921,17 @@ test('a settled parent, or one whose rows are all paid or skipped, reports its f
 	const key = { client: CLIENT, paymentKey: parent.paymentKey }
 	internal.clAdmission.noteRevertedHash(key, HASH)
 	internal.clAdmission.noteFailure(key, 'node error text')
+	const skippedHash = `0x${'7'.repeat(64)}`
+	internal.clAdmission.jobRowProjectionEvidence = (_reservation,eventKey) => {
+		const childId = eventKey === '0x01' ? 'child-1' : 'child-2'
+		return {source:'row',rowSource:'settled',owner:{client:CLIENT,paymentKey:parent.paymentKey,childId},childId}
+	}
+	internal.txm.getTrustedTransaction = (_client,keyName) => ({status:'mined',hash:keyName === 'child-2' ? skippedHash : HASH})
 	internal.clAdmission.jobStatus = () => ({ status: 'SETTLED', rows: [{ eventKey: '0x01', status: 'PAID', txHash: HASH }] })
 	const settled = svc.getClPaymentProof(CLIENT, parent, true) as Record<string, unknown>
 	assert.deepEqual(settled.failures, [HASH])
 	assert.equal('lastFailure' in settled, false, 'a settled parent reports no last failure')
-	internal.clAdmission.jobStatus = () => ({ status: 'PENDING', rows: [{ eventKey: '0x01', status: 'PAID' }, { eventKey: '0x02', status: 'SKIPPED' }] })
+	internal.clAdmission.jobStatus = () => ({ status: 'PENDING', rows: [{ eventKey: '0x01', status: 'PAID',txHash:HASH }, { eventKey: '0x02', status: 'SKIPPED',txHash:skippedHash }] })
 	const finished = svc.getClPaymentProof(CLIENT, parent, true) as Record<string, unknown>
 	assert.equal('lastFailure' in finished, false, 'rows that are all paid or skipped report no last failure')
 	internal.clAdmission.jobStatus = () => ({ status: 'PENDING', rows: [{ eventKey: '0x01', status: 'PENDING' }] })

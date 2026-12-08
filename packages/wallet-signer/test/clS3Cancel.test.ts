@@ -455,6 +455,8 @@ test('both new proof methods expose deduplicated original failures and strict ca
 	assert.equal('lastFailure' in settlement, false, 'a finalized cancellation is not a signer lastFailure')
 	assert.equal('blockNumber' in (settlement as object), false)
 	internal.clAdmission.noteFailure({ client: CLIENT, paymentKey: parent.paymentKey }, 'transient admission failure')
+	// This shape-only case models explicitly imported legacy owner evidence; SQLite owner/hash binding is covered by the real signer matrix.
+	internal.clAdmission.jobRowProjectionEvidence = () => ({source:'legacy',owner:{client:CLIENT,paymentKey:parent.paymentKey}})
 	internal.clAdmission.jobStatus = (() => ({ status: 'SETTLED', rows: [
 		{ eventKey: `0x${'01'.repeat(32)}`, status: 'PAID', txHash: HASH_A },
 	] })) as typeof internal.clAdmission.jobStatus

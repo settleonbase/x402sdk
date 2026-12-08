@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -115,7 +115,7 @@ test('a reserved settlement refused at its first broadcast stays sent, replays o
 	// The failure record is recorded here, not swallowed: the refused broadcast below must leave it untouched.
 	const noted: unknown[][] = []
 	const ledger = {
-		isQueued: () => false, beginSigning: noop, recordSigned: noop, walletHasUncertainClaim: () => false,
+		isQueued: () => false, beginSigning: noop, recordSigned: noop, legacyReceiptBinding: () => true, walletHasUncertainClaim: () => false,
 		noteFailure: (...args: unknown[]) => { noted.push(args) }, clearLastFailure: noop,
 	}
 	txm.setClAdmission(ledger as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), true)
@@ -164,6 +164,59 @@ test('a reserved settlement refused at its first broadcast stays sent, replays o
 	assert.deepEqual(noted, [], 'no step of the replayed payment records a failure')
 })
 
+test('a current-process CL signature reports proven only after the terminal journal save', async (t: TestContext) => {
+	const dir = mkdtempSync(join(tmpdir(),'cl-observer-process-signed-'))
+	t.after(() => rmSync(dir,{recursive:true,force:true}))
+	const signer = new Wallet(SIGNER_KEY)
+	const fence = {withWork:async (_route:unknown,callback:(work:ScopeWork)=>unknown) => callback({effect:(_key:string,run:()=>unknown)=>run()} as unknown as ScopeWork)}
+	const counters:Counters = {signs:0,broadcasts:[]}
+	const txm = managerFor(dir,signer,counters,{balance:CNET},fence)
+	const legacyIface = new Interface([
+		'function settleNodeRewards(uint256[] guardianIds,uint256[] amounts,bytes32[] eventKeys)',
+		'event NodeRewardSettled(uint256 indexed guardianId,address indexed beneficiary,uint256 amount,bytes32 indexed eventKey)',
+	])
+	const eventKey = keccak256('0x99')
+	const data = legacyIface.encodeFunctionData('settleNodeRewards',[[5n],[1n],[eventKey]])
+	const reservation = {client:'claim',paymentKey:`vdr-settle:${keccak256(data)}`,fingerprint:keccak256(data)}
+	const ledger = {
+		beginSigning:noop,recordSigned:noop,clearLastFailure:noop,legacyReceiptBinding:()=>true,walletHasUncertainClaim:()=>false,
+		recordLegacyPaidOutcome:(_reservation:unknown,_from:string,_nonce:number,hash:string,transaction:unknown,identity:{recordId:string;originalHash:string;signedByProcess:boolean}) => ({
+			...identity,status:'proven',parent:{client:reservation.client,paymentKey:reservation.paymentKey,fingerprint:reservation.fingerprint},child:null,transaction,
+			rows:[{eventKey,result:'PAID',source:'settled'}],disputedKeys:[],
+		}),
+	}
+	txm.setClAdmission(ledger as unknown as ClAdmission,() => ({recheck:async()=>undefined,close:noop}),true)
+	let receipt:unknown = null
+	const provider = txm.provider(CHAIN)
+	Object.assign(provider,{
+		getTransactionReceipt:async () => receipt,
+		getBlock:async (tag:unknown) => tag === 'finalized' ? {number:10,hash:BLOCK} : {number:10,hash:BLOCK},
+	})
+	const snapshots:{status?:string;state:string|undefined;journalStatus:string;count:number}[] = []
+	const identities:{recordId:string;originalHash:string;signedByProcess:boolean}[] = []
+	let count = 0
+	txm.onClObservation((observation) => {
+		count++
+		const journal = readFileSync(join(dir,'journal'),'utf8').trim().split('\n')
+		snapshots.push({status:observation.status,state:txm.get({client:reservation.client,idempotencyKey:reservation.paymentKey})?.status,
+			journalStatus:(JSON.parse(journal.at(-1)!) as {status:string}).status,count})
+		identities.push({recordId:observation.recordId,originalHash:observation.originalHash,signedByProcess:observation.signedByProcess})
+	})
+	const sent = await txm.send({client:reservation.client,array:'cl',chainId:CHAIN,candidates:[signer.address],to:CL_TARGET,data,value:0n,
+		gasLimit:200_000n,maxInflightPerKey:1,skipSimulation:true,skipPostSignCheck:true,idempotencyKey:reservation.paymentKey,clReservation:reservation,
+		clGasLimits:new Map([[signer.address,200_000n]])})
+	const hash = sent.hash!
+	const encoded = legacyIface.encodeEventLog('NodeRewardSettled',[5n,signer.address,1n,eventKey])
+	receipt = {hash,from:signer.address,to:CL_TARGET,status:1,blockNumber:10,blockHash:BLOCK,logs:[{address:CL_TARGET,topics:encoded.topics,data:encoded.data,transactionHash:hash,blockNumber:10,blockHash:BLOCK}],gasUsed:21_000n,gasPrice:4n}
+	await (txm as unknown as {tick():Promise<void>}).tick()
+	assert.equal(snapshots.length,1)
+	assert.deepEqual(snapshots[0],{status:'proven',state:'mined',journalStatus:'mined',count:1},
+		'the callback sees a current-process signature and the saved terminal journal immediately')
+	assert.deepEqual(identities,[{recordId:`${CHAIN}:${signer.address.toLowerCase()}:0`,originalHash:hash,signedByProcess:true}],
+		'a signature made by this process is identified by its original hash exactly once')
+	assert.equal(counters.signs,1)
+})
+
 test('a payment accepted at its first broadcast clears its parent\'s last failure and records no failure', async (t: TestContext) => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-observer-clear-'))
 	t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -174,7 +227,7 @@ test('a payment accepted at its first broadcast clears its parent\'s last failur
 	const noted: unknown[][] = []
 	const cleared: unknown[][] = []
 	const ledger = {
-		isQueued: () => false, beginSigning: noop, recordSigned: noop, walletHasUncertainClaim: () => false,
+		isQueued: () => false, beginSigning: noop, recordSigned: noop, legacyReceiptBinding: () => true, walletHasUncertainClaim: () => false,
 		noteFailure: (...args: unknown[]) => { noted.push(args) }, clearLastFailure: (...args: unknown[]) => { cleared.push(args) },
 	}
 	txm.setClAdmission(ledger as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), true)
@@ -221,7 +274,7 @@ test('a settlement replay refused for insufficient funds stays sent and replays 
 	writeFileSync(join(dir, 'journal'), `${JSON.stringify(row)}\n`)
 	const counters: Counters = { signs: 0, broadcasts: [] }
 	const txm = managerFor(dir, signer, counters, { balance: 0n }, fence)
-	txm.setClAdmission({ recordSigned: () => undefined } as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), true)
+	txm.setClAdmission({ recordSigned: () => undefined, legacyReceiptBinding: () => true } as unknown as ClAdmission, () => ({ recheck: async () => undefined, close: noop }), true)
 	const provider = txm.provider(CHAIN)
 	const refuse = async (raw: string) => {
 		counters.broadcasts.push(raw)

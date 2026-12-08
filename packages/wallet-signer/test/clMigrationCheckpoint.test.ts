@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { AbiCoder, id, Interface, keccak256 } from 'ethers'
-import { bindClAdmissionInstance, ClAdmission, clJobFingerprint, clJobSourceRows, initializeClAdmission, readClAdmissionSetup } from '../src/clAdmission'
+import { bindClAdmissionInstance, ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, initializeClAdmission, readClAdmissionSetup } from '../src/clAdmission'
 import type { VerifiedClRequest } from '../src/clPaymentIngress'
 
 const oldClient = 'legacy-lab'
@@ -61,11 +61,12 @@ test('explicit checkpoint import moves pending to ready-imported before runtime 
 		const runtime = new ClAdmission(dir,{ ledgerId,ledgerInstanceId:instanceId })
 		try {
 			assert.equal(runtime.jobStatus({ client:oldClient,paymentKey:oldKey,fingerprint:oldFingerprint }).status,'HELD')
-			assert.throws(() => runtime.acceptJob(job(99,2,cnet).reference,job(99,2,cnet).call,job(99,2,cnet).rows),/legacy|baseline|source block/i)
-			assert.throws(() => runtime.acceptJob(job(103,2,cnet).reference,job(103,2,cnet).call,job(103,2,cnet).rows),/blocked|baseline reservations/i)
-			const independent=job(102,2,cnet)
-			runtime.acceptJob(independent.reference,independent.call,independent.rows)
-			assert.equal(runtime.queuedChildCount(),1,'the proven nonblocked block is available after import')
+			for (const candidate of [job(99,2,cnet),job(103,2,cnet),job(102,2,cnet)]) {
+				runtime.acceptJob(candidate.reference,candidate.call,candidate.rows)
+				assert.equal(runtime.jobStatus(candidate.reference).status,'PENDING')
+				assert.equal(runtime.jobStatus(candidate.reference).rows.length,1)
+			}
+			assert.equal(runtime.queuedChildCount(),3,'below-floor, blocked, and independent blocks each own one queued child')
 		} finally { runtime.close() }
 	} finally { rmSync(dir,{recursive:true,force:true}) }
 })
@@ -135,7 +136,10 @@ test('offline legacy binding preserves paid, held, unknown, signed, nonce/hash, 
 		const childHash = '0x'+'ab'.repeat(32)
 		legacy.beginSigning(child,payer,14)
 		legacy.recordSigned(child,payer,14,childHash)
-		legacy.recordChildPayments(child,payer,14,childHash,[])
+		// Empty pre-S4 evidence is an explicitly unproven row, not a trusted silent-success receipt.
+		const executedData = clChildCalldata(child.call.data,child.indexes,child.call.sources.map((source) => source.beneficiary))
+		legacy.recordChildPayments(child,payer,14,childHash,[],[],executedData,
+			{chainId:224422,from:payer,to:child.call.to,nonce:14,value:'0',data:executedData,hash:childHash})
 		const signing = job(104,2,cnet)
 		legacy.acceptJob(signing.reference,signing.call,signing.rows)
 		const signingChild = legacy.nextJobs(1).find(({ job }) => job.paymentKey === signing.reference.paymentKey)!.job
@@ -162,10 +166,15 @@ test('offline legacy binding preserves paid, held, unknown, signed, nonce/hash, 
 		ledger.acceptJob(accepted.reference,accepted.call,accepted.rows,undefined,nonce)
 		assert.throws(() => ledger.acceptJob(job(106,1,cnet).reference,job(106,1,cnet).call,
 			job(106,1,cnet).rows,undefined,auth),/nonce.*used/i)
-		// Earlier (was: assert.throws(..., /cap/i)): the signer keeps no per-block cap; the one-wei job on block 100 is admitted.
-		assert.doesNotThrow(() => ledger.acceptJob(job(100,8,1n).reference,job(100,8,1n).call,job(100,8,1n).rows))
-		assert.throws(() => ledger.acceptJob(job(103,1,1n).reference,job(103,1,1n).call,job(103,1,1n).rows),/blocked|baseline reservations/i)
-		assert.throws(() => ledger.acceptJob(job(99,1,1n).reference,job(99,1,1n).call,job(99,1,1n).rows),/legacy|baseline|source block/i)
+		// Existing bound floor and imported blocked-source records remain intact, but neither is a new-admission rejection.
+		for (const candidate of [job(100,8,1n),job(103,1,1n),job(99,1,1n)]) {
+			ledger.acceptJob(candidate.reference,candidate.call,candidate.rows)
+			assert.equal(ledger.jobStatus(candidate.reference).status,'PENDING')
+		}
+		assert.equal(ledger.queuedChildCount(),4,'the accepted 100/7, 100/8, 103/1, and 99/1 children are all queued exactly once')
+		assert.deepEqual(ledger.nextJobs(10).map(({job:child}) => child.paymentKey),[
+			accepted.reference.paymentKey,job(100,8,1n).reference.paymentKey,job(103,1,1n).reference.paymentKey,job(99,1,1n).reference.paymentKey,
+		])
 		assert.equal(ledger.jobStatus({ client:oldClient,paymentKey:oldKey,fingerprint:oldFingerprint }).status,'HELD')
 		assert.equal(ledger.jobStatus({ client:oldClient,paymentKey:paidKey,fingerprint:paidFingerprint }).status,'SETTLED')
 		assert.equal(ledger.waiting({client:oldClient,paymentKey:oldKey,fingerprint:oldFingerprint}),undefined,
@@ -235,7 +244,7 @@ test('offline binding permits a proven zero-history legacy instance but does not
 		legacyShape(zeroDir,true)
 		const zeroInstance = bindClAdmissionInstance(zeroDir,legacyConfig)
 		const zeroRuntime = new ClAdmission(zeroDir,{ ledgerId:legacyConfig.ledgerId,ledgerInstanceId:zeroInstance })
-		assert.throws(() => zeroRuntime.admit(job(99,1,cnet).reference,job(99,1,cnet).rows),/legacy|baseline|source block/i)
+		assert.equal(zeroRuntime.admit(job(99,1,cnet).reference,job(99,1,cnet).rows),'queued')
 		assert.equal(zeroRuntime.admit(job(102,1,cnet).reference,job(102,1,cnet).rows),'queued')
 		zeroRuntime.close()
 

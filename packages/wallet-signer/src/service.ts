@@ -1084,25 +1084,27 @@ export class SignerService {
 			typeof p.requestFingerprint !== 'string' || !/^0x[0-9a-f]{64}$/.test(p.requestFingerprint)) {
 			throw new SignerError(ErrorCode.INVALID_PARAMS,'invalid CL parent request identity')
 		}
+		const reservation = { client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint }
 		const status = this.clAdmission.jobStatus({ client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint })
+		const trusted = this.txm.clJournalTrustedNow()
+		const projectedStatus = this.clPaymentStatusAfterJournal(reservation,status,trusted)
 		const failure = this.clAdmission.failureOf(client, p.paymentKey)
 		const cancelledSet = new Set(failure.cancelledFailures ?? [])
-		const trusted = this.txm.clJournalTrustedNow()
 		// A settled parent, or one whose rows are all paid or skipped, is finished on a trusted journal: its last failure is no longer reported.
 		// An untrusted journal reports its last failure, and a parent with no rows is not finished.
-		const finished = trusted && (status.status === 'SETTLED' || (status.rows.length > 0 && status.rows.every((row) => row.status === 'PAID' || row.status === 'SKIPPED')))
+		const finished = trusted && (projectedStatus.status === 'SETTLED' || (projectedStatus.rows.length > 0 && projectedStatus.rows.every((row) => row.status === 'PAID' || row.status === 'SKIPPED')))
 		const reported = finished && failure.lastFailure !== undefined ? {
 			...(failure.failures !== undefined ? { failures: failure.failures } : {}),
 			...(failure.cancelledFailures !== undefined ? { cancelledFailures: failure.cancelledFailures } : {}),
 		} : failure
 		// A HELD row with its transaction is a reverted child, the only row reason in this method.
 		const rows = trusted
-			? status.rows.map((row) => row.status === 'HELD' && row.txHash !== undefined
+			? projectedStatus.rows.map((row) => row.status === 'HELD' && row.txHash !== undefined
 				? { ...row, reason: cancelledSet.has(row.txHash) ? 'cancelled' : 'reverted' } : row)
-			: status.rows.map((row) => ({ eventKey: row.eventKey, status: 'UNKNOWN' }))
+			: projectedStatus.rows.map((row) => ({ eventKey: row.eventKey, status: 'UNKNOWN' }))
 		const body = {
 			admissionVersion: CL_JOB_VERSION, paymentKey: p.paymentKey, requestFingerprint: p.requestFingerprint,
-			status: trusted ? status.status : 'UNKNOWN_UNTRUSTED', rows, ...reported,
+			status: trusted ? projectedStatus.status : 'UNKNOWN_UNTRUSTED', rows, ...reported,
 			failures: reported.failures ?? [], cancelledFailures: reported.cancelledFailures ?? [],
 			...(this.hasGuardedClPolicy() ? { settlementSelector: CL_GUARDED_SELECTOR } : {}),
 		}
@@ -1113,6 +1115,50 @@ export class SignerService {
 		return body
 	}
 
+	private clPaymentStatusAfterJournal(reservation: ClReservation, result: ReturnType<ClAdmission['jobStatus']>, trusted: boolean): ReturnType<ClAdmission['jobStatus']> {
+		if (!result.rows.some((row) => row.status === 'PAID' || row.status === 'SKIPPED')) return result
+		try {
+			const rows = result.rows.map((row) => {
+				if (row.status !== 'PAID' && row.status !== 'SKIPPED') return row
+				if (!row.txHash) return {eventKey:row.eventKey,status:'UNKNOWN' as const}
+				const evidence = this.clAdmission!.jobRowProjectionEvidence(reservation,row.eventKey,row.txHash)
+				if (evidence.source === 'missing' || evidence.owner.client !== reservation.client || evidence.owner.paymentKey !== reservation.paymentKey) {
+					return {eventKey:row.eventKey,status:'UNKNOWN' as const}
+				}
+				if (evidence.source === 'legacy') return row
+					// Every other PAID or SKIPPED row depends on the journal, so an untrusted journal reports it as UNKNOWN and never as optimistic.
+					if (!trusted) return {eventKey:row.eventKey,status:'UNKNOWN' as const}
+				if (evidence.source === 'observed_legacy_parent') {
+					const record = this.txm.getTrustedTransaction(reservation.client,reservation.paymentKey)
+					if (!record || record.client !== reservation.client || record.idempotencyKey !== reservation.paymentKey || record.status !== 'mined' ||
+						record.hash.toLowerCase() !== row.txHash.toLowerCase() || record.clReservation?.client !== reservation.client ||
+						record.clReservation.paymentKey !== reservation.paymentKey || record.clReservation.fingerprint !== reservation.fingerprint || record.clReservation.childId !== undefined) {
+						return {eventKey:row.eventKey,status:'UNKNOWN' as const}
+					}
+					const raw = Transaction.from(record.raw)
+					if (!raw.from || !raw.to || !raw.hash || raw.hash.toLowerCase() !== record.hash.toLowerCase() || Number(raw.chainId) !== record.chainId ||
+						raw.from.toLowerCase() !== record.from.toLowerCase() || raw.to.toLowerCase() !== record.to.toLowerCase() || raw.nonce !== record.nonce ||
+						raw.value.toString() !== BigInt(record.value).toString() || raw.data.toLowerCase() !== record.data.toLowerCase()) {
+						return {eventKey:row.eventKey,status:'UNKNOWN' as const}
+					}
+					const identity = {chainId:Number(raw.chainId),from:raw.from,to:raw.to,nonce:raw.nonce,value:raw.value.toString(),data:raw.data,hash:raw.hash}
+					if (!this.clAdmission!.legacyReceiptBinding(reservation,record.from,record.nonce,record.hash,identity)) return {eventKey:row.eventKey,status:'UNKNOWN' as const}
+					return row
+				}
+				if (evidence.source !== 'row' || evidence.owner.childId !== evidence.childId) return {eventKey:row.eventKey,status:'UNKNOWN' as const}
+				const record = this.txm.getTrustedTransaction(reservation.client,evidence.childId)
+				if (!record || record.status !== 'mined' || record.hash.toLowerCase() !== row.txHash.toLowerCase()) return {eventKey:row.eventKey,status:'UNKNOWN' as const}
+				return row
+			})
+			const status = rows.length > 0 && rows.every((row) => row.status === 'PAID') ? 'SETTLED' :
+				rows.some((row) => row.status === 'UNKNOWN') ? 'UNKNOWN' :
+				rows.some((row) => row.status === 'PENDING' || row.status === 'SIGNED') ? 'PENDING' : 'HELD'
+			return {status,rows}
+		} catch {
+			return {status:'UNKNOWN',rows:result.rows.map((row) => row.status === 'PAID' || row.status === 'SKIPPED' ? {eventKey:row.eventKey,status:'UNKNOWN' as const} : row)}
+		}
+	}
+
 	getClPayment(client: string, p: { paymentKey: unknown; requestFingerprint: unknown }, trustedUnix: boolean) {
 		if (!trustedUnix || this.config.clSignerPool?.client !== client || !this.clAdmission) throw denied('unified CL observation is unavailable')
 		this.authorizeClient(client)
@@ -1121,9 +1167,11 @@ export class SignerService {
 			typeof p.requestFingerprint !== 'string' || !/^0x[0-9a-f]{64}$/.test(p.requestFingerprint)) {
 			throw new SignerError(ErrorCode.INVALID_PARAMS,'invalid CL parent request identity')
 		}
+		const reservation = { client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint }
 		const result = this.clAdmission.jobStatus({ client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint })
+		const projectedResult = this.clPaymentStatusAfterJournal(reservation,result,this.txm.clJournalTrustedNow())
 		return {
-			admissionVersion: CL_JOB_VERSION, paymentKey: p.paymentKey, requestFingerprint: p.requestFingerprint, ...result,
+			admissionVersion: CL_JOB_VERSION, paymentKey: p.paymentKey, requestFingerprint: p.requestFingerprint, ...projectedResult,
 			...(this.hasGuardedClPolicy() ? { settlementSelector: CL_GUARDED_SELECTOR } : {}),
 		}
 	}
