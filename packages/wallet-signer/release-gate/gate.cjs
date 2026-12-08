@@ -725,7 +725,9 @@ function checkSplitIdentifiers(ctx, ast, problems) {
 		const rel = path.relative(ctx.srcDir, absolute).split(path.sep).join('/')
 		const text = sf.text
 		const visit = (node) => {
-			if (expression(node)) {
+			// 变量声明名标识符（const 名）不计折叠命中：其折叠值与初始化表达式相同，会把同一事实重复报送（同行、不同列）。仍递归子节点。
+			const declaredName = ts.isIdentifier(node) && node.parent && ts.isVariableDeclaration(node.parent) && node.parent.name === node
+			if (expression(node) && !declaredName) {
 				const value = foldedSymbolString(node, ast)
 				if (value !== null) {
 					const parent = node.parent

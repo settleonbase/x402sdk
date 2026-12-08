@@ -18,10 +18,11 @@ const REGISTRY_REL = 'packages/wallet-signer/release-gate/exclusion-list.json'
 const say = (s) => process.stdout.write(`[qcsr6-acceptance] ${s}\n`)
 
 function parseArgv(argv) {
-	const opts = { repo: process.cwd(), mutate: '', positive: false }
+	const opts = { repo: process.cwd(), mutate: '', positive: false, judges: false }
 	for (let i = 0; i < argv.length; i += 1) {
 		const key = argv[i]
 		if (key === '--positive') { opts.positive = true; continue }
+		if (key === '--judges') { opts.judges = true; continue }
 		const value = argv[i + 1]
 		if (value === undefined) throw new Error(`missing value for ${key}`)
 		if (key === '--repo') opts.repo = path.resolve(value)
@@ -68,8 +69,35 @@ function cliRun(args, cwd) {
 	return { code: r.status, timedOut: r.error?.code === 'ETIMEDOUT', out: `${r.stdout || ''}${r.stderr || ''}` }
 }
 
+// 判分单测：只检验 countDiag 的计数口径，不运行检查器。
+// 每个用例给出期望判定：计数恰为 1 判 PASS（已捕获），其余判 FAIL（未捕获）。
+function runJudges() {
+	const { countDiag } = checker
+	const row = (id, text) => ({ id, text })
+	const adminTarget = 'known test hook outside a marker: src/adminServer.ts:'
+	const runtimeTarget = 'runtime dependency target cannot be statically confirmed: src/adminServer.ts:'
+	const cases = [
+		['NC-A real gate row counts exactly one', countDiag([row(1, 'known test hook outside a marker: src/adminServer.ts:177: const x = 1')], 1, adminTarget), 'PASS'],
+		['NC-A old text without src prefix counts zero', countDiag([row(1, 'known test hook outside a marker: adminServer.ts:177: const x = 1')], 1, adminTarget), 'FAIL'],
+		['NC-A duplicate row counts two', countDiag([row(1, 'known test hook outside a marker: src/adminServer.ts:177: a'), row(1, 'known test hook outside a marker: src/adminServer.ts:178: b')], 1, adminTarget), 'FAIL'],
+		['NC-A other path counts zero', countDiag([row(1, 'known test hook outside a marker: src/alerts.ts:12: x')], 1, adminTarget), 'FAIL'],
+		['NC-N real gate row counts exactly one', countDiag([row(2, 'runtime dependency target cannot be statically confirmed: src/adminServer.ts:9')], 2, runtimeTarget), 'PASS'],
+		['NC-N old text without src prefix counts zero', countDiag([row(2, 'runtime dependency target cannot be statically confirmed: adminServer.ts:9')], 2, runtimeTarget), 'FAIL'],
+	]
+	let failed = 0
+	for (const [name, count, want] of cases) {
+		const verdict = count === 1 ? 'PASS' : 'FAIL'
+		const ok = verdict === want
+		if (!ok) failed += 1
+		say(`JUDGE ${name} location=countDiag expected=verdict ${want} actual=count=${count} verdict=${verdict} ${ok ? 'PASS' : 'FAIL'}`)
+	}
+	say(`JUDGES RESULT ${failed === 0 ? 'PASS' : 'FAIL'} cases=${cases.length} failed=${failed}`)
+	return failed === 0 ? 0 : 1
+}
+
 async function main(argv) {
 	const opts = parseArgv(argv)
+	if (opts.judges) return runJudges()
 	if (typeof runEntry !== 'function') {
 		say('LOCAL INTEGRATION seam missing: frozen-qa-check.cjs exports no runEntry')
 		say('LOCAL INTEGRATION RESULT FAIL')

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict'
 
-const CHECKER_VERSION = '2.1.0'
+const CHECKER_VERSION = '2.1.1'
 const CHECKER_REL = 'packages/wallet-signer/frozen-qa-check.cjs'
 const PKG_REL = 'packages/wallet-signer'
 const CHILD_TIMEOUT_MS = 120000
@@ -19,6 +19,8 @@ const GIT_BIN = '/usr/bin/git'
 const TAR_BIN = '/usr/bin/tar'
 // npm 的 CLI 脚本由 process.execPath 直接运行，不经 shebang 的 env 查找 node（防 PATH 劫持）。
 const NPM_CLI = path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+// 子进程的 PATH 固定构造，不继承调用方 PATH：检查器自身的工具链 bin（由 process.execPath 推出）加系统目录。
+const FIXED_PATH = [path.dirname(process.execPath), '/usr/bin', '/bin'].join(':')
 // 入口启动时逐一核存在：git、tar 须可执行；npm-cli.js 须可读。缺失即抛错，不回退到 PATH 解析。
 function assertFixedToolsPresent(tools = [[GIT_BIN, fs.constants.X_OK], [TAR_BIN, fs.constants.X_OK], [NPM_CLI, fs.constants.R_OK]]) {
 	for (const [p, mode] of tools) {
@@ -375,6 +377,10 @@ function gateResults(gate, pkg, toolchain) { return gate.runAll(pkg, { tsFrom: t
 function printControl(id, target, expected, actual, passed, detail = '') {
 	say(`${id} location=${target} expected=${expected} actual=${actual} ${passed ? 'PASS' : 'FAIL'}${detail ? `; ${detail}` : ''}`)
 }
+// 判分纯函数：统计 id 相同且文本包含 text 的诊断行数。仅供判分，不是注入口。
+function countDiag(rows, id, text) {
+	return rows.filter((r) => r.id === id && r.text.includes(text)).length
+}
 async function runInternalControls({ packageDir, toolchain, gate, registry, tempRoot, args, repo, env, archivePkg, attestationFile }) {
 	const controls = []
 	const token = (registry.excludedTokens || []).find((s) => s === 'allowUnsafeTestInit') || (registry.excludedTokens || [])[0]
@@ -391,11 +397,11 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 		const file = path.join(dir, 'src', first)
 		fs.appendFileSync(file, `\nconst qaProbe = '${token}'\n`)
 		const results = gateResults(gate, dir, toolchain)
-		const target = `known test hook outside a marker: ${first}:`
+		const target = `known test hook outside a marker: src/${first}:`
 		const rows = results.flatMap((r) => r.problems.map((p) => ({ id: r.id, text: p })))
-		const matches = rows.filter((r) => r.id === 1 && r.text.includes(target))
-		const caught = matches.length === 1 && !allPass(results)
-		printControl('NC-A', `src/${first}:last-line`, 'check=1 rule=known test hook outside a marker path=src/' + first + ' increment=1', `check=1 exactHits=${matches.length}; gate=${allPass(results) ? 'PASS' : 'FAIL'}`, caught)
+		const hitCount = countDiag(rows, 1, target)
+		const caught = hitCount === 1 && !allPass(results)
+		printControl('NC-A', `src/${first}:last-line`, 'check=1 rule=known test hook outside a marker path=src/' + first + ' increment=1', `check=1 exactHits=${hitCount}; gate=${allPass(results) ? 'PASS' : 'FAIL'}`, caught)
 		controls.push(caught)
 	}
 	{
@@ -448,11 +454,11 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 		fs.copyFileSync(buildScript, changedRecipe)
 		fs.appendFileSync(changedRecipe, '\n# one-byte recipe drift\n')
 		const outDir = path.join(tempRoot, 'fixture-NC-I-output')
-		const envForBuild = { ...env, OUT: outDir, SOURCE_COMMIT: args.commit, SOURCE_REMOTE: args.remote, SOURCE_REF: args.ref }
-		const r = await run('bash', [changedRecipe], { cwd: path.join(repo, PKG_REL), env: envForBuild, category: 'formal-build-negative-control', stage: 'NC-I-recipe-byte-drift', timeoutMs: 120000, path: 'release/build-release.sh' })
+		const envForBuild = { ...env, PATH: FIXED_PATH, OUT: outDir, SOURCE_COMMIT: args.commit, SOURCE_REMOTE: args.remote, SOURCE_REF: args.ref }
+		const r = await run('/bin/bash', [changedRecipe], { cwd: path.join(repo, PKG_REL), env: envForBuild, category: 'formal-build-negative-control', stage: 'NC-I-recipe-byte-drift', timeoutMs: 120000, path: 'release/build-release.sh' })
 		const out = `${r.stdout.toString('utf8')}${r.stderr.toString('utf8')}`
 		const caught = r.status === 1 && !r.timedOut && out.includes('executing build recipe bytes differ from the requested commit archive')
-		printControl('NC-I', 'release/build-release.sh one-byte isolated copy mutation', 'formal recipe input is compared to archive bytes and rejected', `exit=${r.status}; exactReject=${out.includes('executing build recipe bytes differ from the requested commit archive')}`, caught)
+		printControl('NC-I', 'release/build-release.sh one-byte isolated copy mutation', 'formal recipe input is compared to archive bytes and rejected', `exit=${r.status}; exactReject=${out.includes('executing build recipe bytes differ from the requested commit archive')}; out=${out.replace(/\s+/g, ' ').slice(0, 200)}`, caught)
 		controls.push(caught)
 	}
 	{
@@ -489,9 +495,11 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 		const dir = fresh('NC-N-runtime-dynamic')
 		fs.appendFileSync(path.join(dir, 'src', first), '\nconst frozenRuntimeModule = require(process.env.WALLET_SIGNER_CONFIG)\n')
 		const results = gateResults(gate, dir, toolchain)
-		const hits = results.flatMap((r) => r.problems.map((p) => ({ id: r.id, text: p }))).filter((r) => r.id === 2 && r.text.includes(`runtime dependency target cannot be statically confirmed: ${first}:`))
-		const caught = hits.length === 1
-		printControl('NC-N', `src/${first}:computed-require`, 'check=2 non-static runtime dependency is reported at its source position', `exactHits=${hits.length}; ${hits[0]?.text || 'diagnostic missing'}`, caught)
+		const rows = results.flatMap((r) => r.problems.map((p) => ({ id: r.id, text: p })))
+		const target = `runtime dependency target cannot be statically confirmed: src/${first}:`
+		const hitCount = countDiag(rows, 2, target)
+		const caught = hitCount === 1
+		printControl('NC-N', `src/${first}:computed-require`, 'check=2 non-static runtime dependency is reported at its source position', `exactHits=${hitCount}; ${rows.find((r) => r.id === 2 && r.text.includes(target))?.text || 'diagnostic missing'}`, caught)
 		controls.push(caught)
 	}
 	{
@@ -740,6 +748,7 @@ async function runEntry(argv, services = FIXED_SERVICES) {
 		const cacheOwner = fs.statSync(npmCache)
 		if (typeof process.getuid === 'function' && cacheOwner.uid !== process.getuid()) throw new Error(`npm_config_cache owner mismatch: ${npmCache}`)
 		const npmEnv = safeEnv(path.join(handoff, 'npm-home'), {
+			PATH: FIXED_PATH,
 			npm_config_cache: npmCache,
 			npm_config_registry: 'https://registry.npmjs.org/',
 			npm_config_userconfig: path.join(handoff, 'npmrc-empty'),
@@ -835,4 +844,4 @@ if (require.main === module) {
 		process.exitCode = 1
 	})
 }
-module.exports = { CHECKER_VERSION, GIT_BIN, TAR_BIN, NPM_CLI, FIXED_SERVICES, run, safeEnv, parseTree, verifyArchiveTree, objectBlobOid, objectOid, archiveDigest, validateNpmCiInstall, treeDigest, runEntry, gitRemote, gitRemoteReadback, assertFixedToolsPresent }
+module.exports = { CHECKER_VERSION, GIT_BIN, TAR_BIN, NPM_CLI, FIXED_SERVICES, run, safeEnv, countDiag, parseTree, verifyArchiveTree, objectBlobOid, objectOid, archiveDigest, validateNpmCiInstall, treeDigest, runEntry, gitRemote, gitRemoteReadback, assertFixedToolsPresent }

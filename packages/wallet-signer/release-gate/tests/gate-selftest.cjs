@@ -215,6 +215,21 @@ try {
 	fs.appendFileSync(path.join(astProbePackage, 'src', 'lib.ts'), "\nconst scannerEnvKey = 'NOT_ALLOWED_' + 'BY_STATIC_FOLDING'\nvoid process.env[scannerEnvKey]\nvoid registerTest('allow' + 'UnsafeTestInit')\n{ const process = { env: { SHADOW: 'x' } }; void process.env.SHADOW }\n")
 	const astProbe = gate.checkStripped(gate.loadContext(astProbePackage), { tsFrom: testToolchain })
 	check('AST scanner folds call arguments and lexical environment keys without flagging a local process binding', astProbe.problems.some((p) => p.includes('constant-folded excluded QA identifier [allowUnsafeTestInit] src/lib.ts:7')) && astProbe.problems.some((p) => p.includes('process.env read outside whitelist: src/lib.ts:6: NOT_ALLOWED_BY_STATIC_FOLDING')) && !astProbe.problems.some((p) => p.includes('process.env read outside whitelist') && p.includes('SHADOW')), astProbe.problems.filter((p) => p.includes('constant-folded') || p.includes('process.env')).join('; '))
+	// 拆写初始化表达式：同一事实只应报送一次（同行、不同列的重复计数会被判为未登记差值）。
+	// 不写出完整 token，避免本文件的登记计数变化；token 由两段拼接。
+	const splitHits = (pkg) => gate.checkStripped(gate.loadContext(pkg), { tsFrom: testToolchain }).problems.filter((p) => p.startsWith('constant-folded excluded QA identifier [allow' + 'UnsafeTestInit] src/lib.ts:'))
+	const splitBase = splitHits(cleanPackage).length
+	const splitOnceProbe = path.join(base, 'split-initializer-once')
+	fs.cpSync(cleanPackage, splitOnceProbe, { recursive: true })
+	fs.appendFileSync(path.join(splitOnceProbe, 'src', 'lib.ts'), "\nconst qaPartA = 'allowUnsafe'; const qaPartB = 'TestInit'; const qaSplit = qaPartA + qaPartB\n")
+	const splitOnceHits = splitHits(splitOnceProbe)
+	check('split identifier initializer reports exactly one constant-folded hit', splitOnceHits.length - splitBase === 1, `hits=${splitOnceHits.length - splitBase}: ${splitOnceHits.slice(splitBase).join('; ')}`)
+	// 两处独立拆写各报一次，合计恰 2：去重不得吞掉真命中。
+	const splitTwoProbe = path.join(base, 'split-initializer-twice')
+	fs.cpSync(cleanPackage, splitTwoProbe, { recursive: true })
+	fs.appendFileSync(path.join(splitTwoProbe, 'src', 'lib.ts'), "\nconst qaPartA = 'allowUnsafe'; const qaPartB = 'TestInit'; const qaSplit = qaPartA + qaPartB\nconst qaPartC = 'allowUnsafe'; const qaPartD = 'TestInit'; const qaSplitTwo = qaPartC + qaPartD\n")
+	const splitTwoCount = splitHits(splitTwoProbe).length - splitBase
+	check('two independent split initializers report exactly two hits', splitTwoCount === 2, `hits=${splitTwoCount}`)
 	for (const rel of ['packages/wallet-signer/src/node_modules/rogue/index.js', 'packages/wallet-signer/dist/stale.js']) {
 		const trackedRoot = path.join(base, `tracked-${rel.endsWith('index.js') ? 'node_modules' : 'dist'}`)
 		const trackedFile = path.join(trackedRoot, ...rel.split('/'))
