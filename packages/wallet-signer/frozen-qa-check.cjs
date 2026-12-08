@@ -14,6 +14,10 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawn } = require('node:child_process')
 const { REF_CODES, validateRemoteRef } = require('./release-gate/report-contract.cjs')
+// 固定已核工具绝对路径（P1 残余）：不随调用方 PATH 解析；入口启动时逐一核存在，缺失即失败关闭。
+const GIT_BIN = '/usr/bin/git'
+const TAR_BIN = '/usr/bin/tar'
+const NPM_BIN = path.join(path.dirname(process.execPath), 'npm')
 
 const say = (s) => process.stdout.write(`[frozen-qa] ${s}\n`)
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex')
@@ -199,7 +203,7 @@ function assertSafeObjectTree(dir) {
 async function prepareIsolatedGitRepo(base, storage, env) {
 	assertSafeObjectTree(storage.objects)
 	const isolated = path.join(base, 'isolated-object-repo.git')
-	await checked('git', ['init', '--bare', '--initial-branch=frozen-qa-isolated', '--object-format=sha1', isolated], { cwd: base, env, category: 'git-init-isolated', stage: 'isolated-repository-init', timeoutMs: CHILD_TIMEOUT_MS, path: 'tree-out/isolated-object-repo.git' })
+	await checked(GIT_BIN, ['init', '--bare', '--initial-branch=frozen-qa-isolated', '--object-format=sha1', isolated], { cwd: base, env, category: 'git-init-isolated', stage: 'isolated-repository-init', timeoutMs: CHILD_TIMEOUT_MS, path: 'tree-out/isolated-object-repo.git' })
 return isolated
 }
 function canonicalExistingOrParent(input) {
@@ -640,14 +644,14 @@ function gitConfigEnv(home, approvedObjectStore = '') {
 	return safeEnv(home, approvedObjectStore ? { GIT_ALTERNATE_OBJECT_DIRECTORIES: approvedObjectStore } : {})
 }
 async function git(repo, args, env, cwd) {
-	const result = await checked('git', [`--git-dir=${repo}`, ...args], { cwd: cwd || repo, env, category: 'isolated-git', stage: args[0], timeoutMs: CHILD_TIMEOUT_MS })
+	const result = await checked(GIT_BIN, [`--git-dir=${repo}`, ...args], { cwd: cwd || repo, env, category: 'isolated-git', stage: args[0], timeoutMs: CHILD_TIMEOUT_MS })
 	return result
 }
 // 匿名读回只取原始进程结果；分类统一交给共用模块 validateRemoteRef，
 // 拒因以结构化 code 前缀输出（REF_MISMATCH / REF_ABSENT / REF_UNREADABLE 等）。
 async function gitRemoteReadback(remote, ref, cwd, env) {
 	const remoteEnv = { ...env, GIT_CEILING_DIRECTORIES: path.dirname(cwd), GIT_ALLOW_PROTOCOL: 'https' }
-	return run('git', ['-c', 'credential.helper=', '-c', 'http.sslVerify=true', '-c', 'http.followRedirects=false', 'ls-remote', '--exit-code', '--refs', remote, ref], { cwd, env: remoteEnv, category: 'git-ls-remote-anonymous', stage: 'anonymous-remote-readback', path: ref, timeoutMs: 60000 })
+	return run(GIT_BIN, ['-c', 'credential.helper=', '-c', 'http.sslVerify=true', '-c', 'http.followRedirects=false', 'ls-remote', '--exit-code', '--refs', remote, ref], { cwd, env: remoteEnv, category: 'git-ls-remote-anonymous', stage: 'anonymous-remote-readback', path: ref, timeoutMs: 60000 })
 }
 function remoteVerdictError(verdict) {
 	return Object.assign(new Error(`${verdict.code}: ${verdict.message}`), { code: verdict.code })
@@ -726,9 +730,9 @@ async function main(argv) {
 			if (!fs.statSync(canonicalArchive).isDirectory()) throw new Error('--archive-root is not a directory')
 		} else {
 			fs.mkdirSync(archiveRoot)
-			const tar = await checked('git', [`--git-dir=${isolatedRepo}`, 'archive', '--format=tar', args.commit], { cwd: remoteHome, env, category: 'isolated-git-archive', stage: 'archive-export', timeoutMs: 120000 })
+			const tar = await checked(GIT_BIN, [`--git-dir=${isolatedRepo}`, 'archive', '--format=tar', args.commit], { cwd: remoteHome, env, category: 'isolated-git-archive', stage: 'archive-export', timeoutMs: 120000 })
 			fs.writeFileSync(path.join(handoff, 'source.tar'), tar)
-			await checked('tar', ['-xf', path.join(handoff, 'source.tar'), '-C', archiveRoot], { cwd: handoff, env, category: 'tar-extract', stage: 'archive-extract', timeoutMs: 120000 })
+			await checked(TAR_BIN, ['-xf', path.join(handoff, 'source.tar'), '-C', archiveRoot], { cwd: handoff, env, category: 'tar-extract', stage: 'archive-extract', timeoutMs: 120000 })
 		}
 		const compared = verifyArchiveTree(tree, archiveRoot)
 		const treeHash = archiveDigest(tree)
@@ -771,8 +775,8 @@ async function main(argv) {
 		fs.mkdirSync(npmEnv.HOME)
 		fs.writeFileSync(npmEnv.npm_config_userconfig, '')
 		const nodeVersion = (await checked(process.execPath, ['--version'], { cwd: toolchain, env: npmEnv, category: 'node-version', stage: 'toolchain-version' })).toString('utf8').trim()
-		const npmVersion = (await checked('npm', ['--version'], { cwd: toolchain, env: npmEnv, category: 'npm-version', stage: 'toolchain-version' })).toString('utf8').trim()
-		await checked('npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org/'], { cwd: toolchain, env: npmEnv, category: 'npm-ci', stage: 'lockfile-install', timeoutMs: 900000, path: 'packages/wallet-signer/package-lock.json' })
+		const npmVersion = (await checked(NPM_BIN, ['--version'], { cwd: toolchain, env: npmEnv, category: 'npm-version', stage: 'toolchain-version' })).toString('utf8').trim()
+		await checked(NPM_BIN, ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org/'], { cwd: toolchain, env: npmEnv, category: 'npm-ci', stage: 'lockfile-install', timeoutMs: 900000, path: 'packages/wallet-signer/package-lock.json' })
 		const lockObject = JSON.parse(fs.readFileSync(path.join(archivePkg, 'package-lock.json'), 'utf8'))
 		const lockedEntry = lockObject.packages?.['node_modules/typescript']
 		if (!lockedEntry) throw new Error('frozen lockfile is missing the TypeScript package entry')
