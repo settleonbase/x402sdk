@@ -21,6 +21,7 @@ import { addArray, emptyRegistry, saveRegistry, signRegistry } from '../src/regi
 import { SignerService } from '../src/service'
 import type { TxRecord } from '../src/txManager'
 import { createVaultJson } from '../src/vault'
+import { classifyClWithdrawFailure } from '../src/clWithdrawAdmission'
 
 const CLIENT = 'vdr-payout'
 const ARRAY = 'beamio_vdr_payout'
@@ -90,6 +91,10 @@ function reasonOfRefusal(error: unknown): unknown {
 
 /** A scope work object that runs each effect at once: these fixtures have no durable scope. */
 const passThroughWork = { effect: (_key: string, run: () => unknown) => run() } as unknown as ScopeWork
+
+function getPaymentProof<T>(svc: SignerService, client: string, params: { paymentKey: unknown; requestFingerprint: unknown }, trusted: boolean): T {
+	return svc.getClPaymentProof(client,params,trusted) as T
+}
 
 /**
  * The casts the cases need: the ledger, the transaction manager, the policy and the service internals a case replaces or drives. No production
@@ -200,7 +205,9 @@ function queuedJob(internal: Internals, r: ReturnType<typeof guardedRequest>) {
 	const call = { array: ARRAY, to: CONTRACT, data: r.data, sources: r.sources }
 	const parent = { client: CLIENT, paymentKey: r.idempotencyKey, fingerprint: clJobFingerprint(call) }
 	internal.clAdmission.acceptJob(parent, call, clJobSourceRows(call.data, call.sources).rows)
-	return internal.clAdmission.nextJobs(1)[0]!.job
+	const picked = internal.clAdmission.nextJobs(100).find(({ job }) => job.paymentKey === parent.paymentKey)
+	assert.ok(picked, `queued child for ${parent.paymentKey} is present`)
+	return picked.job
 }
 
 /** Runs the service's background dispatch once, with a stand-in worker, a stand-in scope and a recorder of audit events, then waits for the child to finish. */
@@ -373,21 +380,40 @@ test('the failure record holds 512 parents, drops the oldest first, and cuts eac
 	}
 })
 
+test('withdraw O1 is typed separately from structured STOP, price, budget, balance, broadcast and S3 waits', () => {
+	assert.equal(classifyClWithdrawFailure(denied('Claim STOP is active',{ reason:'stop',clFailureKind:'STOP' })),'STOP')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.POLICY_DENIED,'CL STOP observation unavailable',{ clFailureKind:'STOP' })),'STOP')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.POLICY_DENIED,'CL route or STOP unavailable')),undefined,'message prefixes alone do not classify STOP')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.UPSTREAM,'Claim STOP observation failed',{ clFailureKind:'STOP' })) ,undefined,'structured STOP is not recognized under a non-policy code')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.UPSTREAM,'upstream',{ reason:'stop' })),undefined,'reason stop alone cannot override the required refusal code')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.GAS_PRICE_TOO_HIGH,'price wait')),'PRICE')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.RATE_LIMITED,'budget wait',{ clFailureKind:'BUDGET' })),'BUDGET')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.RATE_LIMITED,'balance wait',{ clFailureKind:'INSUFFICIENT_BALANCE' })),'INSUFFICIENT_BALANCE')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.UPSTREAM,'broadcast rejected',{ clFailureKind:'BROADCAST_REJECTED' })),'BROADCAST_REJECTED')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.UPSTREAM,'S3 is unresolved',{ clFailureKind:'S3_PENDING' })),'S3_PENDING')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.UPSTREAM,'balance read failed',{ clLastFailure:true,clFailureKind:'O1' })),'O1')
+	assert.equal(classifyClWithdrawFailure(new SignerError(ErrorCode.UPSTREAM,'bare upstream')),undefined,'a bare UPSTREAM does not become a proof failure')
+})
+
 test('gas price, rate, budget and STOP waits are not failures; a refusal of the parent is, with its reason', () => {
 	assert.equal(clParentFailureReason(new SignerError(ErrorCode.GAS_PRICE_TOO_HIGH, 'gas price above the ceiling')), undefined)
 	assert.equal(clParentFailureReason(new SignerError(ErrorCode.RATE_LIMITED, 'daily budget reached', { preSignWallet: true })), undefined)
 	assert.equal(clParentFailureReason(new SignerError(ErrorCode.UPSTREAM, 'node unavailable')), undefined)
+	assert.equal(clParentFailureReason(new SignerError(ErrorCode.UPSTREAM, 'tagged CL RPC fault', { clLastFailure: true, clFailureKind: 'O1' })), undefined,
+		'O1 records explicitly tagged failures at the worker boundary, not via a broad UPSTREAM whitelist')
+	assert.equal(clParentFailureReason(new SignerError(ErrorCode.POLICY_DENIED, 'smaller batch', { reason: 'gas_limit_exceeded' })), undefined,
+		'S6 gas refusal is a transfer marker and never a parent failure')
 	assert.equal(clParentFailureReason(new Error('plain failure')), undefined)
 	assert.equal(clParentFailureReason(denied('Claim STOP is active', { reason: 'stop' })), undefined)
 	assert.equal(clParentFailureReason(denied('CL route is closed', { reason: 'route' })), 'route')
 	assert.equal(clParentFailureReason(denied('CL signer policy must define a positive maximum gas')), 'CL signer policy must define a positive maximum gas')
 })
 
-test('a STOP observation failure met on the send path is a wait even without a reason, and a refusal naming no STOP observation is still recorded', () => {
-	// The send path raises these refusals without a reason. Their messages name the STOP observation, so they are waits and never reach the record.
+test('STOP observation failures use their structured reason; a prefix alone does not suppress ordinary refusal recording', () => {
 	for (const message of ['Claim STOP state unavailable', 'CL STOP observation unavailable', 'CL route or STOP observation is unavailable', 'CL STOP state binding is unknown']) {
-		assert.equal(clParentFailureReason(denied(message)), undefined, message)
+		assert.equal(clParentFailureReason(denied(message,{reason:'stop',clFailureKind:'STOP'})),undefined,message)
 	}
+	assert.equal(clParentFailureReason(denied('Claim STOP is unavailable')),'Claim STOP is unavailable','text prefix alone is diagnostic, not STOP classification')
 	assert.equal(clParentFailureReason(denied('CL signer policy must define a positive maximum gas')), 'CL signer policy must define a positive maximum gas')
 })
 
@@ -449,7 +475,7 @@ test('the proof answers the fixed keys, reports no block field, answers an unkno
 	const answer = svc.getClPaymentProof(CLIENT, parentOf(), true) as Record<string, unknown>
 	assert.deepEqual({providerAcquisitions,providerUses,chainReads},beforeProof,'the new proof query does not acquire a provider, invoke an RPC method, or read chain state')
 	// Negative control at getClPaymentProof: inserting any provider request in that method makes this counter assertion fail.
-	assert.deepEqual(Object.keys(answer).sort(), ['admissionVersion', 'cancelledFailures', 'failures', 'paymentKey', 'requestFingerprint', 'rows', 'status'])
+	assert.deepEqual(Object.keys(answer).sort(), ['admissionVersion', 'cancelledFailures', 'failures', 'gasLimitRefusals', 'paymentKey', 'requestFingerprint', 'rows', 'status'])
 	assert.equal(answer.status, 'UNKNOWN')
 	assert.deepEqual(answer.rows, [])
 	assert.equal(/block/i.test(JSON.stringify(answer)), false)
@@ -875,7 +901,7 @@ test('an untrusted journal answers UNKNOWN_UNTRUSTED, and no row of it is optimi
 	const trusted = svc.getClPaymentProof(CLIENT, parentOf(), true) as { status: string; rows: unknown[] }
 	assert.equal(trusted.status, 'SETTLED')
 	internal.txm.clJournalTrusted = false
-	const untrusted = svc.getClPaymentProof(CLIENT, parentOf(), true) as { status: string; rows: unknown[] }
+	const untrusted = getPaymentProof<{ status:string; rows:unknown[] }>(svc,CLIENT,parentOf(),true)
 	assert.equal(untrusted.status, 'UNKNOWN_UNTRUSTED')
 	assert.deepEqual(untrusted.rows, [{ eventKey: '0x01', status: 'UNKNOWN' }])
 })
@@ -885,9 +911,9 @@ test('an answer over 15 KB fails closed as proof_too_large, and an answer under 
 	const internal = svc as unknown as Internals
 	const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ eventKey: '0x' + i.toString(16).padStart(64, '0'), status: 'PENDING' }))
 	internal.clAdmission.jobStatus = () => ({ status: 'PENDING', rows: rows(100) })
-	assert.equal((svc.getClPaymentProof(CLIENT, parentOf(), true) as { rows: unknown[] }).rows.length, 100)
+	assert.equal(getPaymentProof<{ rows:unknown[] }>(svc,CLIENT,parentOf(),true).rows.length, 100)
 	internal.clAdmission.jobStatus = () => ({ status: 'PENDING', rows: rows(400) })
-	assert.throws(() => svc.getClPaymentProof(CLIENT, parentOf(), true), (error: unknown) =>
+	assert.throws(() => getPaymentProof(svc,CLIENT,parentOf(),true), (error: unknown) =>
 		error instanceof SignerError && error.code === ErrorCode.INTERNAL && (error.data as { reason?: unknown } | undefined)?.reason === 'proof_too_large')
 })
 
@@ -923,7 +949,7 @@ test('a held proof row is bound to a real signed child transaction and its durab
 
 test('the proof is answered only on the Unix socket', async (t) => {
 	const svc = await service(t)
-	assert.throws(() => svc.getClPaymentProof(CLIENT, parentOf(), false), { code: ErrorCode.POLICY_DENIED })
+	assert.throws(() => getPaymentProof(svc,CLIENT,parentOf(),false), { code: ErrorCode.POLICY_DENIED })
 })
 
 test('the proof reports the failures of its parent, and the status answer keeps its shape', async (t) => {
@@ -933,7 +959,7 @@ test('the proof reports the failures of its parent, and the status answer keeps 
 	const key = { client: CLIENT, paymentKey: parent.paymentKey }
 	internal.clAdmission.noteRevertedHash(key, HASH)
 	internal.clAdmission.noteFailure(key, 'node error text')
-	const proof = svc.getClPaymentProof(CLIENT, parent, true) as { failures?: string[]; lastFailure?: { hash?: string; reason: string } }
+	const proof = getPaymentProof<{ failures?:string[]; lastFailure?:{hash?:string;reason:string} }>(svc,CLIENT,parent,true)
 	assert.deepEqual(proof.failures, [HASH])
 	assert.equal(proof.lastFailure?.reason, 'node error text')
 	assert.equal(proof.lastFailure?.hash, undefined, 'the last failure has no transaction hash')
@@ -954,14 +980,14 @@ test('a settled parent, or one whose rows are all paid or skipped, reports its f
 	}
 	internal.txm.getTrustedTransaction = (_client,keyName) => ({status:'mined',hash:keyName === 'child-2' ? skippedHash : HASH})
 	internal.clAdmission.jobStatus = () => ({ status: 'SETTLED', rows: [{ eventKey: '0x01', status: 'PAID', txHash: HASH }] })
-	const settled = svc.getClPaymentProof(CLIENT, parent, true) as Record<string, unknown>
+	const settled = getPaymentProof<Record<string,unknown>>(svc,CLIENT,parent,true)
 	assert.deepEqual(settled.failures, [HASH])
 	assert.equal('lastFailure' in settled, false, 'a settled parent reports no last failure')
 	internal.clAdmission.jobStatus = () => ({ status: 'PENDING', rows: [{ eventKey: '0x01', status: 'PAID',txHash:HASH }, { eventKey: '0x02', status: 'SKIPPED',txHash:skippedHash }] })
 	const finished = svc.getClPaymentProof(CLIENT, parent, true) as Record<string, unknown>
 	assert.equal('lastFailure' in finished, false, 'rows that are all paid or skipped report no last failure')
 	internal.clAdmission.jobStatus = () => ({ status: 'PENDING', rows: [{ eventKey: '0x01', status: 'PENDING' }] })
-	const open = svc.getClPaymentProof(CLIENT, parent, true) as { lastFailure?: { reason: string } }
+	const open = getPaymentProof<{ lastFailure?:{reason:string} }>(svc,CLIENT,parent,true)
 	assert.equal(open.lastFailure?.reason, 'node error text', 'an open parent keeps its last failure')
 })
 
@@ -1046,6 +1072,16 @@ test('a missing grant on the pool route is a policy refusal, not a stop refusal'
 		})
 })
 
+test('an unbound STOP observation refusal carries a structured STOP reason', async (t) => {
+	const {internal} = await routed(t)
+	assert.throws(() => internal.openClStop({client:CLIENT,array:'other-array',chainId:CHAIN,to:CONTRACT,idempotencyKey:'not-a-claim-key'},false),
+		(error:unknown) => {
+			assert.equal(reasonOfRefusal(error),'stop')
+			assert.equal((error as SignerError).data && ((error as SignerError).data as {clFailureKind?:unknown}).clFailureKind,'STOP')
+			return true
+		})
+})
+
 test('a STOP observation failure met in the background is a wait: the child is refused as stop, and the parent records nothing', async (t) => {
 	const { internal } = await routed(t)
 	const r = guardedRequest([[100, 95, 2n * cnet], [100, 96, 2n * cnet]])
@@ -1068,6 +1104,32 @@ test('a refusal of the parent met in the background is recorded with its message
 	internal.policy.checkCall = () => ({ grant: {}, maxGas: undefined })
 	await dispatchOnce(internal)
 	assert.equal(internal.clAdmission.failureOf(CLIENT, r.idempotencyKey).lastFailure?.reason, 'CL signer policy must define a positive maximum gas')
+})
+
+test('tagged required pre-sign RPC faults reach the trusted proof as lastFailure; normal waits do not', async (t) => {
+	const { svc, internal } = await routed(t)
+	const realFault = guardedRequest([[100, 198, 2n * cnet], [100, 199, 2n * cnet]])
+	const failedJob = queuedJob(internal, realFault)
+	const waiting = guardedRequest([[100, 200, 2n * cnet], [100, 201, 2n * cnet]])
+	queuedJob(internal, waiting)
+	const waitingJob = internal.clAdmission.nextJobs(100).map(({ job }) => job).find((job) => job.paymentKey === waiting.idempotencyKey)
+	assert.ok(waitingJob,'the wait assertion uses the second parent rather than selecting the first FIFO child again')
+	internal.runClChild = async (candidate: unknown) => {
+		if ((candidate as { paymentKey: string }).paymentKey === failedJob.paymentKey) {
+			throw new SignerError(ErrorCode.UPSTREAM, 'balance read failed: RPC unavailable', { clLastFailure: true, clFailureKind: 'O1', clFailureStage: 'balance-read' })
+		}
+		throw new SignerError(ErrorCode.RATE_LIMITED, 'wallet balance below fee reserve', { preSignWallet: wallet })
+	}
+	const events = await dispatchOnce(internal)
+	assert.ok(events.some((event) => (event as { event?: string; paymentKey?: string }).event === 'cl.job.wait' && (event as { paymentKey?: string }).paymentKey === failedJob.paymentKey))
+	assert.ok(events.some((event) => (event as { event?: string; paymentKey?: string }).event === 'cl.job.wait' && (event as { paymentKey?: string }).paymentKey === waitingJob.paymentKey))
+	const proof = getPaymentProof<{ failures:string[]; lastFailure?:{hash?:string;reason:string} }>(svc,CLIENT,
+		{ paymentKey:failedJob.paymentKey,requestFingerprint:failedJob.fingerprint },true)
+	assert.deepEqual(proof.failures, [])
+	assert.equal(proof.lastFailure?.reason, 'balance read failed: RPC unavailable')
+	assert.equal(proof.lastFailure?.hash, undefined, 'O1 never invents a transaction hash')
+	const waitingProof = getPaymentProof<Record<string,unknown>>(svc,CLIENT,{ paymentKey:waitingJob.paymentKey,requestFingerprint:waitingJob.fingerprint },true)
+	assert.equal('lastFailure' in waitingProof, false, 'negative control: classifying a normal wait as a signing fault would violate this assertion')
 })
 
 test('a STOP recheck that fails after the lease is refused as stop when the child is prepared', async (t) => {
@@ -1130,7 +1192,7 @@ test('an untrusted journal keeps the last failure of a parent whose rows are all
 	internal.clAdmission.noteFailure({ client: CLIENT, paymentKey: parent.paymentKey }, 'node error text')
 	internal.clAdmission.jobStatus = () => ({ status: 'SETTLED', rows: [{ eventKey: '0x01', status: 'PAID', txHash: HASH }] })
 	internal.txm.clJournalTrusted = false
-	const untrusted = svc.getClPaymentProof(CLIENT, parent, true) as { status: string; lastFailure?: { reason: string } }
+	const untrusted = getPaymentProof<{status:string;lastFailure?:{reason:string}}>(svc,CLIENT,parent,true)
 	assert.equal(untrusted.status, 'UNKNOWN_UNTRUSTED')
 	assert.equal(untrusted.lastFailure?.reason, 'node error text', 'an untrusted parent keeps its last failure')
 })

@@ -557,6 +557,8 @@ test('real TxManager and FIFO cluster refresh a stale cancelled-wallet plan acro
 	manager.setClAdmission({
 		isQueued: () => true, walletHasUncertainClaim: () => false, beginSigning: () => undefined,
 		recordSigned: () => undefined, clearLastFailure: () => undefined,
+		// No multi-row child set: the durable gas-refusal gate returns before any refusal read (fixture).
+		childPayees: () => [],
 	}, openStop, true)
 	const provider = manager.provider(CHAIN)
 	const broadcasts: string[] = []
@@ -663,7 +665,8 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent') {
 	// Every signing intent that the key-use gate lets through is counted; a refused attempt must open none.
 	let signingIntents = 0
 	manager.setClAdmission({ isQueued: () => true, hasLegacyParentRetry: () => true, walletHasUncertainClaim: () => false,
-		beginSigning: () => { signingIntents++ }, recordSigned: () => undefined, clearLastFailure: () => undefined }, openStop, true)
+		beginSigning: () => { signingIntents++ }, recordSigned: () => undefined, clearLastFailure: () => undefined,
+		childPayees: () => [] }, openStop, true)
 	const provider = manager.provider(CHAIN)
 	const broadcasts: string[] = []
 	Object.assign(provider, {

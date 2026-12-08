@@ -18,6 +18,18 @@ export const CL_WITHDRAW_REFUSAL_MAX = 512
  * key already bound to a different request.
  */
 export type ClWithdrawDenialReason = 'stop' | 'route' | 'policy' | 'key_conflict'
+export type ClWithdrawFailureKind = 'STOP' | 'PRICE' | 'BUDGET' | 'INSUFFICIENT_BALANCE' | 'BROADCAST_REJECTED' | 'S3_PENDING' | 'O1'
+
+export function classifyClWithdrawFailure(error: unknown): ClWithdrawFailureKind | undefined {
+	if (!(error instanceof SignerError)) return undefined
+	const data = error.data && typeof error.data === 'object' ? error.data as Record<string, unknown> : {}
+	if (data.clFailureKind === 'O1' && data.clLastFailure === true) return 'O1'
+	if (error.code === ErrorCode.POLICY_DENIED && (data.reason === 'stop' || data.clFailureKind === 'STOP')) return 'STOP'
+	if (error.code === ErrorCode.GAS_PRICE_TOO_HIGH || data.clFailureKind === 'PRICE') return 'PRICE'
+	if (data.clFailureKind === 'BUDGET' || data.clFailureKind === 'INSUFFICIENT_BALANCE' ||
+		data.clFailureKind === 'BROADCAST_REJECTED' || data.clFailureKind === 'S3_PENDING') return data.clFailureKind as Exclude<ClWithdrawFailureKind,'STOP'|'PRICE'|'O1'>
+	return undefined
+}
 
 /**
  * Tags a POLICY_DENIED error with its reason. An error that already carries a reason is returned unchanged. For `stop`, any other error from the STOP

@@ -1294,8 +1294,8 @@ test('a paid parent with both a paid and a skipped proof for one event is not an
 		const divergent = request('paid-and-skipped',171,1,2n), paidHash = '0x'+'e1'.repeat(32), skippedHash = '0x'+'e2'.repeat(32)
 		const db = new DatabaseSync(join(dir,'cl-admission.sqlite'))
 		try {
-			db.prepare("INSERT INTO requests (client,payment_key,fingerprint,state) VALUES (?,?,?,'paid')")
-				.run(divergent.reservation.client,divergent.reservation.paymentKey,divergent.reservation.fingerprint)
+			db.prepare("INSERT INTO requests (client,payment_key,fingerprint,state,hash) VALUES (?,?,?,'paid',?)")
+				.run(divergent.reservation.client,divergent.reservation.paymentKey,divergent.reservation.fingerprint,paidHash)
 			db.prepare('INSERT INTO events VALUES (?,?,?,?,?)').run(sourceKey(171,1),171,'2000000000000000000',divergent.reservation.client,divergent.reservation.paymentKey)
 			db.prepare('INSERT INTO paid_events VALUES (?,?)').run(sourceKey(171,1),paidHash)
 			db.prepare('INSERT INTO skipped_events VALUES (?,?)').run(sourceKey(171,1),skippedHash)

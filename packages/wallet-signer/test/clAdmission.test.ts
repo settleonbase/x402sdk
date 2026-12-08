@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { DatabaseSync } from 'node:sqlite'
 import { Interface, keccak256, AbiCoder, Transaction, Wallet } from 'ethers'
 import { ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, clSourceRows, initializeClAdmission } from '../src/clAdmission'
 
@@ -47,6 +48,10 @@ test('mixed-block admission is atomic and cross-client retries preserve the ledg
 		const put = (r: ReturnType<typeof request>) => ledger.admit(r.reservation, clSourceRows(r.data, r.sources))
 		const first = request('claim', [[100, 1, 3n * cnet], [101, 2, 4n * cnet]])
 		assert.equal(put(first), 'queued')
+		assert.equal(put(first), 'queued', 'an exact same-key retry is accepted idempotently, not counted as another admission')
+		// Cross-application source overlap is accepted (守则第 397 行: a repeated settlement is skipped by the contract on consumed events, not refused by the signer). Same-client same-key dedup above is unchanged.
+		assert.equal(put(request('lab', [[100, 1, 3n * cnet], [101, 2, 4n * cnet]])), 'queued',
+			'cross-application overlap of existing source rows is accepted (守则第 397 行)')
 		// The signer has no per-block cap, so the request is admitted whole.
 		assert.equal(put(request('lab', [[102, 3, cnet], [100, 4, cnet + 1n]])), 'queued', 'no signer block cap; the request is admitted whole')
 		// Existing source rows do not reserve a global event key across separate request IDs.
@@ -166,14 +171,15 @@ test('estimation isolates one failed wallet and enforces the caller and policy c
 		const r = request('claim', [[100, 1, 1n]])
 		const wire = { client: 'claim', array: 'cl', chainId: 224422, candidates: [wallet, healthy, tooExpensive], to: contract,
 			data: r.data, value: 0n, gasLimit: 800_000n, maxGas: 600_000n, maxInflightPerKey: 1 }
-		const eligible = await txm.estimateClGas(wire, wire.candidates)
+		const estimateClGas = txm.estimateClGas.bind(txm)
+		const eligible = await estimateClGas(wire, wire.candidates)
 		assert.deepEqual(seen, wire.candidates)
 		assert.deepEqual([...eligible.limits], [[healthy, 170_000n]])
 		assert.equal(eligible.allOverCap, false)
-		const mixed = await txm.estimateClGas({ ...wire, gasLimit: 169_999n }, wire.candidates)
+		const mixed = await estimateClGas({ ...wire, gasLimit: 169_999n }, wire.candidates)
 		assert.deepEqual([...mixed.limits], [])
 		assert.equal(mixed.allOverCap, false)
-		const over = await txm.estimateClGas({ ...wire, gasLimit: 169_999n }, [healthy, tooExpensive])
+		const over = await estimateClGas({ ...wire, gasLimit: 169_999n }, [healthy, tooExpensive])
 		assert.deepEqual([...over.limits], [])
 		assert.equal(over.allOverCap, true)
 	} finally {
@@ -283,6 +289,93 @@ test('gas cap closure fences only the same unsent key across restart and preserv
 	}
 })
 
+test('a confirmed S6 gas refusal closes its multi-row child durably and same-key admission cannot revive it', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-job-gas-refusal-'))
+	try {
+		initializeLedger(dir, ledgerConfig)
+		let ledger = openLedger(dir,ledgerConfig)
+		let recordRefusal = ledger.recordGasLimitRefusal.bind(ledger)
+		let listRefusals = ledger.gasLimitRefusals.bind(ledger)
+		const r = request('claim', [[100, 30, 2n * cnet], [100, 31, 2n * cnet]])
+		const call = { array: 'cl', to: contract, data: r.data, sources: r.sources.map((row) => ({ ...row, beneficiary: wallet })) }
+		const parent = { ...r.reservation, fingerprint: clJobFingerprint(call) }
+		const admittedRows = clJobSourceRows(call.data,call.sources).rows
+		ledger.acceptJob(parent,call,admittedRows)
+		const original = ledger.nextJobs(2)[0]!.job
+		assert.deepEqual(original.indexes,[0,1])
+		assert.equal(recordRefusal({ ...parent, fingerprint: '0x' + 'ff'.repeat(32), childId: original.childId },r.events),false,
+			'negative control: removing the parent-fingerprint recheck would accept this mismatched closure')
+		assert.equal(recordRefusal({ ...parent, childId: original.childId },[r.events[1]!]),false,
+			'negative control: removing the exact child-row-set recheck would accept a partial handoff')
+		assert.deepEqual(listRefusals(parent.client,parent.paymentKey,parent.fingerprint),[])
+		assert.equal(recordRefusal({ ...parent, childId: original.childId },r.events),true)
+		assert.throws(() => ledger.beginSigning({ ...parent, childId: original.childId },wallet,0),/already claimed or wallet nonce/,
+			'a durably closed child cannot be reopened through direct beginSigning')
+		assert.equal(ledger.queuedChildCount(),0)
+		assert.deepEqual(listRefusals(parent.client,parent.paymentKey,parent.fingerprint), [{
+			code: -32003, reason: 'gas_limit_exceeded', eventKeys: r.events,
+		}])
+		ledger.close()
+
+		ledger = openLedger(dir,ledgerConfig)
+		recordRefusal = ledger.recordGasLimitRefusal.bind(ledger)
+		listRefusals = ledger.gasLimitRefusals.bind(ledger)
+		assert.throws(() => ledger.acceptJob(parent,call,admittedRows), (error: unknown) => {
+			assert.equal((error as { code?: number }).code,-32003)
+			assert.deepEqual((error as { data?: unknown }).data,{ reason: 'gas_limit_exceeded', paymentKey: parent.paymentKey, requestFingerprint: parent.fingerprint })
+			return true
+		},'same-key full-batch retry returns a precisely correlated gas refusal')
+		assert.equal(ledger.queuedChildCount(),0,'same-key admission does not requeue the marked child')
+		assert.equal(ledger.nextJobs(5).length,0,'restart cannot dispatch the gas-refused child')
+		assert.equal(recordRefusal({ ...parent, childId: original.childId },r.events),true,'duplicate durable closure is idempotent')
+		assert.deepEqual(ledger.jobStatus(parent),{ status: 'HELD', rows: r.events.map((eventKey) => ({ eventKey, status: 'HELD', txHash: undefined })) })
+		const single = request('claim',[[100,32,2n*cnet]])
+		const singleCall = { array:'cl',to:contract,data:single.data,sources:single.sources.map((row) => ({ ...row,beneficiary:wallet })) }
+		const singleParent = { ...single.reservation,fingerprint:clJobFingerprint(singleCall) }
+		ledger.acceptJob(singleParent,singleCall,clJobSourceRows(singleCall.data,singleCall.sources).rows)
+		const singleChild = ledger.nextJobs(10).find(({ job }) => job.paymentKey === singleParent.paymentKey)!.job
+		assert.equal(recordRefusal({ ...singleParent,childId:singleChild.childId },single.events),false,'a one-row child cannot produce the multi-row gas-limit handoff')
+		assert.deepEqual(listRefusals(singleParent.client,singleParent.paymentKey,singleParent.fingerprint),[],'single-row intent remains unmarked')
+		ledger.close()
+	} finally { rmSync(dir,{ recursive: true, force: true }) }
+})
+
+// Recovery provenance: every key the gas-refusal recovery path reads comes from this ledger's own durable rows
+// (requests, jobs, children, cl_gas_limit_refusals). A marker whose event keys come from a foreign request must not rebuild a child.
+test('a gas-limit recovery intent is rebuilt only from this ledger durable marker and child rows', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-recovery-provenance-'))
+	try {
+		initializeLedger(dir, ledgerConfig)
+		let ledger = openLedger(dir, ledgerConfig)
+		const r = request('claim', [[100, 40, 2n * cnet], [100, 41, 2n * cnet]])
+		const call = { array: 'cl', to: contract, data: r.data, sources: r.sources.map((row) => ({ ...row, beneficiary: wallet })) }
+		const parent = { ...r.reservation, fingerprint: clJobFingerprint(call) }
+		ledger.acceptJob(parent, call, clJobSourceRows(call.data, call.sources).rows)
+		const child = ledger.nextJobs(2)[0]!.job
+		assert.equal(ledger.recordGasLimitRefusal({ ...parent, childId: child.childId }, r.events), true)
+		ledger.close()
+
+		// Round trip: the restarted ledger rebuilds the same child from its own marker and child rows.
+		ledger = openLedger(dir, ledgerConfig)
+		assert.deepEqual(ledger.gasLimitRefusalJobs().map((job) => job.childId), [child.childId])
+		ledger.close()
+
+		// Foreign provenance: the marker's event keys are replaced by another request's keys (same fingerprint, same child).
+		const foreign = request('claim', [[200, 1, cnet], [200, 2, cnet]])
+		const db = new DatabaseSync(join(dir, 'cl-admission.sqlite'))
+		db.prepare('UPDATE cl_gas_limit_refusals SET event_keys=? WHERE client=? AND payment_key=? AND child_id=?')
+			.run(JSON.stringify(foreign.events), parent.client, parent.paymentKey, child.childId)
+		db.close()
+		ledger = openLedger(dir, ledgerConfig)
+		assert.throws(() => ledger.gasLimitRefusalJobs(), /does not match durable uncompleted child evidence/,
+			'a marker carrying a foreign request event key set cannot rebuild the recovery intent')
+		ledger.close()
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+// Restored from HEAD. The merge had spliced this body into the test above; it has no gas-refusal marker, so PENDING after restart is correct here.
 test('one durable autonomous parent survives restart and owns every internal child without another admission', () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-job-parent-'))
 	try {
@@ -331,6 +424,61 @@ test('one durable autonomous parent survives restart and owns every internal chi
 	} finally {
 		rmSync(dir,{ recursive: true, force: true })
 	}
+})
+
+test('legacy autonomous split retains both children under the original parent across restart and mixed PAID/HELD outcomes', () => {
+	const dir = mkdtempSync(join(tmpdir(),'cl-legacy-parent-split-'))
+	try {
+		const config = { ledgerId:'8'.repeat(32) }
+		const instanceId = initializeLedger(dir,config)
+		let ledger = openLedger(dir,config)
+		const sources = [0,1,2].map((index) => ({ blockNumber:210,withdrawalIndex:index + 1,beneficiary:wallet }))
+		const eventKeys = sources.map((row) => keccak256(AbiCoder.defaultAbiCoder().encode(['uint256','uint256'],[row.blockNumber,row.withdrawalIndex])))
+		const data = iface.encodeFunctionData('settleNodeRewardsGuarded',[[5n,6n,7n],[1n,2n,3n],eventKeys,sources.map((row) => row.beneficiary)])
+		const call = { array:'cl',to:contract,data,sources }
+		const parent = { client:'claim',paymentKey:`vdr-settle:${keccak256(data)}`,fingerprint:clJobFingerprint(call) }
+		ledger.acceptJob(parent,call,clJobSourceRows(data,sources).rows)
+		const original = ledger.nextJobs(1)[0]!.job
+		assert.deepEqual(original.indexes,[0,1,2])
+		ledger.partitionChild(original,[0,1],[2],[])
+		assert.throws(() => ledger.beginSigning({ ...parent,childId:original.childId },wallet,0),/already claimed or wallet nonce/,
+			'the superseded unsplit child cannot sign after the non-gas partition')
+		ledger.partitionChild(original,[0,1],[2],[])
+		assert.deepEqual(ledger.nextJobs(10).map(({job}) => job.indexes),[[0,1],[2]],'repeated non-gas split does not duplicate either child')
+		ledger.close()
+
+		ledger = openLedger(dir,config)
+		assert.throws(() => ledger.beginSigning({ ...parent,childId:original.childId },wallet,2),/already claimed or wallet nonce/,
+			'the old superseded child still cannot begin signing after reopening the library')
+		const children = ledger.nextJobs(10).map(({job}) => job).filter((job) => job.paymentKey === parent.paymentKey)
+		assert.equal(children.length,2,'restart reconstructs both queued subjobs')
+		assert.ok(children.every((child) => child.client === parent.client && child.paymentKey === parent.paymentKey && child.fingerprint === parent.fingerprint),
+			'both child tasks remain owned by the original parent identity')
+		const paid = children.find((child) => child.indexes.length === 2)!
+		const held = children.find((child) => child.indexes.length === 1)!
+		ledger.beginSigning(paid,wallet,0)
+		// The transaction identity is the child's own signed transaction (HEAD 53449b51 contract, clAdmission.ts recordChildPayments); no dummy object.
+		const paidHash = '0x' + '88'.repeat(32)
+		ledger.recordSigned(paid,wallet,0,paidHash)
+		const paidData = clChildCalldata(paid.call.data,paid.indexes,paid.call.sources.map((row) => row.beneficiary))
+		ledger.recordChildPayments(paid,wallet,0,paidHash,eventKeys.slice(0,2),[],paidData,
+			{chainId:224422,from:wallet,to:paid.call.to,nonce:0,value:'0',data:paidData,hash:paidHash})
+		assert.equal(ledger.splitOrHold(held),true,'the one-row sibling follows the legacy ordinary HELD path, not gas refusal')
+		assert.throws(() => ledger.beginSigning(held,wallet,1),/already claimed or wallet nonce/)
+		ledger.close()
+
+		ledger = openLedger(dir,config)
+		const status = ledger.jobStatus(parent)
+		assert.equal(status.status,'HELD')
+		assert.deepEqual(status.rows.map(({eventKey,status,txHash}) => ({eventKey,status,txHash})),[
+			{eventKey:eventKeys[0],status:'PAID',txHash:'0x' + '88'.repeat(32)},
+			{eventKey:eventKeys[1],status:'PAID',txHash:'0x' + '88'.repeat(32)},
+			{eventKey:eventKeys[2],status:'HELD',txHash:undefined},
+		],'the restarted parent proof preserves exact keys, states, and hashes for all three rows')
+		assert.deepEqual(ledger.gasLimitRefusals(parent.client,parent.paymentKey,parent.fingerprint),[],'legacy ordinary HELD has no S6 gas refusal group')
+		assert.equal(ledger.nextJobs(10).some(({job}) => job.paymentKey === parent.paymentKey),false,'terminal paid and ordinary HELD children are not dispatched')
+		ledger.close()
+	} finally { rmSync(dir,{recursive:true,force:true}) }
 })
 
 test('a finalized child credits its exact paid event, keeps unproven rows reserved, and never signs it again', () => {
