@@ -858,3 +858,146 @@ test('[协议50·复核T13] 未待机时非队首请求不放行，队列不变'
 	assert.deepEqual(g.waitingOrder(), ['B', 'C'])
 	assert.deepEqual(g.snapshot(), { active: false, since: null })
 })
+
+// ---- J985 H5③: an uncapped head (capWei null) is released in standby without a window. Other heads are unchanged.
+
+test('[协议50·J985·H5③] 待机中队首为无上限请求（无名额）：直接放行，不占名额，待机状态与窗口不变', () => {
+	const g = newGate()
+	admitCl(g, 'N', null)
+	admitCl(g, 'B', CAP_003)
+	narrow(leaseCl(g, T0, 'B', CAP_003, CAP_003 + 1n), 'hold')
+	const at = T0 + MIN
+	const d = narrow(leaseCl(g, at, 'N', null, CAP_005), 'lease')
+	assert.equal(d.slot, 'none')
+	assert.deepEqual(d.relaxes, [])
+	assert.deepEqual(g.snapshot(), { active: true, since: T0 })
+	assert.deepEqual(g.markBroadcast({ now: at, requestId: 'N', purpose: 'first' }), {
+		consumed: false,
+		reason: 'no_reservation',
+		nextSlotAt: T0 + 5 * MIN,
+	})
+	// The window is untouched: B still gets the window at 5:00 as usual.
+	const due = narrow(leaseCl(g, T0 + 5 * MIN, 'B', CAP_003, CAP_003 + 1n), 'lease')
+	assert.equal(due.slot, 'reserved')
+})
+
+test('[协议50·J985·H5③] 待机中队首为无上限请求，他人持有未消耗名额：无上限队首仍直接放行，不动他人名额', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	admitCl(g, 'N', null)
+	admitCl(g, 'B', CAP_003)
+	narrow(leaseCl(g, T0, 'B', CAP_003, CAP_003 + 1n), 'hold')
+	const at = T0 + 5 * MIN
+	// A is the capped head and takes the 5:00 window, so N becomes the head with A's window still unconsumed.
+	narrow(leaseCl(g, at, 'A', CAP_003, CAP_003 + 1n), 'lease')
+	const n = narrow(leaseCl(g, at, 'N', null, CAP_005), 'lease')
+	assert.equal(n.slot, 'none')
+	assert.deepEqual(n.relaxes, [])
+	assert.deepEqual(g.snapshot(), { active: true, since: T0 })
+	assert.deepEqual(g.markBroadcast({ now: at, requestId: 'N', purpose: 'first' }), {
+		consumed: false,
+		reason: 'no_reservation',
+		nextSlotAt: T0 + 5 * MIN,
+	})
+	// A still holds its window and consumes it on its own first broadcast.
+	assert.deepEqual(g.markBroadcast({ now: at + 3_000, requestId: 'A', purpose: 'first' }), {
+		consumed: true,
+		reason: 'consumed',
+		nextSlotAt: at + 3_000 + 5 * MIN,
+	})
+})
+
+test('[协议50·J985·H5③] 待机中队首为有上限请求：维持原行为，未到窗口待机，到窗口预留放行，名额持有时他人被挡', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	admitCl(g, 'B', CAP_003)
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003 + 1n), 'hold')
+	const early = narrow(leaseCl(g, T0 + MIN, 'A', CAP_003, CAP_003 + 1n), 'hold')
+	assert.equal(early.reason, 'gas_standby')
+	assert.equal(early.nextSlotAt, T0 + 5 * MIN)
+	const due = narrow(leaseCl(g, T0 + 5 * MIN, 'A', CAP_003, CAP_003 + 1n), 'lease')
+	assert.equal(due.slot, 'reserved')
+	const blocked = narrow(leaseCl(g, T0 + 5 * MIN, 'B', CAP_003, CAP_003 + 1n), 'hold')
+	assert.equal(blocked.reason, 'slot_reserved')
+})
+
+test('[协议50·J985·H5③] 补款（无视 gas）不入本队列：待机中补款的决定与复核均 outside_gate，不占名额，待机状态与窗口不变', () => {
+	const g = newGate()
+	admitCl(g, 'X', CAP_003)
+	narrow(leaseCl(g, T0, 'X', CAP_003, CAP_003 + 1n), 'hold')
+	const topupDecision = g.decideLease({
+		now: T0 + MIN,
+		requestId: 'X',
+		lane: 'topup',
+		source: 'cl_normal',
+		capWei: CAP_003,
+		marketPriceWei: CAP_003 + 1n,
+	})
+	assert.equal(narrow(topupDecision, 'outside_gate').reason, 'lane_not_queued')
+	const topupSign = g.recheckBeforeSign({
+		now: T0 + MIN,
+		requestId: 'X',
+		lane: 'topup',
+		source: 'cl_normal',
+		capWei: CAP_003,
+		marketPriceWei: CAP_003 + 1n,
+	})
+	assert.equal(narrow(topupSign, 'outside_gate').reason, 'lane_not_queued')
+	assert.deepEqual(g.snapshot(), { active: true, since: T0 })
+	assert.equal(narrow(leaseCl(g, T0 + MIN, 'X', CAP_003, CAP_003 + 1n), 'hold').nextSlotAt, T0 + 5 * MIN)
+	const due = narrow(leaseCl(g, T0 + 5 * MIN, 'X', CAP_003, CAP_003 + 1n), 'lease')
+	assert.equal(due.slot, 'reserved')
+})
+
+test('[协议50·J985·H5③] 签前复核：待机中无上限已租请求直接签发，不占名额、不退回', () => {
+	const g = newGate()
+	admitCl(g, 'N', null)
+	narrow(leaseCl(g, T0, 'N', null, CAP_005), 'lease')
+	admitCl(g, 'B', CAP_003)
+	narrow(leaseCl(g, T0, 'B', CAP_003, CAP_003 + 1n), 'hold')
+	const r = narrow(signCl(g, T0 + MIN, 'N', null, CAP_005), 'sign')
+	assert.equal(r.slot, 'none')
+	assert.deepEqual(r.relaxes, [])
+	assert.deepEqual(g.waitingOrder(), ['B'])
+	assert.deepEqual(g.snapshot(), { active: true, since: T0 })
+})
+
+test('[协议50·J985·H5③] 无上限队首的否决照旧优先：STOP、锁定、线待机先于待机放行，否决不改变待机状态', () => {
+	const g = newGate()
+	admitCl(g, 'N', null)
+	admitCl(g, 'B', CAP_003)
+	narrow(leaseCl(g, T0, 'B', CAP_003, CAP_003 + 1n), 'hold')
+	const at = T0 + MIN
+	assert.equal(narrow(leaseCl(g, at, 'N', null, CAP_005, { stop: true }), 'hold').reason, 'stop')
+	assert.equal(narrow(leaseCl(g, at, 'N', null, CAP_005, { locked: true }), 'hold').reason, 'locked')
+	assert.equal(narrow(leaseCl(g, at, 'N', null, CAP_005, { lineStandby: true }), 'hold').reason, 'line_standby')
+	assert.deepEqual(g.snapshot(), { active: true, since: T0 })
+	assert.deepEqual(g.waitingOrder(), ['N', 'B'])
+})
+
+test('[协议50·J985·H5③] 无上限已租请求签前复核的否决照旧优先：锁定、线待机原样退回，不因待机放行', () => {
+	const g = newGate()
+	admitCl(g, 'N1', null)
+	admitCl(g, 'N2', null)
+	admitCl(g, 'B', CAP_003)
+	narrow(leaseCl(g, T0, 'N1', null, CAP_005), 'lease')
+	narrow(leaseCl(g, T0, 'N2', null, CAP_005), 'lease')
+	narrow(leaseCl(g, T0, 'B', CAP_003, CAP_003 + 1n), 'hold')
+	const locked = narrow(signCl(g, T0 + MIN, 'N1', null, CAP_005, { locked: true }), 'requeue')
+	assert.equal(locked.reason, 'locked')
+	assert.deepEqual(g.waitingOrder(), ['N1', 'B'])
+	const lineStandby = narrow(signCl(g, T0 + MIN, 'N2', null, CAP_005, { lineStandby: true }), 'requeue')
+	assert.equal(lineStandby.reason, 'line_standby')
+	assert.deepEqual(g.waitingOrder(), ['N1', 'N2', 'B'])
+})
+
+test('[协议50·J985·H5③] 无上限请求不在队首时不越过队首：待机中非队首的无上限请求不放行，队列不变', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	admitCl(g, 'N', null)
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003 + 1n), 'hold')
+	assert.equal(narrow(leaseCl(g, T0 + MIN, 'N', null, CAP_005), 'hold').reason, 'not_head')
+	assert.equal(narrow(leaseCl(g, T0 + 5 * MIN, 'N', null, CAP_005), 'hold').reason, 'not_head')
+	assert.deepEqual(g.waitingOrder(), ['A', 'N'])
+	assert.deepEqual(g.snapshot(), { active: true, since: T0 })
+})
