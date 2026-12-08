@@ -48,6 +48,7 @@ import { openClaimStopObservation, type ClaimStopObservationLease } from './clai
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { WalletCluster, type ClusterLease } from './walletCluster'
 import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
+import { CL_PAYMENT_LINE, ClLineGate } from './clLineGate'
 
 /** A settlement child prepared inside the job scope and ready for a cluster lease. */
 type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint>; qualificationVersion: number; atCeiling?: boolean }
@@ -106,6 +107,8 @@ export class SignerService {
 	private readonly clPool?: ClSignerPool
 	private clWorker?: ReturnType<typeof setInterval>
 	private clWorkerCursor = 0
+	/** Unified CL payment line gate (protocol 49). Memory only: a new service is a process restart and holds nothing. */
+	private readonly clLineGate = new ClLineGate()
 	private readonly clActiveChildren = new Set<string>()
 	private readonly clGasRefusalRecovery = new Set<string>()
 	/** FIFO lease of settlement wallets. Completion is watched in the cluster, not inside the job scope. */
@@ -162,6 +165,8 @@ export class SignerService {
 			catch (error) { this.audit.write({ event: 'cl.admission.unavailable', reason: (error as Error).message }) }
 		}
 		this.txm.setClAdmission(this.clAdmission, (request) => this.openClStop(request), config.clScopeStop === true)
+		// Gate reopened: the cluster re-evaluates its FIFO at once (protocol 49: reopening resumes the queue).
+		this.txm.setClLineGate(this.clLineGate, () => this.clCluster?.wake())
 		this.txm.setClDailyBudgetResolver((record) => {
 			const grant = this.policy.grant(record.client, record.array, record.chainId)
 			const configured = grant.dailyGasBudgetWei?.[String(record.chainId)]
@@ -284,6 +289,7 @@ export class SignerService {
 	start(): void {
 		// Poll receipts only. Rebroadcast and the gas keeper stay off until unlock().
 		this.txm.start()
+		this.clLineGate.invalidateInFlight(Date.now())
 		if (this.guardedClIngress) this.clPool?.start()
 		if (this.guardedClIngress && this.clPool && this.clAdmission && !this.clWorker) {
 			this.clCluster ??= this.createClCluster(this.clPool)
@@ -295,6 +301,8 @@ export class SignerService {
 
 	stop(): void {
 		this.txm.stop()
+		// Lifecycle reset (protocol 49): in-flight rechecks are discarded and the next one is a minute away. Held faults stay held.
+		this.clLineGate.invalidateInFlight(Date.now())
 		this.clPool?.stop()
 		if (this.clWorker) clearInterval(this.clWorker)
 		this.clWorker = undefined
@@ -360,6 +368,7 @@ export class SignerService {
 		this.hd = hd
 		this.pmAddress = getAddress(reg.pm)
 		this.state = 'unlocked'
+		this.clLineGate.invalidateInFlight(Date.now())
 		this.failedUnlocks = 0
 		this.nextUnlockAt = 0
 		this.audit.write({ event: 'unlock.ok', pm: reg.pm, registryHash: canonicalHash(reg) })
@@ -376,6 +385,7 @@ export class SignerService {
 		this.hd?.wipe()
 		this.hd = null
 		if (this.state === 'unlocked') this.state = 'locked'
+		this.clLineGate.invalidateInFlight(Date.now())
 		this.audit.write({ event: 'lock', reason })
 	}
 
@@ -405,6 +415,8 @@ export class SignerService {
 		if (this.config.clScopeStop !== true) reasons.push('scope-stop-disabled')
 		if (!this.clPolicyShape().batch) reasons.push('batch-policy-not-canonical')
 		if (cluster === undefined) reasons.push('cluster-not-started')
+		// Protocol 49: a held payment line adds reason 'line' (withdrawReady and fullyReady already require no reasons). No top-level field.
+		reasons.push(...this.clLineGate.readinessReasons(CL_PAYMENT_LINE))
 		return {
 			wallets: readiness.wallets,
 			withdrawReady: readiness.withdrawReady && reasons.length === 0,
@@ -864,6 +876,10 @@ export class SignerService {
 		const stop = this.withdrawStop(() => this.openClStop(stopRequest,false))
 		try { await this.recheckStop(stop) }
 		finally { stop.close() }
+		// Protocol 49, reject_intake: a new settlement is refused while the payment line is held. A job the admission ledger already knows is a replay.
+		if (!this.clLineGate.decide(CL_PAYMENT_LINE, 'intake').allow && this.clAdmission!.jobStatus(reservation).status === 'UNKNOWN') {
+			throw denied('CL payment line is held; new intake is refused', { reason: 'line' })
+		}
 		const refusal = await work.effect('cl-admission:' + reservation.paymentKey, () => {
 			try {
 				this.clAdmission!.acceptJob(reservation,call,rows,() => this.takeRate(client,p.keyArray,decision.grant.rate),authentication,
@@ -963,6 +979,8 @@ export class SignerService {
 		// The STOP check awaited, so duplicate and capacity are decided again on the synchronous path that queues the request.
 		const again = this.clWithdrawQueued.get(seen)
 		if (again) return sameRequest(again)
+		// Protocol 49, reject_intake: a new withdrawal is refused while the payment line is held. The replays above were answered before this point.
+		if (!this.clLineGate.decide(CL_PAYMENT_LINE, 'intake').allow) throw denied('CL payment line is held; new intake is refused', { reason: 'line' })
 		if (this.clWithdrawPending >= CL_WITHDRAW_PENDING_MAX) throw new SignerError(ErrorCode.QUEUE_FULL, 'CL withdraw queue is full; retry the same key later')
 		const ceiling = BigInt(decision.maxGas)
 		const price = decision.grant.maxGasPriceGwei?.[String(chainId)]
@@ -1516,7 +1534,8 @@ export class SignerService {
 			},
 			// Queued requests are not leased while the CL scope is stopped. The admission generation is null unless the fence is open.
 			// No wallet is leased while the cluster top-up switch is off, since no cluster wallet could be topped up.
-			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined && this.clStop.admissionGeneration() !== null && this.config.clSignerPool?.clusterTopUp === true,
+			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined && this.clStop.admissionGeneration() !== null && this.config.clSignerPool?.clusterTopUp === true &&
+				this.clLineGate.decide(CL_PAYMENT_LINE, 'lease').allow,
 			audit: (event) => this.audit.write(event as never),
 			// Q_sign is evaluated on queue events only: every enqueue and lease of a cluster request reports here.
 			queueChanged: () => pool.noteQueue(),
@@ -2292,8 +2311,13 @@ export class SignerService {
 	}
 
 	clScopeStopStatus() { return this.requireClScopeStop().status(() => this.txm.clScopeCoverage()) }
-	requestClScopeStop() { return this.requireClScopeStop().request(() => this.txm.clScopeCoverage()) }
+	requestClScopeStop() {
+		// STOP switch: in-flight line rechecks from before it are discarded (protocol 49 lifecycle reset).
+		this.clLineGate.invalidateInFlight(Date.now())
+		return this.requireClScopeStop().request(() => this.txm.clScopeCoverage())
+	}
 	releaseClScopeStop(generation: string) {
+		this.clLineGate.invalidateInFlight(Date.now())
 		if (this.config.clAdmission && (!this.clAdmission || !this.guardedClIngress?.isListening() || !this.hasGuardedClPolicy())) throw denied('CL payment ingress is unverified; scope remains stopped')
 		return this.requireClScopeStop().release(generation, async () => {
 			const evidence = await this.txm.clScopeCoverage()

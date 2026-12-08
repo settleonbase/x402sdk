@@ -715,6 +715,24 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent') {
 	return { completed, signedGas, broadcasts, stopChecks: () => stopChecks, signingIntents: () => signingIntents }
 }
 
+test('R8: a child send that spans a FIFO refresh signs the live leased limit and never reports NO_IDLE_KEY', async (t) => {
+	const run = await replacedGasRun(t, 'child')
+	const outcome = await run.completed
+	assert.doesNotMatch(String(outcome), /NO_IDLE_KEY/, 'R8: a refresh inside the send must not refuse the leased child with NO_IDLE_KEY')
+	assert.equal(outcome, true, 'R8: the FIFO child completes once the live leased limit is used')
+	assert.deepEqual(run.signedGas, [150_000n], 'R8: the signed gasLimit is the live leasedLimits value (150,000), not the lease-time plan.limits value (100,000)')
+	assert.equal(run.broadcasts.length, 1)
+})
+
+test('R8: a legacy parent send that spans a FIFO refresh signs the live leased limit and never reports NO_IDLE_KEY', async (t) => {
+	const run = await replacedGasRun(t, 'parent')
+	const outcome = await run.completed
+	assert.doesNotMatch(String(outcome), /NO_IDLE_KEY/, 'R8: a refresh inside the send must not refuse the leased legacy parent with NO_IDLE_KEY')
+	assert.equal(outcome, true, 'R8: the FIFO legacy parent completes once the live leased limit is used')
+	assert.deepEqual(run.signedGas, [150_000n], 'R8: the signed gasLimit is the live leasedLimits value (150,000), not the lease-time plan.limits value (100,000)')
+	assert.equal(run.broadcasts.length, 1)
+})
+
 test('the settlement child rechecks a replaced gas map at key use', async (t) => {
 	const run = await replacedGasRun(t, 'child')
 	assert.equal(await run.completed, true, 'the FIFO child completes once the live estimate is used')
