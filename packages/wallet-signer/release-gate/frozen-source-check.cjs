@@ -3,13 +3,13 @@
 // Frozen-source check for the wallet-signer formal build (CL signer).
 // Run it on a git archive export of the pushed commit. It reads the export and writes only under --work, an empty
 // directory outside the export. Every edit happens on copies.
-// Usage: node packages/wallet-signer/release-gate/frozen-source-check.cjs <exported root> --work <empty directory outside the export>
+// Usage: node packages/wallet-signer/release-gate/frozen-source-check.cjs <exported root> --work <empty directory outside the export> [--toolchain <npm-ci directory>]
 // Checks:
 //   0  release-gate pins (GATE.expected.sha256) match the export
 //   1  closure and marker coverage (gate.cjs check 1) on a copy of the package
 //   2  strip and rescan (gate.cjs check 2) on the copy
 //   3  formal build, service switches and dependency locks (gate.cjs check 3) on the copy
-//   4  negative controls NC1-NC26: each planted defect on its own copy must be reported by the detectors
+//   4  negative controls NC1-NC28: each planted defect on its own copy must be reported by the detectors
 //   Check 1 resolves typescript from the export's package directory (the --work copy has no node_modules). An
 //   unresolvable typescript is a FAIL, never a skip (NC10 plants this case).
 // Exit codes: 0 RESULT PASS, 1 RESULT FAIL, 2 usage error or unreadable input. The last line is always RESULT.
@@ -24,6 +24,27 @@ const readRegistry = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'release
 const firstClosure = (dir) => readRegistry(dir).closure[0]
 const appendToSrc = (dir, rel, line) => fs.appendFileSync(path.join(dir, 'src', rel), `\n${line}\n`)
 const writeLock = (file, lock) => fs.writeFileSync(file, `${JSON.stringify(lock, null, 2)}\n`)
+function toolchainWithoutTypeScript(parent, toolchain) {
+	const missing = path.join(path.dirname(parent), 'nc10-install-without-typescript')
+	const sourceModules = path.join(toolchain, 'node_modules')
+	fs.mkdirSync(missing)
+	const missingModules = path.join(missing, 'node_modules')
+	fs.mkdirSync(missingModules)
+	const link = (source, destination) => {
+		const stat = fs.lstatSync(source)
+		fs.symlinkSync(source, destination, stat.isDirectory() ? 'dir' : 'file')
+	}
+	for (const name of fs.readdirSync(sourceModules)) {
+		if (name === 'typescript') continue
+		const source = path.join(sourceModules, name)
+		const destination = path.join(missingModules, name)
+		if (name === '@types' && fs.lstatSync(source).isDirectory()) {
+			fs.mkdirSync(destination)
+			for (const child of fs.readdirSync(source)) link(path.join(source, child), path.join(destination, child))
+		} else link(source, destination)
+	}
+	return missing
+}
 
 // Wrap the production anchor line in a marker pair: the stripped output then lacks the anchor.
 function wrapAnchor(dir) {
@@ -56,7 +77,8 @@ const SCENARIOS = [
 		id: 'NC3',
 		text: 'production anchor placed inside a marker is reported',
 		plant: (dir) => wrapAnchor(dir),
-		expect: (t) => t.includes('production anchor missing'),
+		checkOnly: 2,
+		expect: (t) => t.includes('check=2') && t.includes('production anchor missing') && t.includes('main.ts'),
 	},
 	{
 		id: 'NC4',
@@ -108,13 +130,10 @@ const SCENARIOS = [
 		text: 'typescript not resolvable from the export package: check 1 fails, not skipped',
 		// Planted by removing the node_modules link of the fixture. In the in-loop run the cross-check resolves
 		// typescript from an empty directory instead, so the same failure is reached without touching the export.
-		plant: (dir) => fs.rmSync(path.join(dir, 'node_modules'), { force: true }),
-		tsFrom: (dir) => {
-			const empty = path.join(path.dirname(dir), 'nc10-no-typescript')
-			fs.mkdirSync(empty, { recursive: true })
-			return empty
-		},
-		expect: (t) => t.includes('TypeScript closure cross-check cannot run'),
+		plant: (dir) => {},
+		checkOnly: 1,
+		tsFrom: (dir, toolchain) => toolchainWithoutTypeScript(dir, toolchain),
+		expect: (t) => t.includes('check=1') && t.includes('TypeScript closure cross-check cannot run: typescript is not resolvable'),
 	},
 	{
 		id: 'NC11',
@@ -127,13 +146,15 @@ const SCENARIOS = [
 			const token = reg.excludedTokens.find((t) => !own.has(t))
 			fs.appendFileSync(path.join(dir, 'release-gate', 'frozen-source-check.cjs'), `\nconst nc11 = '${token}' // NCPLANT11\n`)
 		},
-		expect: (t) => /NCPLANT11/.test(t) && t.includes('unregistered detector literal'),
+		checkOnly: 1,
+		expect: (t) => t.includes('check=1') && /NCPLANT11/.test(t) && t.includes('unregistered detector literal: release-gate/frozen-source-check.cjs'),
 	},
 	{
 		id: 'NC12',
 		text: 'a registered detector literal moved into the product path is reported (waiver is bound to the detector path)',
-		plant: (dir) => fs.writeFileSync(path.join(dir, 'src', 'NCPLANT12.ts'), "export const nc12 = 'allowUnsafeTestInit' // NCPLANT12\n"),
-		expect: (t) => /NCPLANT12/.test(t) && t.includes('known test hook outside a marker'),
+		plant: (dir) => appendToSrc(dir, firstClosure(dir), "const nc12 = 'allowUnsafeTestInit' // NCPLANT12"),
+		checkOnly: 1,
+		expect: (t) => t.includes('check=1') && t.includes('NCPLANT12') && t.includes('known test hook outside a marker') && /src\/.+?:\d+/.test(t),
 	},
 	{
 		id: 'NC13',
@@ -142,7 +163,8 @@ const SCENARIOS = [
 			fs.mkdirSync(path.join(dir, 'release'), { recursive: true })
 			fs.writeFileSync(path.join(dir, 'release', 'NCPLANT13.sh'), '#!/bin/bash\nnode build.js --unsafe-test-init # NCPLANT13\n')
 		},
-		expect: (t) => /NCPLANT13/.test(t) && t.includes('carries a QA switch'),
+		checkOnly: 3,
+		expect: (t) => t.includes('check=3') && /release\/NCPLANT13\.sh:\d+/.test(t) && t.includes('carries a QA switch'),
 	},
 	{
 		id: 'NC14',
@@ -193,7 +215,8 @@ const SCENARIOS = [
 			const file = path.join(dir, 'src', firstClosure(dir))
 			fs.appendFileSync(file, `\n${reg.markers.begin}\nconst nc18 = 1 // NCPLANT18\n${reg.markers.end}\n`)
 		},
-		expect: (t) => /NCPLANT18/.test(t) || t.includes('unregistered marker segment'),
+		checkOnly: 1,
+		expect: (t) => t.includes('check=1') && /unregistered marker segment: [^ ]+ holds 1 span\(s\)/.test(t),
 	},
 	{
 		id: 'NC19',
@@ -209,7 +232,8 @@ const SCENARIOS = [
 			reg.markerSegments[0].sha256 = gate.sha256(file)
 			fs.writeFileSync(path.join(dir, 'release-gate', 'exclusion-list.json'), `${JSON.stringify(reg, null, 2)}\n`)
 		},
-		expect: (t) => t.includes('removed line count mismatch'),
+		checkOnly: 1,
+		expect: (t) => t.includes('check=1') && /removed line count mismatch: [^ ]+ registered \d+, found \d+/.test(t),
 	},
 	{
 		id: 'NC20',
@@ -258,18 +282,32 @@ const SCENARIOS = [
 		plant: (dir) => fs.writeFileSync(path.join(dir, 'test', 'NCPLANT26.test.ts'), "const nc26 = 'b9fix2-'\n"),
 		expect: (t) => /NCPLANT26/.test(t) && t.includes('internal number'),
 	},
+	{
+		id: 'NC27',
+		text: 'a camel-case embedded mock identifier (LabMockPool) in a production file outside a marker is reported',
+		plant: (dir) => appendToSrc(dir, firstClosure(dir), 'export class LabMockPool {} // NCPLANT27'),
+		expect: (t) => /NCPLANT27/.test(t) && t.includes('[mock]'),
+	},
+	{
+		id: 'NC28',
+		text: 'import x = require() of a non-product package in a production file is reported as an undeclared runtime import',
+		plant: (dir) => appendToSrc(dir, firstClosure(dir), "import qaProbe = require('typescript')"),
+		expect: (t) => t.includes('runtime import is not a declared product dependency') && t.includes(': typescript'),
+	},
 ]
 
 function main(argv) {
 	const workAt = argv.indexOf('--work')
+	const toolchainAt = argv.indexOf('--toolchain')
 	const rootArg = argv[0] && argv[0] !== '--work' ? argv[0] : ''
 	const usage = (msg) => {
 		process.stderr.write(`frozen-source-check: ${msg}\n`)
 		process.exitCode = 2
 	}
-	if (!rootArg || workAt < 0 || !argv[workAt + 1]) return usage('usage: frozen-source-check.cjs <exported root> --work <empty directory outside the export>')
+	if (!rootArg || workAt < 0 || !argv[workAt + 1]) return usage('usage: frozen-source-check.cjs <exported root> --work <empty directory outside the export> [--toolchain <npm-ci directory>]')
 	const root = path.resolve(rootArg)
 	const work = path.resolve(argv[workAt + 1])
+	const toolchain = toolchainAt >= 0 && argv[toolchainAt + 1] ? path.resolve(argv[toolchainAt + 1]) : path.join(root, 'packages', 'wallet-signer')
 	const pkg = path.join(root, 'packages', 'wallet-signer')
 	const gateDir = path.join(pkg, 'release-gate')
 	if (!fs.existsSync(path.join(pkg, 'src')) || !fs.existsSync(gateDir)) return usage('not found in export: packages/wallet-signer (src, release-gate)')
@@ -282,6 +320,7 @@ function main(argv) {
 	for (const f of gate.walk(gateDir)) say(`release-gate file sha256 ${f}: ${gate.sha256(path.join(gateDir, f))}`)
 	say('scan exclusions: node_modules and dist (build products); release-gate files are judged by the detector literal registry')
 	say(`work directory: ${work}`)
+	say(`TypeScript toolchain: ${toolchain}`)
 
 	const results = []
 	const record = (id, label, summary, problems) => {
@@ -298,7 +337,7 @@ function main(argv) {
 		recursive: true,
 		filter: (src) => !/(^|\/)(node_modules|dist)(\/|$)/.test(path.relative(pkg, src).split(path.sep).join('/')),
 	})
-	for (const r of gate.runAll(copy, { tsFrom: pkg }).filter((x) => x.id >= 1)) record(r.id, r.label, r.summary, r.problems)
+	for (const r of gate.runAll(copy, { tsFrom: toolchain }).filter((x) => x.id >= 1)) record(r.id, r.label, r.summary, r.problems)
 
 	const ncRows = []
 	for (const sc of SCENARIOS) {
@@ -308,15 +347,25 @@ function main(argv) {
 		let evidence = ''
 		try {
 			sc.plant(dir)
-			const problems = gate.runAll(dir, { tsFrom: sc.tsFrom ? sc.tsFrom(dir) : pkg }).flatMap((r) => r.problems)
-			caught = sc.expect(problems.join('\n'))
-			evidence = problems.find((p) => sc.expect(p)) || ''
+			let checkedRows
+			if (sc.id === 'NC10') {
+				const positive = gate.checkCoverage(gate.loadContext(dir), { tsFrom: toolchain })
+				if (positive.problems.length) throw new Error(`valid lock installation baseline failed check 1: ${positive.problems.join('; ')}`)
+				checkedRows = [gate.checkCoverage(gate.loadContext(dir), { tsFrom: sc.tsFrom(dir, toolchain) })]
+			} else if (sc.checkOnly === 1) checkedRows = [gate.checkCoverage(gate.loadContext(dir), { tsFrom: sc.tsFrom ? sc.tsFrom(dir) : toolchain })]
+			else if (sc.checkOnly === 2) checkedRows = [gate.checkStripped(gate.loadContext(dir), { tsFrom: toolchain })]
+			else if (sc.checkOnly === 3) checkedRows = [gate.checkSwitches(gate.loadContext(dir))]
+			else checkedRows = gate.runAll(dir, { tsFrom: toolchain })
+			const problems = checkedRows.flatMap((r) => r.problems)
+			const diagnosticText = checkedRows.map((r) => `check=${r.id} ${r.label}`).concat(problems.map((p) => `check=${checkedRows.find((r) => r.problems.includes(p))?.id} ${p}`)).join('\n')
+			caught = sc.expect(diagnosticText)
+			evidence = problems.find((p) => diagnosticText.includes(p) && sc.expect(`check=${checkedRows.find((r) => r.problems.includes(p))?.id} ${p}`)) || ''
 		} catch (e) {
-			evidence = `plant or run failed: ${e.message}`
+			evidence = `facility error, not a captured defect: ${e.message}`
 		}
 		ncRows.push({ sc, caught, evidence })
-		say(`${sc.id} ${sc.text}: ${caught ? 'caught' : 'MISSED'} ${caught ? 'PASS' : 'FAIL'}`)
-		if (evidence) detail(`evidence ${sc.id}: ${evidence}`)
+		say(`${sc.id} ${sc.text}: expected=${sc.expectation || 'target diagnostic'} actual=${caught ? 'captured' : 'miss/facility-error'} diagnostics=${evidence ? 1 : 0} ${caught ? 'PASS' : 'FAIL'}`)
+		if (evidence) detail(`target diagnostic ${sc.id}: ${evidence}`)
 	}
 	const missed = ncRows.filter((r) => !r.caught).map((r) => `${r.sc.id} MISSED`)
 	record(4, 'negative controls', `${ncRows.length - missed.length} of ${SCENARIOS.length} planted defects caught`, missed)
