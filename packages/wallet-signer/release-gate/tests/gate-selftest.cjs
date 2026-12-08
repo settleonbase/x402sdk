@@ -125,7 +125,7 @@ function writeFixture(root) {
 	put('package.json', fs.readFileSync(path.join(PKG, 'package.json'), 'utf8'))
 	put('package-lock.json', fs.readFileSync(path.join(PKG, 'package-lock.json'), 'utf8'))
 	put('frozen-qa-check.cjs', fs.readFileSync(path.join(PKG, 'frozen-qa-check.cjs'), 'utf8'))
-	for (const f of ['strip-marked.cjs', 'gate.cjs', 'frozen-source-check.cjs', 'tests/gate-selftest.cjs', 'tests/frozen-qa-check-selftest.cjs']) {
+	for (const f of ['strip-marked.cjs', 'gate.cjs', 'count-diag.cjs', 'frozen-source-check.cjs', 'tests/gate-selftest.cjs', 'tests/frozen-qa-check-selftest.cjs']) {
 		put(`release-gate/${f}`, fs.readFileSync(path.join(GATE_DIR, f), 'utf8'))
 	}
 	for (const rel of ['release/build-release.sh', 'release/RELEASE-NOTES.txt', 'scripts/checkNoWebSocket.mjs']) {

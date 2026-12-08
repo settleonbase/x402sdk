@@ -634,7 +634,7 @@
 			"file": "gate.cjs",
 			"literal": "@qa-",
 			"count": 3,
-			"sha256": "db15169efc4984e20adb26f22908f6ad10acca0522e3400d6c475498180ce0e0",
+			"sha256": "ca0bee930113a82863548db9c8cd01353b79bf829803a1a4268906c97d1b9600",
 			"reason": "Detector text: the malformed-marker guard in scanMarkers and the marker-pair guards in checkCoverage that compare the registry markers with the literal pair. Detector code only; it is not in the product build graph."
 		},
 		{
@@ -648,14 +648,14 @@
 			"file": "tests/gate-selftest.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 2,
-			"sha256": "e09ea26060ac1ccab6a27f891ea61e57bdf71fd13db044d683e31d41a17a5954",
+			"sha256": "c298290b8401ec93c63feedbb4d1d080036aa132f6f6348a52bb8eeef05da62d",
 			"reason": "Self-test fixture text: the QA-variant main.ts written into a temporary fixture that is removed before exit. Never product code."
 		},
 		{
 			"file": "tests/gate-selftest.cjs",
 			"literal": "@qa-",
 			"count": 8,
-			"sha256": "e09ea26060ac1ccab6a27f891ea61e57bdf71fd13db044d683e31d41a17a5954",
+			"sha256": "c298290b8401ec93c63feedbb4d1d080036aa132f6f6348a52bb8eeef05da62d",
 			"reason": "Self-test fixture marker lines and the stripper assertions for nested, unclosed and pure-deletion marker text. Written only into temporary fixtures; never product code."
 		},
 		{
@@ -669,7 +669,7 @@
 			"file": "frozen-qa-check.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 1,
-			"sha256": "13706465c067014c513f1a34783d584f77e9d08efab3f68476d890ea67329628",
+			"sha256": "196c647d739eed21be1cdd540698aa21d3602bc57dd17c89f90e800b510076bb",
 			"reason": "Exact checker self-exclusion fixture literal: the registered production QA token is selected for isolated NC-A/NC-B copies and is never emitted or loaded by the signer product."
 		}
 	]

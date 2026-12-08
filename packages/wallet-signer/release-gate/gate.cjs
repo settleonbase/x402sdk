@@ -33,6 +33,7 @@ const PIN_FILE = 'GATE.expected.sha256'
 // Pinned files, relative to the package root. Changing any of them voids the pin until it is re-registered.
 const PINNED = [
 	'frozen-qa-check.cjs',
+	'release-gate/count-diag.cjs',
 	'release-gate/exclusion-list.json',
 	'release-gate/gate.cjs',
 	'release-gate/strip-marked.cjs',

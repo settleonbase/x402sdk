@@ -14,6 +14,7 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawn } = require('node:child_process')
 const { REF_CODES, validateRemoteRef } = require('./release-gate/report-contract.cjs')
+const { countDiag } = require('./release-gate/count-diag.cjs')
 // 固定已核工具绝对路径（P1 残余）：不随调用方 PATH 解析；入口启动时逐一核存在，缺失即失败关闭。
 const GIT_BIN = '/usr/bin/git'
 const TAR_BIN = '/usr/bin/tar'
@@ -376,10 +377,6 @@ function validateNpmCiInstall(toolchain, archivePkg, attestationFile) {
 function gateResults(gate, pkg, toolchain) { return gate.runAll(pkg, { tsFrom: toolchain }) }
 function printControl(id, target, expected, actual, passed, detail = '') {
 	say(`${id} location=${target} expected=${expected} actual=${actual} ${passed ? 'PASS' : 'FAIL'}${detail ? `; ${detail}` : ''}`)
-}
-// 判分纯函数：统计 id 相同且文本包含 text 的诊断行数。仅供判分，不是注入口。
-function countDiag(rows, id, text) {
-	return rows.filter((r) => r.id === id && r.text.includes(text)).length
 }
 async function runInternalControls({ packageDir, toolchain, gate, registry, tempRoot, args, repo, env, archivePkg, attestationFile }) {
 	const controls = []
@@ -844,4 +841,4 @@ if (require.main === module) {
 		process.exitCode = 1
 	})
 }
-module.exports = { CHECKER_VERSION, GIT_BIN, TAR_BIN, NPM_CLI, FIXED_SERVICES, run, safeEnv, countDiag, parseTree, verifyArchiveTree, objectBlobOid, objectOid, archiveDigest, validateNpmCiInstall, treeDigest, runEntry, gitRemote, gitRemoteReadback, assertFixedToolsPresent }
+module.exports = { CHECKER_VERSION, GIT_BIN, TAR_BIN, NPM_CLI, FIXED_SERVICES, run, safeEnv, parseTree, verifyArchiveTree, objectBlobOid, objectOid, archiveDigest, validateNpmCiInstall, treeDigest, runEntry, gitRemote, gitRemoteReadback, assertFixedToolsPresent }

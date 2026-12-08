@@ -13,6 +13,7 @@ const { spawnSync } = require('node:child_process')
 
 const CHECKER = path.resolve(__dirname, '..', '..', 'frozen-qa-check.cjs')
 const REPORT_CONTRACT = path.resolve(__dirname, '..', 'report-contract.cjs')
+const COUNT_DIAG = path.resolve(__dirname, '..', 'count-diag.cjs')
 const CHECKER_REL = 'packages/wallet-signer/frozen-qa-check.cjs'
 const REGISTRY_REL = 'packages/wallet-signer/release-gate/exclusion-list.json'
 const say = (s) => process.stdout.write(`[qcsr6-acceptance] ${s}\n`)
@@ -69,10 +70,10 @@ function cliRun(args, cwd) {
 	return { code: r.status, timedOut: r.error?.code === 'ETIMEDOUT', out: `${r.stdout || ''}${r.stderr || ''}` }
 }
 
-// 判分单测：只检验 countDiag 的计数口径，不运行检查器。
+// 判分单测：直接检验 release-gate/count-diag.cjs 的计数口径，不运行检查器；另以静态断言确认检查器不再导出 countDiag。
 // 每个用例给出期望判定：计数恰为 1 判 PASS（已捕获），其余判 FAIL（未捕获）。
 function runJudges() {
-	const { countDiag } = checker
+	const { countDiag } = require('../count-diag.cjs')
 	const row = (id, text) => ({ id, text })
 	const adminTarget = 'known test hook outside a marker: src/adminServer.ts:'
 	const runtimeTarget = 'runtime dependency target cannot be statically confirmed: src/adminServer.ts:'
@@ -83,6 +84,7 @@ function runJudges() {
 		['NC-A other path counts zero', countDiag([row(1, 'known test hook outside a marker: src/alerts.ts:12: x')], 1, adminTarget), 'FAIL'],
 		['NC-N real gate row counts exactly one', countDiag([row(2, 'runtime dependency target cannot be statically confirmed: src/adminServer.ts:9')], 2, runtimeTarget), 'PASS'],
 		['NC-N old text without src prefix counts zero', countDiag([row(2, 'runtime dependency target cannot be statically confirmed: adminServer.ts:9')], 2, runtimeTarget), 'FAIL'],
+		['NC-A cross-id row with the target text is not counted for id 1', countDiag([row(2, 'known test hook outside a marker: src/adminServer.ts:177: const x = 1')], 1, adminTarget), 'FAIL'],
 	]
 	let failed = 0
 	for (const [name, count, want] of cases) {
@@ -91,6 +93,9 @@ function runJudges() {
 		if (!ok) failed += 1
 		say(`JUDGE ${name} location=countDiag expected=verdict ${want} actual=count=${count} verdict=${verdict} ${ok ? 'PASS' : 'FAIL'}`)
 	}
+	const leaked = Object.prototype.hasOwnProperty.call(checker, 'countDiag')
+	if (leaked) failed += 1
+	say(`JUDGE static checker exports no countDiag location=frozen-qa-check.cjs expected=countDiag not exported actual=countDiag exported=${leaked} ${leaked ? 'FAIL' : 'PASS'}`)
 	say(`JUDGES RESULT ${failed === 0 ? 'PASS' : 'FAIL'} cases=${cases.length} failed=${failed}`)
 	return failed === 0 ? 0 : 1
 }
@@ -195,6 +200,7 @@ async function main(argv) {
 			// 副本须能加载同目录的共用模块，否则会先在 require 处失败而非字节校验处失败。
 			fs.mkdirSync(path.join(copy, 'release-gate'))
 			fs.copyFileSync(REPORT_CONTRACT, path.join(copy, 'release-gate', 'report-contract.cjs'))
+			fs.copyFileSync(COUNT_DIAG, path.join(copy, 'release-gate', 'count-diag.cjs'))
 			const mutated = path.join(copy, 'frozen-qa-check.cjs')
 			fs.writeFileSync(mutated, `${fs.readFileSync(CHECKER, 'utf8')}\n// one-byte checker drift\n`)
 			const r = cliRun([mutated, head, '--remote', remote, '--ref', ref, '--work', work], opts.repo)
