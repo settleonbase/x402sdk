@@ -168,6 +168,12 @@ function loadContext(pkgDir) {
 	}
 }
 
+// A pin path is canonical when it is a plain relative POSIX path: no leading slash,
+// no backslash, no empty, "." or ".." segment.
+function canonicalPinPath(name) {
+	return !name.startsWith('/') && !name.includes('\\') && name.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..')
+}
+
 // Check 0. Pin rows name files relative to the package root.
 function checkPins(pkgDir) {
 	const problems = []
@@ -179,6 +185,8 @@ function checkPins(pkgDir) {
 		for (const row of fs.readFileSync(pinPath, 'utf8').split('\n').filter(Boolean)) {
 			const m = /^([0-9a-f]{64}) [ *](.+)$/.exec(row)
 			if (!m) problems.push(`bad pin row: ${row}`)
+			else if (pinned.has(m[2])) problems.push(`duplicate pin row: ${m[2]}`)
+			else if (!canonicalPinPath(m[2])) problems.push(`non-canonical pin path: ${m[2]}`)
 			else pinned.set(m[2], m[1])
 		}
 	}
@@ -190,6 +198,7 @@ function checkPins(pkgDir) {
 	for (const [name, want] of pinned) {
 		const file = path.join(pkgDir, name)
 		if (!fs.existsSync(file)) problems.push(`pinned file missing: ${name}`)
+		else if (fs.lstatSync(file).isSymbolicLink()) problems.push(`pinned path is a link: ${name}`)
 		else {
 			const got = sha256(file)
 			if (got !== want) problems.push(`pin mismatch: ${name} (pinned ${want}, actual ${got})`)
