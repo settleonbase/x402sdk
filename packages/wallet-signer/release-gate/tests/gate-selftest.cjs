@@ -226,37 +226,25 @@ try {
 		negTs.summary,
 	)
 
-	// Formal build with a linked node_modules: its typescript and @types/node must equal package-lock.json, or the build
-		// is refused before any compile. The fixture lock pins typescript 5.8.3. A tree with 5.9.9 must fail naming both
-		// versions before the frozen-source gate runs. The same tree with the locked version passes the comparison and stops
-		// at the next step, which cannot run in the fixture (its typescript has no compiler), so the failure names that step.
-		const nmBuild = (label, tsVersion) => {
-			const nm = path.join(base, `nm-${label}`)
-			for (const [spec, version] of [['typescript', tsVersion], ['@types/node', '24.9.2']]) {
-				fs.mkdirSync(path.join(nm, spec), { recursive: true })
-				fs.writeFileSync(path.join(nm, spec, 'package.json'), json({ name: spec, version }))
-			}
-			return spawnSync('bash', ['release/build-release.sh'], {
-				cwd: fixturePkg,
-				encoding: 'utf8',
-				timeout: 600000,
-				env: { ...process.env, OUT: path.join(base, `out-${label}`), NM: nm, SOURCE_COMMIT: '0'.repeat(40) },
-			})
-		}
-		const nmBad = nmBuild('ts-mismatch', '5.9.9')
-		const nmBadOut = outputOf(nmBad)
-		check(
-			'negative control: a linked node_modules whose typescript differs from package-lock.json fails the formal build before any compile',
-			nmBad.status === 1 && nmBadOut.includes('NM typescript 5.9.9 differs from package-lock.json 5.8.3') && !nmBadOut.includes('step 1:'),
-			`rc=${nmBad.status} out=${nmBadOut.slice(-300)}`,
-		)
-		const nmOk = nmBuild('ts-match', '5.8.3')
-		const nmOkOut = outputOf(nmOk)
-		check(
-			'positive control: the same linked node_modules with the locked typescript passes the version comparison',
-			!nmOkOut.includes('differs from package-lock.json') && nmOkOut.includes('BUILD FAIL: tsc is not runnable'),
-			`rc=${nmOk.status} out=${nmOkOut.slice(-300)}`,
-		)
+	// The formal build requires a frozen commit and an explicit remote ref; no worktree fallback is permitted.
+	const buildGuard = (label, env) => spawnSync('bash', ['release/build-release.sh'], {
+		cwd: fixturePkg,
+		encoding: 'utf8',
+		timeout: 600000,
+		env: { ...process.env, OUT: path.join(base, `out-${label}`), ...env },
+	})
+	const missingCommit = buildGuard('missing-commit', {})
+	check(
+		'formal build: missing SOURCE_COMMIT is rejected before export',
+		missingCommit.status === 1 && outputOf(missingCommit).includes('SOURCE_COMMIT is required'),
+		`rc=${missingCommit.status} out=${outputOf(missingCommit).slice(-240)}`,
+	)
+	const missingRemote = buildGuard('missing-remote', { SOURCE_COMMIT: '0'.repeat(40) })
+	check(
+		'formal build: missing SOURCE_REMOTE is rejected before export',
+		missingRemote.status === 1 && outputOf(missingRemote).includes('SOURCE_REMOTE is required'),
+		`rc=${missingRemote.status} out=${outputOf(missingRemote).slice(-240)}`,
+	)
 
 		// 6. checkNoWebSocket: the source scan with path-bound exemptions, and the --dist product scan.
 	// Each fixture reproduces the repository layout the checker reads; typescript must resolve from the fixture.

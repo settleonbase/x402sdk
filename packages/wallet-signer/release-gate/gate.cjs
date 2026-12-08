@@ -355,6 +355,14 @@ function checkCoverage(ctx, opts = {}) {
 	const closure = reg.closure || []
 	const srcNon = reg.srcNonCompiled || []
 	const tokens = reg.excludedTokens || []
+	const schemaSources = ['closure', 'markers', 'excludedTokens', 'genericPatterns', 'envWhitelist', 'productionAnchors', 'markerSegments', 'waivers', 'detectorLiterals', 'kdf', 'negativeControls']
+	const waiverFields = ['file', 'id', 'line', 'sha256', 'count', 'reason']
+	const ncIds = [...Array.from({ length: 26 }, (_unused, i) => `NC${i + 1}`), 'NC-A', 'NC-B', 'NC-C', 'NC-D', 'NC-E', 'NC-F']
+	if (reg.schemaVersion !== 1) problems.push('exclusion-list schemaVersion must be 1')
+	for (const name of schemaSources) if (!(reg.ruleSources || []).includes(name)) problems.push(`exclusion-list ruleSources is missing ${name}`)
+	for (const name of ['test/**', 'p0/**', 'release-gate/tests/**']) if (!(reg.allowedTestPaths || []).includes(name)) problems.push(`exclusion-list allowedTestPaths is missing ${name}`)
+	for (const name of waiverFields) if (!(reg.waiverBindingFields || []).includes(name)) problems.push(`exclusion-list waiverBindingFields is missing ${name}`)
+	for (const id of ncIds) if (!(reg.negativeControls || []).some((control) => control.id === id && control.rule)) problems.push(`exclusion-list negativeControls is missing ${id}`)
 	if (markers.begin !== '// @qa-begin' || markers.end !== '// @qa-end') {
 		problems.push('marker pair in exclusion-list.json differs from the registered literals')
 	}
@@ -477,7 +485,7 @@ function checkStripped(ctx) {
 	for (const [rel, text] of stripped) {
 		text.split('\n').forEach((line, i) => {
 			for (const p of reg.genericPatterns || []) {
-				if (new RegExp(p.regex).test(line)) hits.push({ file: rel, id: p.id, line: i + 1, text: line.trim() })
+				if (new RegExp(p.regex, p.flags || '').test(line)) hits.push({ file: rel, id: p.id, line: i + 1, text: line.trim() })
 			}
 		})
 	}

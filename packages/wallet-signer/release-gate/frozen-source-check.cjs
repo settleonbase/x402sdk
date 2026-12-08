@@ -3,7 +3,7 @@
 // Frozen-source check for the wallet-signer formal build (CL signer).
 // Run it on a git archive export of the pushed commit. It reads the export and writes only under --work, an empty
 // directory outside the export. Every edit happens on copies.
-// Usage: node packages/wallet-signer/release-gate/frozen-source-check.cjs <exported root> --work <empty directory outside the export>
+// Usage: node packages/wallet-signer/release-gate/frozen-source-check.cjs <exported root> --work <empty directory outside the export> [--toolchain <npm-ci directory>]
 // Checks:
 //   0  release-gate pins (GATE.expected.sha256) match the export
 //   1  closure and marker coverage (gate.cjs check 1) on a copy of the package
@@ -262,14 +262,16 @@ const SCENARIOS = [
 
 function main(argv) {
 	const workAt = argv.indexOf('--work')
+	const toolchainAt = argv.indexOf('--toolchain')
 	const rootArg = argv[0] && argv[0] !== '--work' ? argv[0] : ''
 	const usage = (msg) => {
 		process.stderr.write(`frozen-source-check: ${msg}\n`)
 		process.exitCode = 2
 	}
-	if (!rootArg || workAt < 0 || !argv[workAt + 1]) return usage('usage: frozen-source-check.cjs <exported root> --work <empty directory outside the export>')
+	if (!rootArg || workAt < 0 || !argv[workAt + 1]) return usage('usage: frozen-source-check.cjs <exported root> --work <empty directory outside the export> [--toolchain <npm-ci directory>]')
 	const root = path.resolve(rootArg)
 	const work = path.resolve(argv[workAt + 1])
+	const toolchain = toolchainAt >= 0 && argv[toolchainAt + 1] ? path.resolve(argv[toolchainAt + 1]) : path.join(root, 'packages', 'wallet-signer')
 	const pkg = path.join(root, 'packages', 'wallet-signer')
 	const gateDir = path.join(pkg, 'release-gate')
 	if (!fs.existsSync(path.join(pkg, 'src')) || !fs.existsSync(gateDir)) return usage('not found in export: packages/wallet-signer (src, release-gate)')
@@ -282,6 +284,7 @@ function main(argv) {
 	for (const f of gate.walk(gateDir)) say(`release-gate file sha256 ${f}: ${gate.sha256(path.join(gateDir, f))}`)
 	say('scan exclusions: node_modules and dist (build products); release-gate files are judged by the detector literal registry')
 	say(`work directory: ${work}`)
+	say(`TypeScript toolchain: ${toolchain}`)
 
 	const results = []
 	const record = (id, label, summary, problems) => {
@@ -298,7 +301,7 @@ function main(argv) {
 		recursive: true,
 		filter: (src) => !/(^|\/)(node_modules|dist)(\/|$)/.test(path.relative(pkg, src).split(path.sep).join('/')),
 	})
-	for (const r of gate.runAll(copy, { tsFrom: pkg }).filter((x) => x.id >= 1)) record(r.id, r.label, r.summary, r.problems)
+	for (const r of gate.runAll(copy, { tsFrom: toolchain }).filter((x) => x.id >= 1)) record(r.id, r.label, r.summary, r.problems)
 
 	const ncRows = []
 	for (const sc of SCENARIOS) {
@@ -308,14 +311,14 @@ function main(argv) {
 		let evidence = ''
 		try {
 			sc.plant(dir)
-			const problems = gate.runAll(dir, { tsFrom: sc.tsFrom ? sc.tsFrom(dir) : pkg }).flatMap((r) => r.problems)
+			const problems = gate.runAll(dir, { tsFrom: sc.tsFrom ? sc.tsFrom(dir) : toolchain }).flatMap((r) => r.problems)
 			caught = sc.expect(problems.join('\n'))
 			evidence = problems.find((p) => sc.expect(p)) || ''
 		} catch (e) {
 			evidence = `plant or run failed: ${e.message}`
 		}
 		ncRows.push({ sc, caught, evidence })
-		say(`${sc.id} ${sc.text}: ${caught ? 'caught' : 'MISSED'} ${caught ? 'PASS' : 'FAIL'}`)
+		say(`${sc.id} ${sc.text}: expected=hit actual=${caught ? 'hit' : 'miss'} hits=${caught ? 1 : 0} ${caught ? 'PASS' : 'FAIL'}`)
 		if (evidence) detail(`evidence ${sc.id}: ${evidence}`)
 	}
 	const missed = ncRows.filter((r) => !r.caught).map((r) => `${r.sc.id} MISSED`)

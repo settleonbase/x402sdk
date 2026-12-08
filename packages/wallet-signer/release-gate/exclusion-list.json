@@ -1,5 +1,162 @@
 {
 	"note": "Registry for the wallet-signer release gate. closure lists every src .ts file, the formal build compiles it through tsconfig.release.json; srcNonCompiled lists every other file under src (never compiled into dist). Waivers are file-bound: each carries the file sha256 at registration, and a changed file voids the waiver until re-registered. Marker segments are registered per file (span count, removed line count, file sha256).",
+	"schemaVersion": 1,
+	"ruleSources": [
+		"closure",
+		"markers",
+		"excludedTokens",
+		"genericPatterns",
+		"envWhitelist",
+		"productionAnchors",
+		"markerSegments",
+		"waivers",
+		"detectorLiterals",
+		"kdf",
+		"negativeControls"
+	],
+	"allowedTestPaths": [
+		"test/**",
+		"p0/**",
+		"release-gate/tests/**"
+	],
+	"waiverBindingFields": [
+		"file",
+		"id",
+		"line",
+		"sha256",
+		"count",
+		"reason"
+	],
+	"negativeControls": [
+		{
+			"id": "NC-A",
+			"rule": "registered QA identifier must be caught in production closure"
+		},
+		{
+			"id": "NC-B",
+			"rule": "the same identifier in an allowed test path must not be a production hit"
+		},
+		{
+			"id": "NC-C",
+			"rule": "renamed test-only seam form must be caught"
+		},
+		{
+			"id": "NC-D",
+			"rule": "remote ref mismatch must fail"
+		},
+		{
+			"id": "NC-E",
+			"rule": "toolchain TypeScript lock mismatch must fail"
+		},
+		{
+			"id": "NC-F",
+			"rule": "test and p0 code must not enter the formal closure or product"
+		},
+		{
+			"id": "NC1",
+			"rule": "unstripped registered QA identifier outside markers is caught"
+		},
+		{
+			"id": "NC2",
+			"rule": "unclosed QA marker is caught"
+		},
+		{
+			"id": "NC3",
+			"rule": "production anchor hidden in marker is caught"
+		},
+		{
+			"id": "NC4",
+			"rule": "unregistered resetForTest double is caught"
+		},
+		{
+			"id": "NC5",
+			"rule": "environment read outside whitelist is caught"
+		},
+		{
+			"id": "NC6",
+			"rule": "deployment QA switch is caught"
+		},
+		{
+			"id": "NC7",
+			"rule": "test source included by release tsconfig is caught"
+		},
+		{
+			"id": "NC8",
+			"rule": "unregistered production closure file is caught"
+		},
+		{
+			"id": "NC9",
+			"rule": "stale release-gate pin is caught"
+		},
+		{
+			"id": "NC10",
+			"rule": "missing external TypeScript makes closure check fail closed"
+		},
+		{
+			"id": "NC11",
+			"rule": "unregistered detector literal is caught"
+		},
+		{
+			"id": "NC12",
+			"rule": "detector waiver moved to product path is caught"
+		},
+		{
+			"id": "NC13",
+			"rule": "QA switch in formal build file is caught"
+		},
+		{
+			"id": "NC14",
+			"rule": "local file dependency in lockfile is caught"
+		},
+		{
+			"id": "NC15",
+			"rule": "missing dependency integrity is caught"
+		},
+		{
+			"id": "NC16",
+			"rule": "dependency range instead of exact version is caught"
+		},
+		{
+			"id": "NC17",
+			"rule": "KDF floor below registered minimum is caught"
+		},
+		{
+			"id": "NC18",
+			"rule": "unregistered marker segment is caught"
+		},
+		{
+			"id": "NC19",
+			"rule": "marker removed-line count mismatch is caught"
+		},
+		{
+			"id": "NC20",
+			"rule": "internal batch number in production source is caught"
+		},
+		{
+			"id": "NC21",
+			"rule": "internal batch number in test name is caught"
+		},
+		{
+			"id": "NC22",
+			"rule": "internal batch number in document is caught"
+		},
+		{
+			"id": "NC23",
+			"rule": "changed formal build command is caught"
+		},
+		{
+			"id": "NC24",
+			"rule": "lowercase internal batch label in test text is caught"
+		},
+		{
+			"id": "NC25",
+			"rule": "camel-case test hook in production closure is caught"
+		},
+		{
+			"id": "NC26",
+			"rule": "multi-letter internal batch label in test text is caught"
+		}
+	],
 	"markers": {
 		"begin": "// @qa-begin",
 		"end": "// @qa-end"
@@ -98,7 +255,7 @@
 			"file": "txManager.ts",
 			"spans": 2,
 			"removedLines": 8,
-			"sha256": "675f9c0c3ab862c5907d959e23d174a6e3fb8e97769c2bc72eec78b083f5ad81",
+			"sha256": "fc3a3e08bbd35a1aa7448b93e2a12b69b9d6a3bfb9992d8e47193ac5ca2ac6f8",
 			"reason": "QA-only reward library test sender and test pool terminals: the two constructor option fields and the two assignments that read them, each in a marker range. Stripped as pure deletion; the formal build keeps the fixed reward library sender and the finalized pool terminals."
 		}
 	],
@@ -146,6 +303,11 @@
 		{
 			"id": "test-only",
 			"regex": "[Tt]est[- ]only|[Tt]est[Oo]nly|[Tt]est builds?\\b"
+		},
+		{
+			"id": "renamed-test-seam",
+			"regex": "\\b(?:[A-Za-z_$]*test[A-Za-z_$]*(?:only|hook|seam)|[A-Za-z_$]*spec[A-Za-z_$]*(?:only|hook|seam)|[A-Za-z_$]*(?:only|hook|seam)[A-Za-z_$]*(?:test|spec))[A-Za-z_$]*\\b",
+			"flags": "i"
 		}
 	],
 	"waivers": [
@@ -164,7 +326,7 @@
 			"id": "inject",
 			"line": "All network and send effects are injected for offline tests.",
 			"count": 1,
-			"sha256": "055f7e25380a3e35ed345243e4c5bd38f927f956d60063db10f31d2c5f281cb9",
+			"sha256": "14088c769145bdfd69345b2088f8993c6c3ebe5258db85839e20add89fe812d8",
 			"reason": "Gate false positive, judged one by one: the word appears in a doc comment on runPmLabInitialGas(deps). Production wiring passes real read and send implementations (service.ts:740). The function has no test branch and no test-double symbol. This is a dependency-injection seam, which the design notes list as a known limit that cannot be proven automatically."
 		},
 		{
@@ -183,56 +345,56 @@
 			"file": "frozen-source-check.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 2,
-			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
+			"sha256": "62d20ebd6fc22a97b81a40f0decfb45dd592cb1258b9c03967f397d0abc65409",
 			"reason": "Negative-control plant text only: the NC1 plant line and the NC12 planted src file. Each is written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "unsafe-test-init",
 			"count": 3,
-			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
+			"sha256": "62d20ebd6fc22a97b81a40f0decfb45dd592cb1258b9c03967f397d0abc65409",
 			"reason": "Negative-control text only: the NC6 scenario title, the NC6 deployment-file plant and the NC13 release-script plant. Written into copies of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "@qa-",
 			"count": 1,
-			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
+			"sha256": "62d20ebd6fc22a97b81a40f0decfb45dd592cb1258b9c03967f397d0abc65409",
 			"reason": "NC2 plant text (an unclosed marker line) written into a copy of the package. Not product code."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "r9.9",
 			"count": 1,
-			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
+			"sha256": "62d20ebd6fc22a97b81a40f0decfb45dd592cb1258b9c03967f397d0abc65409",
 			"reason": "Negative-control plant text only: the NC20 planted src comment. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "B9z1",
 			"count": 1,
-			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
+			"sha256": "62d20ebd6fc22a97b81a40f0decfb45dd592cb1258b9c03967f397d0abc65409",
 			"reason": "Negative-control plant text only: the NC21 planted test name. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "G9",
 			"count": 1,
-			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
+			"sha256": "62d20ebd6fc22a97b81a40f0decfb45dd592cb1258b9c03967f397d0abc65409",
 			"reason": "Negative-control plant text only: the NC22 planted document. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "b9z1",
 			"count": 1,
-			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
+			"sha256": "62d20ebd6fc22a97b81a40f0decfb45dd592cb1258b9c03967f397d0abc65409",
 			"reason": "Negative-control plant text only: the NC24 planted test string literal. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "gate.cjs",
 			"literal": "@qa-",
 			"count": 3,
-			"sha256": "a0296fc92cdc878f8f8a03dceb8ee57be12b8a34ca1329310deb05e01c505396",
+			"sha256": "4c4d8a7b7535bdad7b6c0b4ef541194e2e9f17f61256a41dc7259b4e25b8d22c",
 			"reason": "Detector text: the malformed-marker guard in scanMarkers and the marker-pair guards in checkCoverage that compare the registry markers with the literal pair. Detector code only; it is not in the product build graph."
 		},
 		{
@@ -246,21 +408,21 @@
 			"file": "tests/gate-selftest.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 1,
-			"sha256": "1b6a73aa5d78f367a24c1f855e0283af8ce7d3dc7d5b258401d001d9829754b3",
+			"sha256": "2d97b97353761c430ba59d0ba689a86e9879679a7c954fc74388d2cb95738ad5",
 			"reason": "Self-test fixture text: the QA-variant main.ts written into a temporary fixture that is removed before exit. Never product code."
 		},
 		{
 			"file": "tests/gate-selftest.cjs",
 			"literal": "@qa-",
 			"count": 8,
-			"sha256": "1b6a73aa5d78f367a24c1f855e0283af8ce7d3dc7d5b258401d001d9829754b3",
+			"sha256": "2d97b97353761c430ba59d0ba689a86e9879679a7c954fc74388d2cb95738ad5",
 			"reason": "Self-test fixture marker lines and the stripper assertions for nested, unclosed and pure-deletion marker text. Written only into temporary fixtures; never product code."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "b9fix2",
 			"count": 1,
-			"sha256": "8beb2aad587d7e822a762813d91b695cbdd0bcb21d47f8b72675bd66b76cebb0",
+			"sha256": "62d20ebd6fc22a97b81a40f0decfb45dd592cb1258b9c03967f397d0abc65409",
 			"reason": "Negative-control plant text only: the NC26 planted test string literal. Written into a copy of the package, never into the product."
 		}
 	]
