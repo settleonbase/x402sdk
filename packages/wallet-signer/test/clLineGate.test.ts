@@ -630,3 +630,65 @@ test('(review O4) every entry point that takes a time rejects a non-finite value
   }
   assert.equal(JSON.stringify(gate.views()), before)
 })
+
+// --- J. Review O8, O9 and O1: alert de-duplication, held faults never evicted, S3 alert flag ---
+
+test('(review O8) a key first alerted as not signed by this process, then opened by this process, holds and alerts', () => {
+  const gate = new ClLineGate()
+  const first = gate.open({ line: LINE, evidence: SETTLE_CONFLICT, recordId: 'rec-A', identity: 'rec-A/evidence', signedByThisProcess: false, now: T0 })
+  assert.deepEqual(first, { held: false, reason: 'not_signed_by_this_process', alert: true })
+  const held = holdS5(gate, 'rec-A', T0 + MIN)
+  assert.equal(held.created, true)
+  assert.equal(held.alert, true, 'a new hold always alerts; the earlier not-signed alert of the same key does not suppress it')
+  assert.equal(gate.isHeld(LINE), true)
+})
+
+test('(review O8) the not-signed alert set is capped at 4096: a held fault keeps the gate closed and the decision is unchanged', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-HELD', T0)
+  const before = gate.decide(LINE, 'intake')
+  for (let i = 0; i <= 4096; i++) {
+    const opened = gate.open({ line: LINE, evidence: SETTLE_CONFLICT, recordId: `old-${i}`, identity: `old-${i}/evidence`, signedByThisProcess: false, now: T0 })
+    assert.deepEqual(opened, { held: false, reason: 'not_signed_by_this_process', alert: true }, `first sight of old-${i} alerts`)
+  }
+  assert.equal(gate.views(LINE).length, 1, 'not-signed keys open no entry, however many are evicted from the alert set')
+  assert.equal(gate.isHeld(LINE), true)
+  assert.deepEqual(gate.decide(LINE, 'intake'), before)
+  assert.deepEqual(gate.decide(LINE, 'intake'), deny('reject_intake'))
+})
+
+test('(review O8) an evicted key that reappears alerts at most once more and opens no hold', () => {
+  const gate = new ClLineGate()
+  const notSigned = (recordId: string) => gate.open({
+    line: LINE, evidence: SETTLE_CONFLICT, recordId, identity: `${recordId}/evidence`, signedByThisProcess: false, now: T0,
+  })
+  assert.equal(notSigned('old-0').alert, true)
+  for (let i = 1; i <= 4096; i++) notSigned(`old-${i}`)
+  assert.equal(notSigned('old-0').alert, true, 'the evicted key alerts once more')
+  assert.equal(notSigned('old-0').alert, false, 'and is de-duplicated again after that')
+  assert.equal(gate.isHeld(LINE), false)
+  assert.deepEqual(gate.decide(LINE, 'intake'), ALLOW)
+})
+
+test('(review O9) held faults are never evicted: 5000 faults stay held and each clears only on its own proof', () => {
+  const gate = new ClLineGate()
+  for (let i = 0; i < 5000; i++) holdS5(gate, `rec-${i}`, T0)
+  assert.equal(gate.views(LINE).length, 5000)
+  assert.equal(gate.isHeld(LINE), true)
+  const ticket = startCheck(gate, 'rec-0', T0 + MIN)
+  assert.deepEqual(gate.finishCheck(ticket, 'proven', T0 + MIN), { kind: 'save_required' })
+  assert.deepEqual(gate.confirmSaved(ticket), { kind: 'cleared', lineReopened: false })
+  assert.equal(gate.views(LINE).length, 4999, 'only the proven fault leaves the table')
+  assert.equal(gate.isHeld(LINE), true)
+})
+
+test('(review O1) openCancelUnproven reports its alert like open: a new S3 entry alerts once, a repeat does not', () => {
+  const gate = new ClLineGate()
+  const first = gate.openCancelUnproven({ line: LINE, recordId: 'rec-C', identity: 'rec-C/cancel', now: T0 })
+  assert.equal(first.created, true)
+  assert.equal(first.alert, true)
+  const again = gate.openCancelUnproven({ line: LINE, recordId: 'rec-C', identity: 'rec-C/cancel', now: T0 + MIN })
+  assert.equal(again.created, false)
+  assert.equal(again.alert, false)
+  assert.equal(gate.isHeld(LINE), true)
+})

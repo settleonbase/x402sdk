@@ -15,6 +15,7 @@ import { appendDurableJournalLine } from './txJournal'
 import type { ClaimStopObservationLease } from './claimStopObservation'
 import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation, type ClSettlementObservation, type ClObservedTransactionIdentity, type ClObservationRecordIdentity } from './clAdmission'
 import { isFixedClPoolGrant } from './clSignerPool'
+import { CL_PAYMENT_LINE, ClLineGate, type CancelReleaseEvidence, type FaultEvidence, type GateAction, type RecheckVerdict, type SettlementCause, type WithdrawCause } from './clLineGate'
 
 import {
 	claimRewardLibOperation, makeRewardLibTransaction, persistRewardLibRaw, PM_REWARD_LIB_CHAIN, PM_REWARD_LIB_FROM,
@@ -26,6 +27,44 @@ import {
 	VDR_PROXY, VDR_UPGRADE_CALLDATA,
 } from './pmVdrUpgrade'
 import { matchesRuntime } from './runtimeCode'
+
+/**
+ * Protocol 43 real evidence conflicts, by S4 reason. Each reason maps to one trigger cause; anything not listed (missing, unavailable,
+ * canonical block mismatch, journal or admission problems) is not an S5 trigger and holds nothing.
+ */
+const SETTLEMENT_CONFLICT_CAUSE: Readonly<Record<string, SettlementCause | undefined>> = {
+	duplicate: 'duplicate_event',
+	conflict: 'conflicting_event',
+	field_mismatch: 'decode_or_field_invalid',
+	suspicious_attribution: 'suspicious_attribution',
+	durable_child_conflict: 'binding_conflict',
+	durable_owner_evidence_conflict: 'binding_conflict',
+	legacy_durable_binding_mismatch: 'binding_conflict',
+	receipt_identity_mismatch: 'binding_conflict',
+	transaction_mismatch: 'binding_conflict',
+	duplicate_terminal_settled: 'two_final_settled',
+}
+
+/** The original payment's observation result. `cause` is set only for a chain-evidence conflict of a withdrawal (protocol 43, withdraw list). */
+type ClOriginalObservation = {
+	kind: 'finalized' | 'none' | 'wait' | 'conflict' | 'error'; hash?: string; receipt?: TransactionReceipt; cause?: WithdrawCause
+}
+
+function receiptConflictCause(signed: Transaction, receipt: TransactionReceipt): WithdrawCause {
+	if (receipt.hash.toLowerCase() !== signed.hash!.toLowerCase()) return 'hash_mismatch'
+	if (receipt.from.toLowerCase() !== signed.from!.toLowerCase()) return 'from_mismatch'
+	if (receipt.to?.toLowerCase() !== signed.to?.toLowerCase()) return 'to_mismatch'
+	// Status, block number or block hash is not a valid value.
+	return 'block_field_invalid'
+}
+
+function chainConflictCause(signed: Transaction, chainTx: { hash: string; from: string; to: string | null }): WithdrawCause {
+	if (chainTx.hash.toLowerCase() !== signed.hash!.toLowerCase()) return 'hash_mismatch'
+	if (chainTx.from.toLowerCase() !== signed.from!.toLowerCase()) return 'from_mismatch'
+	if (chainTx.to?.toLowerCase() !== signed.to?.toLowerCase()) return 'to_mismatch'
+	// Nonce, chain id, value or data differ from the signed raw: the chain transaction is not ours.
+	return 'hash_mismatch'
+}
 
 type RewardLibJournalState = {
 	phase: 'signing' | 'signed'
@@ -340,6 +379,12 @@ export class TxManager {
 	private spent = new Map<string, bigint>()
 	/** Original CL reservation actually saved for this signed row; aggregate wallet spend is not an ownership record. */
 	private clOriginalBudgetHolds = new Map<string, { day: string; wei: bigint }>()
+	/** Unified CL payment line gate (protocol 49). Memory only: a new TxManager is a process restart. */
+	private clLineGate?: ClLineGate
+	/** Record ids this process signed and saved. Only a fault on such a record holds the line; older records alert only. Memory only. */
+	private readonly clSignedHere = new Set<string>()
+	/** Called when the line reopens so the cluster re-evaluates its queue (protocol 49). */
+	private clLineReopened?: () => void
 	/** Unpriced CL rows are day-scoped; non-CL legacy rows retain the original wallet-scoped gate. */
 	private unpriced = new Set<string>()
 	private timer?: ReturnType<typeof setInterval>
@@ -435,8 +480,117 @@ export class TxManager {
 		this.openClStop = openClStop
 	}
 
+	/** Opens a payment-evidence line fault (protocol 43, 49). A new hold alerts; an earlier record alerts once and holds nothing. */
+	private openClLineFault(evidence: FaultEvidence, rec: TxRecord, identity: string): void {
+		if (!this.clLineGate) return
+		const opened = this.clLineGate.open({ line: CL_PAYMENT_LINE, evidence, recordId: rec.id, identity, signedByThisProcess: this.clSignedHere.has(rec.id), now: Date.now() })
+		if (!opened.alert) return
+		const what = `${evidence.lane} ${evidence.cause} on record ${rec.id}`
+		if (opened.held) this.alerter.send('critical', `cl-line:${rec.id}:${identity}`, `CL payment line held: ${what}; signing and broadcasting wait for a recheck that proves the payment`)
+		else this.alerter.send('warn', `cl-line:${rec.id}:${identity}`, `CL payment evidence conflict on an earlier record (${what}); it was not signed by this process and holds nothing`)
+	}
+
+	/** Protocol 43 settlement evidence: only the listed S4 reasons of this record's own transaction open the line. */
+	private openClSettlementFault(observation: ClSettlementObservation): void {
+		if (!this.clLineGate || observation.status !== 'evidence_conflict') return
+		const cause = observation.reason === undefined ? undefined : SETTLEMENT_CONFLICT_CAUSE[observation.reason]
+		const hash = observation.transaction?.hash
+		if (!cause || !hash) return
+		const rec = [...this.records.values()].find((candidate) => candidate.clReservation !== undefined && candidate.hash.toLowerCase() === hash.toLowerCase())
+		if (!rec) return
+		this.openClLineFault({ lane: 'settlement', cause }, rec, `${observation.reason}|${hash.toLowerCase()}|${[...observation.disputedKeys].sort().join(',')}`)
+	}
+
+	/** Protocol 47: a finalized nonce advance without proof that our own replacement won opens an S3 cancel-unproven entry. */
+	private openClS3Fault(rec: TxRecord): void {
+		if (!this.clLineGate || !this.isClCancellationCandidate(rec)) return
+		const opened = this.clLineGate.openCancelUnproven({ line: CL_PAYMENT_LINE, recordId: rec.id, identity: `${rec.from.toLowerCase()}:${rec.nonce}`, now: Date.now() })
+		if (opened.alert) this.alerter.send('critical', `cl-line-s3:${rec.id}`, `CL payment line held: finalized nonce ${rec.nonce} of ${rec.from} advanced without proof of our own replacement (record ${rec.id}); S3 must prove the terminal outcome`)
+	}
+
+	/** Protocol 47, 48: the S3 entry is released only after its terminal outcome was durably saved (`rec` is the saved record). */
+	private releaseClS3Fault(rec: TxRecord, evidence: CancelReleaseEvidence): void {
+		if (!this.clLineGate) return
+		const released = this.clLineGate.releaseCancelUnproven({ line: CL_PAYMENT_LINE, recordId: rec.id, identity: `${rec.from.toLowerCase()}:${rec.nonce}`, evidence, terminalPersisted: true })
+		if (released.lineReopened) this.clLineReopened?.()
+	}
+
+	/**
+	 * Minute recheck of held payment-evidence faults (protocol 49). Reads are read-only; a proof is saved durably inside the check, and only
+	 * then does the entry clear. A failed or unproven check keeps the entry held, and the next check is a minute after it ends.
+	 */
+	private async runClLineRechecks(now: number): Promise<void> {
+		const gate = this.clLineGate
+		if (!gate) return
+		for (const key of gate.dueFaultKeys(now)) {
+			const fault = gate.views(CL_PAYMENT_LINE).find((view) => view.key === key)
+			const ticket = gate.beginCheck(key, now)
+			if (!fault || !ticket) continue
+			let verdict: RecheckVerdict = 'pending'
+			try {
+				const rec = this.records.get(fault.recordId)
+				const ctx = rec ? this.chains.get(rec.chainId) : undefined
+				if (rec && ctx) verdict = rec.clReservation ? await this.recheckClSettlementFault(ctx, rec) : await this.recheckClWithdrawFault(ctx, rec)
+			} catch (error) {
+				verdict = 'pending'
+				process.stderr.write(`[tx] CL line recheck ${fault.recordId}: ${errorMessage(error)}\n`)
+			}
+			const finished = gate.finishCheck(ticket, verdict, Date.now())
+			if (finished.kind !== 'save_required') continue
+			// The proof was saved durably inside the check; only now does the entry clear.
+			const cleared = gate.confirmSaved(ticket)
+			if (cleared.kind === 'cleared' && cleared.lineReopened) this.clLineReopened?.()
+		}
+	}
+
+	/** Settlement: the S4 classification of this record's own transaction. Proven only when S4 commits a proven row; the commit is the save. */
+	private async recheckClSettlementFault(ctx: ChainCtx, rec: TxRecord): Promise<RecheckVerdict> {
+		const seen: ClSettlementObservation[] = []
+		const capture = (observation: ClSettlementObservation): void => {
+			if (observation.transaction?.hash?.toLowerCase() === rec.hash.toLowerCase()) seen.push(observation)
+		}
+		this.clObservationListeners.add(capture)
+		try {
+			const observed = await this.observeClOriginal(ctx, rec)
+			if (observed.kind === 'conflict') return 'evidence_conflict'
+			if (observed.kind !== 'finalized' || !observed.receipt) return 'pending'
+			await this.reconcileTerminalRecord(ctx, rec, observed.receipt)
+		} finally {
+			this.clObservationListeners.delete(capture)
+		}
+		if (seen.some((observation) => observation.status === 'evidence_conflict')) return 'evidence_conflict'
+		if (seen.some((observation) => observation.status === 'proven')) return 'proven'
+		return 'pending'
+	}
+
+	/** Withdrawal: a finalized successful receipt that matches the record proves the payment; the terminal save is the durable proof. */
+	private async recheckClWithdrawFault(ctx: ChainCtx, rec: TxRecord): Promise<RecheckVerdict> {
+		const observed = await this.observeClOriginal(ctx, rec)
+		if (observed.kind === 'conflict') return 'evidence_conflict'
+		if (observed.kind !== 'finalized' || !observed.receipt) return 'pending'
+		const succeeded = observed.receipt.status === 1
+		await this.finishObservedClOriginal(ctx, rec, observed.receipt)
+		return succeeded ? 'proven' : 'reverted'
+	}
+
 	setClDailyBudgetResolver(resolve: (record: TxRecord) => bigint | null | undefined): void {
 		this.clDailyBudgetResolver = resolve
+	}
+
+	/** Installs the unified CL payment line gate (protocol 49). The gate is shared with the service intake and lease decisions. */
+	setClLineGate(gate: ClLineGate | undefined, onReopened?: () => void): void {
+		this.clLineGate = gate
+		this.clLineReopened = onReopened
+	}
+
+	/**
+	 * Line-gate decision for one action on a CL payment-line request (settlement, withdrawal). Non-CL requests and read-only
+	 * observation are never refused. Returns true when the action must not happen now (protocol 49).
+	 */
+	private clLineDenies(action: GateAction, request: { chainId: number; to: string; data: string; clReservation?: unknown }): boolean {
+		if (!this.clLineGate || action === 'observe') return false
+		if (!request.clReservation && !isClWithdrawBatchCall(request.chainId, request.to, request.data)) return false
+		return !this.clLineGate.decide(CL_PAYMENT_LINE, action).allow
 	}
 
 	private dailyBudgetFor(record: TxRecord): bigint | null | undefined {
@@ -458,6 +612,7 @@ export class TxManager {
 	}
 
 	private emitClObservation(observation: ClSettlementObservation): void {
+		this.openClSettlementFault(observation)
 		for (const listener of this.clObservationListeners) {
 			try { listener(observation) } catch (error) { process.stderr.write(`[tx] CL observation listener: ${errorMessage(error)}\n`) }
 		}
@@ -1441,6 +1596,8 @@ export class TxManager {
 						await stopRecheck()
 					}
 					const persistSigned = (): TxRecord | typeof CONFIRMED_NO_SIGNATURE => {
+							// Line gate (protocol 49, requeue_unsigned): a held line signs nothing; no nonce, intent, failure or wallet change.
+							if (this.clLineDenies('sign', req)) return CONFIRMED_NO_SIGNATURE
 						const qualified = (req.clRetryLease?.isCurrent() ?? true) && (req.clRetryGuardSync?.(from) ?? true)
 							// The gas limit being signed must equal the live estimate. Without a live check, a CL retry compares its own snapshot.
 							const gasMatches = req.clRetryGasLimitSync?.(from, gasLimit) ??
@@ -1511,6 +1668,7 @@ export class TxManager {
 						budgetHeld = 0n
 						if (req.clReservation) this.processSignedClRecords.add(`${signed.id}\\n${hash}`)
 						if (req.clReservation) this.clAdmission!.recordSigned(req.clReservation, from, nonce, hash)
+							this.clSignedHere.add(signed.id)
 						return signed
 					}
 					const seal = () => this.walletSigning ? this.walletSigning(req.array,from,persistSigned) : persistSigned()
@@ -1556,7 +1714,7 @@ export class TxManager {
 	private async broadcastOrRecover(ctx: ChainCtx, st: AddrState, rec: TxRecord, work?: ScopeWork): Promise<void> {
 		const first = work ? await work.effect('tx:' + rec.id, () => this.broadcastOnce(ctx, rec), (result) => result !== 'keep') :
 			await this.broadcastOnce(ctx, rec)
-		if (first === 'accepted') return
+		if (first === 'accepted' || first === 'held') return
 		if (first === 'absent-reject') {
 			if (rec.clReservation || isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
 				// Preserve the signed nonce, but remember that this raw was certainly rejected: the next tick observes it and goes straight to replacement.
@@ -1568,7 +1726,7 @@ export class TxManager {
 		}
 		if (work) throw new SignerError(ErrorCode.UPSTREAM, 'CL broadcast outcome is unknown')
 		const second = await this.broadcastOnce(ctx, rec)
-		if (second === 'accepted') return
+		if (second === 'accepted' || second === 'held') return
 		// The first attempt was already uncertain. A later miss or insufficient funds
 		// does not prove the earlier broadcast was dropped.
 		throw new SignerError(ErrorCode.UPSTREAM, 'broadcast uncertain')
@@ -1583,7 +1741,9 @@ export class TxManager {
 		finally { lease.close() }
 	}
 
-	private async broadcastOnce(ctx: ChainCtx, rec: TxRecord): Promise<'accepted' | 'absent-reject' | 'keep'> {
+	private async broadcastOnce(ctx: ChainCtx, rec: TxRecord): Promise<'accepted' | 'absent-reject' | 'keep' | 'held'> {
+		// Line gate (protocol 49, hold_signed): a held line never hands the raw to the provider. The signed record is kept, is not counted, and waits.
+		if (this.clLineDenies('broadcast', rec)) return 'held'
 		await this.checkClStop(rec)
 		this.verifyPreviousTransaction(rec)
 		try {
@@ -1658,6 +1818,9 @@ export class TxManager {
 		// unfinalized original is different: it cannot hide an independent finalized nonce advance.
 		if (receipt === 'settles' || receipt === 'error') return true
 		const mismatch = receipt === 'mismatch'
+		// Protocol 47: a finalized nonce advance without proof of our own replacement holds the line until S3 proves the outcome.
+		// Opened on every such decision, not only on the transition, so a restart re-holds it on the next tick.
+		this.openClS3Fault(rec)
 		if (rec.status !== 'stuck') {
 			const updated: TxRecord = { ...rec, status: 'stuck', updatedAt: new Date().toISOString() }
 			this.state(rec.chainId, rec.from).inflight.add(rec.id)
@@ -1693,9 +1856,16 @@ export class TxManager {
 	}
 
 	/** A CL original payment is trusted only when the signed journal raw binds every transaction field and its receipt is canonical and finalized. */
-	private async observeClOriginal(ctx: ChainCtx, rec: TxRecord): Promise<{
-		kind: 'finalized' | 'none' | 'wait' | 'conflict' | 'error'; hash?: string; receipt?: TransactionReceipt
-	}> {
+	private async observeClOriginal(ctx: ChainCtx, rec: TxRecord): Promise<ClOriginalObservation> {
+		const observed = await this.observeClOriginalRead(ctx, rec)
+		// Protocol 43 withdraw list: a chain-evidence conflict of our own withdrawal opens the line for a signed record only.
+		if (observed.kind === 'conflict' && observed.cause && !rec.clReservation && isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
+			this.openClLineFault({ lane: 'withdraw', cause: observed.cause }, rec, `${observed.cause}|${rec.hash.toLowerCase()}`)
+		}
+		return observed
+	}
+
+	private async observeClOriginalRead(ctx: ChainCtx, rec: TxRecord): Promise<ClOriginalObservation> {
 		let signed: Transaction
 		try { signed = Transaction.from(rec.raw) } catch { return { kind: 'conflict' } }
 		if (signed.hash?.toLowerCase() !== rec.hash.toLowerCase() || !rec.hashes.some((hash) => hash.toLowerCase() === rec.hash.toLowerCase()) ||
@@ -1710,7 +1880,7 @@ export class TxManager {
 		if (receipt.hash.toLowerCase() !== signed.hash!.toLowerCase() || receipt.from.toLowerCase() !== signed.from!.toLowerCase() ||
 			receipt.to?.toLowerCase() !== signed.to?.toLowerCase() || (receipt.status !== 0 && receipt.status !== 1) ||
 			!Number.isSafeInteger(receipt.blockNumber) || receipt.blockNumber < 0 || !/^0x[0-9a-f]{64}$/i.test(receipt.blockHash)) {
-			return { kind: 'conflict' }
+			return { kind: 'conflict', cause: receiptConflictCause(signed, receipt) }
 		}
 		try {
 			const [chainTx, finalized, canonical] = await Promise.all([
@@ -1719,10 +1889,10 @@ export class TxManager {
 			if (chainTx && (chainTx.hash.toLowerCase() !== signed.hash!.toLowerCase() ||
 				chainTx.from.toLowerCase() !== signed.from!.toLowerCase() || chainTx.chainId !== signed.chainId ||
 				chainTx.nonce !== signed.nonce || chainTx.to?.toLowerCase() !== signed.to?.toLowerCase() ||
-				chainTx.value !== signed.value || chainTx.data.toLowerCase() !== signed.data.toLowerCase())) return { kind: 'conflict' }
+				chainTx.value !== signed.value || chainTx.data.toLowerCase() !== signed.data.toLowerCase())) return { kind: 'conflict', cause: chainConflictCause(signed, chainTx) }
 			if (!finalized || !Number.isSafeInteger(finalized.number) || !canonical) return { kind: 'wait' }
 			if (receipt.blockNumber > finalized.number) return { kind: 'wait' }
-			if (canonical.number !== receipt.blockNumber || typeof canonical.hash !== 'string' || canonical.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return { kind: 'conflict' }
+			if (canonical.number !== receipt.blockNumber || typeof canonical.hash !== 'string' || canonical.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return { kind: 'conflict', cause: 'block_mismatch' }
 			return { kind: 'finalized', hash: rec.hash, receipt }
 		} catch { return { kind: 'error' } }
 	}
@@ -1934,6 +2104,9 @@ export class TxManager {
 		if (this.ticking) return
 		this.ticking = true
 		try {
+			// Protocol 49 minute rechecks run first, inside the same ticking guard; a failure is logged and never stops the tick (review O-3).
+			try { await this.runClLineRechecks(Date.now()) }
+			catch (error) { process.stderr.write(`[tx] CL line recheck: ${errorMessage(error)}\n`) }
 			for (const rec of [...this.records.values()]) {
 				const clRecord = this.isClCancellationCandidate(rec)
 				if (!clRecord && rec.status !== 'sent') continue
@@ -2412,6 +2585,8 @@ export class TxManager {
 			clHandoffComplete: rec.clReservation ? false : true, updatedAt: new Date().toISOString(),
 		}
 		this.save(updated)
+		// Protocol 48: the terminal save above is durable before the S3 entry is released.
+		this.releaseClS3Fault(updated, 'original_final')
 		if (feeSettled) this.settleBudget(rec, updated, actualFee!, originalDay)
 		this.refreshUnpriced(rec.chainId, rec.from)
 		await this.reconcileTerminalRecord(ctx, updated, receipt)
@@ -2477,6 +2652,8 @@ export class TxManager {
 		}
 		if (await this.markStuckIfNonceTaken(ctx, rec)) return
 		if (age < 60_000 && rec.firstBroadcastRejected !== true) {
+			// Line gate (protocol 49): a held line does not replay the original raw.
+			if (this.clLineDenies('broadcast', rec)) return
 			if (Date.now() - rec.lastSentAt < ctx.cfg.resendAfterMs) return
 			await this.checkClStop(rec)
 			if (rec.clReservation) this.clAdmission!.recordSigned(rec.clReservation, rec.from, rec.nonce, rec.hash)
@@ -2492,6 +2669,8 @@ export class TxManager {
 			}
 			return
 		}
+		// Line gate (protocol 49, hold_record): a held line signs no second transaction (the S3 replacement) and changes no wallet.
+		if (this.clLineDenies('replace', rec)) return
 		await this.checkClStop(rec)
 		if (ticket && [...ticket.attempts.values()].some((state) => state === 'open' || state === 'signing')) return
 		const fee = await this.fees(ctx)
@@ -2592,6 +2771,8 @@ export class TxManager {
 
 	private async broadcastClCancel(ctx: ChainCtx, rec: TxRecord, work: ScopeWork): Promise<void> {
 		if (!rec.cancel) return
+		// Line gate (protocol 49): a held line does not broadcast the journaled cancellation; it is kept and not counted.
+		if (this.clLineDenies('broadcast', rec)) return
 		const cancel = Transaction.from(rec.cancel.raw)
 		if (cancel.hash !== rec.cancel.hash || cancel.from !== getAddress(rec.from) || cancel.to !== getAddress(rec.from) ||
 			cancel.value !== 0n || cancel.data !== '0x' || cancel.nonce !== rec.nonce || cancel.chainId !== BigInt(rec.chainId)) {
@@ -2651,6 +2832,8 @@ export class TxManager {
 		}
 		this.save(updated)
 		if (actualFee !== undefined) this.settleBudget(rec, updated, actualFee, cancelDay)
+		// Protocol 48: the cancellation's terminal save above is durable before the S3 entry is released.
+		this.releaseClS3Fault(updated, 'own_cancel_final')
 		this.refreshUnpriced(rec.chainId, rec.from)
 		await this.reconcileTerminalRecord(this.chain(rec.chainId), updated, receipt)
 		this.audit.write({ event: 'tx.cancelled', client: rec.client, chainId: rec.chainId, from: rec.from, nonce: rec.nonce, paymentHash: rec.hash, cancelHash: rec.cancel.hash })
@@ -2806,6 +2989,8 @@ export class TxManager {
 	private async trackAfterReceipt(ctx: ChainCtx, rec: TxRecord, work?: ScopeWork, ticket?: ClTicket): Promise<void> {
 		if (work && this.records.get(rec.id) !== rec) return
 		const rebroadcast = async (raw: string) => {
+			// Line gate (protocol 49): a held line replays no raw, including the protocol 46 pending replacement.
+			if (this.clLineDenies('broadcast', rec)) return
 			if (work) await work.effect('tx:' + rec.id, async () => {
 				try { await ctx.provider.broadcastTransaction(raw) }
 				catch (error) { if (!rpcText(error).includes('already known')) throw error }
@@ -2868,6 +3053,8 @@ export class TxManager {
 			return
 		}
 		if (ticket && [...ticket.attempts.values()].some((state) => state === 'open' || state === 'signing')) return
+		// Line gate (protocol 49, hold_record): a held line signs no replacement, reserves no budget and changes no wallet.
+		if (this.clLineDenies('replace', rec)) return
 		const gasLimit = BigInt(rec.gasLimit)
 		const delta = gasLimit * (nextPrice - oldPrice)
 		let deltaHeld = 0n
@@ -2922,6 +3109,11 @@ export class TxManager {
 		attempt?.finish('signed')
 		const hash = Transaction.from(raw).hash!
 		await this.notifyPostSign(rec.client, rec.from, rec.skipPostSignCheck === true)
+		// Line gate (protocol 49, hold_signed): a replacement already signed is kept unbroadcast when the line is held meanwhile.
+		if (this.clLineDenies('broadcast', rec)) {
+			this.save(this.replacementRecord(rec, tx, raw, hash, deltaHeld))
+			return
+		}
 		try {
 			await ctx.provider.broadcastTransaction(raw)
 		} catch (e) {

@@ -11,6 +11,12 @@ export const LINE_RECHECK_INTERVAL_MS = 60_000
 /** A recheck whose result has not arrived this long after it started is lost and is reclaimed (review M2). */
 export const LINE_CHECK_TIMEOUT_MS = 5 * 60_000
 
+/** Cap of the not-signed alert de-duplication set, FIFO eviction (review O8). 告警去重集量级，复核席取值，不影响持门与放行。 */
+export const ALERTED_DEDUPE_CAP = 4096
+
+/** The unified CL payment line: settlements and withdrawals share this one signing line (protocol 49). Internal name, one constant. */
+export const CL_PAYMENT_LINE = 'cl-unified' as const
+
 /** Reason value carried by a refused intake (POLICY_DENIED, data.reason) and by readiness.reasons. */
 export const LINE_REFUSAL_REASON = 'line' as const
 
@@ -238,20 +244,23 @@ export class ClLineGate {
 		const existing = this.faults.get(key)
 		if (existing) return { held: true, created: false, alert: false, fault: viewOf(existing) }
 		const fault = this.add(key, input.line, LINE_REASON_PAYMENT_EVIDENCE, input.recordId, input.identity, input.now, input.now + LINE_RECHECK_INTERVAL_MS)
-		return { held: true, created: true, alert: this.firstAlert(key), fault: viewOf(fault) }
+		// A new hold always alerts. It does not go through the de-duplication set (review O8).
+		return { held: true, created: true, alert: true, fault: viewOf(fault) }
 	}
 
 	/** Opens an S3 cancel-unproven entry (protocol 47). It is not rechecked by the minute tick; its owner releases it. */
 	openCancelUnproven(input: { line: string; recordId: string; identity: string; now: number }): {
 		created: boolean
+		/** Severe alert flag, the same contract as open(): true exactly when this call created the entry (review O1). */
+		alert: boolean
 		fault: LineFaultView
 	} {
 		requireFiniteTime('openCancelUnproven', input.now)
 		const key = faultKey(input.line, LINE_REASON_CANCEL_UNPROVEN, input.recordId, input.identity)
 		const existing = this.faults.get(key)
-		if (existing) return { created: false, fault: viewOf(existing) }
+		if (existing) return { created: false, alert: false, fault: viewOf(existing) }
 		const fault = this.add(key, input.line, LINE_REASON_CANCEL_UNPROVEN, input.recordId, input.identity, input.now, null)
-		return { created: true, fault: viewOf(fault) }
+		return { created: true, alert: true, fault: viewOf(fault) }
 	}
 
 	/**
@@ -439,9 +448,18 @@ export class ClLineGate {
 		return fault
 	}
 
+	/**
+	 * De-duplicates the not-signed alert only. Held faults are never capped or evicted, and this set does not affect holding or
+	 * releasing (review O8). Once more than ALERTED_DEDUPE_CAP keys are recorded, the oldest key is dropped; if it reappears it
+	 * alerts once more.
+	 */
 	private firstAlert(key: string): boolean {
 		if (this.alerted.has(key)) return false
 		this.alerted.add(key)
+		if (this.alerted.size > ALERTED_DEDUPE_CAP) {
+			const oldest = this.alerted.values().next().value
+			if (oldest !== undefined) this.alerted.delete(oldest)
+		}
 		return true
 	}
 }
