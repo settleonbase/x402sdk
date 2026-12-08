@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   ClLineGate,
+  LINE_REASON_CANCEL_UNPROVEN,
   LINE_REASON_PAYMENT_EVIDENCE,
   LINE_RECHECK_INTERVAL_MS,
   triggersLineGate,
@@ -17,6 +18,8 @@ const LINE = 'cl-unified'
 const OTHER = 'other-line'
 const T0 = 1_800_000_000_000
 const MIN = LINE_RECHECK_INTERVAL_MS
+/** In-flight recheck timeout, five minutes (review M2). Written out here so the spec is pinned in the test. */
+const CHECK_TIMEOUT = 5 * MIN
 const SETTLE_CONFLICT: FaultEvidence = { lane: 'settlement', cause: 'conflicting_event' }
 const WITHDRAW_HASH: FaultEvidence = { lane: 'withdraw', cause: 'hash_mismatch' }
 const ALLOW = { allow: true } as const
@@ -58,6 +61,24 @@ function keyOf(gate: ClLineGate, recordId: string): string {
 
 function startCheck(gate: ClLineGate, recordId: string, now: number): CheckTicket {
   return must(gate.beginCheck(keyOf(gate, recordId), now), `check for ${recordId} at ${now} must start`)
+}
+
+/** Input of releaseCancelUnproven under the J983 signature (evidence kind and persisted terminal outcome). */
+type CancelRelease = {
+  readonly line: string
+  readonly recordId: string
+  readonly identity: string
+  readonly evidence: 'own_cancel_final' | 'original_final' | 'other'
+  readonly terminalPersisted: boolean
+}
+
+/**
+ * Calls releaseCancelUnproven with the J983 arguments. The cast lets this red commit compile against the
+ * pre-change signature, which ignores the extra fields, so the assertions fail on behaviour, not on types.
+ */
+function releaseS3(gate: ClLineGate, input: CancelRelease): { released: boolean; lineReopened: boolean } {
+  const release = gate.releaseCancelUnproven as unknown as (i: CancelRelease) => { released: boolean; lineReopened: boolean }
+  return release.call(gate, input)
 }
 
 // --- A. Gate decisions while held (protocol 49, case 1 and 2) ---
@@ -147,6 +168,7 @@ test('(plan case 7b) waiting, missing data, read failure, a successful match and
     })
     assert.deepEqual(opened, { held: false, reason: 'not_triggering', alert: false }, cause)
   }
+  assert.equal(gate.views(LINE).length, 1, 'a non-triggering row must not write a fault')
 })
 
 test('(protocol 49, case 6) a fault not signed by this process is alerted once and holds nothing', () => {
@@ -354,4 +376,185 @@ test('(protocol 49, case 5) a restart clears the gate: a new instance holds noth
   assert.equal(after.isHeld(LINE), false)
   assert.deepEqual(after.decide(LINE, 'intake'), ALLOW)
   assert.deepEqual(after.views(), [])
+})
+
+// --- H. Review M1: an alert re-arms once the fault has been cleared (protocol 49, severe alert) ---
+
+test('(review M1) after a proof is saved and the fault is cleared, the same fault reopening alerts again', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  const ticket = startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.finishCheck(ticket, 'proven', T0 + MIN), { kind: 'save_required' })
+  assert.deepEqual(gate.confirmSaved(ticket), { kind: 'cleared', lineReopened: true })
+  const again = holdS5(gate, 'rec-A', T0 + 5 * MIN)
+  assert.equal(again.created, true)
+  assert.equal(again.alert, true)
+})
+
+// --- I. Review M2: a recheck whose result never arrives is reclaimed (protocol 49) ---
+
+test('(review M2) a recheck whose result never arrives is reclaimed at the timeout; the next recheck is a minute later', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.dueFaultKeys(T0 + MIN + CHECK_TIMEOUT - 1), [])
+  assert.deepEqual(gate.dueFaultKeys(T0 + MIN + CHECK_TIMEOUT), [])
+  assert.deepEqual(gate.dueFaultKeys(T0 + 2 * MIN + CHECK_TIMEOUT - 1), [])
+  assert.equal(gate.dueFaultKeys(T0 + 2 * MIN + CHECK_TIMEOUT).length, 1)
+  assert.equal(gate.isHeld(LINE), true)
+})
+
+test('(review M2) before the timeout the in-flight recheck still finishes normally', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  const ticket = startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.dueFaultKeys(T0 + MIN + CHECK_TIMEOUT - 1), [])
+  assert.deepEqual(gate.finishCheck(ticket, 'pending', T0 + MIN + CHECK_TIMEOUT - 1), { kind: 'kept', verdict: 'pending' })
+})
+
+test('(review M2) a reclaimed recheck ticket stays dead after a new recheck of the same fault starts', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  const lost = startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.dueFaultKeys(T0 + MIN + CHECK_TIMEOUT), [])
+  const fresh = startCheck(gate, 'rec-A', T0 + 2 * MIN + CHECK_TIMEOUT)
+  assert.deepEqual(gate.finishCheck(lost, 'proven', T0 + 2 * MIN + CHECK_TIMEOUT), { kind: 'discarded' })
+  assert.equal(gate.isHeld(LINE), true)
+  assert.deepEqual(gate.finishCheck(fresh, 'pending', T0 + 2 * MIN + CHECK_TIMEOUT + 1), { kind: 'kept', verdict: 'pending' })
+})
+
+// --- J. Review M3: misuse paths (protocol 49: confirm, save failure, repeat results, lines, identity) ---
+
+test('(review M3) confirming a save that was never proven is discarded and the line stays held', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  const ticket = startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.confirmSaved(ticket), { kind: 'discarded' })
+  assert.equal(gate.isHeld(LINE), true)
+  assert.equal(gate.views(LINE)[0].proofSaving, false)
+})
+
+test('(review M3) a save failure that was never proven is discarded and reschedules nothing', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  const ticket = startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.saveFailed(ticket, T0 + MIN + 2), { kind: 'discarded' })
+  assert.equal(gate.isHeld(LINE), true)
+  assert.equal(gate.views(LINE)[0].checking, true)
+  assert.equal(gate.views(LINE)[0].nextCheckAt, T0 + MIN)
+})
+
+test('(review M3) a second recheck result arriving while a proof is being saved is discarded', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  const ticket = startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.finishCheck(ticket, 'proven', T0 + MIN), { kind: 'save_required' })
+  assert.deepEqual(gate.finishCheck(ticket, 'pending', T0 + MIN + 1), { kind: 'discarded' })
+  assert.equal(gate.views(LINE)[0].proofSaving, true)
+  assert.deepEqual(gate.confirmSaved(ticket), { kind: 'cleared', lineReopened: true })
+})
+
+test('(review M3) the same record and identity on two lines are two faults; clearing one leaves the other held', () => {
+  const gate = new ClLineGate()
+  const openOn = (line: string): OpenResult =>
+    gate.open({ line, evidence: SETTLE_CONFLICT, recordId: 'rec-A', identity: 'rec-A/evidence', signedByThisProcess: true, now: T0 })
+  assert.equal(openOn(LINE).held, true)
+  assert.equal(openOn(OTHER).held, true)
+  assert.equal(gate.views(LINE).length, 1)
+  assert.equal(gate.views(OTHER).length, 1)
+  const ticket = startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.finishCheck(ticket, 'proven', T0 + MIN), { kind: 'save_required' })
+  assert.deepEqual(gate.confirmSaved(ticket), { kind: 'cleared', lineReopened: true })
+  assert.equal(gate.isHeld(LINE), false)
+  assert.equal(gate.isHeld(OTHER), true)
+})
+
+test('(review M3) the same record with two evidence identities holds two separate faults', () => {
+  const gate = new ClLineGate()
+  for (const identity of ['rec-A/evidence-1', 'rec-A/evidence-2']) {
+    const opened = gate.open({ line: LINE, evidence: SETTLE_CONFLICT, recordId: 'rec-A', identity, signedByThisProcess: true, now: T0 })
+    assert.equal(opened.held, true, identity)
+  }
+  assert.equal(gate.views(LINE).length, 2)
+})
+
+// --- K. Review M4 and plan case 7: S3 cancel-unproven entries are not rechecked by the minute tick (protocol 47, 49) ---
+
+test('(review M4, plan 7) an S3 cancel-unproven entry is never started by a recheck, even when the time has passed', () => {
+  const gate = new ClLineGate()
+  gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
+  const s3Key = must(gate.views(LINE).find(v => v.reason === LINE_REASON_CANCEL_UNPROVEN), 'S3 view').key
+  assert.equal(gate.beginCheck(s3Key, T0 + 10 * MIN), null)
+})
+
+test('(review M4, plan 7) a lifecycle reset leaves an S3 cancel-unproven entry off the minute tick', () => {
+  const gate = new ClLineGate()
+  gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
+  gate.invalidateInFlight(T0 + MIN)
+  const s3 = must(gate.views(LINE).find(v => v.reason === LINE_REASON_CANCEL_UNPROVEN), 'S3 view')
+  assert.equal(s3.nextCheckAt, null)
+  assert.deepEqual(gate.dueFaultKeys(T0 + 10 * MIN), [])
+})
+
+// --- L. J983 ② (protocol 47): an S3 entry is released only by a persisted terminal outcome ---
+
+test('(J983 ②, protocol 47) an S3 entry is not released unless its terminal outcome has been persisted', () => {
+  const gate = new ClLineGate()
+  gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
+  assert.deepEqual(
+    releaseS3(gate, { line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence: 'own_cancel_final', terminalPersisted: false }),
+    { released: false, lineReopened: false },
+  )
+  assert.equal(gate.isHeld(LINE), true)
+})
+
+test('(J983 ②, protocol 47) the own cancellation or the original payment final outcome releases an S3 entry once persisted', () => {
+  for (const evidence of ['own_cancel_final', 'original_final'] as const) {
+    const gate = new ClLineGate()
+    gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
+    assert.deepEqual(
+      releaseS3(gate, { line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence, terminalPersisted: true }),
+      { released: true, lineReopened: true },
+      evidence,
+    )
+    assert.equal(gate.isHeld(LINE), false, evidence)
+  }
+})
+
+test('(J983 ②, protocol 47) any other evidence does not release an S3 entry, even when persisted', () => {
+  const gate = new ClLineGate()
+  gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
+  assert.deepEqual(
+    releaseS3(gate, { line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence: 'other', terminalPersisted: true }),
+    { released: false, lineReopened: false },
+  )
+  assert.equal(gate.isHeld(LINE), true)
+})
+
+// --- M. J983 ① (protocol 49): reverted holds the line until restart, however many rechecks see it ---
+
+test('(J983 ①, protocol 49) reverted keeps the line held across repeated rechecks and cannot be confirmed as saved', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  let now = T0 + MIN
+  for (let round = 0; round < 4; round++) {
+    const ticket = startCheck(gate, 'rec-A', now)
+    assert.deepEqual(gate.finishCheck(ticket, 'reverted', now + 1), { kind: 'kept', verdict: 'reverted' }, `round ${round}`)
+    assert.equal(gate.isHeld(LINE), true, `round ${round}`)
+    assert.deepEqual(gate.decide(LINE, 'sign'), deny('requeue_unsigned'), `round ${round}`)
+    now += 1 + MIN
+  }
+  const ticket = startCheck(gate, 'rec-A', now)
+  assert.deepEqual(gate.confirmSaved(ticket), { kind: 'discarded' })
+  assert.equal(gate.isHeld(LINE), true)
+})
+
+// --- N. Review #16 (NC32): a lifecycle reset schedules the next recheck a minute after the reset ---
+
+test('(review #16, NC32) a lifecycle reset schedules the next recheck a minute after the reset, not earlier', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  gate.invalidateInFlight(T0 + MIN + 1)
+  assert.deepEqual(gate.dueFaultKeys(T0 + 2 * MIN), [])
+  assert.equal(gate.dueFaultKeys(T0 + 2 * MIN + 1).length, 1)
 })
