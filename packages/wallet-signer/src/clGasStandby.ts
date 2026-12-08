@@ -6,7 +6,9 @@
  * the RPC price readings. Every decision is returned to the caller; the only state is
  * the in-memory state of this instance, which a restart discards.
  *
- * Protocol basis: CL payment protocol articles 50 and 58, and the signer development guideline (section 3, 使用签字机开发).
+ * Protocol basis: CL payment protocol articles 50 and 58, and the signer development
+ * guideline (使用签字机开发, section 3). Gas standby relaxes the gas price cap only.
+ * STOP, lock, line standby, simulation, gas usage, balance and daily budget are not relaxed.
  */
 
 /** Force-release window: one head-of-queue gas-price relaxation per 5 minutes. */
@@ -122,17 +124,73 @@ export interface GasStandbySnapshot {
 	readonly since: number | null
 }
 
+/** A force-release window belongs to one request. It is consumed by the first broadcast to the RPC. */
+interface Reservation {
+	readonly requestId: string
+	readonly consumed: boolean
+}
+
+const NO_HOLD: GasStandbyHold = {}
+
+function vetoReason(hold: GasStandbyHold): 'stop' | 'locked' | 'line_standby' | null {
+	if (hold.stop) return 'stop'
+	if (hold.locked) return 'locked'
+	if (hold.lineStandby) return 'line_standby'
+	return null
+}
+
 export class ClGasStandbyGate {
+	private readonly lineId: string
+	private readonly slotMs: number
+	private readonly priceReadMs: number
+	private readonly alertMs: number
+
+	private nextSeq = 1
+	/** Waiting requests, sorted by arrival sequence. */
+	private waiting: GasStandbyQueueItem[] = []
+	/** Requests taken out of the waiting queue and not yet completed or returned. */
+	private readonly leased = new Map<string, GasStandbyQueueItem>()
+
+	private active = false
+	private since: number | null = null
+	private triggerCapWei: bigint | null = null
+	private knownPriceWei: bigint | null = null
+	private nextSlotAt: number | null = null
+	private nextPriceReadAt: number | null = null
+	private nextAlertAt: number | null = null
+	private reservation: Reservation | null = null
+	/** Bumped whenever the head or the standby state changes; price readings from an older generation are void. */
+	private generation = 0
+	private readId = 0
+	private lastHeadId: string | null = null
+
 	constructor(options: GasStandbyOptions) {
-		void options
-		throw new Error('clGasStandby: not implemented')
+		this.lineId = options.lineId
+		this.slotMs = options.slotMs ?? GAS_STANDBY_SLOT_MS
+		this.priceReadMs = options.priceReadMs ?? GAS_STANDBY_PRICE_READ_MS
+		this.alertMs = options.alertMs ?? GAS_STANDBY_ALERT_MS
+		if (!(this.slotMs > 0) || !(this.priceReadMs > 0) || !(this.alertMs > 0)) {
+			throw new Error('clGasStandby: intervals must be positive')
+		}
 	}
 
+	/** Queues a CL request at its arrival position. Only `cl_queue` is accepted. */
 	admit(input: { requestId: string; lane: GasStandbyLane; capWei: bigint | null }): GasStandbyAdmitResult {
-		void input
-		throw new Error('clGasStandby: not implemented')
+		if (input.lane !== 'cl_queue') return { accepted: false, reason: 'lane_not_queued' }
+		if (this.indexOfWaiting(input.requestId) >= 0 || this.leased.has(input.requestId)) {
+			return { accepted: false, reason: 'duplicate' }
+		}
+		const seq = this.nextSeq++
+		this.insertSorted({ requestId: input.requestId, capWei: input.capWei, seq })
+		this.touchHead()
+		return { accepted: true, seq }
 	}
 
+	/**
+	 * Decides whether the head request may be leased to a wallet now.
+	 * Entry to standby is judged on the request's own market price. Release needs the head,
+	 * no higher gate held and, in standby, an unused window that has come due.
+	 */
 	decideLease(input: {
 		now: number
 		requestId: string
@@ -142,10 +200,46 @@ export class ClGasStandbyGate {
 		marketPriceWei: bigint | null
 		hold?: GasStandbyHold
 	}): GasStandbyLeaseDecision {
-		void input
-		throw new Error('clGasStandby: not implemented')
+		if (input.lane !== 'cl_queue') return { action: 'outside_gate', reason: 'lane_not_queued', alerts: [] }
+		if (this.indexOfWaiting(input.requestId) < 0) return { action: 'reject', reason: 'not_waiting', alerts: [] }
+
+		const hold = input.hold ?? NO_HOLD
+		if (!this.active) {
+			const over = this.overCapTrigger(input.source, input.capWei, input.marketPriceWei)
+			if (over !== null) {
+				const alerts = this.enter(input.now, over.capWei, over.priceWei)
+				return { action: 'hold', reason: 'gas_standby_entered', nextSlotAt: this.nextSlotAt, alerts }
+			}
+		}
+
+		const veto = vetoReason(hold)
+		if (veto !== null) return { action: 'hold', reason: veto, nextSlotAt: this.nextSlotAt, alerts: [] }
+
+		if (this.waiting[0].requestId !== input.requestId) {
+			return { action: 'hold', reason: 'not_head', nextSlotAt: this.nextSlotAt, alerts: [] }
+		}
+
+		if (!this.active) {
+			this.lease(input.requestId)
+			return { action: 'lease', slot: 'none', relaxes: [], alerts: [] }
+		}
+
+		if (this.reservation !== null && !this.reservation.consumed) {
+			return { action: 'hold', reason: 'slot_reserved', nextSlotAt: this.nextSlotAt, alerts: [] }
+		}
+		if (this.nextSlotAt !== null && input.now >= this.nextSlotAt) {
+			this.reservation = { requestId: input.requestId, consumed: false }
+			this.lease(input.requestId)
+			return { action: 'lease', slot: 'reserved', relaxes: ['gas_price_cap'], alerts: [] }
+		}
+		return { action: 'hold', reason: 'gas_standby', nextSlotAt: this.nextSlotAt, alerts: [] }
 	}
 
+	/**
+	 * Re-judges a leased request right before its signature. Nothing is signed without a
+	 * current decision. A request that cannot sign goes back to its original queue position
+	 * without consuming a nonce, counting as a failure or being withdrawn.
+	 */
 	recheckBeforeSign(input: {
 		now: number
 		requestId: string
@@ -155,55 +249,211 @@ export class ClGasStandbyGate {
 		marketPriceWei: bigint | null
 		hold?: GasStandbyHold
 	}): GasStandbySignRecheck {
-		void input
-		throw new Error('clGasStandby: not implemented')
+		if (input.lane !== 'cl_queue') return { action: 'outside_gate', reason: 'lane_not_queued', alerts: [] }
+		if (!this.leased.has(input.requestId)) return { action: 'reject', reason: 'not_leased', alerts: [] }
+		const own = this.reservation !== null && this.reservation.requestId === input.requestId ? this.reservation : null
+		if (own !== null && own.consumed) return { action: 'reject', reason: 'already_broadcast', alerts: [] }
+
+		if (!this.active) {
+			const over = this.overCapTrigger(input.source, input.capWei, input.marketPriceWei)
+			if (over !== null) {
+				const alerts = this.enter(input.now, over.capWei, over.priceWei)
+				this.requeue(input.requestId)
+				return {
+					action: 'requeue',
+					reason: 'gas_standby_entered',
+					consumesNonce: false,
+					countsFailure: false,
+					withdrawn: false,
+					alerts,
+				}
+			}
+		}
+
+		const veto = vetoReason(input.hold ?? NO_HOLD)
+		if (veto !== null) {
+			this.requeue(input.requestId)
+			return { action: 'requeue', reason: veto, consumesNonce: false, countsFailure: false, withdrawn: false, alerts: [] }
+		}
+
+		if (this.active) {
+			if (own !== null) return { action: 'sign', slot: 'reserved', relaxes: ['gas_price_cap'], alerts: [] }
+			this.requeue(input.requestId)
+			return { action: 'requeue', reason: 'gas_standby', consumesNonce: false, countsFailure: false, withdrawn: false, alerts: [] }
+		}
+		return { action: 'sign', slot: 'none', relaxes: [], alerts: [] }
 	}
 
+	/**
+	 * Records a hand-off to the local RPC. Only the first broadcast of the window's request
+	 * consumes the window; replays and replacements never do. The next window starts from
+	 * this broadcast, not from the response.
+	 */
 	markBroadcast(input: { now: number; requestId: string; purpose: GasStandbyBroadcastPurpose }): GasStandbyBroadcastResult {
-		void input
-		throw new Error('clGasStandby: not implemented')
+		if (input.purpose !== 'first') return { consumed: false, reason: 'not_first_broadcast', nextSlotAt: this.nextSlotAt }
+		const r = this.reservation
+		if (r === null || r.requestId !== input.requestId || r.consumed) {
+			return { consumed: false, reason: 'no_reservation', nextSlotAt: this.nextSlotAt }
+		}
+		this.reservation = { requestId: input.requestId, consumed: true }
+		this.nextSlotAt = input.now + this.slotMs
+		return { consumed: true, reason: 'consumed', nextSlotAt: this.nextSlotAt }
 	}
 
+	/** Gives back a window reserved for a request that was blocked before its broadcast. */
 	releaseUnused(requestId: string): GasStandbyReleaseResult {
-		void requestId
-		throw new Error('clGasStandby: not implemented')
+		const r = this.reservation
+		if (r === null || r.requestId !== requestId) return { released: false, reason: 'no_reservation' }
+		if (r.consumed) return { released: false, reason: 'already_broadcast' }
+		this.reservation = null
+		return { released: true, reason: 'released' }
 	}
 
+	/** Puts a leased, not yet broadcast request back at its original position. */
 	returnLease(requestId: string): GasStandbyReturnResult {
-		void requestId
-		throw new Error('clGasStandby: not implemented')
+		const item = this.leased.get(requestId)
+		if (item === undefined) return { returned: false, reason: 'not_leased' }
+		const r = this.reservation
+		if (r !== null && r.requestId === requestId && r.consumed) return { returned: false, reason: 'already_broadcast' }
+		this.requeue(requestId)
+		return { returned: true, reason: 'requeued' }
 	}
 
+	/** Drops a leased request once it has finished. */
 	complete(requestId: string): boolean {
-		void requestId
-		throw new Error('clGasStandby: not implemented')
+		const r = this.reservation
+		if (r !== null && r.requestId === requestId && !r.consumed) this.reservation = null
+		return this.leased.delete(requestId)
 	}
 
+	/** Emits the ongoing alert when due. Missed periods are not back-filled. */
 	tick(now: number): GasStandbyAlert[] {
-		void now
-		throw new Error('clGasStandby: not implemented')
+		if (!this.active || this.since === null || this.nextAlertAt === null) return []
+		if (now < this.nextAlertAt) return []
+		const elapsed = now - this.since
+		const periods = Math.floor(elapsed / this.alertMs) + 1
+		this.nextAlertAt = this.since + periods * this.alertMs
+		return [this.makeAlert('ongoing', now, this.knownPriceWei)]
 	}
 
+	/** Returns a read token at most once per interval. Only the newest token is accepted. */
 	beginPriceRead(now: number): GasStandbyPriceRead | null {
-		void now
-		throw new Error('clGasStandby: not implemented')
+		if (!this.active || this.nextPriceReadAt === null || now < this.nextPriceReadAt) return null
+		this.nextPriceReadAt = now + this.priceReadMs
+		this.readId++
+		return { readId: this.readId, generation: this.generation }
 	}
 
+	/**
+	 * Judges a price reading against the current head's cap (or the trigger cap when the
+	 * queue is empty). A head without a cap ends the price gate. Failed reads never resume.
+	 */
 	finishPriceRead(read: GasStandbyPriceRead, input: { now: number; priceWei: bigint | null }): GasStandbyReadResult {
-		void read
-		void input
-		throw new Error('clGasStandby: not implemented')
+		if (!this.active || read.readId !== this.readId || read.generation !== this.generation) {
+			return { resumed: false, reason: 'stale', alerts: [] }
+		}
+		if (input.priceWei === null || input.priceWei < 0n) return { resumed: false, reason: 'no_price', alerts: [] }
+		this.knownPriceWei = input.priceWei
+		const head = this.waiting.length > 0 ? this.waiting[0] : null
+		const threshold = head !== null ? head.capWei : this.triggerCapWei
+		if (threshold !== null && input.priceWei > threshold) {
+			return { resumed: false, reason: 'above_threshold', alerts: [] }
+		}
+		return this.resume(input.now, input.priceWei)
 	}
 
+	/** Readiness view for `cluster.gasStandby`. Reads memory only. */
 	snapshot(): GasStandbySnapshot {
-		throw new Error('clGasStandby: not implemented')
+		return { active: this.active, since: this.active ? this.since : null }
 	}
 
 	head(): GasStandbyQueueItem | null {
-		throw new Error('clGasStandby: not implemented')
+		return this.waiting.length > 0 ? { ...this.waiting[0] } : null
 	}
 
 	waitingOrder(): string[] {
-		throw new Error('clGasStandby: not implemented')
+		return this.waiting.map((item) => item.requestId)
+	}
+
+	private enter(now: number, capWei: bigint, priceWei: bigint): GasStandbyAlert[] {
+		this.active = true
+		this.since = now
+		this.triggerCapWei = capWei
+		this.knownPriceWei = priceWei
+		this.nextSlotAt = now + this.slotMs
+		this.nextPriceReadAt = now + this.priceReadMs
+		this.nextAlertAt = now + this.alertMs
+		this.reservation = null
+		this.generation++
+		return [this.makeAlert('enter', now, priceWei)]
+	}
+
+	private resume(now: number, priceWei: bigint): GasStandbyReadResult {
+		const alerts = [this.makeAlert('resume', now, priceWei)]
+		this.active = false
+		this.since = null
+		this.triggerCapWei = null
+		this.nextSlotAt = null
+		this.nextPriceReadAt = null
+		this.nextAlertAt = null
+		this.reservation = null
+		this.generation++
+		return { resumed: true, reason: 'resumed', alerts }
+	}
+
+	private makeAlert(kind: GasStandbyAlert['kind'], now: number, priceWei: bigint | null): GasStandbyAlert {
+		return {
+			kind,
+			lineId: this.lineId,
+			durationMs: this.since === null ? 0 : now - this.since,
+			knownPriceWei: priceWei,
+			capWei: this.triggerCapWei,
+			queueDepth: this.waiting.length,
+		}
+	}
+
+	private overCapTrigger(
+		source: GasStandbySource,
+		capWei: bigint | null,
+		priceWei: bigint | null,
+	): { capWei: bigint; priceWei: bigint } | null {
+		if (source !== 'cl_normal' || capWei === null || priceWei === null) return null
+		return priceWei > capWei ? { capWei, priceWei } : null
+	}
+
+	private indexOfWaiting(requestId: string): number {
+		return this.waiting.findIndex((item) => item.requestId === requestId)
+	}
+
+	private insertSorted(item: GasStandbyQueueItem): void {
+		let i = 0
+		while (i < this.waiting.length && this.waiting[i].seq < item.seq) i++
+		this.waiting.splice(i, 0, item)
+	}
+
+	private lease(requestId: string): void {
+		const index = this.indexOfWaiting(requestId)
+		const [item] = this.waiting.splice(index, 1)
+		this.leased.set(requestId, item)
+		this.touchHead()
+	}
+
+	/** Returns a leased request to its arrival position and drops its own unused window. */
+	private requeue(requestId: string): void {
+		const item = this.leased.get(requestId)
+		if (item === undefined) return
+		const r = this.reservation
+		if (r !== null && r.requestId === requestId && !r.consumed) this.reservation = null
+		this.leased.delete(requestId)
+		this.insertSorted(item)
+		this.touchHead()
+	}
+
+	private touchHead(): void {
+		const id = this.waiting.length > 0 ? this.waiting[0].requestId : null
+		if (id !== this.lastHeadId) {
+			this.lastHeadId = id
+			this.generation++
+		}
 	}
 }
