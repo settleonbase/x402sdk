@@ -689,7 +689,7 @@ test('a reverted sibling journal record does not demote a separately mined PAID 
 	]
 	const proof = svc.getClPaymentProof(CLIENT,parentOf(),true) as {status:string;rows:{eventKey:string;status:string}[]}
 	assert.equal(proof.status,'HELD','the parent is recomputed from the row still under review, not marked unknown by its sibling')
-	// J972 D1: a HELD row takes its reason only from a current trusted terminal; this stub has none, so no reason is reported.
+	// A HELD row takes its reason only from a current trusted terminal; this stub has none, so no reason is reported.
 	assert.deepEqual(proof.rows,[{eventKey:'0x01',status:'PAID',txHash:HASH},{eventKey:'0x02',status:'HELD',txHash:otherHash}])
 	const legacy = svc.getClPayment(CLIENT,parentOf(),true) as {status:string;rows:{eventKey:string;status:string;txHash?:string}[]}
 	assert.equal(legacy.status,'HELD')
