@@ -18,7 +18,7 @@ import { GAS_STANDBY_PRICE_READ_MS, type ClGasStandbyGate, type GasStandbyAlert 
  * occupy() keeps the wallet until its signed transaction completes. isCurrent() is true only while the run function is in progress,
  * so a send that outlives its lease can be refused at the key-use boundary. id is the lease identity that a confirmed-unsent proof must carry.
  */
-export type ClusterLease = { readonly id: string; occupy(): void; isCurrent(): boolean }
+export type ClusterLease = { readonly id: string; occupy(): void; isCurrent(): boolean; signRecheck?(): 'sign' | 'hold' }
 
 /**
  * Gas standby descriptor of one CL run. `hand` says what the run is: only a `first` hand-off is judged by the gate.
@@ -285,7 +285,17 @@ export class WalletCluster {
 	private async execute(request: Request, wallet: string): Promise<void> {
 		let occupied = false
 		let current = true
+		let heldLease: 'requeue' | 'refuse' | undefined
 		const lease: ClusterLease = { id: `${++this.leaseSequence}`, occupy: () => { occupied = true }, isCurrent: () => current }
+		// Only a gated first hand is re-judged at the key-use boundary (protocol 50). A replacement or replay never passes the gate.
+		if (request.gas?.hand === 'first' && this.deps.gasStandby !== undefined) {
+			lease.signRecheck = () => {
+				const decision = this.signRecheck(request)
+				if (decision === 'sign') return 'sign'
+				heldLease = decision
+				return 'hold'
+			}
+		}
 		try {
 			const value = await request.run(wallet, lease)
 			current = false
@@ -301,7 +311,26 @@ export class WalletCluster {
 			const confirmation = clData?.clConfirmedUnsent && typeof clData.clConfirmedUnsent === 'object'
 				? clData.clConfirmedUnsent as { stage?: unknown; wallet?: unknown; leaseId?: unknown }
 				: undefined
-			const confirmedForLease = confirmation?.wallet === wallet && confirmation.leaseId === lease.id &&
+			if (heldLease !== undefined) {
+					// A refused request the gate cannot judge (not leased, or already broadcast) is rejected, never requeued.
+					if (heldLease === 'refuse') {
+						this.gateDone(request)
+						this.release(wallet, false)
+						request.reject(error)
+						return
+					}
+					// Held before key use by the gate's re-judgement (protocol 50): nothing was signed, so no broadcast is marked and no failure is counted.
+					if (!this.gateReturn(request)) {
+						this.gateDone(request)
+						this.release(wallet, false)
+						request.reject(error)
+						return
+					}
+					this.requeue(request, this.priceBackoffMs + this.jitter())
+					this.release(wallet, false)
+					return
+				}
+				const confirmedForLease = confirmation?.wallet === wallet && confirmation.leaseId === lease.id &&
 				(['gas-limit-refusal','pre-sign-fault','stop-wait','durability-unknown'] as unknown[]).includes(confirmation.stage)
 			if (confirmedForLease) {
 				if (confirmation?.stage === 'stop-wait' || confirmation?.stage === 'durability-unknown') {
@@ -472,6 +501,21 @@ export class WalletCluster {
 		request.gateLeased = false
 		request.gateSlot = undefined
 		return true
+	}
+
+	/**
+	 * Gas standby re-judgement right before key use (protocol 50). A request that cannot sign goes back to the gate's waiting queue at its
+	 * arrival place; a reject is refused, never requeued.
+	 */
+	private signRecheck(request: Request): 'sign' | 'requeue' | 'refuse' {
+		const gas = request.gas
+		const gate = this.deps.gasStandby
+		if (gas === undefined || gate === undefined) return 'refuse'
+		const result = gate.recheckBeforeSign({ now: this.now(), requestId: gas.gasRequestId, lane: 'cl_queue', source: 'cl_normal', capWei: gas.capWei, marketPriceWei: this.marketPriceWei })
+		this.auditGate(result.alerts)
+		if (result.action === 'sign') return 'sign'
+		if (result.action === 'requeue') { request.gateLeased = false; request.gateSlot = undefined; return 'requeue' }
+		return 'refuse'
 	}
 
 	private gateDone(request: Request): void {

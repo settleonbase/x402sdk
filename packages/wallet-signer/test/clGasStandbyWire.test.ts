@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test, type TestContext } from 'node:test'
+import { Transaction, Wallet } from 'ethers'
+import { AuditLog } from '../src/audit'
 import { ClGasStandbyGate } from '../src/clGasStandby'
+import type { Keyring } from '../src/keyring'
 import { ErrorCode, SignerError } from '../src/errors'
+import { TxManager, type SendRequest } from '../src/txManager'
 import { WalletCluster, type ClusterLease } from '../src/walletCluster'
 
 // The CL line cap is 0.03 Gwei (CL_WITHDRAW_MAX_GAS_PRICE_GWEI); the high price is 0.05 Gwei.
@@ -9,6 +16,9 @@ const CAP = 30_000_000n
 const HIGH = 50_000_000n
 const T0 = 1_800_000_000_000
 const LINE = 'cl-unified'
+const CHAIN = 224422
+const CLIENT = 'claim'
+const TO = '0x' + '12'.repeat(20)
 
 type Timer = { at: number; fn: () => void; cancelled: boolean }
 type Rig = {
@@ -226,4 +236,190 @@ test('[协议50] 无门的 -32006 价格等待：退回原队首后才放钱包�
 	assert.deepEqual(order, ['A-price-wait', 'A-ok', 'B'])
 	assert.equal(a.state, 'resolved')
 	assert.equal(b.state, 'resolved')
+})
+
+// ---- 签前复核（协议第 50 条）：经真实 TxManager 与集群入口验证；txManager 只补签名前的兜底 ----
+
+type ProviderStub = {
+	call(tx: unknown): Promise<unknown>
+	send(method: string, params: unknown[]): Promise<unknown>
+	getFeeData(): Promise<unknown>
+	getBalance(address: string): Promise<bigint>
+	getTransactionCount(address: string, tag: string): Promise<number>
+	broadcastTransaction(raw: string): Promise<{ hash: string }>
+}
+type Chain = { txm: TxManager; wallet: ReturnType<typeof Wallet.createRandom>; fee: { gasPrice: bigint }; counts: { signs: number; broadcasts: number } }
+
+function chainFor(t: TestContext, gasPrice: bigint): Chain {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-gas-wire-'))
+	t.after(() => rmSync(dir, { recursive: true, force: true }))
+	const wallet = Wallet.createRandom()
+	const fee = { gasPrice }
+	const counts = { signs: 0, broadcasts: 0 }
+	const keyring = {
+		unlocked: true,
+		info: () => ({ role: 'array', array: 'cl' }),
+		signTransaction: (_from: string, tx: Transaction) => {
+			counts.signs++
+			tx.signature = wallet.signingKey.sign(tx.unsignedHash)
+			return tx.serialized
+		},
+	} as unknown as Keyring
+	const txm = new TxManager({ [CHAIN]: { rpcUrls: ['http://127.0.0.1:1'] } }, keyring,
+		new AuditLog(join(dir, 'audit')), { send() {} }, join(dir, 'journal'), 0)
+	const provider = txm.provider(CHAIN) as unknown as ProviderStub
+	provider.call = async () => '0x'
+	provider.send = async () => '0x' + (21_000).toString(16)
+	provider.getFeeData = async () => ({ gasPrice: fee.gasPrice, maxFeePerGas: fee.gasPrice, maxPriorityFeePerGas: 1n })
+	provider.getBalance = async () => 10n ** 30n
+	provider.getTransactionCount = async () => 0
+	provider.broadcastTransaction = async (raw: string) => { counts.broadcasts++; return { hash: Transaction.from(raw).hash! } }
+	return { txm, wallet, fee, counts }
+}
+
+function sendOf(c: Chain, lease: ClusterLease, wallet: string, key: string, extra: Record<string, unknown> = {}) {
+	const request = {
+		client: CLIENT, array: 'cl', chainId: CHAIN, candidates: [wallet], to: TO, data: '0x12345678', value: 0n,
+		gasLimit: 100_000n, maxGas: 100_000n, maxInflightPerKey: 1, idempotencyKey: key, maxGasPriceWei: CAP,
+		clRetryLease: lease, ...extra,
+	}
+	return c.txm.send(request as unknown as SendRequest)
+}
+
+// Mirrors the service mapping: a gas-standby hold raised before key use becomes a confirmed-unsent stage 'gas-standby'.
+async function asConfirmedHold<T>(p: Promise<T>, wallet: string, lease: ClusterLease): Promise<T> {
+	try {
+		return await p
+	} catch (error) {
+		const data = error instanceof SignerError ? error.data as Record<string, unknown> | undefined : undefined
+		if (data?.clGasStandbyHold === true) {
+			throw new SignerError(ErrorCode.UPSTREAM, (error as SignerError).message,
+				{ ...data, clConfirmedUnsent: { stage: 'gas-standby', wallet, leaseId: lease.id } })
+		}
+		throw error
+	}
+}
+
+// One market-price reading now; the cluster's own cadence is 10 seconds, so the clock moves on by exactly that.
+async function readPriceNow(r: Rig): Promise<void> {
+	r.clock.now += 10_000
+	await (r.cluster as unknown as { readPriceTick(): Promise<void> }).readPriceTick()
+	await flush()
+}
+
+async function settle(): Promise<void> {
+	for (let i = 0; i < 40; i++) await flush()
+}
+
+function rigWithoutGate(): Rig {
+	const clock = { now: T0 }
+	const cluster = new WalletCluster({
+		completion: async () => undefined,
+		parkMs: 0,
+		priceBackoffMs: 0,
+		random: () => 0,
+		now: () => clock.now,
+		schedule: () => ({ cancel: () => undefined }),
+	} as unknown as ConstructorParameters<typeof WalletCluster>[0])
+	return { clock, price: { value: null }, timers: [], gate: undefined as unknown as ClGasStandbyGate, cluster }
+}
+
+test('[协议50] 签前复核：租出后签前超上限则不签、不耗 nonce、不计失败，请求回原队首，价回落后按原位发出', async (t) => {
+	const r = rig(CAP)
+	const c = chainFor(t, CAP)
+	r.cluster.addWallet(c.wallet.address)
+	await readPriceNow(r)
+	let swung = false
+	const a = track(runGas(r, 'A', (wallet, lease) => asConfirmedHold(sendOf(c, lease, wallet, 'hold-first', {
+		// The fee read above was at the cap; the market reading turns over cap only now, after the lease and before the key.
+		clRetryGuard: async () => {
+			if (swung) return
+			swung = true
+			r.price.value = HIGH
+			await readPriceNow(r)
+		},
+	}), wallet, lease), gasOf('A')))
+	await settle()
+	assert.equal(a.state, 'pending', 'a held request waits in standby: neither signed nor rejected')
+	assert.equal(c.counts.signs, 0, 'nothing reaches the key while the gate re-judges over cap')
+	assert.equal(c.counts.broadcasts, 0)
+	assert.equal(c.txm.get({ client: CLIENT, idempotencyKey: 'hold-first' }), undefined, 'no record: the held attempt consumed no nonce')
+	assert.deepEqual(r.gate.waitingOrder(), ['A'], 'the request is back at its arrival place in the gate')
+	assert.equal(r.gate.snapshot().active, true)
+	r.price.value = CAP
+	await readPriceNow(r)
+	await settle()
+	assert.equal(a.state, 'resolved')
+	assert.equal(c.counts.signs, 1)
+	assert.equal(c.txm.get({ client: CLIENT, idempotencyKey: 'hold-first' })?.nonce, 0, 'the first signature uses nonce 0')
+})
+
+test('[协议50] 签前复核：签前价仍在上限内则照常签名并广播', async (t) => {
+	const r = rig(CAP)
+	const c = chainFor(t, CAP)
+	r.cluster.addWallet(c.wallet.address)
+	await readPriceNow(r)
+	const a = track(runGas(r, 'A', (wallet, lease) => asConfirmedHold(sendOf(c, lease, wallet, 'under-cap-first'), wallet, lease), gasOf('A')))
+	await settle()
+	assert.equal(a.state, 'resolved')
+	assert.equal(c.counts.signs, 1)
+	assert.equal(c.counts.broadcasts, 1)
+	assert.equal(c.txm.get({ client: CLIENT, idempotencyKey: 'under-cap-first' })?.nonce, 0)
+})
+
+test('[协议50] 顶替不经签前复核：替换交易即使签前已超上限也照常签名，门不因此进入待机', async (t) => {
+	const r = rig(CAP)
+	const c = chainFor(t, CAP)
+	r.cluster.addWallet(c.wallet.address)
+	await readPriceNow(r)
+	let swung = false
+	const replacement = { hand: 'replacement', gasRequestId: 'gas-repl', capWei: CAP } as GasInput
+	const x = track(runGas(r, 'R', (wallet, lease) => asConfirmedHold(sendOf(c, lease, wallet, 'replacement-first', {
+		clRetryGuard: async () => {
+			if (swung) return
+			swung = true
+			r.price.value = HIGH
+			await readPriceNow(r)
+		},
+	}), wallet, lease), replacement))
+	await settle()
+	assert.equal(x.state, 'resolved', 'a replacement is not re-judged by the gate')
+	assert.equal(c.counts.signs, 1)
+	assert.equal(r.gate.snapshot().active, false, 'the replacement does not start standby')
+})
+
+test('[协议50] 无门的线：租出不挂签前复核钩子，签名照常，门不参与', async (t) => {
+	const r = rigWithoutGate()
+	const c = chainFor(t, CAP)
+	r.cluster.addWallet(c.wallet.address)
+	let seenLease: ClusterLease | undefined
+	const a = track(runGas(r, 'A', (wallet, lease) => {
+		seenLease = lease
+		return asConfirmedHold(sendOf(c, lease, wallet, 'nogate-first'), wallet, lease)
+	}, gasOf('A')))
+	await settle()
+	assert.equal(a.state, 'resolved')
+	assert.equal(c.counts.signs, 1)
+	assert.equal((seenLease as unknown as { signRecheck?: unknown }).signRecheck, undefined, 'no gate: no re-judgement hook is attached')
+})
+
+test('[协议50] 门在首次读价前放行（价未知，fail-open）：超上限交易由 txManager 的 GAS_PRICE_TOO_HIGH 挡在签名之前，价回落后按原位发出', async (t) => {
+	const r = rig(null)
+	const c = chainFor(t, HIGH)
+	r.cluster.addWallet(c.wallet.address)
+	const seen: unknown[] = []
+	let signsAtBlock = -1
+	const a = track(runGas(r, 'A', (wallet, lease) => asConfirmedHold(sendOf(c, lease, wallet, 'fallback-first').catch((error: unknown) => {
+		seen.push(error)
+		signsAtBlock = c.counts.signs
+		c.fee.gasPrice = CAP // the price falls back; the retry signs at its original place
+		throw error
+	}), wallet, lease), gasOf('A')))
+	await settle()
+	assert.equal(seen.length, 1, 'the first attempt is refused before any key use')
+	assert.equal((seen[0] as SignerError).code, ErrorCode.GAS_PRICE_TOO_HIGH, 'the txManager price cap is the backstop before the first reading')
+	assert.equal(signsAtBlock, 0)
+	assert.equal(a.state, 'resolved')
+	assert.equal(c.counts.signs, 1)
+	assert.equal(c.txm.get({ client: CLIENT, idempotencyKey: 'fallback-first' })?.nonce, 0)
 })

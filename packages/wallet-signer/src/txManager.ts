@@ -124,7 +124,7 @@ export type SendRequest = {
 	/** Synchronous check at the same key-use boundary: the gas limit about to be signed must still be the live estimate for the wallet. */
 	clRetryGasLimitSync?: (wallet: string, gasLimit: bigint) => boolean
 	/** The FIFO lease this send runs under. Checked at the same boundary: a send whose lease has ended never reaches the key. */
-	clRetryLease?: { isCurrent(): boolean }
+	clRetryLease?: { isCurrent(): boolean; signRecheck?: () => 'sign' | 'hold' }
 	/** Optional reporter ticket correlation; observation never grants signing permission. */
 	ticketRef?: string
 	array: string
@@ -161,6 +161,8 @@ export type SendRequest = {
 }
 
 const CONFIRMED_NO_SIGNATURE = Symbol('confirmed-no-signature')
+// Gas standby hold (protocol 50): the gate returned the leased request before key use; nothing is signed.
+const CONFIRMED_GAS_STANDBY_HOLD = Symbol('confirmed-gas-standby-hold')
 
 export type VerifiedClWithdrawGasRefusal = Readonly<{
 	client: string
@@ -1595,9 +1597,11 @@ export class TxManager {
 						await req.clRetryGuard(from)
 						await stopRecheck()
 					}
-					const persistSigned = (): TxRecord | typeof CONFIRMED_NO_SIGNATURE => {
+					const persistSigned = (): TxRecord | typeof CONFIRMED_NO_SIGNATURE | typeof CONFIRMED_GAS_STANDBY_HOLD => {
 							// Line gate (protocol 49, requeue_unsigned): a held line signs nothing; no nonce, intent, failure or wallet change.
 							if (this.clLineDenies('sign', req)) return CONFIRMED_NO_SIGNATURE
+								// Gas standby re-judgement (protocol 50) at the key-use boundary, before any nonce or key use: a hold consumes no nonce, counts no failure and changes no wallet.
+								if (req.clRetryLease?.signRecheck?.() === 'hold') return CONFIRMED_GAS_STANDBY_HOLD
 						const qualified = (req.clRetryLease?.isCurrent() ?? true) && (req.clRetryGuardSync?.(from) ?? true)
 							// The gas limit being signed must equal the live estimate. Without a live check, a CL retry compares its own snapshot.
 							const gasMatches = req.clRetryGasLimitSync?.(from, gasLimit) ??
@@ -1673,7 +1677,10 @@ export class TxManager {
 					}
 					const seal = () => this.walletSigning ? this.walletSigning(req.array,from,persistSigned) : persistSigned()
 					const signed = work ? await work.effect(`tx:${req.chainId}:${from.toLowerCase()}:${nonce}`,seal) : seal()
-					if (signed === CONFIRMED_NO_SIGNATURE) {
+					if (signed === CONFIRMED_GAS_STANDBY_HOLD) {
+							throw new SignerError(ErrorCode.UPSTREAM, 'CL gas standby held the request before key use', { clGasStandbyHold: true })
+						}
+						if (signed === CONFIRMED_NO_SIGNATURE) {
 						throw new SignerError(ErrorCode.NO_IDLE_KEY, 'CL retry qualification or gas estimate changed before key use', { preSignWallet: from })
 					}
 					await this.notifyPostSign(req.client, from, signed.skipPostSignCheck === true)
