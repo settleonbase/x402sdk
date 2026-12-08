@@ -1001,3 +1001,66 @@ test('[协议50·J985·H5③] 无上限请求不在队首时不越过队首：�
 	assert.deepEqual(g.waitingOrder(), ['A', 'N'])
 	assert.deepEqual(g.snapshot(), { active: true, since: T0 })
 })
+
+// ---- M2 (review-s7p2 第三节 S1–S4). Behaviour already holds; each gets an independent negative control.
+
+test('[协议50·复核M2-a] 已广播的编号 complete 后以原序重提：已广播标志随完成清除，重提后再次租出可释放、可退回', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	admitCl(g, 'B', CAP_003)
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003), 'lease')
+	assert.deepEqual(g.markBroadcast({ now: T0, requestId: 'A', purpose: 'first' }), {
+		consumed: false,
+		reason: 'no_reservation',
+		nextSlotAt: null,
+	})
+	assert.equal(g.complete('A'), true)
+	// S3 re-presentation: the cluster returns A at its original seq 1, so A is the head again.
+	assert.deepEqual(g.admit({ requestId: 'A', lane: 'cl_queue', capWei: CAP_003, seq: 1 }), { accepted: true, seq: 1 })
+	assert.equal(g.head()?.requestId, 'A')
+	narrow(leaseCl(g, T0 + MIN, 'A', CAP_003, CAP_003), 'lease')
+	assert.deepEqual(g.releaseUnused('A'), { released: false, reason: 'no_reservation' })
+	assert.deepEqual(g.returnLease('A'), { returned: true, reason: 'requeued' })
+	assert.deepEqual(g.waitingOrder(), ['A', 'B'])
+})
+
+test('[协议50·复核M2-b] 已广播的请求即使线待机，签前复核仍先判已广播拒绝，不退回队首', () => {
+	const g = newGate()
+	admitCl(g, 'X', CAP_003)
+	admitCl(g, 'Y', CAP_003)
+	narrow(leaseCl(g, T0, 'X', CAP_003, CAP_003), 'lease')
+	assert.equal(g.markBroadcast({ now: T0, requestId: 'X', purpose: 'first' }).consumed, false)
+	const r = narrow(signCl(g, T0, 'X', CAP_003, CAP_003, { lineStandby: true }), 'reject')
+	assert.equal(r.reason, 'already_broadcast')
+	assert.deepEqual(g.waitingOrder(), ['Y'])
+	assert.deepEqual(g.returnLease('X'), { returned: false, reason: 'already_broadcast' })
+})
+
+test('[协议50·复核M2-c] 签前复核同时受锁定与线待机时，原因按锁定先于线待机返回，原样退回队首', () => {
+	const g = newGate()
+	admitCl(g, 'X', CAP_003)
+	admitCl(g, 'Y', CAP_003)
+	narrow(leaseCl(g, T0, 'X', CAP_003, CAP_003), 'lease')
+	const r = narrow(signCl(g, T0, 'X', CAP_003, CAP_003, { locked: true, lineStandby: true }), 'requeue')
+	assert.equal(r.reason, 'locked')
+	assert.equal(r.consumesNonce, false)
+	assert.equal(r.countsFailure, false)
+	assert.equal(r.withdrawn, false)
+	assert.deepEqual(g.waitingOrder(), ['X', 'Y'])
+})
+
+test('[协议50·复核M2-d] 已租未完成的序号仍视为占用：外部序号与已租请求冲突被拒，与在队请求冲突也被拒', () => {
+	const g = newGate()
+	assert.deepEqual(g.admit({ requestId: 'A', lane: 'cl_queue', capWei: CAP_003, seq: 1 }), { accepted: true, seq: 1 })
+	assert.deepEqual(g.admit({ requestId: 'B', lane: 'cl_queue', capWei: CAP_003, seq: 2 }), { accepted: true, seq: 2 })
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003), 'lease')
+	assert.deepEqual(g.admit({ requestId: 'D', lane: 'cl_queue', capWei: CAP_003, seq: 1 }), {
+		accepted: false,
+		reason: 'seq_conflict',
+	})
+	assert.deepEqual(g.admit({ requestId: 'E', lane: 'cl_queue', capWei: CAP_003, seq: 2 }), {
+		accepted: false,
+		reason: 'seq_conflict',
+	})
+	assert.deepEqual(g.waitingOrder(), ['B'])
+})
