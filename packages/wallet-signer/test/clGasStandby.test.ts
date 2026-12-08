@@ -1064,3 +1064,61 @@ test('[协议50·复核M2-d] 已租未完成的序号仍视为占用：外部序
 	})
 	assert.deepEqual(g.waitingOrder(), ['B'])
 })
+
+test('[协议50] 排队中被拒的队首离门后，下一个请求可以租出', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	admitCl(g, 'B', CAP_003)
+	// The cluster rejects A while it is still queued. cancelWaiting removes it, so B becomes the head.
+	assert.equal(g.cancelWaiting('A'), true)
+	narrow(leaseCl(g, T0, 'B', CAP_003, null), 'lease')
+	assert.equal(g.head(), null)
+})
+
+test('[协议50] 排队中被拒的非队首请求离门后，队首与其余请求的顺序不变，不留幽灵登记', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	admitCl(g, 'B', CAP_003)
+	admitCl(g, 'C', CAP_003)
+	// The cluster rejects B while A is the head. cancelWaiting removes B; A and C keep their order.
+	assert.equal(g.cancelWaiting('B'), true)
+	assert.deepEqual(g.waitingOrder(), ['A', 'C'])
+	narrow(leaseCl(g, T0, 'A', CAP_003, null), 'lease')
+	narrow(leaseCl(g, T0, 'C', CAP_003, null), 'lease')
+	assert.equal(g.complete('A'), true)
+	assert.equal(g.complete('C'), true)
+	assert.equal(g.head(), null)
+	assert.deepEqual(g.waitingOrder(), [])
+})
+
+test('[协议50] 队首无上限且读价持续失败：租出照常，不退出待机，读价成功回落到 0.03 Gwei 以内才恢复，每 5 分钟仍放行一笔', () => {
+	const g = newGate()
+	admitCl(g, 'U', null)
+	admitCl(g, 'X', CAP_003)
+	// X alone is over its cap at T0 and enters standby. The head U is uncapped and queued first.
+	narrow(leaseCl(g, T0, 'X', CAP_003, CAP_005), 'hold')
+	assert.equal(g.snapshot().active, true)
+	// Every price read fails. None of them resumes, and the standby stays active.
+	for (let t = T0 + 10_000; t <= T0 + 60_000; t += 10_000) {
+		const res = g.finishPriceRead(mustRead(g, t), { now: t, priceWei: null })
+		assert.equal(res.resumed, false)
+		assert.equal(res.reason, 'no_price')
+	}
+	assert.equal(g.snapshot().active, true)
+	// The uncapped head is released at once, with no window and no price reading.
+	narrow(leaseCl(g, T0 + 60_000, 'U', null, null), 'lease')
+	assert.equal(g.snapshot().active, true)
+	// The next five-minute window releases one capped request, as before.
+	const slot = narrow(leaseCl(g, T0 + 5 * MIN, 'X', CAP_003, CAP_005), 'lease')
+	assert.equal(slot.slot, 'reserved')
+	g.markBroadcast({ now: T0 + 5 * MIN, requestId: 'X', purpose: 'first' })
+	assert.equal(g.complete('X'), true)
+	// A successful reading above 0.03 Gwei keeps the standby. One at 0.03 Gwei resumes it.
+	const above = g.finishPriceRead(mustRead(g, T0 + 5 * MIN + 10_000), { now: T0 + 5 * MIN + 10_000, priceWei: CAP_005 })
+	assert.equal(above.resumed, false)
+	assert.equal(above.reason, 'above_threshold')
+	assert.equal(g.snapshot().active, true)
+	const back = g.finishPriceRead(mustRead(g, T0 + 5 * MIN + 20_000), { now: T0 + 5 * MIN + 20_000, priceWei: CAP_003 })
+	assert.equal(back.resumed, true)
+	assert.equal(g.snapshot().active, false)
+})

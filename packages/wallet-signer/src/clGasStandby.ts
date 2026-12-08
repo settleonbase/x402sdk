@@ -367,6 +367,20 @@ export class ClGasStandbyGate {
 		return { returned: true, reason: 'requeued' }
 	}
 
+	/**
+	 * Removes a request the cluster has rejected while it was still waiting, the head included.
+	 * Leased and broadcast state is untouched, and the other requests keep their order.
+	 * Returns false when the request is not waiting here.
+	 */
+	cancelWaiting(requestId: string): boolean {
+		const index = this.indexOfWaiting(requestId)
+		if (index < 0) return false
+		if (index === 0) this.waiting.shift()
+		else this.waiting.splice(index, 1)
+		this.touchHead()
+		return true
+	}
+
 	/** Drops a leased request once it has finished. */
 	complete(requestId: string): boolean {
 		const r = this.reservation
