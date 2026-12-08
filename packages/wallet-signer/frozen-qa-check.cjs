@@ -199,9 +199,7 @@ async function prepareIsolatedGitRepo(base, storage, env) {
 	assertSafeObjectTree(storage.objects)
 	const isolated = path.join(base, 'isolated-object-repo.git')
 	await checked('git', ['init', '--bare', '--initial-branch=frozen-qa-isolated', '--object-format=sha1', isolated], { cwd: base, env, category: 'git-init-isolated', stage: 'isolated-repository-init', timeoutMs: CHILD_TIMEOUT_MS, path: 'tree-out/isolated-object-repo.git' })
-	fs.rmSync(path.join(isolated, 'objects'), { recursive: true, force: true })
-	fs.symlinkSync(storage.objects, path.join(isolated, 'objects'), 'dir')
-	return isolated
+return isolated
 }
 function canonicalExistingOrParent(input) {
 	const absolute = path.resolve(input)
@@ -638,8 +636,8 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 	for (const name of fs.readdirSync(tempRoot).filter((n) => n.startsWith('fixture-'))) fs.rmSync(path.join(tempRoot, name), { recursive: true, force: true })
 	return controls
 }
-function gitConfigEnv(home) {
-	return safeEnv(home)
+function gitConfigEnv(home, approvedObjectStore = '') {
+	return safeEnv(home, approvedObjectStore ? { GIT_ALTERNATE_OBJECT_DIRECTORIES: approvedObjectStore } : {})
 }
 async function git(repo, args, env, cwd) {
 	const result = await checked('git', [`--git-dir=${repo}`, ...args], { cwd: cwd || repo, env, category: 'isolated-git', stage: args[0], timeoutMs: CHILD_TIMEOUT_MS })
@@ -674,7 +672,7 @@ async function main(argv) {
 	const envRoot = path.join(base, 'git-home')
 	fs.mkdirSync(envRoot)
 	fs.writeFileSync(path.join(envRoot, 'gitconfig-empty'), '')
-	const env = gitConfigEnv(envRoot)
+	const env = gitConfigEnv(envRoot, storage.objects)
 	const isolatedRepo = await prepareIsolatedGitRepo(base, storage, env)
 	const commitType = (await git(isolatedRepo, ['cat-file', '-t', args.commit], env)).toString('utf8').trim()
 	if (commitType !== 'commit') throw new Error(`requested OID is not directly a commit object: type=${commitType || 'missing'}`)
