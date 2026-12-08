@@ -430,6 +430,8 @@
 		"canonical.ts",
 		"clAdmission.ts",
 		"clCompletionWaiters.ts",
+		"clGasStandby.ts",
+		"clLineGate.ts",
 		"clPaymentIngress.ts",
 		"clScopeStop.ts",
 		"clSignerPool.ts",
@@ -516,7 +518,7 @@
 			"file": "txManager.ts",
 			"spans": 2,
 			"removedLines": 8,
-			"sha256": "fc3a3e08bbd35a1aa7448b93e2a12b69b9d6a3bfb9992d8e47193ac5ca2ac6f8",
+			"sha256": "2e0963eec4916d577a6729f158127ac6391042e5760bb413d35182cc188b20d0",
 			"reason": "QA-only reward library test sender and test pool terminals: the two constructor option fields and the two assignments that read them, each in a marker range. Stripped as pure deletion; the formal build keeps the fixed reward library sender and the finalized pool terminals."
 		}
 	],
