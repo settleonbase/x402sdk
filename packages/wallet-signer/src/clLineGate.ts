@@ -83,7 +83,10 @@ const SETTLEMENT_TRIGGERS: Record<SettlementCause, boolean> = {
 	two_final_settled: true,
 }
 
-/** Waiting, missing data, read failure, a real rollback and a canonical block mismatch (an unfinal wait, rechecked next minute) never trigger. */
+/**
+ * Waiting, missing data, read failure, a real rollback and a canonical block mismatch (an unfinal wait, rechecked next minute) never trigger.
+ * A receipt status, block number or block hash that is not a valid value is an RPC reply field failure, not a receipt mismatch: it never triggers.
+ */
 const WITHDRAW_TRIGGERS: Record<WithdrawCause, boolean> = {
 	success_matched: false,
 	not_finalized: false,
@@ -96,7 +99,7 @@ const WITHDRAW_TRIGGERS: Record<WithdrawCause, boolean> = {
 	from_mismatch: true,
 	to_mismatch: true,
 	block_mismatch: false,
-	block_field_invalid: true,
+	block_field_invalid: false,
 }
 
 /** True only for the evidence conflicts that protocol 43 and the withdraw mismatches list as real. */

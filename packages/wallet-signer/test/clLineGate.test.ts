@@ -128,11 +128,26 @@ test('(protocol 43, case 7a) settlement binding and terminal conflicts trigger; 
   }
 })
 
-test('(plan case 7b) withdraw receipt and chain mismatches of hash, from, to and field trigger; a canonical block mismatch does not', () => {
-  for (const cause of ['hash_mismatch', 'from_mismatch', 'to_mismatch', 'block_field_invalid'] as const) {
+test('(plan case 7b) withdraw receipt and chain mismatches of hash, from and to trigger; a canonical block mismatch does not', () => {
+  for (const cause of ['hash_mismatch', 'from_mismatch', 'to_mismatch'] as const) {
     assert.equal(triggersLineGate({ lane: 'withdraw', cause }), true, cause)
   }
   assert.equal(triggersLineGate({ lane: 'withdraw', cause: 'block_mismatch' }), false, 'block_mismatch is an unfinal wait, not a trigger')
+})
+
+test('(plan case 7c) a withdraw receipt field that is not a valid value is an RPC reply failure, not a receipt mismatch: it holds nothing', () => {
+  const gate = new ClLineGate()
+  assert.equal(triggersLineGate({ lane: 'withdraw', cause: 'block_field_invalid' }), false, 'block_field_invalid')
+  const opened = gate.open({
+    line: LINE,
+    evidence: { lane: 'withdraw', cause: 'block_field_invalid' },
+    recordId: 'rec-field',
+    identity: 'rec-field/evidence',
+    signedByThisProcess: true,
+    now: T0,
+  })
+  assert.deepEqual(opened, { held: false, reason: 'not_triggering', alert: false })
+  assert.equal(gate.views(LINE).length, 0, 'a field failure must not write a fault')
 })
 
 test('(plan case 7b) waiting, missing data, read failure, a successful match and a real rollback do not trigger', () => {

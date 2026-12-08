@@ -125,6 +125,24 @@ test('S5: a conflict on a record signed elsewhere holds nothing and warns once',
 	} finally { h.cleanup() }
 })
 
+test('S5 (protocol 49): a payment not signed by this process holds nothing for any protocol 43 trigger reason, not only the legacy one', () => {
+	const alerts: Alert[] = []
+	const h = harness(alerts)
+	try {
+		const reasons = SETTLEMENT_HOLD_REASONS.filter((reason) => reason !== 'legacy_durable_binding_mismatch')
+		reasons.forEach((reason, index) => {
+			const hash = `0x${String(index + 1).padStart(2, '0').repeat(32)}`
+			const rec = { ...settlementRecord(`settle-foreign-${index}`), hash, hashes: [hash] } as TxRecord
+			h.internals.records.set(rec.id, rec)
+			h.internals.emitClObservation(evidenceConflict(rec.id, reason, hash))
+			h.internals.emitClObservation(evidenceConflict(rec.id, reason, hash))
+		})
+		assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), false)
+		assert.equal(alerts.filter((a) => a.level === 'critical').length, 0)
+		assert.equal(alerts.filter((a) => a.level === 'warn').length, reasons.length)
+	} finally { h.cleanup() }
+})
+
 test('S5: a reason outside the protocol 43 list is not a trigger and holds nothing', () => {
 	const alerts: Alert[] = []
 	const h = harness(alerts)
