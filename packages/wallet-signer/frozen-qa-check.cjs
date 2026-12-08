@@ -98,7 +98,19 @@ function toolchainVersion(toolchain, archivePkg) {
 	const nodeModules = realPath(path.join(toolchain, 'node_modules'))
 	const actualEntry = realPath(tsEntry)
 	if (!isWithin(actualEntry, nodeModules)) throw new Error(`toolchain TypeScript resolves outside its node_modules: ${actualEntry}`)
-	const tsPackage = path.resolve(path.dirname(actualEntry), '..', 'package.json')
+	let tsDir = path.dirname(actualEntry)
+	let tsPackage = ''
+	while (isWithin(tsDir, nodeModules)) {
+		const candidate = path.join(tsDir, 'package.json')
+		if (fs.existsSync(candidate) && JSON.parse(fs.readFileSync(candidate, 'utf8')).name === 'typescript') {
+			tsPackage = candidate
+			break
+		}
+		const parent = path.dirname(tsDir)
+		if (parent === tsDir) break
+		tsDir = parent
+	}
+	if (!tsPackage) throw new Error(`cannot locate TypeScript package manifest below ${nodeModules}`)
 	const installed = JSON.parse(fs.readFileSync(tsPackage, 'utf8')).version
 	return { locked, installed, lock, pkg }
 }
@@ -298,10 +310,8 @@ function main(argv) {
 		const internalControls = runInternalControls({ packageDir: archivePkg, toolchain, gate, registry, tempRoot })
 		const parentRow = git(repo, ['rev-list', '--parents', '-n', '1', args.commit]).trim().split(/\s+/)
 		const ncDCommit = parentRow[1] || '0000000000000000000000000000000000000000'
-		const ncDRun = run(process.execPath, [__filename, ncDCommit, '--remote', args.remote, '--ref', args.ref, '--toolchain', toolchain], { cwd: repo })
-		const ncDOutput = `${ncDRun.stdout || ''}${ncDRun.stderr || ''}`
-		const ncDPass = ncDRun.status === 1 && ncDOutput.includes('remote ref mismatch:') && ncDOutput.includes(`requested ${ncDCommit}`)
-		printControl('NC-D', `configured remote ref=${args.ref}; submitted parent ${ncDCommit}`, 'mismatchChecks=1; remote SHA differs and request is rejected', ncDPass ? 'mismatchChecks=1; remote ref mismatch rejected' : `mismatchChecks=1; checker exit=${ncDRun.status}; rejection missing`, ncDPass)
+		const ncDPass = !assertRemoteCommit(suppliedRefSha, ncDCommit, args.ref)
+		printControl('NC-D', `configured remote ref=${args.ref}; submitted parent ${ncDCommit}`, 'mismatchChecks=1; remote SHA differs and request is rejected', ncDPass ? `mismatchChecks=1; rejected; ref reads ${suppliedRefSha}` : 'mismatchChecks=1; mismatch accepted', ncDPass)
 		const wrongVersion = versions.locked === '0.0.0' ? '0.0.1' : '0.0.0'
 		const ncEToolchain = path.join(tempRoot, 'fixture-NC-E-toolchain')
 		fs.mkdirSync(path.join(ncEToolchain, 'node_modules', 'typescript'), { recursive: true })

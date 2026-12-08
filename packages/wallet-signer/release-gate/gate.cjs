@@ -362,7 +362,7 @@ function checkCoverage(ctx, opts = {}) {
 	for (const name of schemaSources) if (!(reg.ruleSources || []).includes(name)) problems.push(`exclusion-list ruleSources is missing ${name}`)
 	for (const name of ['test/**', 'p0/**', 'release-gate/tests/**']) if (!(reg.allowedTestPaths || []).includes(name)) problems.push(`exclusion-list allowedTestPaths is missing ${name}`)
 	for (const name of waiverFields) if (!(reg.waiverBindingFields || []).includes(name)) problems.push(`exclusion-list waiverBindingFields is missing ${name}`)
-	for (const id of ncIds) if (!(reg.negativeControls || []).some((control) => control.id === id && control.rule)) problems.push(`exclusion-list negativeControls is missing ${id}`)
+	for (const id of ncIds) if (!(reg.negativeControls || []).some((control) => control.id === id && control.rule && control.target && control.plant && control.expect)) problems.push(`exclusion-list negativeControls is missing a complete ${id} registration`)
 	if (markers.begin !== '// @qa-begin' || markers.end !== '// @qa-end') {
 		problems.push('marker pair in exclusion-list.json differs from the registered literals')
 	}
