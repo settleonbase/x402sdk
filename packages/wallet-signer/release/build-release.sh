@@ -35,8 +35,8 @@ ln() { bounded_external ln "$@"; }
 [ -n "${SOURCE_COMMIT:-}" ] || fail "SOURCE_COMMIT is required; working-tree builds are forbidden"
 [ -n "${SOURCE_REMOTE:-}" ] || fail "SOURCE_REMOTE is required"
 [ -n "${SOURCE_REF:-}" ] || fail "SOURCE_REF is required"
-printf '%s\n' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$' || fail "SOURCE_COMMIT must be a full 40-character commit"
-printf '%s\n' "$SOURCE_REF" | grep -Eq '^refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]*$' || fail "SOURCE_REF must be a full refs/heads/... branch ref"
+re_source_commit='^[0-9a-f]{40}$'; [[ "$SOURCE_COMMIT" =~ $re_source_commit ]] || fail "SOURCE_COMMIT must be a full 40-character commit"
+re_source_ref='^refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]*$'; [[ "$SOURCE_REF" =~ $re_source_ref ]] || fail "SOURCE_REF must be a full refs/heads/... branch ref"
 command -v node >/dev/null 2>&1 || fail "node is required"
 command -v npm >/dev/null 2>&1 || fail "npm is required"
 command -v tar >/dev/null 2>&1 || fail "tar is required"
@@ -231,7 +231,8 @@ echo "step 8: checkNoWebSocket against the private product"
 run_bounded node "$STAGE/scripts/checkNoWebSocket.mjs" --dist "$PRODUCT_STAGE" || fail "checkNoWebSocket --dist failed"
 
 echo "step 9: generated manifest compared against immutable archive-fixed expected bytes"
-find "$PRODUCT_STAGE" -type f -print | sed "s#^$PRODUCT_STAGE/##" | LC_ALL=C sort > "$WORK/product.paths"
+find "$PRODUCT_STAGE" -type f -print > "$WORK/product.found" || fail "cannot list product files"
+sed "s#^$PRODUCT_STAGE/##" "$WORK/product.found" | LC_ALL=C sort > "$WORK/product.paths"
 : > "$WORK/manifest.body"
 while IFS= read -r rel; do
 	[ -n "$rel" ] || continue
