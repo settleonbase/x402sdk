@@ -633,7 +633,7 @@ function gitConfigEnv(home) {
 	return safeEnv(home)
 }
 async function git(repo, args, env, cwd) {
-	const result = await checked('git', [`--git-dir=${repo}`, ...args], { cwd: cwd || os.tmpdir(), env, category: 'isolated-git', stage: args[0], timeoutMs: CHILD_TIMEOUT_MS })
+	const result = await checked('git', [`--git-dir=${repo}`, ...args], { cwd: cwd || repo, env, category: 'isolated-git', stage: args[0], timeoutMs: CHILD_TIMEOUT_MS })
 	return result
 }
 async function gitRemote(remote, ref, cwd, env) {
