@@ -4,7 +4,6 @@ import {
   ClLineGate,
   LINE_REASON_CANCEL_UNPROVEN,
   LINE_REASON_PAYMENT_EVIDENCE,
-  LINE_RECHECK_INTERVAL_MS,
   triggersLineGate,
   type CancelReleaseEvidence,
   type CheckTicket,
@@ -18,9 +17,10 @@ import {
 const LINE = 'cl-unified'
 const OTHER = 'other-line'
 const T0 = 1_800_000_000_000
-const MIN = LINE_RECHECK_INTERVAL_MS
-/** In-flight recheck timeout, five minutes (review M2). Written out here so the spec is pinned in the test. */
-const CHECK_TIMEOUT = 5 * MIN
+/** One minute, written as a literal so the spec does not follow the constant under test (review R2). */
+const MIN = 60_000
+/** In-flight recheck timeout, five minutes (review M2), also a literal (review R2). */
+const CHECK_TIMEOUT = 5 * 60_000
 const SETTLE_CONFLICT: FaultEvidence = { lane: 'settlement', cause: 'conflicting_event' }
 const WITHDRAW_HASH: FaultEvidence = { lane: 'withdraw', cause: 'hash_mismatch' }
 const ALLOW = { allow: true } as const
@@ -545,4 +545,88 @@ test('(review #16, NC32) a lifecycle reset schedules the next recheck a minute a
   gate.invalidateInFlight(T0 + MIN + 1)
   assert.deepEqual(gate.dueFaultKeys(T0 + 2 * MIN), [])
   assert.equal(gate.dueFaultKeys(T0 + 2 * MIN + 1).length, 1)
+})
+
+// --- O. Review R1 (a reclaim, a failed save and a reset all leave the entry able to prove again), R4 and O4 ---
+
+test('(review R1) a recheck reclaimed while its proof was being saved does not leave the entry stuck: a new proof is saved', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  const lost = startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.finishCheck(lost, 'proven', T0 + MIN), { kind: 'save_required' })
+  // The save never reports back; the check is reclaimed at the timeout.
+  assert.deepEqual(gate.dueFaultKeys(T0 + MIN + CHECK_TIMEOUT), [])
+  const fresh = startCheck(gate, 'rec-A', T0 + 2 * MIN + CHECK_TIMEOUT)
+  assert.deepEqual(gate.finishCheck(fresh, 'proven', T0 + 2 * MIN + CHECK_TIMEOUT), { kind: 'save_required' })
+  assert.deepEqual(gate.confirmSaved(fresh), { kind: 'cleared', lineReopened: true })
+  assert.equal(gate.isHeld(LINE), false)
+})
+
+test('(review R1b) a failed save does not block the next proof: the next recheck proves again and saves', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  const first = startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.finishCheck(first, 'proven', T0 + MIN), { kind: 'save_required' })
+  assert.deepEqual(gate.saveFailed(first, T0 + MIN + 2), { kind: 'kept' })
+  const next = startCheck(gate, 'rec-A', T0 + 2 * MIN + 2)
+  assert.deepEqual(gate.finishCheck(next, 'proven', T0 + 2 * MIN + 2), { kind: 'save_required' })
+  assert.deepEqual(gate.confirmSaved(next), { kind: 'cleared', lineReopened: true })
+})
+
+test('(review R1c) a lifecycle reset during a proof save does not block the next proof after a minute', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  const first = startCheck(gate, 'rec-A', T0 + MIN)
+  assert.deepEqual(gate.finishCheck(first, 'proven', T0 + MIN), { kind: 'save_required' })
+  gate.invalidateInFlight(T0 + MIN + 1)
+  const next = startCheck(gate, 'rec-A', T0 + 2 * MIN + 1)
+  assert.deepEqual(gate.finishCheck(next, 'proven', T0 + 2 * MIN + 1), { kind: 'save_required' })
+  assert.deepEqual(gate.confirmSaved(next), { kind: 'cleared', lineReopened: true })
+})
+
+test('(review R4, protocol 47) releasing an S3 entry while a payment fault still holds the line does not report a reopening', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  gate.openCancelUnproven({ line: LINE, recordId: 'rec-B', identity: 'rec-B/cancel', now: T0 })
+  assert.deepEqual(
+    gate.releaseCancelUnproven({ line: LINE, recordId: 'rec-B', identity: 'rec-B/cancel', evidence: 'original_final', terminalPersisted: true }),
+    { released: true, lineReopened: false },
+  )
+  assert.equal(gate.isHeld(LINE), true)
+  assert.deepEqual(gate.decide(LINE, 'intake'), deny('reject_intake'))
+})
+
+test('(review R4, protocol 47) opening the same S3 entry again is idempotent: created once, one entry kept', () => {
+  const gate = new ClLineGate()
+  const first = gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
+  const again = gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 + 5_000 })
+  assert.equal(first.created, true)
+  assert.equal(again.created, false)
+  assert.equal(again.fault.key, first.fault.key)
+  assert.equal(gate.views(LINE).length, 1)
+  const other = gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel-2', now: T0 })
+  assert.equal(other.created, true)
+  assert.equal(gate.views(LINE).length, 2)
+})
+
+test('(review O4) every entry point that takes a time rejects a non-finite value and changes no state', () => {
+  const gate = new ClLineGate()
+  holdS5(gate, 'rec-A', T0)
+  const ticket = startCheck(gate, 'rec-A', T0 + MIN)
+  const before = JSON.stringify(gate.views())
+  const entries: Array<[string, (now: number) => unknown]> = [
+    ['open', now => gate.open({ line: LINE, evidence: SETTLE_CONFLICT, recordId: 'rec-B', identity: 'rec-B/evidence', signedByThisProcess: true, now })],
+    ['openCancelUnproven', now => gate.openCancelUnproven({ line: LINE, recordId: 'rec-C', identity: 'rec-C/cancel', now })],
+    ['dueFaultKeys', now => gate.dueFaultKeys(now)],
+    ['beginCheck', now => gate.beginCheck(ticket.key, now)],
+    ['finishCheck', now => gate.finishCheck(ticket, 'pending', now)],
+    ['saveFailed', now => gate.saveFailed(ticket, now)],
+    ['invalidateInFlight', now => gate.invalidateInFlight(now)],
+  ]
+  for (const [name, call] of entries) {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.throws(() => call(bad), RangeError, `${name} with ${bad}`)
+    }
+  }
+  assert.equal(JSON.stringify(gate.views()), before)
 })
