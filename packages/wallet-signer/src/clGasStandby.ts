@@ -9,6 +9,12 @@
  * Protocol basis: CL payment protocol articles 50 and 58, and the signer development
  * guideline (使用签字机开发, section 3). Gas standby relaxes the gas price cap only.
  * STOP, lock, line standby, simulation, gas usage, balance and daily budget are not relaxed.
+ *
+ * Caller rules (full wiring in the S7p-2 receipt, section 六):
+ * - The queue order is the cluster's seq. The cluster's seq is the only order; `admit` mirrors it
+ *   through the optional `seq` and the gate never invents a different position.
+ * - STOP is not an input of `recheckBeforeSign`. A sign-time STOP stays on the existing checkClStop path.
+ * - Higher gates (STOP, lock, line standby) are judged before gas standby is entered.
  */
 
 /** Force-release window: one head-of-queue gas-price relaxation per 5 minutes. */
@@ -24,14 +30,23 @@ export type GasStandbyLane = 'cl_queue' | 'cl_direct' | 'oracle' | 'topup' | 'pm
 /** Only a CL normal payment's real market price can trigger standby. */
 export type GasStandbySource = 'cl_normal' | 'other'
 
-/** Higher gates that veto a release. STOP and lock outrank line standby, which outranks gas standby. */
+/** Higher gates that veto a lease. STOP and lock outrank line standby, which outranks gas standby. */
 export interface GasStandbyHold {
 	readonly stop?: boolean
 	readonly locked?: boolean
 	readonly lineStandby?: boolean
 }
 
-/** `first` is the original payment's first hand-off to the local RPC. Replays and replacements never consume a slot. */
+/**
+ * Hold for the sign-time recheck (J983 ①). STOP is deliberately absent: a sign-time STOP is
+ * handled by the existing checkClStop path, so the gas gate is never handed one.
+ */
+export interface GasStandbySignHold {
+	readonly locked?: boolean
+	readonly lineStandby?: boolean
+}
+
+/** `first` is the original payment's first hand-off to the local RPC. Replays and replacements never consume a window. */
 export type GasStandbyBroadcastPurpose = 'first' | 'replay' | 'replacement'
 
 /** The only relaxation a force-release can grant. */
@@ -88,7 +103,7 @@ export type GasStandbySignRecheck =
 	| { action: 'sign'; slot: 'none' | 'reserved'; relaxes: GasStandbyRelax[]; alerts: GasStandbyAlert[] }
 	| {
 			action: 'requeue'
-			reason: 'gas_standby' | 'gas_standby_entered' | 'stop' | 'locked' | 'line_standby'
+			reason: 'gas_standby' | 'gas_standby_entered' | 'locked' | 'line_standby'
 			consumesNonce: false
 			countsFailure: false
 			withdrawn: false
@@ -131,9 +146,16 @@ interface Reservation {
 }
 
 const NO_HOLD: GasStandbyHold = {}
+const NO_SIGN_HOLD: GasStandbySignHold = {}
 
 function vetoReason(hold: GasStandbyHold): 'stop' | 'locked' | 'line_standby' | null {
 	if (hold.stop) return 'stop'
+	if (hold.locked) return 'locked'
+	if (hold.lineStandby) return 'line_standby'
+	return null
+}
+
+function signVetoReason(hold: GasStandbySignHold): 'locked' | 'line_standby' | null {
 	if (hold.locked) return 'locked'
 	if (hold.lineStandby) return 'line_standby'
 	return null
@@ -145,11 +167,14 @@ export class ClGasStandbyGate {
 	private readonly priceReadMs: number
 	private readonly alertMs: number
 
-	private nextSeq = 1
-	/** Waiting requests, sorted by arrival sequence. */
+	/** Highest queue seq seen so far. Automatic seq is this plus one. */
+	private maxSeq = 0
+	/** Waiting requests, sorted by queue seq. */
 	private waiting: GasStandbyQueueItem[] = []
 	/** Requests taken out of the waiting queue and not yet completed or returned. */
 	private readonly leased = new Map<string, GasStandbyQueueItem>()
+	/** Leased requests already handed to the local RPC. Such a request is never returned or released. */
+	private readonly broadcast = new Set<string>()
 
 	private active = false
 	private since: number | null = null
@@ -174,13 +199,22 @@ export class ClGasStandbyGate {
 		}
 	}
 
-	/** Queues a CL request at its arrival position. Only `cl_queue` is accepted. */
+	/**
+	 * Queues a CL request. Without `seq` it takes the next position after the highest seq seen.
+	 * With `seq` it takes the cluster's original position, for example an S3 re-presentation back
+	 * to the head. A seq held by a waiting or leased request is refused.
+	 */
 	admit(input: { requestId: string; lane: GasStandbyLane; capWei: bigint | null; seq?: number }): GasStandbyAdmitResult {
 		if (input.lane !== 'cl_queue') return { accepted: false, reason: 'lane_not_queued' }
 		if (this.indexOfWaiting(input.requestId) >= 0 || this.leased.has(input.requestId)) {
 			return { accepted: false, reason: 'duplicate' }
 		}
-		const seq = this.nextSeq++
+		if (input.seq !== undefined && (!Number.isSafeInteger(input.seq) || input.seq < 1)) {
+			return { accepted: false, reason: 'invalid_seq' }
+		}
+		const seq = input.seq ?? this.maxSeq + 1
+		if (this.seqInUse(seq)) return { accepted: false, reason: 'seq_conflict' }
+		this.maxSeq = Math.max(this.maxSeq, seq)
 		this.insertSorted({ requestId: input.requestId, capWei: input.capWei, seq })
 		this.touchHead()
 		return { accepted: true, seq }
@@ -188,6 +222,7 @@ export class ClGasStandbyGate {
 
 	/**
 	 * Decides whether the head request may be leased to a wallet now.
+	 * Higher gates are judged first: a request they hold back is not judged for standby and changes nothing.
 	 * Entry to standby is judged on the request's own market price. Release needs the head,
 	 * no higher gate held and, in standby, an unused window that has come due.
 	 */
@@ -203,7 +238,9 @@ export class ClGasStandbyGate {
 		if (input.lane !== 'cl_queue') return { action: 'outside_gate', reason: 'lane_not_queued', alerts: [] }
 		if (this.indexOfWaiting(input.requestId) < 0) return { action: 'reject', reason: 'not_waiting', alerts: [] }
 
-		const hold = input.hold ?? NO_HOLD
+		const veto = vetoReason(input.hold ?? NO_HOLD)
+		if (veto !== null) return { action: 'hold', reason: veto, nextSlotAt: this.nextSlotAt, alerts: [] }
+
 		if (!this.active) {
 			const over = this.overCapTrigger(input.source, input.capWei, input.marketPriceWei)
 			if (over !== null) {
@@ -211,9 +248,6 @@ export class ClGasStandbyGate {
 				return { action: 'hold', reason: 'gas_standby_entered', nextSlotAt: this.nextSlotAt, alerts }
 			}
 		}
-
-		const veto = vetoReason(hold)
-		if (veto !== null) return { action: 'hold', reason: veto, nextSlotAt: this.nextSlotAt, alerts: [] }
 
 		if (this.waiting[0].requestId !== input.requestId) {
 			return { action: 'hold', reason: 'not_head', nextSlotAt: this.nextSlotAt, alerts: [] }
@@ -239,6 +273,7 @@ export class ClGasStandbyGate {
 	 * Re-judges a leased request right before its signature. Nothing is signed without a
 	 * current decision. A request that cannot sign goes back to its original queue position
 	 * without consuming a nonce, counting as a failure or being withdrawn.
+	 * STOP is not accepted here (see GasStandbySignHold).
 	 */
 	recheckBeforeSign(input: {
 		now: number
@@ -247,12 +282,19 @@ export class ClGasStandbyGate {
 		source: GasStandbySource
 		capWei: bigint | null
 		marketPriceWei: bigint | null
-		hold?: GasStandbyHold
+		hold?: GasStandbySignHold
 	}): GasStandbySignRecheck {
 		if (input.lane !== 'cl_queue') return { action: 'outside_gate', reason: 'lane_not_queued', alerts: [] }
 		if (!this.leased.has(input.requestId)) return { action: 'reject', reason: 'not_leased', alerts: [] }
+		// The broadcast mark lives on the lease, so it holds even after the window has moved on.
+		if (this.broadcast.has(input.requestId)) return { action: 'reject', reason: 'already_broadcast', alerts: [] }
 		const own = this.reservation !== null && this.reservation.requestId === input.requestId ? this.reservation : null
-		if (own !== null && own.consumed) return { action: 'reject', reason: 'already_broadcast', alerts: [] }
+
+		const veto = signVetoReason(input.hold ?? NO_SIGN_HOLD)
+		if (veto !== null) {
+			this.requeue(input.requestId)
+			return { action: 'requeue', reason: veto, consumesNonce: false, countsFailure: false, withdrawn: false, alerts: [] }
+		}
 
 		if (!this.active) {
 			const over = this.overCapTrigger(input.source, input.capWei, input.marketPriceWei)
@@ -268,28 +310,24 @@ export class ClGasStandbyGate {
 					alerts,
 				}
 			}
+			return { action: 'sign', slot: 'none', relaxes: [], alerts: [] }
 		}
 
-		const veto = vetoReason(input.hold ?? NO_HOLD)
-		if (veto !== null) {
-			this.requeue(input.requestId)
-			return { action: 'requeue', reason: veto, consumesNonce: false, countsFailure: false, withdrawn: false, alerts: [] }
-		}
-
-		if (this.active) {
-			if (own !== null) return { action: 'sign', slot: 'reserved', relaxes: ['gas_price_cap'], alerts: [] }
-			this.requeue(input.requestId)
-			return { action: 'requeue', reason: 'gas_standby', consumesNonce: false, countsFailure: false, withdrawn: false, alerts: [] }
-		}
-		return { action: 'sign', slot: 'none', relaxes: [], alerts: [] }
+		if (own !== null) return { action: 'sign', slot: 'reserved', relaxes: ['gas_price_cap'], alerts: [] }
+		this.requeue(input.requestId)
+		return { action: 'requeue', reason: 'gas_standby', consumesNonce: false, countsFailure: false, withdrawn: false, alerts: [] }
 	}
 
 	/**
-	 * Records a hand-off to the local RPC. Only the first broadcast of the window's request
-	 * consumes the window; replays and replacements never do. The next window starts from
-	 * this broadcast, not from the response.
+	 * Records a hand-off to the local RPC. A first or replayed hand-off of a leased request marks it
+	 * broadcast, whether or not it holds a window. Only the first broadcast of the window's holder
+	 * consumes the window; replays and replacements never do. The next window starts from this
+	 * broadcast, not from the response.
 	 */
 	markBroadcast(input: { now: number; requestId: string; purpose: GasStandbyBroadcastPurpose }): GasStandbyBroadcastResult {
+		if ((input.purpose === 'first' || input.purpose === 'replay') && this.leased.has(input.requestId)) {
+			this.broadcast.add(input.requestId)
+		}
 		if (input.purpose !== 'first') return { consumed: false, reason: 'not_first_broadcast', nextSlotAt: this.nextSlotAt }
 		const r = this.reservation
 		if (r === null || r.requestId !== input.requestId || r.consumed) {
@@ -302,6 +340,7 @@ export class ClGasStandbyGate {
 
 	/** Gives back a window reserved for a request that was blocked before its broadcast. */
 	releaseUnused(requestId: string): GasStandbyReleaseResult {
+		if (this.broadcast.has(requestId)) return { released: false, reason: 'already_broadcast' }
 		const r = this.reservation
 		if (r === null || r.requestId !== requestId) return { released: false, reason: 'no_reservation' }
 		if (r.consumed) return { released: false, reason: 'already_broadcast' }
@@ -311,10 +350,8 @@ export class ClGasStandbyGate {
 
 	/** Puts a leased, not yet broadcast request back at its original position. */
 	returnLease(requestId: string): GasStandbyReturnResult {
-		const item = this.leased.get(requestId)
-		if (item === undefined) return { returned: false, reason: 'not_leased' }
-		const r = this.reservation
-		if (r !== null && r.requestId === requestId && r.consumed) return { returned: false, reason: 'already_broadcast' }
+		if (!this.leased.has(requestId)) return { returned: false, reason: 'not_leased' }
+		if (this.broadcast.has(requestId)) return { returned: false, reason: 'already_broadcast' }
 		this.requeue(requestId)
 		return { returned: true, reason: 'requeued' }
 	}
@@ -323,6 +360,7 @@ export class ClGasStandbyGate {
 	complete(requestId: string): boolean {
 		const r = this.reservation
 		if (r !== null && r.requestId === requestId && !r.consumed) this.reservation = null
+		this.broadcast.delete(requestId)
 		return this.leased.delete(requestId)
 	}
 
@@ -423,6 +461,11 @@ export class ClGasStandbyGate {
 
 	private indexOfWaiting(requestId: string): number {
 		return this.waiting.findIndex((item) => item.requestId === requestId)
+	}
+
+	/** A seq is in use while any waiting or leased request holds it. */
+	private seqInUse(seq: number): boolean {
+		return this.waiting.some((item) => item.seq === seq) || Array.from(this.leased.values()).some((item) => item.seq === seq)
 	}
 
 	private insertSorted(item: GasStandbyQueueItem): void {

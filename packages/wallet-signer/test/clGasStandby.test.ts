@@ -7,6 +7,7 @@ import {
 	type GasStandbyLane,
 	type GasStandbyLeaseDecision,
 	type GasStandbyPriceRead,
+	type GasStandbySignHold,
 	type GasStandbySignRecheck,
 	type GasStandbySource,
 } from '../src/clGasStandby'
@@ -45,7 +46,7 @@ function signCl(
 	requestId: string,
 	capWei: bigint | null,
 	marketPriceWei: bigint | null,
-	hold?: GasStandbyHold,
+	hold?: GasStandbySignHold,
 ): GasStandbySignRecheck {
 	return g.recheckBeforeSign({ now, requestId, lane: 'cl_queue', source: 'cl_normal', capWei, marketPriceWei, hold })
 }
@@ -588,7 +589,7 @@ function assertVetoedBeforeStandby(hold: GasStandbyHold, reason: string): void {
 }
 
 // Sign-time recheck counterpart: a leased X judged over cap while no standby exists, vetoed by `hold`.
-function assertRecheckVetoedBeforeStandby(hold: GasStandbyHold, reason: string): void {
+function assertRecheckVetoedBeforeStandby(hold: GasStandbySignHold, reason: string): void {
 	const g = newGate()
 	admitCl(g, 'X', CAP_003)
 	narrow(leaseCl(g, T0, 'X', CAP_003, CAP_003), 'lease')
@@ -685,6 +686,16 @@ test('[协议50·J983③] 未待机时 STOP、锁定、线待机挡住超限请�
 test('[协议50·J983③] 签前复核：未待机时锁定、线待机挡住超限请求，原样退回且不记入待机', () => {
 	assertRecheckVetoedBeforeStandby({ locked: true }, 'locked')
 	assertRecheckVetoedBeforeStandby({ lineStandby: true }, 'line_standby')
+})
+
+test('[协议50·J983①] 签前复核不接收 STOP：类型上不能传入 stop，gas 门不替 STOP 做决定', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003), 'lease')
+	// @ts-expect-error STOP has no sign-time input in the gas gate (J983 ①); the existing checkClStop path handles it.
+	const r = signCl(g, T0, 'A', CAP_003, CAP_003, { stop: true })
+	assert.equal(narrow(r, 'sign').slot, 'none')
+	assert.deepEqual(g.snapshot(), { active: false, since: null })
 })
 
 // ---- Review gap tests (复核第四节 T1–T13). Behaviour already holds; each gets an independent negative control.
