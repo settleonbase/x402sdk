@@ -519,15 +519,35 @@ try {
 	fs.symlinkSync(expectedManifest, linkedManifest)
 	check('MANIFEST binding: linked expected file is rejected', gate.checkManifestFiles(linkedManifest, expectedManifest).some((p) => p.includes('ordinary regular file, not a link')))
 	// #6：登记完整性下限的逐项删除负控。删去任一最低标识或最低通用模式，registryMinimumProblems 须报出。
-	for (const token of gate.MIN_EXCLUDED_TOKENS) {
+	check('registry minimum: MIN_EXCLUDED_TOKENS, MIN_GENERIC_IDS and registryMinimumProblems are exported (the check does not exist when they are missing)', Array.isArray(gate.MIN_EXCLUDED_TOKENS) && Array.isArray(gate.MIN_GENERIC_IDS) && typeof gate.registryMinimumProblems === 'function', 'not exported: the registry minimum check does not exist')
+	for (const token of (Array.isArray(gate.MIN_EXCLUDED_TOKENS) ? gate.MIN_EXCLUDED_TOKENS : [])) {
 		const probs = gate.registryMinimumProblems({ excludedTokens: gate.MIN_EXCLUDED_TOKENS.filter((x) => x !== token), genericPatterns: gate.MIN_GENERIC_IDS.map((id) => ({ id })) })
 		check(`registry minimum: deleting excluded identifier ${token} is refused`, probs.some((p) => p.endsWith(`minimum identifier: ${token}`)), probs.join('; ') || 'NONE')
 	}
-	for (const id of gate.MIN_GENERIC_IDS) {
+	for (const id of (Array.isArray(gate.MIN_GENERIC_IDS) ? gate.MIN_GENERIC_IDS : [])) {
 		const probs = gate.registryMinimumProblems({ excludedTokens: [...gate.MIN_EXCLUDED_TOKENS], genericPatterns: gate.MIN_GENERIC_IDS.filter((x) => x !== id).map((x) => ({ id: x })) })
 		check(`registry minimum: deleting generic pattern ${id} is refused`, probs.some((p) => p.endsWith(`minimum pattern: ${id}`)), probs.join('; ') || 'NONE')
 	}
 
+	// #8：第二条 release 链（package.json 的 build:release 仍是裸编译配方）须被第 3 项拒绝。只在副本内改写，夹具源不动。
+	const secondChainPackage = path.join(base, 'release-second-chain')
+	fs.cpSync(cleanPackage, secondChainPackage, { recursive: true })
+	const secondChainJson = JSON.parse(fs.readFileSync(path.join(secondChainPackage, 'package.json'), 'utf8'))
+	secondChainJson.scripts['build:release'] = 'tsc -p tsconfig.release.json'
+	fs.writeFileSync(path.join(secondChainPackage, 'package.json'), json(secondChainJson))
+	let secondChainProblems = []
+	let secondChainError = ''
+	try {
+		const secondChainResult = gate.checkSwitches(gate.loadContext(secondChainPackage))
+		secondChainProblems = Array.isArray(secondChainResult.problems) ? secondChainResult.problems : []
+	} catch (error) {
+		secondChainError = error.message
+	}
+	check(
+		'release chain: a second build:release recipe (the former bare compile) is refused by check 3',
+		secondChainProblems.some((p) => p.startsWith('package.json build:release must be')),
+		secondChainError || (secondChainProblems.filter((p) => p.includes('build:release')).join('; ') || 'no build:release problem reported'),
+	)
 	const emitted = cliRun(['--emit-product-package-json', fixturePkg])
 	check(
 		'CLI --emit-product-package-json: prints the generated product package.json, rc 0',
