@@ -276,6 +276,7 @@ function verifyArchiveTree(expected, root, options = {}) {
 	let index = 0
 	for (const [rel, entry] of expected) {
 		index += 1
+		if (new RegExp(`^${PKG_REL}/(?:.*\\/)?(?:node_modules|dist)(?:\\/|$)`).test(rel)) mismatches.push(`tracked dependency or generated directory is forbidden: ${rel}`)
 		const itemStarted = Date.now()
 		const before = mismatches.length
 		let itemError = 'none'
@@ -315,10 +316,7 @@ function archiveDigest(expected) {
 	return hash.digest('hex')
 }
 function copyPackage(source, destination) {
-	fs.cpSync(source, destination, {
-		recursive: true,
-		filter: (src) => !/(^|[\\/])(node_modules|dist)([\\/]|$)/.test(src.slice(source.length)),
-	})
+	fs.cpSync(source, destination, { recursive: true, errorOnExist: true, force: false })
 }
 function allPass(results) { return results.every((r) => r.problems.length === 0) }
 function treeDigest(root) {
@@ -741,6 +739,10 @@ async function main(argv) {
 			fs.writeFileSync(manifestCopy, manifestBytes, { mode: 0o444, flag: 'wx' })
 			expectedManifestSummary = `sha256=${sha256(manifestBytes)} bytes=${manifestBytes.length}`
 		}
+		const gate = require(path.join(archivePkg, 'release-gate', 'gate.cjs'))
+		const installSourceProblems = gate.checkInstallSources(archivePkg)
+		if (installSourceProblems.length) throw new Error(`npm install source preflight failed before npm ci: ${installSourceProblems.join('; ')}`)
+		say(`npm-install-source-preflight=PASS packages=${Object.keys(JSON.parse(fs.readFileSync(path.join(archivePkg, 'package-lock.json'), 'utf8')).packages || {}).length - 1}`)
 		const toolchain = path.join(handoff, 'npm-ci-toolchain')
 		fs.mkdirSync(toolchain)
 		for (const name of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(archivePkg, name), path.join(toolchain, name), fs.constants.COPYFILE_EXCL)
@@ -784,7 +786,6 @@ async function main(argv) {
 		say(`expected-MANIFEST ${expectedManifestSummary}`)
 		const gatePackage = path.join(handoff, 'gate-package')
 		copyPackage(archivePkg, gatePackage)
-		const gate = require(path.join(gatePackage, 'release-gate', 'gate.cjs'))
 		const gateResults = gate.runAll(gatePackage, { tsFrom: toolchain })
 		gate.printResults(gateResults, '[frozen-gate]')
 		const gatePass = allPass(gateResults)

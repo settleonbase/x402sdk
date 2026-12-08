@@ -28,6 +28,7 @@ const PKG = path.resolve(GATE_DIR, '..')
 const ROOT = path.resolve(PKG, '..', '..')
 const { SCENARIOS } = require(path.join(GATE_DIR, 'frozen-source-check.cjs'))
 const gate = require(path.join(GATE_DIR, 'gate.cjs'))
+const checker = require(path.join(PKG, 'frozen-qa-check.cjs'))
 const { stripMarked } = require(path.join(GATE_DIR, 'strip-marked.cjs'))
 
 const realRegistry = JSON.parse(fs.readFileSync(path.join(GATE_DIR, 'exclusion-list.json'), 'utf8'))
@@ -85,21 +86,25 @@ const FIXTURE_FILES = {
 		lockfileVersion: 3,
 		requires: true,
 		packages: {
-			'': { name: 'fixture-wallet-signer' },
+			'': {
+				name: 'fixture-wallet-signer',
+				dependencies: { ethers: '6.17.0' },
+				devDependencies: { '@types/node': '^24.9.2', typescript: '5.8.3' },
+			},
 			'node_modules/typescript': {
 					version: '5.8.3',
 					resolved: 'https://registry.npmjs.org/typescript/-/typescript-5.8.3.tgz',
-					integrity: 'sha512-fixture',
+					integrity: `sha512-${'A'.repeat(86)}==`,
 				},
 				'node_modules/@types/node': {
 					version: '24.9.2',
 					resolved: 'https://registry.npmjs.org/@types/node/-/node-24.9.2.tgz',
-					integrity: 'sha512-fixture',
+					integrity: `sha512-${'A'.repeat(86)}==`,
 				},
 				'node_modules/ethers': {
 				version: '6.17.0',
 				resolved: 'https://registry.npmjs.org/ethers/-/ethers-6.17.0.tgz',
-				integrity: 'sha512-fixture',
+				integrity: `sha512-${'A'.repeat(86)}==`,
 			},
 		},
 	}),
@@ -117,6 +122,8 @@ function writeFixture(root) {
 		fs.writeFileSync(file, text)
 	}
 	for (const [rel, text] of Object.entries(FIXTURE_FILES)) put(rel, text)
+	put('package.json', fs.readFileSync(path.join(PKG, 'package.json'), 'utf8'))
+	put('package-lock.json', fs.readFileSync(path.join(PKG, 'package-lock.json'), 'utf8'))
 	put('frozen-qa-check.cjs', fs.readFileSync(path.join(PKG, 'frozen-qa-check.cjs'), 'utf8'))
 	for (const f of ['strip-marked.cjs', 'gate.cjs', 'frozen-source-check.cjs', 'tests/gate-selftest.cjs', 'tests/frozen-qa-check-selftest.cjs']) {
 		put(`release-gate/${f}`, fs.readFileSync(path.join(GATE_DIR, f), 'utf8'))
@@ -137,7 +144,8 @@ function writeFixture(root) {
 			waivers: [],
 		}),
 	)
-	const pins = gate.PINNED.map((name) => `${sha256(path.join(pkg, name))}  ${name}`)
+	const fixturePins = [...gate.PINNED, 'release-gate/tests/frozen-qa-check-selftest.cjs']
+	const pins = fixturePins.map((name) => `${sha256(path.join(pkg, name))}  ${name}`)
 	put('release-gate/GATE.expected.sha256', `${pins.join('\n')}\n`)
 	const testNodeModules = process.env.WALLET_SIGNER_QA_TOOLCHAIN
 		? path.join(path.resolve(process.env.WALLET_SIGNER_QA_TOOLCHAIN), 'node_modules')
@@ -150,11 +158,19 @@ const checkerPath = (root) => path.join(root, 'packages', 'wallet-signer', 'rele
 const outputOf = (r) => `${r.stdout || ''}${r.stderr || ''}`
 const lastLine = (out) => out.trimEnd().split('\n').pop()
 // Detector findings only: drops the per-control lines and evidence lines, which repeat planted text by design.
-const findings = (out) =>
-	out
-		.split('\n')
-		.filter((l) => !/^\[frozen-source-check\] NC\d/.test(l) && !/^ {4}- evidence /.test(l))
-		.join('\n')
+// Each detail line of the planted root's own checks is tagged with the id of the check header it follows, in the same
+// check=<id> form the checker's control phase uses. The control-phase lines are dropped: they are not detection of the root.
+const findings = (out) => {
+	let checkId = 'none'
+	const rows = []
+	for (const line of out.split('\n')) {
+		const header = /^\[frozen-source-check\] (\d+) /.exec(line)
+		if (header) checkId = header[1]
+		if (/^\[frozen-source-check\] NC\d/.test(line) || /^ {4}- (evidence|target diagnostic) /.test(line)) continue
+		rows.push(/^ {4}- /.test(line) ? `check=${checkId} ${line.slice(6)}` : line)
+	}
+	return rows.join('\n')
+}
 const runChecker = (root, work) => spawnSync(process.execPath, [checkerPath(root), root, '--work', work], { encoding: 'utf8', timeout: 600000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] })
 
 let passed = 0
@@ -168,6 +184,48 @@ const check = (name, ok, why = '') => {
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'wallet-signer-gate-selftest-'))
 try {
 	const clean = writeFixture(path.join(base, 'fixture-clean'))
+	const cleanPackage = path.join(clean, 'packages', 'wallet-signer')
+	check('pre-install lock source check accepts a complete lock', gate.checkInstallSources(cleanPackage).length === 0, gate.checkInstallSources(cleanPackage).join('; '))
+	const badResolvedPackage = path.join(base, 'lock-preflight-bad-resolved')
+	fs.mkdirSync(badResolvedPackage)
+	for (const name of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(cleanPackage, name), path.join(badResolvedPackage, name))
+	const badResolvedLock = JSON.parse(fs.readFileSync(path.join(badResolvedPackage, 'package-lock.json'), 'utf8'))
+	badResolvedLock.packages['node_modules/ethers'].resolved = 'https://registry.npmjs.org.attacker.invalid/ethers.tgz'
+	fs.writeFileSync(path.join(badResolvedPackage, 'package-lock.json'), json(badResolvedLock))
+	const badResolvedProblems = gate.checkInstallSources(badResolvedPackage)
+	check('pre-install lock source check rejects a lookalike registry host', badResolvedProblems.includes('package-lock.json node_modules/ethers resolves outside the npm registry'), badResolvedProblems.join('; '))
+	const badIntegrityPackage = path.join(base, 'lock-preflight-bad-integrity')
+	fs.mkdirSync(badIntegrityPackage)
+	for (const name of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(cleanPackage, name), path.join(badIntegrityPackage, name))
+	const badIntegrityLock = JSON.parse(fs.readFileSync(path.join(badIntegrityPackage, 'package-lock.json'), 'utf8'))
+	delete badIntegrityLock.packages['node_modules/ethers'].integrity
+	fs.writeFileSync(path.join(badIntegrityPackage, 'package-lock.json'), json(badIntegrityLock))
+	const badIntegrityProblems = gate.checkInstallSources(badIntegrityPackage)
+	check('pre-install lock source check rejects missing integrity', badIntegrityProblems.includes('package-lock.json node_modules/ethers has no valid integrity hash'), badIntegrityProblems.join('; '))
+	const testToolchain = process.env.WALLET_SIGNER_QA_TOOLCHAIN ? path.resolve(process.env.WALLET_SIGNER_QA_TOOLCHAIN) : cleanPackage
+	const cleanGraph = gate.checkCoverage(gate.loadContext(cleanPackage), { tsFrom: testToolchain })
+	check('formal compiler graph uses stripped physical stage and actual emit plan', cleanGraph.problems.length === 0 && cleanGraph.summary.includes('emitted file(s)'), cleanGraph.problems.join('; ') || cleanGraph.summary)
+	const lineMapPackage = path.join(base, 'compiler-line-map')
+	fs.cpSync(cleanPackage, lineMapPackage, { recursive: true })
+	fs.appendFileSync(path.join(lineMapPackage, 'src', 'lib.ts'), '\nconst lineMapProbe: number = \'not-a-number\'\n')
+	const lineMapResult = gate.checkCoverage(gate.loadContext(lineMapPackage), { tsFrom: testToolchain })
+	check('stripped graph diagnostics map back to the original source line', lineMapResult.problems.some((p) => p.includes('src/lib.ts:5:') && p.includes('not assignable')), lineMapResult.problems.filter((p) => p.includes('lineMapProbe') || p.includes('src/lib.ts:')).join('; '))
+	const astProbePackage = path.join(base, 'scanner-ast')
+	fs.cpSync(cleanPackage, astProbePackage, { recursive: true })
+	fs.appendFileSync(path.join(astProbePackage, 'src', 'lib.ts'), "\nconst scannerEnvKey = 'NOT_ALLOWED_' + 'BY_STATIC_FOLDING'\nvoid process.env[scannerEnvKey]\nvoid registerTest('allow' + 'UnsafeTestInit')\n{ const process = { env: { SHADOW: 'x' } }; void process.env.SHADOW }\n")
+	const astProbe = gate.checkStripped(gate.loadContext(astProbePackage), { tsFrom: testToolchain })
+	check('AST scanner folds call arguments and lexical environment keys without flagging a local process binding', astProbe.problems.some((p) => p.includes('constant-folded excluded QA identifier [allowUnsafeTestInit] src/lib.ts:7')) && astProbe.problems.some((p) => p.includes('process.env read outside whitelist: src/lib.ts:6: NOT_ALLOWED_BY_STATIC_FOLDING')) && !astProbe.problems.some((p) => p.includes('process.env read outside whitelist') && p.includes('SHADOW')), astProbe.problems.filter((p) => p.includes('constant-folded') || p.includes('process.env')).join('; '))
+	for (const rel of ['packages/wallet-signer/src/node_modules/rogue/index.js', 'packages/wallet-signer/dist/stale.js']) {
+		const trackedRoot = path.join(base, `tracked-${rel.endsWith('index.js') ? 'node_modules' : 'dist'}`)
+		const trackedFile = path.join(trackedRoot, ...rel.split('/'))
+		fs.mkdirSync(path.dirname(trackedFile), { recursive: true })
+		const bytes = Buffer.from('tracked\n')
+		fs.writeFileSync(trackedFile, bytes)
+		const expected = new Map([[rel, { mode: '100644', oid: checker.objectBlobOid(bytes) }]])
+		let diagnostic = ''
+		try { checker.verifyArchiveTree(expected, trackedRoot, { log: false }) } catch (error) { diagnostic = error.message }
+		check(`archive rejects tracked ${rel.includes('/node_modules/') ? 'node_modules' : 'dist'}`, diagnostic.includes(`tracked dependency or generated directory is forbidden: ${rel}`), diagnostic)
+	}
 
 	const pos = runChecker(clean, path.join(base, 'work-clean'))
 	check(
@@ -177,7 +235,10 @@ try {
 	)
 
 	for (const sc of SCENARIOS) {
-		const root = path.join(base, `fixture-${sc.id}`)
+		// A scenario with its own toolchain plants nothing in the tree: its defect is the toolchain it runs with. That case
+			// is asserted by the explicit no-TypeScript check above and by the checker's own control phase, not here.
+			if (sc.tsFrom) continue
+			const root = path.join(base, `fixture-${sc.id}`)
 		fs.cpSync(clean, root, { recursive: true })
 		sc.plant(path.join(root, 'packages', 'wallet-signer'))
 		const r = runChecker(root, path.join(base, `work-${sc.id}`))
@@ -223,7 +284,10 @@ try {
 		cover.problems.join('; ') || cover.summary,
 	)
 	const noTs = fs.mkdtempSync(path.join(base, 'no-typescript-'))
-	const negTs = gate.checkCoverage(gate.loadContext(fixturePkg), { tsFrom: noTs })
+	const noTsPackage = path.join(base, 'fixture-no-typescript')
+	fs.cpSync(fixturePkg, noTsPackage, { recursive: true })
+	fs.rmSync(path.join(noTsPackage, 'node_modules'), { recursive: true, force: true })
+	const negTs = gate.checkCoverage(gate.loadContext(noTsPackage), { tsFrom: noTs })
 	check(
 		'negative control: typescript unresolvable from a directory without it makes check 1 FAIL, not skipped',
 		negTs.problems.some((p) => p.includes('TypeScript closure cross-check cannot run')) && negTs.summary.includes('cannot run'),
@@ -496,15 +560,18 @@ try {
 
 	const ancBase = path.join(base, 'ts-ancestor')
 	fs.mkdirSync(path.join(ancBase, 'node_modules'), { recursive: true })
-	fs.symlinkSync(fs.realpathSync(path.join(PKG, 'node_modules', 'typescript')), path.join(ancBase, 'node_modules', 'typescript'), 'dir')
-	const ancChild = path.join(ancBase, 'child')
-	fs.mkdirSync(ancChild, { recursive: true })
-	const ancCov = gate.checkCoverage(gate.loadContext(fixturePkg), { tsFrom: ancChild })
-	check(
-		'TypeScript found in an ancestor directory is refused: check 1 FAILs (cannot run, outside node_modules)',
-		ancCov.problems.some((p) => p.includes('cannot run') && p.includes('outside')),
-		ancCov.summary,
-	)
+	const tsInstall = path.join(process.env.WALLET_SIGNER_QA_TOOLCHAIN ? path.resolve(process.env.WALLET_SIGNER_QA_TOOLCHAIN) : PKG, 'node_modules', 'typescript')
+	if (fs.existsSync(tsInstall)) {
+		fs.symlinkSync(fs.realpathSync(tsInstall), path.join(ancBase, 'node_modules', 'typescript'), 'dir')
+		const ancChild = path.join(ancBase, 'child')
+		fs.mkdirSync(ancChild, { recursive: true })
+		const ancCov = gate.checkCoverage(gate.loadContext(fixturePkg), { tsFrom: ancChild })
+		check(
+			'TypeScript found in an ancestor directory is refused: check 1 FAILs (cannot run, outside node_modules)',
+			ancCov.problems.some((p) => p.includes('cannot run') && p.includes('outside')),
+			ancCov.summary,
+		)
+	} else check('TypeScript ancestor case skipped without the designated locked test toolchain', true)
 
 	process.stdout.write('[selftest] INFO working-tree package, frozen check (not asserted):\n')
 	const probe = runChecker(ROOT, path.join(base, 'work-probe'))

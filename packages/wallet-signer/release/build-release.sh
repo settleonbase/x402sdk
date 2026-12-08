@@ -200,7 +200,10 @@ if(a.size!==b.size) process.exit(2)
 for(const [p,x] of a){const y=b.get(p); if(!y||x.mode!==y.mode||!x.data.equals(y.data)) process.exit(3)}
 process.stdout.write(`verified ${a.size} staged package paths; summary=${hash(Buffer.from([...a].map(([p,x])=>`${x.mode} ${hash(x.data)} ${p}\n`).join('')))}\n`)
 NODE
+[ ! -e "$STAGE/node_modules" ] && [ ! -L "$STAGE/node_modules" ] || fail "staging already contains node_modules"
 ln -s "$TOOLCHAIN/node_modules" "$STAGE/node_modules" || fail "cannot attach the single frozen npm-ci dependency tree to staging"
+[ -L "$STAGE/node_modules" ] || fail "staging dependency mount is not the checker-owned link"
+[ "$(realpath "$STAGE/node_modules")" = "$(realpath "$TOOLCHAIN/node_modules")" ] || fail "staging dependency mount differs from the locked installation"
 
 # Keep the install external to the copied source. The gate's TypeScript host resolves bare packages from this exact lock install.
 echo "step 3: formal gate on the staged archive package and its lock installation"

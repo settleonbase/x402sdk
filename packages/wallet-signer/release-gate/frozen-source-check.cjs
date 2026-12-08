@@ -24,6 +24,27 @@ const readRegistry = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'release
 const firstClosure = (dir) => readRegistry(dir).closure[0]
 const appendToSrc = (dir, rel, line) => fs.appendFileSync(path.join(dir, 'src', rel), `\n${line}\n`)
 const writeLock = (file, lock) => fs.writeFileSync(file, `${JSON.stringify(lock, null, 2)}\n`)
+function toolchainWithoutTypeScript(parent, toolchain) {
+	const missing = path.join(path.dirname(parent), 'nc10-install-without-typescript')
+	const sourceModules = path.join(toolchain, 'node_modules')
+	fs.mkdirSync(missing)
+	const missingModules = path.join(missing, 'node_modules')
+	fs.mkdirSync(missingModules)
+	const link = (source, destination) => {
+		const stat = fs.lstatSync(source)
+		fs.symlinkSync(source, destination, stat.isDirectory() ? 'dir' : 'file')
+	}
+	for (const name of fs.readdirSync(sourceModules)) {
+		if (name === 'typescript') continue
+		const source = path.join(sourceModules, name)
+		const destination = path.join(missingModules, name)
+		if (name === '@types' && fs.lstatSync(source).isDirectory()) {
+			fs.mkdirSync(destination)
+			for (const child of fs.readdirSync(source)) link(path.join(source, child), path.join(destination, child))
+		} else link(source, destination)
+	}
+	return missing
+}
 
 // Wrap the production anchor line in a marker pair: the stripped output then lacks the anchor.
 function wrapAnchor(dir) {
@@ -111,11 +132,7 @@ const SCENARIOS = [
 		// typescript from an empty directory instead, so the same failure is reached without touching the export.
 		plant: (dir) => {},
 		checkOnly: 1,
-		tsFrom: (dir) => {
-			const empty = path.join(path.dirname(dir), 'nc10-no-typescript')
-			fs.mkdirSync(empty, { recursive: true })
-			return empty
-		},
+		tsFrom: (dir, toolchain) => toolchainWithoutTypeScript(dir, toolchain),
 		expect: (t) => t.includes('check=1') && t.includes('TypeScript closure cross-check cannot run: typescript is not resolvable'),
 	},
 	{
@@ -322,7 +339,7 @@ function main(argv) {
 			if (sc.id === 'NC10') {
 				const positive = gate.checkCoverage(gate.loadContext(dir), { tsFrom: toolchain })
 				if (positive.problems.length) throw new Error(`valid lock installation baseline failed check 1: ${positive.problems.join('; ')}`)
-				checkedRows = [gate.checkCoverage(gate.loadContext(dir), { tsFrom: sc.tsFrom(dir) })]
+				checkedRows = [gate.checkCoverage(gate.loadContext(dir), { tsFrom: sc.tsFrom(dir, toolchain) })]
 			} else if (sc.checkOnly === 1) checkedRows = [gate.checkCoverage(gate.loadContext(dir), { tsFrom: sc.tsFrom ? sc.tsFrom(dir) : toolchain })]
 			else if (sc.checkOnly === 2) checkedRows = [gate.checkStripped(gate.loadContext(dir), { tsFrom: toolchain })]
 			else if (sc.checkOnly === 3) checkedRows = [gate.checkSwitches(gate.loadContext(dir))]
