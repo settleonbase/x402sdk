@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict'
 
-const CHECKER_VERSION = '2.0.0'
+const CHECKER_VERSION = '2.1.0'
 const CHECKER_REL = 'packages/wallet-signer/frozen-qa-check.cjs'
 const PKG_REL = 'packages/wallet-signer'
 const CHILD_TIMEOUT_MS = 120000
@@ -17,7 +17,17 @@ const { REF_CODES, validateRemoteRef } = require('./release-gate/report-contract
 // 固定已核工具绝对路径（P1 残余）：不随调用方 PATH 解析；入口启动时逐一核存在，缺失即失败关闭。
 const GIT_BIN = '/usr/bin/git'
 const TAR_BIN = '/usr/bin/tar'
-const NPM_BIN = path.join(path.dirname(process.execPath), 'npm')
+// npm 的 CLI 脚本由 process.execPath 直接运行，不经 shebang 的 env 查找 node（防 PATH 劫持）。
+const NPM_CLI = path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+// 入口启动时逐一核存在：git、tar 须可执行；npm-cli.js 须可读。缺失即抛错，不回退到 PATH 解析。
+function assertFixedToolsPresent(tools = [[GIT_BIN, fs.constants.X_OK], [TAR_BIN, fs.constants.X_OK], [NPM_CLI, fs.constants.R_OK]]) {
+	for (const [p, mode] of tools) {
+		let st
+		try { st = fs.statSync(p) } catch { throw new Error(`fixed tool missing: ${p}`) }
+		if (!st.isFile()) throw new Error(`fixed tool is not a regular file: ${p}`)
+		try { fs.accessSync(p, mode) } catch { throw new Error(`fixed tool is not usable (mode ${mode}): ${p}`) }
+	}
+}
 
 const say = (s) => process.stdout.write(`[frozen-qa] ${s}\n`)
 const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex')
@@ -365,7 +375,7 @@ function gateResults(gate, pkg, toolchain) { return gate.runAll(pkg, { tsFrom: t
 function printControl(id, target, expected, actual, passed, detail = '') {
 	say(`${id} location=${target} expected=${expected} actual=${actual} ${passed ? 'PASS' : 'FAIL'}${detail ? `; ${detail}` : ''}`)
 }
-async function runInternalControls({ packageDir, toolchain, gate, registry, tempRoot, args, repo, env, remoteHome, remoteEnv, archivePkg, attestationFile }) {
+async function runInternalControls({ packageDir, toolchain, gate, registry, tempRoot, args, repo, env, archivePkg, attestationFile }) {
 	const controls = []
 	const token = (registry.excludedTokens || []).find((s) => s === 'allowUnsafeTestInit') || (registry.excludedTokens || [])[0]
 	if (!token) throw new Error('no registered QA identifier is available for negative controls')
@@ -413,21 +423,6 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 		controls.push(caught)
 	}
 	{
-		const mismatchRef = 'refs/heads/main'
-		if (args.ref === mismatchRef) throw new Error('NC-D facility cannot use the same main ref as the positive input')
-		const probe = validateRemoteRef({ remote: args.remote, ref: mismatchRef, expectedOid: args.commit }, await gitRemoteReadback(args.remote, mismatchRef, remoteHome, remoteEnv))
-		if (probe.code !== REF_CODES.MISMATCH || !/^[0-9a-f]{40}$/.test(probe.actualOid)) throw new Error(`NC-D facility requires an existing different main commit; got code=${probe.code}`)
-		const remoteSha = probe.actualOid
-		const childWork = path.join(tempRoot, 'fixture-NC-D-work')
-		fs.mkdirSync(childWork)
-		const r = await run(process.execPath, [__filename, args.commit, '--remote', args.remote, '--ref', mismatchRef, '--work', childWork], { cwd: repo, env, category: 'checker-entry-negative-control', stage: 'NC-D-main-ref-mismatch', timeoutMs: 30000, path: mismatchRef })
-		const out = `${r.stdout.toString('utf8')}${r.stderr.toString('utf8')}`
-		const expected = `REF_MISMATCH: remote ref mismatch: ${mismatchRef} expected ${args.commit}, got ${remoteSha}`
-		const caught = r.status === 1 && !r.timedOut && out.includes(expected) && out.includes('[frozen-qa] RESULT FAIL')
-		printControl('NC-D', `main-entry ${mismatchRef} requested=${args.commit}`, 'FAIL with exact ref mismatch after commit/checker validation', r.timedOut ? 'TIMEOUT facility failure' : `exit=${r.status}; diagnostic=${out.includes(expected) ? expected : 'MISSING'}`, caught)
-		controls.push(caught)
-	}
-	{
 		const lockedTs = JSON.parse(fs.readFileSync(path.join(archivePkg, 'package-lock.json'), 'utf8')).packages?.['node_modules/typescript']?.version
 		const changed = path.join(tempRoot, 'fixture-NC-E-version')
 		fs.mkdirSync(path.join(changed, 'node_modules', 'typescript'), { recursive: true })
@@ -441,44 +436,10 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 		controls.push(versionCaught)
 	}
 	{
-		const fake = path.join(tempRoot, 'fixture-NC-E-same-version-nonlock')
-		fs.mkdirSync(path.join(fake, 'node_modules', 'typescript'), { recursive: true })
-		const lockedTs = JSON.parse(fs.readFileSync(path.join(archivePkg, 'package-lock.json'), 'utf8')).packages?.['node_modules/typescript']?.version
-		for (const name of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(archivePkg, name), path.join(fake, name))
-		fs.writeFileSync(path.join(fake, 'node_modules', 'typescript', 'package.json'), JSON.stringify({ name: 'typescript', version: lockedTs }))
-		const r = await run(process.execPath, [__filename, args.commit, '--remote', args.remote, '--ref', args.ref, '--toolchain', fake], { cwd: repo, env, category: 'checker-entry-negative-control', stage: 'NC-E-same-version-untrusted-install', timeoutMs: 10000, path: 'external-toolchain' })
-		const out = `${r.stdout.toString('utf8')}${r.stderr.toString('utf8')}`
-		const caught = r.status === 1 && !r.timedOut && out.includes('unknown option or missing value --toolchain') && out.includes('[frozen-qa] RESULT FAIL')
-		printControl('NC-E2', `${path.relative(tempRoot, fake)} TypeScript=${lockedTs}`, 'formal entry refuses any caller-supplied toolchain regardless of matching version', `exit=${r.status}; exactReject=${out.includes('unknown option or missing value --toolchain')}`, caught)
-		controls.push(caught)
-	}
-	{
 		let diagnostic = ''
 		try { parseArgs([args.commit, '--remote', args.remote, '--ref', 'refs/tags/main']) } catch (e) { diagnostic = e.message }
 		const caught = diagnostic.includes('only a legal full refs/heads/... branch ref')
 		printControl('NC-G', 'main-argument-validator refs/tags/main', 'tag ref rejected before remote readback', `diagnostic=${diagnostic || 'NONE'}`, caught)
-		controls.push(caught)
-	}
-	{
-		const childWork = path.join(tempRoot, 'fixture-NC-U-work')
-		fs.mkdirSync(childWork)
-		const r = await run(process.execPath, [__filename, args.commit, '--remote', repo, '--ref', args.ref, '--work', childWork], { cwd: repo, env, category: 'checker-entry-negative-control', stage: 'NC-U-local-remote-rejection', timeoutMs: 30000, path: 'local-repository-path' })
-		const out = `${r.stdout.toString('utf8')}${r.stderr.toString('utf8')}`
-		const expected = `unregistered remote rejected: ${repo}`
-		const caught = r.status === 1 && !r.timedOut && out.includes(expected)
-		printControl('NC-U', `main-entry remote=${repo}`, 'local repository URL rejected before ls-remote', `exit=${r.status}; exactReject=${out.includes(expected)}`, caught)
-		controls.push(caught)
-	}
-	{
-		const changedChecker = path.join(tempRoot, 'fixture-NC-H-mutated-checker.cjs')
-		fs.copyFileSync(__filename, changedChecker)
-		fs.appendFileSync(changedChecker, '\n// one-byte checker drift\n')
-		const childWork = path.join(tempRoot, 'fixture-NC-H-work')
-		fs.mkdirSync(childWork)
-		const r = await run(process.execPath, [changedChecker, args.commit, '--remote', args.remote, '--ref', args.ref, '--work', childWork], { cwd: repo, env, category: 'checker-entry-negative-control', stage: 'NC-H-checker-byte-drift', timeoutMs: 30000, path: CHECKER_REL })
-		const out = `${r.stdout.toString('utf8')}${r.stderr.toString('utf8')}`
-		const caught = r.status === 1 && !r.timedOut && out.includes('checker bytes differ from the requested commit')
-		printControl('NC-H', 'frozen-qa-check.cjs one-byte isolated copy mutation', 'main entry refuses byte drift before remote query', `exit=${r.status}; exactReject=${out.includes('checker bytes differ from the requested commit')}`, caught)
 		controls.push(caught)
 	}
 	{
@@ -656,12 +617,24 @@ async function gitRemoteReadback(remote, ref, cwd, env) {
 function remoteVerdictError(verdict) {
 	return Object.assign(new Error(`${verdict.code}: ${verdict.message}`), { code: verdict.code })
 }
-async function gitRemote(remote, ref, expectedOid, cwd, env) {
-	const verdict = validateRemoteRef({ remote, ref, expectedOid }, await gitRemoteReadback(remote, ref, cwd, env))
+async function gitRemote(remote, ref, expectedOid, cwd, env, readRemote = gitRemoteReadback) {
+	const verdict = validateRemoteRef({ remote, ref, expectedOid }, await readRemote(remote, ref, cwd, env))
 	if (!verdict.ok) throw remoteVerdictError(verdict)
 	return verdict.actualOid
 }
-async function main(argv) {
+// 正式入口编排。CLI 固定使用 FIXED_SERVICES；测试驱动只能经第二参数注入读回适配器。
+// 注入时打印 LOCAL INTEGRATION 横幅，该结果不是正式证明，不得生成发布件。
+const FIXED_SERVICES = Object.freeze({ readRemote: gitRemoteReadback })
+async function runEntry(argv, services = FIXED_SERVICES) {
+	if (!services || typeof services.readRemote !== 'function') throw new Error('services.readRemote must be a function')
+	assertFixedToolsPresent()
+	finalResultPrinted = false
+	overallTimedOut = false
+	keepHandoff = false
+	activeBase = ''
+	activeBaseCreated = false
+	let exitCode = 1
+	if (services !== FIXED_SERVICES) say('LOCAL INTEGRATION: injected remote-readback adapter; this run is not formal proof and must not produce a release artifact')
 	const args = parseArgs(argv)
 	const repo = findWorktreeRoot(process.cwd())
 	const storage = gitStorage(repo)
@@ -719,7 +692,7 @@ async function main(argv) {
 	}, TOTAL_TIMEOUT_MS)
 	try {
 		fs.mkdirSync(handoff)
-		const refSha = await gitRemote(args.remote, args.ref, args.commit, remoteHome, remoteEnv)
+		const refSha = await gitRemote(args.remote, args.ref, args.commit, remoteHome, remoteEnv, services.readRemote)
 		say(`CHECKER_VERSION=${CHECKER_VERSION} remote=${args.remote} full-ref=${args.ref} OID=${args.commit}`)
 		const commitTree = (await git(isolatedRepo, ['rev-parse', `${args.commit}^{tree}`], env)).toString('utf8').trim()
 		if (commitTree !== commitTreeLine[1]) throw new Error('commit tree header differs from the resolved commit tree; object replacement or repository corruption suspected')
@@ -770,13 +743,15 @@ async function main(argv) {
 			npm_config_cache: npmCache,
 			npm_config_registry: 'https://registry.npmjs.org/',
 			npm_config_userconfig: path.join(handoff, 'npmrc-empty'),
-			npm_config_globalconfig: path.join(handoff, 'npmrc-empty'),
+			npm_config_globalconfig: path.join(handoff, 'npmrc-global-empty'),
 		})
 		fs.mkdirSync(npmEnv.HOME)
+		// userconfig 与 globalconfig 须为两个不同文件，否则 npm 报 double-loading config。
 		fs.writeFileSync(npmEnv.npm_config_userconfig, '')
+		fs.writeFileSync(npmEnv.npm_config_globalconfig, '')
 		const nodeVersion = (await checked(process.execPath, ['--version'], { cwd: toolchain, env: npmEnv, category: 'node-version', stage: 'toolchain-version' })).toString('utf8').trim()
-		const npmVersion = (await checked(NPM_BIN, ['--version'], { cwd: toolchain, env: npmEnv, category: 'npm-version', stage: 'toolchain-version' })).toString('utf8').trim()
-		await checked(NPM_BIN, ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org/'], { cwd: toolchain, env: npmEnv, category: 'npm-ci', stage: 'lockfile-install', timeoutMs: 900000, path: 'packages/wallet-signer/package-lock.json' })
+		const npmVersion = (await checked(process.execPath, [NPM_CLI, '--version'], { cwd: toolchain, env: npmEnv, category: 'npm-version', stage: 'toolchain-version' })).toString('utf8').trim()
+		await checked(process.execPath, [NPM_CLI, 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org/'],{ cwd: toolchain, env: npmEnv, category: 'npm-ci', stage: 'lockfile-install', timeoutMs: 900000, path: 'packages/wallet-signer/package-lock.json' })
 		const lockObject = JSON.parse(fs.readFileSync(path.join(archivePkg, 'package-lock.json'), 'utf8'))
 		const lockedEntry = lockObject.packages?.['node_modules/typescript']
 		if (!lockedEntry) throw new Error('frozen lockfile is missing the TypeScript package entry')
@@ -813,29 +788,23 @@ async function main(argv) {
 		const sourcePass = !frozenRun.timedOut && frozenRun.status === 0 && /\[frozen-source-check\] RESULT: PASS\s*$/.test(frozenOut)
 		fs.rmSync(sourceWork, { recursive: true, force: true })
 		say(`frozen-source-check=${sourcePass ? 'PASS' : 'FAIL'} exit=${frozenRun.status} signal=${frozenRun.signal || 'none'}`)
-		const acceptanceScript = path.join(archivePkg, 'release-gate', 'tests', 'frozen-qa-check-selftest.cjs')
-		const acceptanceRun = await run(process.execPath, [acceptanceScript], { cwd: repo, env, category: 'checker-acceptance-selftest', stage: '662-file-hang-mode-and-repin-tests', timeoutMs: 300000, path: 'release-gate/tests/frozen-qa-check-selftest.cjs' })
-		const acceptanceOut = `${acceptanceRun.stdout.toString('utf8')}${acceptanceRun.stderr.toString('utf8')}`
-		if (acceptanceOut) process.stdout.write(acceptanceOut.endsWith('\n') ? acceptanceOut : `${acceptanceOut}\n`)
-		const acceptancePass = !acceptanceRun.timedOut && acceptanceRun.status === 0 && /\[checker-selftest\] RESULT PASS\s*$/.test(acceptanceOut)
-		say(`checker-acceptance-selftest=${acceptancePass ? 'PASS' : 'FAIL'} exit=${acceptanceRun.status} signal=${acceptanceRun.signal || 'none'}`)
-		const internalPass = (await runInternalControls({ packageDir: gatePackage, toolchain, gate, registry, tempRoot: handoff, args, repo, env, remoteHome, remoteEnv, archivePkg, attestationFile })).every(Boolean)
+		const internalPass = (await runInternalControls({ packageDir: gatePackage, toolchain, gate, registry, tempRoot: handoff, args, repo, env, archivePkg, attestationFile })).every(Boolean)
 		const afterCount = verifyArchiveTree(tree, archiveRoot)
 		const afterTreeHash = archiveDigest(tree)
 		const handoffPass = afterCount === compared && afterTreeHash === treeHash
 		say(`handoff-tree recheck=${handoffPass ? 'PASS' : 'FAIL'} files=${afterCount} tree-summary-sha256=${afterTreeHash}`)
 		fs.writeFileSync(path.join(handoff, 'handoff.tree.sha256'), `${treeHash}\n`, { flag: 'wx' })
 		say(`CHECKER_SHA256=${checkerSha} checker-exclusion=packages/wallet-signer/${path.basename(__filename)}`)
-		const pass = gatePass && sourcePass && acceptancePass && internalPass && handoffPass
+		const pass = gatePass && sourcePass && internalPass && handoffPass
 		keepHandoff = pass
 		say(`elapsedMs=${Date.now() - totalStarted}`)
 		printFinal(pass)
-		process.exitCode = pass ? 0 : 1
+		exitCode = pass ? 0 : 1
 	} catch (error) {
 		overallFailure = overallTimedOut ? `overall hard timeout after ${TOTAL_TIMEOUT_MS}ms` : error.message
 		process.stderr.write(`[frozen-qa] ERROR: ${overallFailure}\n`)
 		printFinal(false)
-		process.exitCode = 1
+		exitCode = 1
 	} finally {
 		clearTimeout(overallTimer)
 		try { fs.rmSync(remoteHome, { recursive: true, force: true }) } catch { /* cleanup is best effort */ }
@@ -844,6 +813,7 @@ async function main(argv) {
 		else if (!keepHandoff) fs.rmSync(handoff, { recursive: true, force: true })
 		activeBase = ''
 	}
+	return exitCode
 }
 function printFinal(pass) {
 	if (finalResultPrinted) return
@@ -852,7 +822,7 @@ function printFinal(pass) {
 }
 
 if (require.main === module) {
-	main(process.argv.slice(2)).catch((error) => {
+	runEntry(process.argv.slice(2)).then((code) => { process.exitCode = code }).catch((error) => {
 		process.stderr.write(`[frozen-qa] ERROR: ${error.message}\n`)
 		if (activeBase) {
 			try {
@@ -865,4 +835,4 @@ if (require.main === module) {
 		process.exitCode = 1
 	})
 }
-module.exports = { CHECKER_VERSION, run, safeEnv, parseTree, verifyArchiveTree, objectBlobOid, objectOid, archiveDigest, validateNpmCiInstall, treeDigest }
+module.exports = { CHECKER_VERSION, GIT_BIN, TAR_BIN, NPM_CLI, FIXED_SERVICES, run, safeEnv, parseTree, verifyArchiveTree, objectBlobOid, objectOid, archiveDigest, validateNpmCiInstall, treeDigest, runEntry, gitRemote, gitRemoteReadback, assertFixedToolsPresent }

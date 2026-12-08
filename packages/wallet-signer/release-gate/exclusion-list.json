@@ -669,7 +669,7 @@
 			"file": "frozen-qa-check.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 1,
-			"sha256": "92fb029e5a7efec15d64feabb01edc4e32be8ac894387b34fedb8c48232f5d83",
+			"sha256": "dd6d344596fc20ed3f75e377c2359ebca4cc0e67a1f1dc74fa67b4997e18c655",
 			"reason": "Exact checker self-exclusion fixture literal: the registered production QA token is selected for isolated NC-A/NC-B copies and is never emitted or loaded by the signer product."
 		}
 	]
