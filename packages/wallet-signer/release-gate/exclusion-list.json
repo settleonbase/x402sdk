@@ -704,14 +704,14 @@
 			"file": "tests/gate-selftest.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 2,
-			"sha256": "09be900f21caa5a13d152d8c96cb76fce0d571a286fcea2641f467777f0e6202",
+			"sha256": "ed59ac33a5f8866ea857beec84bda9ef5fa8aa2dcef8e8c439fc983bb884113e",
 			"reason": "Self-test fixture text: the QA-variant main.ts written into a temporary fixture that is removed before exit. Never product code."
 		},
 		{
 			"file": "tests/gate-selftest.cjs",
 			"literal": "@qa-",
 			"count": 8,
-			"sha256": "09be900f21caa5a13d152d8c96cb76fce0d571a286fcea2641f467777f0e6202",
+			"sha256": "ed59ac33a5f8866ea857beec84bda9ef5fa8aa2dcef8e8c439fc983bb884113e",
 			"reason": "Self-test fixture marker lines and the stripper assertions for nested, unclosed and pure-deletion marker text. Written only into temporary fixtures; never product code."
 		},
 		{
