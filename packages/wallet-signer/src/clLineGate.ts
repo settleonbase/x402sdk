@@ -211,6 +211,11 @@ function viewOf(fault: Fault): LineFaultView {
 	}
 }
 
+/** Rejects a non-finite time at each entry point that takes one (review O4): NaN fails every comparison and would poison nextCheckAt. */
+function requireFiniteTime(where: string, now: number): void {
+	if (!Number.isFinite(now)) throw new RangeError(`${where}: now must be a finite Unix millisecond value, got ${String(now)}`)
+}
+
 /**
  * In-memory line gate. Faults are keyed by line, reason, record and evidence identity, so the same fault
  * is idempotent and different faults are kept apart. Lines are independent of each other.
@@ -226,6 +231,7 @@ export class ClLineGate {
 	 * A trigger on a record signed elsewhere (an old journal record) is alerted once and holds nothing.
 	 */
 	open(input: OpenFaultInput): OpenResult {
+		requireFiniteTime('open', input.now)
 		if (!triggersLineGate(input.evidence)) return { held: false, reason: 'not_triggering', alert: false }
 		const key = faultKey(input.line, LINE_REASON_PAYMENT_EVIDENCE, input.recordId, input.identity)
 		if (!input.signedByThisProcess) {
@@ -242,6 +248,7 @@ export class ClLineGate {
 		created: boolean
 		fault: LineFaultView
 	} {
+		requireFiniteTime('openCancelUnproven', input.now)
 		const key = faultKey(input.line, LINE_REASON_CANCEL_UNPROVEN, input.recordId, input.identity)
 		const existing = this.faults.get(key)
 		if (existing) return { created: false, fault: viewOf(existing) }
@@ -304,6 +311,7 @@ export class ClLineGate {
 
 	/** Payment-evidence entries whose recheck is due and which have no recheck in flight. */
 	dueFaultKeys(now: number): string[] {
+		requireFiniteTime('dueFaultKeys', now)
 		const keys: string[] = []
 		for (const fault of this.faults.values()) {
 			this.reclaimIfLost(fault, now)
@@ -315,6 +323,7 @@ export class ClLineGate {
 
 	/** Starts one read-only recheck if the entry is due and idle. At most one recheck per entry is in flight. */
 	beginCheck(key: string, now: number): CheckTicket | null {
+		requireFiniteTime('beginCheck', now)
 		const fault = this.faults.get(key)
 		if (!fault) return null
 		this.reclaimIfLost(fault, now)
@@ -337,6 +346,7 @@ export class ClLineGate {
 	 * call confirmSaved (or saveFailed). Other results keep the entry; the next recheck is a minute after this one ends.
 	 */
 	finishCheck(ticket: CheckTicket, verdict: RecheckVerdict, now: number): FinishResult {
+		requireFiniteTime('finishCheck', now)
 		const fault = this.live(ticket)
 		if (!fault || fault.proofSaving) return { kind: 'discarded' }
 		if (verdict === 'proven') {
@@ -359,6 +369,7 @@ export class ClLineGate {
 
 	/** Saving the proof failed: the entry stays held and is rechecked a minute after this failure. */
 	saveFailed(ticket: CheckTicket, now: number): SaveResult {
+		requireFiniteTime('saveFailed', now)
 		const fault = this.live(ticket)
 		if (!fault || !fault.proofSaving) return { kind: 'discarded' }
 		fault.proofSaving = false
@@ -372,6 +383,7 @@ export class ClLineGate {
 	 * discarded and the next recheck is a minute later. Faults are not cleared: this is not a process restart.
 	 */
 	invalidateInFlight(now: number): void {
+		requireFiniteTime('invalidateInFlight', now)
 		this.epoch++
 		for (const fault of this.faults.values()) {
 			fault.checking = false
@@ -411,10 +423,12 @@ export class ClLineGate {
 	/**
 	 * Reclaims a recheck whose result never came back (the read threw without finishing, or hung). Once it is
 	 * LINE_CHECK_TIMEOUT_MS old it is dropped, its ticket dies with it, and the next recheck is a minute after the reclaim.
+	 * A proof still waiting to be saved is dropped with it, so the entry can prove again (review R1).
 	 */
 	private reclaimIfLost(fault: Fault, now: number): void {
 		if (!fault.checking || now - fault.checkStartedAt < LINE_CHECK_TIMEOUT_MS) return
 		fault.checking = false
+		fault.proofSaving = false
 		fault.checkSeq++
 		fault.nextCheckAt = now + LINE_RECHECK_INTERVAL_MS
 	}
