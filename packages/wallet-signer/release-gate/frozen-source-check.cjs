@@ -9,7 +9,7 @@
 //   1  closure and marker coverage (gate.cjs check 1) on a copy of the package
 //   2  strip and rescan (gate.cjs check 2) on the copy
 //   3  formal build, service switches and dependency locks (gate.cjs check 3) on the copy
-//   4  negative controls NC1-NC26: each planted defect on its own copy must be reported by the detectors
+//   4  negative controls NC1-NC28: each planted defect on its own copy must be reported by the detectors
 //   Check 1 resolves typescript from the export's package directory (the --work copy has no node_modules). An
 //   unresolvable typescript is a FAIL, never a skip (NC10 plants this case).
 // Exit codes: 0 RESULT PASS, 1 RESULT FAIL, 2 usage error or unreadable input. The last line is always RESULT.
@@ -281,6 +281,18 @@ const SCENARIOS = [
 		text: 'an internal batch label with a multi-letter tail in a test string literal is reported',
 		plant: (dir) => fs.writeFileSync(path.join(dir, 'test', 'NCPLANT26.test.ts'), "const nc26 = 'b9fix2-'\n"),
 		expect: (t) => /NCPLANT26/.test(t) && t.includes('internal number'),
+	},
+	{
+		id: 'NC27',
+		text: 'a camel-case embedded mock identifier (LabMockPool) in a production file outside a marker is reported',
+		plant: (dir) => appendToSrc(dir, firstClosure(dir), 'export class LabMockPool {} // NCPLANT27'),
+		expect: (t) => /NCPLANT27/.test(t) && t.includes('[mock]'),
+	},
+	{
+		id: 'NC28',
+		text: 'import x = require() of a non-product package in a production file is reported as an undeclared runtime import',
+		plant: (dir) => appendToSrc(dir, firstClosure(dir), "import qaProbe = require('typescript')"),
+		expect: (t) => t.includes('runtime import is not a declared product dependency') && t.includes(': typescript'),
 	},
 ]
 

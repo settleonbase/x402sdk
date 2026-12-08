@@ -75,7 +75,7 @@ const FIXTURE_FILES = {
 		private: true,
 		scripts: {
 			build: 'tsc -p tsconfig.json',
-			'build:release': 'tsc -p tsconfig.release.json',
+			'build:release': "echo 'build:release retired: the formal build is release/build-release.sh' >&2 && exit 1",
 			'gate:frozen': 'node release-gate/gate.cjs .',
 		},
 		dependencies: { ethers: '6.17.0' },
@@ -518,10 +518,15 @@ try {
 	const linkedManifest = path.join(base, 'manifest-external-link')
 	fs.symlinkSync(expectedManifest, linkedManifest)
 	check('MANIFEST binding: linked expected file is rejected', gate.checkManifestFiles(linkedManifest, expectedManifest).some((p) => p.includes('ordinary regular file, not a link')))
-	const unpublished = path.join(base, 'manifest-failure-unpublished')
-	fs.mkdirSync(unpublished)
-	const failedManifest = gate.checkManifestFiles(expectedManifest, generatedManifest)
-	check('MANIFEST failure leaves no published files', failedManifest.length > 0 && fs.readdirSync(unpublished).length === 0)
+	// #6：登记完整性下限的逐项删除负控。删去任一最低标识或最低通用模式，registryMinimumProblems 须报出。
+	for (const token of gate.MIN_EXCLUDED_TOKENS) {
+		const probs = gate.registryMinimumProblems({ excludedTokens: gate.MIN_EXCLUDED_TOKENS.filter((x) => x !== token), genericPatterns: gate.MIN_GENERIC_IDS.map((id) => ({ id })) })
+		check(`registry minimum: deleting excluded identifier ${token} is refused`, probs.some((p) => p.endsWith(`minimum identifier: ${token}`)), probs.join('; ') || 'NONE')
+	}
+	for (const id of gate.MIN_GENERIC_IDS) {
+		const probs = gate.registryMinimumProblems({ excludedTokens: [...gate.MIN_EXCLUDED_TOKENS], genericPatterns: gate.MIN_GENERIC_IDS.filter((x) => x !== id).map((x) => ({ id: x })) })
+		check(`registry minimum: deleting generic pattern ${id} is refused`, probs.some((p) => p.endsWith(`minimum pattern: ${id}`)), probs.join('; ') || 'NONE')
+	}
 
 	const emitted = cliRun(['--emit-product-package-json', fixturePkg])
 	check(

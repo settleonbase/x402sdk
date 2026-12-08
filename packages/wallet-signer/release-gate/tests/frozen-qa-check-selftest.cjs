@@ -5,7 +5,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawnSync } = require('node:child_process')
 const checker = require('../../frozen-qa-check.cjs')
 
 const BASELINE_COMMIT = '9ca8e8339e38861bc1087d94f00c79a67da5f646'
@@ -140,6 +140,26 @@ async function main() {
 			assert.equal(abnormal.status, 7)
 			assert.equal(abnormal.signal, null)
 		})
+		// NC-V1／NC-V2（#1）：副本中共用模块改一字节，入口须在远端读回与联网前以字节比对拒绝。
+		// 使用未登记远端：修前在登记检查处拒绝（不触网），修后在绑定处拒绝，两者诊断文字可区分。
+		const head = runGit(repo, ['rev-parse', 'HEAD'], 'utf8').trim()
+		for (const [id, mod] of [['NC-V1', 'report-contract.cjs'], ['NC-V2', 'count-diag.cjs']]) {
+			const copy = path.join(temp, `${id.toLowerCase()}-copy`)
+			const work = path.join(temp, `${id.toLowerCase()}-work`)
+			fs.mkdirSync(path.join(copy, 'release-gate'), { recursive: true })
+			fs.mkdirSync(work)
+			fs.writeFileSync(path.join(copy, 'frozen-qa-check.cjs'), runGit(repo, ['show', `${head}:packages/wallet-signer/frozen-qa-check.cjs`]))
+			// 新建副本文件（不沿用源文件模式，避免只读源把副本带成不可写）。
+			for (const f of ['report-contract.cjs', 'count-diag.cjs']) fs.writeFileSync(path.join(copy, 'release-gate', f), fs.readFileSync(path.join(pkg, 'release-gate', f)))
+			fs.appendFileSync(path.join(copy, 'release-gate', mod), '\n// one-byte shared module drift\n')
+			const r = spawnSync(process.execPath, [path.join(copy, 'frozen-qa-check.cjs'), head, '--remote', 'https://github.com/qc35-nc/unregistered-probe.git', '--ref', 'refs/heads/main', '--work', work], { cwd: repo, encoding: 'utf8', timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'] })
+			const out = `${r.stdout || ''}${r.stderr || ''}`
+			check(`${id} one-byte drift in shared module ${mod} is refused before remote readback`, () => {
+				assert.equal(r.status, 1, out.slice(-500))
+				assert.ok(out.includes(`shared module bytes differ from the requested commit: release-gate/${mod}`), out.slice(-500))
+				assert.ok(out.includes('[frozen-qa] RESULT FAIL'), out.slice(-500))
+			})
+		}
 		process.stdout.write(`[checker-selftest] ${passed} assertions PASS; archive662ElapsedMs=${archiveElapsedMs}; hangElapsedMs=${hanging.elapsed}; abnormalElapsedMs=${abnormal.elapsed}\n`)
 		process.stdout.write('[checker-selftest] RESULT PASS\n')
 	} finally {

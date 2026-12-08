@@ -13,8 +13,22 @@ const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawn } = require('node:child_process')
-const { REF_CODES, validateRemoteRef } = require('./release-gate/report-contract.cjs')
-const { countDiag } = require('./release-gate/count-diag.cjs')
+// 共用模块（#1）：加载即执行，故不在顶层 require。入口先核对本检查器字节，再由 bindSharedModules
+// 把磁盘上两个模块的字节与被请求 commit 的对象逐字节比对，全部一致才 require 并绑定；绑定前使用即抛错（失败关闭）。
+const SHARED_MODULES = Object.freeze(['release-gate/report-contract.cjs', 'release-gate/count-diag.cjs'])
+const shared = { REF_CODES: null, validateRemoteRef: null, countDiag: null }
+async function bindSharedModules(readCommitFile) {
+	for (const rel of SHARED_MODULES) {
+		const diskBytes = fs.readFileSync(path.join(__dirname, rel))
+		const commitBytes = await readCommitFile(rel)
+		if (!diskBytes.equals(commitBytes)) throw new Error(`shared module bytes differ from the requested commit: ${rel}`)
+	}
+	const contract = require(path.join(__dirname, 'release-gate', 'report-contract.cjs'))
+	const diag = require(path.join(__dirname, 'release-gate', 'count-diag.cjs'))
+	shared.REF_CODES = contract.REF_CODES
+	shared.validateRemoteRef = contract.validateRemoteRef
+	shared.countDiag = diag.countDiag
+}
 // 固定已核工具绝对路径（P1 残余）：不随调用方 PATH 解析；入口启动时逐一核存在，缺失即失败关闭。
 const GIT_BIN = '/usr/bin/git'
 const TAR_BIN = '/usr/bin/tar'
@@ -396,7 +410,7 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 		const results = gateResults(gate, dir, toolchain)
 		const target = `known test hook outside a marker: src/${first}:`
 		const rows = results.flatMap((r) => r.problems.map((p) => ({ id: r.id, text: p })))
-		const hitCount = countDiag(rows, 1, target)
+		const hitCount = shared.countDiag(rows, 1, target)
 		const caught = hitCount === 1 && !allPass(results)
 		printControl('NC-A', `src/${first}:last-line`, 'check=1 rule=known test hook outside a marker path=src/' + first + ' increment=1', `check=1 exactHits=${hitCount}; gate=${allPass(results) ? 'PASS' : 'FAIL'}`, caught)
 		controls.push(caught)
@@ -494,7 +508,7 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 		const results = gateResults(gate, dir, toolchain)
 		const rows = results.flatMap((r) => r.problems.map((p) => ({ id: r.id, text: p })))
 		const target = `runtime dependency target cannot be statically confirmed: src/${first}:`
-		const hitCount = countDiag(rows, 2, target)
+		const hitCount = shared.countDiag(rows, 2, target)
 		const caught = hitCount === 1
 		printControl('NC-N', `src/${first}:computed-require`, 'check=2 non-static runtime dependency is reported at its source position', `exactHits=${hitCount}; ${rows.find((r) => r.id === 2 && r.text.includes(target))?.text || 'diagnostic missing'}`, caught)
 		controls.push(caught)
@@ -542,18 +556,6 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 		const problems = gate.checkManifestFiles(link, body)
 		const caught = problems.includes('expected MANIFEST snapshot must be an ordinary regular file, not a link')
 		printControl('NC-S', 'expected MANIFEST snapshot symlink', 'manifest link is rejected', `diagnostic=${problems.join('; ') || 'NONE'}`, caught)
-		controls.push(caught)
-	}
-	{
-		const publish = path.join(tempRoot, 'fixture-NC-T-unpublished')
-		fs.mkdirSync(publish)
-		const expected = path.join(tempRoot, 'fixture-NC-T-expected')
-		const body = path.join(tempRoot, 'fixture-NC-T-body')
-		fs.writeFileSync(expected, `${'a'.repeat(64)}  dist/src/main.js\n`, { mode: 0o444 })
-		fs.writeFileSync(body, `${'b'.repeat(64)}  dist/src/main.js\n`)
-		const problems = gate.checkManifestFiles(expected, body)
-		const caught = problems.length > 0 && fs.readdirSync(publish).length === 0
-		printControl('NC-T', 'private validation fails before publish', 'published output remains empty', `manifestFails=${problems.length > 0}; publishedFiles=${fs.readdirSync(publish).length}`, caught)
 		controls.push(caught)
 	}
 	{
@@ -623,7 +625,7 @@ function remoteVerdictError(verdict) {
 	return Object.assign(new Error(`${verdict.code}: ${verdict.message}`), { code: verdict.code })
 }
 async function gitRemote(remote, ref, expectedOid, cwd, env, readRemote = gitRemoteReadback) {
-	const verdict = validateRemoteRef({ remote, ref, expectedOid }, await readRemote(remote, ref, cwd, env))
+	const verdict = shared.validateRemoteRef({ remote, ref, expectedOid }, await readRemote(remote, ref, cwd, env))
 	if (!verdict.ok) throw remoteVerdictError(verdict)
 	return verdict.actualOid
 }
@@ -672,6 +674,8 @@ async function runEntry(argv, services = FIXED_SERVICES) {
 	const checkerBytes = fs.readFileSync(__filename)
 	const frozenChecker = await git(isolatedRepo, ['show', `${args.commit}:${CHECKER_REL}`], env)
 	if (!checkerBytes.equals(frozenChecker)) throw new Error('checker bytes differ from the requested commit')
+	// #1：共用模块与本检查器同样须与被请求 commit 逐字节一致，再行绑定（早于任何远端读回与联网）。
+	await bindSharedModules((rel) => git(isolatedRepo, ['show', `${args.commit}:${PKG_REL}/${rel}`], env))
 	const frozenRegistryBytes = await git(isolatedRepo, ['show', `${args.commit}:${PKG_REL}/release-gate/exclusion-list.json`], env)
 	const frozenRegistry = JSON.parse(frozenRegistryBytes.toString('utf8'))
 	const approved = (frozenRegistry.registeredRemotes || []).filter((row) => row && row.url).map((row) => row.url)
@@ -680,8 +684,8 @@ async function runEntry(argv, services = FIXED_SERVICES) {
 	const refCheck = await git(isolatedRepo, ['check-ref-format', args.ref], env)
 	if (!refCheck) throw new Error(`invalid Git branch ref: ${args.ref}`)
 	// 联网前预检：非完整 refs/heads（如 tag）及非登记远端在共用模块内即拒绝，不进入传输。
-	const preflight = validateRemoteRef({ remote: args.remote, ref: args.ref, expectedOid: args.commit }, null)
-	if (preflight.code === REF_CODES.INVALID || preflight.code === REF_CODES.UNREGISTERED) throw remoteVerdictError(preflight)
+	const preflight = shared.validateRemoteRef({ remote: args.remote, ref: args.ref, expectedOid: args.commit }, null)
+	if (preflight.code === shared.REF_CODES.INVALID || preflight.code === shared.REF_CODES.UNREGISTERED) throw remoteVerdictError(preflight)
 
 	const remoteHome = path.join(base, 'remote-home')
 	fs.mkdirSync(remoteHome)

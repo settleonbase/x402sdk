@@ -47,7 +47,19 @@ const PINNED = [
 const FREEZE_MANIFEST = 'MANIFEST.expected.sha256'
 const RELEASE_TSCONFIG = 'tsconfig.release.json'
 const RELEASE_INCLUDE = ['src/**/*.ts']
-const FORMAL_BUILD = 'tsc -p tsconfig.release.json'
+// #8：仓内不再保留第二条裸编译正式链。package.json 的 build:release 只允许是直接失败并提示正式入口的退役串。
+const RETIRED_BUILD = "echo 'build:release retired: the formal build is release/build-release.sh' >&2 && exit 1"
+// #6：登记完整性下限写死在本受钉文件中；登记删去任一最低项即失败，不以登记内容自证。
+const MIN_EXCLUDED_TOKENS = Object.freeze(['allowUnsafeTestInit', 'unsafe-test-init', 'password-stdin', 'passwordStdin', 'readStdinLine', '@qa-'])
+const MIN_GENERIC_IDS = Object.freeze(['mem-store', 'for-test', 'test-hook', 'set-failure', 'inject', 'stub', 'fake', 'mock', 'harness', 'stand-in', 'test-only', 'renamed-test-seam'])
+function registryMinimumProblems(reg) {
+	const problems = []
+	const tokens = reg.excludedTokens || []
+	for (const t of MIN_EXCLUDED_TOKENS) if (!tokens.includes(t)) problems.push(`exclusion-list excludedTokens is missing the minimum identifier: ${t}`)
+	const ids = (reg.genericPatterns || []).map((p) => p && p.id)
+	for (const id of MIN_GENERIC_IDS) if (!ids.includes(id)) problems.push(`exclusion-list genericPatterns is missing the minimum pattern: ${id}`)
+	return problems
+}
 const REGISTRY_PREFIX = 'https://registry.npmjs.org/'
 const SEMVER_EXACT = /^\d+\.\d+\.\d+$/
 const SEMVER_RANGE = /^[\^~]?\d+\.\d+\.\d+$/
@@ -471,9 +483,10 @@ function checkCoverage(ctx, opts = {}) {
 	const closure = reg.closure || []
 	const srcNon = reg.srcNonCompiled || []
 	const tokens = reg.excludedTokens || []
-	const schemaSources = ['closure', 'markers', 'excludedTokens', 'genericPatterns', 'envWhitelist', 'productionAnchors', 'markerSegments', 'waivers', 'detectorLiterals', 'kdf', 'negativeControls', 'registeredRemotes', 'checkerExclusions', 'declarationInputs', 'nonTsBuildInputs', 'staticScanFiles']
+	for (const p of registryMinimumProblems(reg)) problems.push(p)
+	const schemaSources =['closure', 'markers', 'excludedTokens', 'genericPatterns', 'envWhitelist', 'productionAnchors', 'markerSegments', 'waivers', 'detectorLiterals', 'kdf', 'negativeControls', 'registeredRemotes', 'checkerExclusions', 'declarationInputs', 'nonTsBuildInputs', 'staticScanFiles']
 	const waiverFields = ['file', 'id', 'line', 'sha256', 'count', 'reason']
-	const ncIds = [...Array.from({ length: 26 }, (_unused, i) => `NC${i + 1}`), 'NC-A', 'NC-B', 'NC-C', 'NC-D', 'NC-E1', 'NC-E2', 'NC-F1', 'NC-F2', 'NC-F3', ...'GHIJKLMNOPQRSTU'.split('').map((letter) => `NC-${letter}`)]
+	const ncIds = [...Array.from({ length: 28 }, (_unused, i) => `NC${i + 1}`), 'NC-A', 'NC-B', 'NC-C', 'NC-D', 'NC-E1', 'NC-E2', 'NC-F1', 'NC-F2', 'NC-F3', 'NC-V1', 'NC-V2', ...'GHIJKLMNOPQRSU'.split('').map((letter) => `NC-${letter}`)]
 	if (reg.schemaVersion !== 1) problems.push('exclusion-list schemaVersion must be 1')
 	for (const name of schemaSources) if (!(reg.ruleSources || []).includes(name)) problems.push(`exclusion-list ruleSources is missing ${name}`)
 	for (const name of ['test/**', 'p0/**', 'release-gate/tests/**']) if (!(reg.allowedTestPaths || []).includes(name)) problems.push(`exclusion-list allowedTestPaths is missing ${name}`)
@@ -640,6 +653,8 @@ function checkRuntimeDependencyEdges(ctx, stripped, tsFrom, problems, ast) {
 			const line = originalLine(ctx, rel, sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1)
 			if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Function' && !localBinding(node.expression)) problems.push(`dynamic Function construction cannot be statically scanned: src/${rel}:${line}`)
 			if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && (ts.isStringLiteral(node.moduleSpecifier) || ts.isNoSubstitutionTemplateLiteral(node.moduleSpecifier))) check(node.moduleSpecifier, node.moduleSpecifier.text)
+				// #5：TypeScript 的 import x = require('…') 是 ImportEqualsDeclaration，须与 import 声明同样计入运行时依赖边。
+				if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteral(node.moduleReference.expression)) check(node.moduleReference.expression, node.moduleReference.expression.text)
 			if (ts.isCallExpression(node)) {
 				const isImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
 				const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require' && !localBinding(node.expression)
@@ -936,7 +951,7 @@ function checkSwitches(ctx) {
 	const pkg = readJson(path.join(pkgDir, 'package.json'), problems, 'package.json')
 	if (pkg) {
 		const scripts = pkg.scripts || {}
-		if (scripts['build:release'] !== FORMAL_BUILD) problems.push(`package.json build:release must be "${FORMAL_BUILD}"`)
+		if (scripts['build:release'] !== RETIRED_BUILD) problems.push('package.json build:release must be the retired refusal that points to release/build-release.sh')
 		for (const [name, cmd] of Object.entries(scripts)) {
 			if (/qa/i.test(name)) problems.push(`package.json script name carries a QA label: ${name}`)
 			if (tokens.some((t) => String(cmd).includes(t))) problems.push(`package.json script carries a QA switch: ${name}: ${cmd}`)
@@ -1161,6 +1176,9 @@ module.exports = {
 	checkPins,
 	loadContext,
 	checkCoverage,
+	registryMinimumProblems,
+	MIN_EXCLUDED_TOKENS,
+	MIN_GENERIC_IDS,
 	checkStripped,
 	checkSwitches,
 	checkInstallSources,

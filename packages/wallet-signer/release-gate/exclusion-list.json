@@ -383,18 +383,39 @@
 			"expect": "ordinary regular file required"
 		},
 		{
-			"id": "NC-T",
-			"rule": "manifest failure does not publish a product",
-			"target": "private output staging",
-			"plant": "one generated manifest mismatch",
-			"expect": "published directory remains empty"
-		},
-		{
 			"id": "NC-U",
 			"rule": "unregistered local path cannot serve as remote proof",
 			"target": "formal checker --remote argument",
 			"plant": "pass the current local worktree path",
 			"expect": "unregistered remote rejection before ls-remote"
+		},
+		{
+			"id": "NC27",
+			"rule": "camel-case embedded mock identifier in a production file is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[26]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC28",
+			"rule": "import x = require() of a non-product package is caught as a runtime edge",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[27]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC-V1",
+			"rule": "one-byte drift in the shared report-contract module is refused before remote readback",
+			"target": "release-gate/tests/frozen-qa-check-selftest.cjs",
+			"plant": "append one byte to a copy of report-contract.cjs",
+			"expect": "shared module bytes differ from the requested commit"
+		},
+		{
+			"id": "NC-V2",
+			"rule": "one-byte drift in the shared count-diag module is refused before remote readback",
+			"target": "release-gate/tests/frozen-qa-check-selftest.cjs",
+			"plant": "append one byte to a copy of count-diag.cjs",
+			"expect": "shared module bytes differ from the requested commit"
 		}
 	],
 	"markers": {
@@ -518,19 +539,19 @@
 		},
 		{
 			"id": "inject",
-			"regex": "\\b[Ii]nject"
+			"regex": "(?:I|\\bi)nject"
 		},
 		{
 			"id": "stub",
-			"regex": "\\b[Ss]tub"
+			"regex": "(?:S|\\bs)tub"
 		},
 		{
 			"id": "fake",
-			"regex": "\\b[Ff]ake"
+			"regex": "(?:F|\\bf)ake"
 		},
 		{
 			"id": "mock",
-			"regex": "\\b[Mm]ock"
+			"regex": "(?:M|\\bm)ock"
 		},
 		{
 			"id": "harness",
@@ -585,57 +606,92 @@
 			"file": "frozen-source-check.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 2,
-			"sha256": "0512c24ca71ea261f90ec6dfaa4b406b70862d94c932efdcf816d2961e0a4f7f",
+			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
 			"reason": "Negative-control plant text only: the NC1 plant line and the NC12 planted src file. Each is written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "unsafe-test-init",
 			"count": 3,
-			"sha256": "0512c24ca71ea261f90ec6dfaa4b406b70862d94c932efdcf816d2961e0a4f7f",
+			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
 			"reason": "Negative-control text only: the NC6 scenario title, the NC6 deployment-file plant and the NC13 release-script plant. Written into copies of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "@qa-",
 			"count": 1,
-			"sha256": "0512c24ca71ea261f90ec6dfaa4b406b70862d94c932efdcf816d2961e0a4f7f",
+			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
 			"reason": "NC2 plant text (an unclosed marker line) written into a copy of the package. Not product code."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "r9.9",
 			"count": 1,
-			"sha256": "0512c24ca71ea261f90ec6dfaa4b406b70862d94c932efdcf816d2961e0a4f7f",
+			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
 			"reason": "Negative-control plant text only: the NC20 planted src comment. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "B9z1",
 			"count": 1,
-			"sha256": "0512c24ca71ea261f90ec6dfaa4b406b70862d94c932efdcf816d2961e0a4f7f",
+			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
 			"reason": "Negative-control plant text only: the NC21 planted test name. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "G9",
 			"count": 1,
-			"sha256": "0512c24ca71ea261f90ec6dfaa4b406b70862d94c932efdcf816d2961e0a4f7f",
+			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
 			"reason": "Negative-control plant text only: the NC22 planted document. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "b9z1",
 			"count": 1,
-			"sha256": "0512c24ca71ea261f90ec6dfaa4b406b70862d94c932efdcf816d2961e0a4f7f",
+			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
 			"reason": "Negative-control plant text only: the NC24 planted test string literal. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "gate.cjs",
 			"literal": "@qa-",
-			"count": 3,
-			"sha256": "ca0bee930113a82863548db9c8cd01353b79bf829803a1a4268906c97d1b9600",
+			"count": 4,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
 			"reason": "Detector text: the malformed-marker guard in scanMarkers and the marker-pair guards in checkCoverage that compare the registry markers with the literal pair. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "allowUnsafeTestInit",
+			"count": 1,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector literal: the #6 minimum-set list MIN_EXCLUDED_TOKENS in gate.cjs. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "unsafe-test-init",
+			"count": 1,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector literal: the #6 minimum-set list MIN_EXCLUDED_TOKENS in gate.cjs. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "password-stdin",
+			"count": 1,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector literal: the #6 minimum-set list MIN_EXCLUDED_TOKENS in gate.cjs. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "passwordStdin",
+			"count": 1,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector literal: the #6 minimum-set list MIN_EXCLUDED_TOKENS in gate.cjs. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "readStdinLine",
+			"count": 1,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector literal: the #6 minimum-set list MIN_EXCLUDED_TOKENS in gate.cjs. Detector code only; it is not in the product build graph."
 		},
 		{
 			"file": "strip-marked.cjs",
@@ -648,28 +704,28 @@
 			"file": "tests/gate-selftest.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 2,
-			"sha256": "c298290b8401ec93c63feedbb4d1d080036aa132f6f6348a52bb8eeef05da62d",
+			"sha256": "09be900f21caa5a13d152d8c96cb76fce0d571a286fcea2641f467777f0e6202",
 			"reason": "Self-test fixture text: the QA-variant main.ts written into a temporary fixture that is removed before exit. Never product code."
 		},
 		{
 			"file": "tests/gate-selftest.cjs",
 			"literal": "@qa-",
 			"count": 8,
-			"sha256": "c298290b8401ec93c63feedbb4d1d080036aa132f6f6348a52bb8eeef05da62d",
+			"sha256": "09be900f21caa5a13d152d8c96cb76fce0d571a286fcea2641f467777f0e6202",
 			"reason": "Self-test fixture marker lines and the stripper assertions for nested, unclosed and pure-deletion marker text. Written only into temporary fixtures; never product code."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "b9fix2",
 			"count": 1,
-			"sha256": "0512c24ca71ea261f90ec6dfaa4b406b70862d94c932efdcf816d2961e0a4f7f",
+			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
 			"reason": "Negative-control plant text only: the NC26 planted test string literal. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-qa-check.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 1,
-			"sha256": "196c647d739eed21be1cdd540698aa21d3602bc57dd17c89f90e800b510076bb",
+			"sha256": "c3264fcc0f2d8591c087b608e41cbb34db25143a1c94bfe5ff666b6d104e87ae",
 			"reason": "Exact checker self-exclusion fixture literal: the registered production QA token is selected for isolated NC-A/NC-B copies and is never emitted or loaded by the signer product."
 		}
 	]

@@ -11,7 +11,7 @@
 	},
 	"scripts": {
 		"build": "tsc -p tsconfig.json",
-		"build:release": "tsc -p tsconfig.release.json",
+		"build:release": "echo 'build:release retired: the formal build is release/build-release.sh' >&2 && exit 1",
 		"check:no-websocket": "node scripts/checkNoWebSocket.mjs",
 		"gate:package": "node release-gate/gate.cjs .",
 		"test:unit": "node --require ./dist/src/noWebSocket.js --test dist/test/unit.test.js dist/test/vdrPayoutSocket.test.js dist/test/labPayoutSocket.test.js dist/test/pmGrantAdmin.test.js",
