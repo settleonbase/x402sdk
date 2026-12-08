@@ -145,6 +145,14 @@ interface Reservation {
 	readonly consumed: boolean
 }
 
+/**
+ * Gate identity of one CL request. It is built only from the service's own record: `client`, `paymentKey` and the child id.
+ * It is never read from an RPC request body, so the public request shape does not change.
+ */
+export function clGasRequestIdOf(parts: { client: string; paymentKey: string; childId?: string }): string {
+	return `${String(parts.client ?? '').toLowerCase()}|${String(parts.paymentKey ?? '')}|${parts.childId ?? ''}`
+}
+
 const NO_HOLD: GasStandbyHold = {}
 const NO_SIGN_HOLD: GasStandbySignHold = {}
 
@@ -401,7 +409,8 @@ export class ClGasStandbyGate {
 
 	/** Returns a read token at most once per interval. Only the newest token is accepted. */
 	beginPriceRead(now: number): GasStandbyPriceRead | null {
-		if (!this.active || this.nextPriceReadAt === null || now < this.nextPriceReadAt) return null
+		// Reads keep their own 10-second cadence, in standby or not. Only the newest token is accepted.
+		if (this.nextPriceReadAt !== null && now < this.nextPriceReadAt) return null
 		this.nextPriceReadAt = now + this.priceReadMs
 		this.readId++
 		return { readId: this.readId, generation: this.generation }
@@ -438,6 +447,18 @@ export class ClGasStandbyGate {
 		return this.waiting.map((item) => item.requestId)
 	}
 
+	/** Highest queue seq the gate has seen, so the queue tail as the gate mirrors it. Read-only. */
+	peekSeq(): number {
+		return this.maxSeq
+	}
+
+	/** Seq held by a waiting or leased request with this id, or null. Read-only. */
+	pendingSeq(requestId: string): number | null {
+		const waiting = this.waiting.find((item) => item.requestId === requestId)
+		if (waiting !== undefined) return waiting.seq
+		return this.leased.get(requestId)?.seq ?? null
+	}
+
 	private enter(now: number, capWei: bigint, priceWei: bigint): GasStandbyAlert[] {
 		this.active = true
 		this.since = now
@@ -457,7 +478,6 @@ export class ClGasStandbyGate {
 		this.since = null
 		this.triggerCapWei = null
 		this.nextSlotAt = null
-		this.nextPriceReadAt = null
 		this.nextAlertAt = null
 		this.reservation = null
 		this.generation++

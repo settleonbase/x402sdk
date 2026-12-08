@@ -46,7 +46,8 @@ import { openVault, readVaultFile } from './vault'
 
 import { openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
-import { WalletCluster, type ClusterLease } from './walletCluster'
+import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
+import { WalletCluster, type ClusterGas, type ClusterLease } from './walletCluster'
 import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
 import { CL_PAYMENT_LINE, ClLineGate } from './clLineGate'
 
@@ -64,7 +65,7 @@ function isStructuredStopObservationFailure(error: unknown): boolean {
 	return (error.data as { reason?: unknown; clFailureKind?: unknown }).reason === 'stop' &&
 		(error.data as { clFailureKind?: unknown }).clFailureKind === 'STOP'
 }
-import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, ClAdmissionNoCommit, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, clGasLimitRefusal, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
+import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, ClAdmissionNoCommit, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, clGasLimitRefusal, CL_WITHDRAW_MAX_GAS_PRICE_GWEI, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 import { ClCompletionWaiters } from './clCompletionWaiters'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
@@ -1197,7 +1198,8 @@ export class SignerService {
 				throw error
 			}
 			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
-		}, acceptsWallet, undefined, () => this.txm.clWithdrawGasRefusalState(client,identity.key,identity.fingerprint)).catch((error: unknown) => {
+		}, acceptsWallet, undefined, () => this.txm.clWithdrawGasRefusalState(client,identity.key,identity.fingerprint),
+			this.clRunGas(clGasRequestIdOf({ client, paymentKey: identity.key }), this.txm.clWithdrawRecord(client, identity.key).record)).catch((error: unknown) => {
 			if (waiting) { waiting = false; this.clWithdrawPending-- }
 			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
 			const data = error instanceof SignerError && error.data && typeof error.data === 'object' ? error.data as {
@@ -1522,6 +1524,17 @@ export class SignerService {
 		return (this.clAdmission?.queuedChildCountExcept(waiting) ?? 0) + waiting.length
 	}
 
+	/**
+	 * Gas standby descriptor of one CL run. No earlier trusted record means a first hand-off. A cancelled (terminal) record is a
+	 * reissue of a first hand-off. Any other record is a replay or a replacement, which the gate does not judge.
+	 */
+	private clRunGas(gasRequestId: string, prior: { status: string } | undefined): ClusterGas {
+		const capWei = BigInt(Math.round(CL_WITHDRAW_MAX_GAS_PRICE_GWEI * 1e9))
+		if (!prior) return { gasRequestId, capWei, hand: 'first' }
+		if (prior.status === 'cancelled') return { gasRequestId, capWei, hand: 'first', reissue: true }
+		return { gasRequestId, capWei, hand: 'replacement' }
+	}
+
 	private createClCluster(pool: ClSignerPool): WalletCluster {
 		return new WalletCluster({
 			completion: (wallet) => this.clWalletCompletion(wallet),
@@ -1541,6 +1554,9 @@ export class SignerService {
 			queueChanged: () => pool.noteQueue(),
 			parkMs: 60_000,
 			priceBackoffMs: 1_000,
+			// Gas standby gate for first hand-offs. The market price is read through the signer's own provider on the gate's 10-second cadence.
+			gasStandby: new ClGasStandbyGate({ lineId: CL_PAYMENT_LINE }),
+			readMarketPrice: async () => (await this.txm.provider(CL_CHAIN_ID).getFeeData()).gasPrice ?? null,
 		})
 	}
 
@@ -1942,7 +1958,8 @@ export class SignerService {
 						clRetryLease: lease } : {}) })
 			} finally { stop.close() }
 			lease.occupy()
-		}, (wallet) => currentLimits.has(wallet), guard ? refreshPlan : undefined)
+		}, (wallet) => currentLimits.has(wallet), guard ? refreshPlan : undefined, undefined,
+			this.clRunGas(clGasRequestIdOf({ client: reservation.client, paymentKey: reservation.paymentKey }), prior))
 	}
 
 	private clSettlementGasRefusalState(job: ClJobChild): 'open' | 'closed' {
@@ -2117,7 +2134,8 @@ export class SignerService {
 				}
 			} finally { stop.close() }
 			lease.occupy()
-		}, (wallet) => currentLimits.has(wallet), guard ? refreshPlan : undefined)
+		}, (wallet) => currentLimits.has(wallet), guard ? refreshPlan : undefined, undefined,
+			this.clRunGas(clGasRequestIdOf({ client: job.client, paymentKey: job.paymentKey, childId: job.childId }), prior))
 	}
 
 	async sendTransaction(client: string, p: SendParams): Promise<SendResult> {

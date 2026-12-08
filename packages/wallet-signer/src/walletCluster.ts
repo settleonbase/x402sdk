@@ -1,4 +1,5 @@
 import { ErrorCode, SignerError, denied } from './errors'
+import { GAS_STANDBY_PRICE_READ_MS, type ClGasStandbyGate, type GasStandbyAlert } from './clGasStandby'
 
 /**
  * CL signing-wallet cluster. Requests and wallets are each served first in, first out.
@@ -10,12 +11,26 @@ import { ErrorCode, SignerError, denied } from './errors'
  * - A request resolves when its run function returns (after broadcast). It never waits for completion itself.
  * - Forbidden addresses (the PM, the settlement contract, denied addresses) are never members and never leased.
  * - Idle queues arm no timers. A request with no accepted wallet waits without a timeout; wake() or addWallet() resumes it.
+ * - With a gas gate, a first hand-off is judged after a wallet is available and before the wallet is taken. A replay or a
+ *   replacement is never judged by the gate. The gate's price read is armed only while the gate holds queued requests.
  */
 /**
  * occupy() keeps the wallet until its signed transaction completes. isCurrent() is true only while the run function is in progress,
  * so a send that outlives its lease can be refused at the key-use boundary. id is the lease identity that a confirmed-unsent proof must carry.
  */
 export type ClusterLease = { readonly id: string; occupy(): void; isCurrent(): boolean }
+
+/**
+ * Gas standby descriptor of one CL run. `hand` says what the run is: only a `first` hand-off is judged by the gate.
+ * `reissue` is set only when the caller has a terminal record for the same key, which lets a stale gate entry be replaced.
+ */
+export type ClusterGas = {
+	readonly gasRequestId: string
+	readonly capWei: bigint
+	readonly hand: 'first' | 'replay' | 'replacement'
+	readonly reissue?: boolean
+}
+
 export type WalletClusterDeps = {
 	/** Resolves when the wallet has no unfinished signed transaction (txManager record terminal and receipt finalized). */
 	completion(wallet: string): Promise<void>
@@ -32,6 +47,10 @@ export type WalletClusterDeps = {
 	random?(): number
 	/** Called after the request queue changes, on enqueue and on lease. Q_sign is evaluated on these events only; no timer. */
 	queueChanged?(): void
+	/** Optional CL gas standby gate. It judges only first hand-offs that carry a gas descriptor. */
+	gasStandby?: ClGasStandbyGate
+	/** Market gas price in wei for the gate, or null when unknown. Read on the gate's cadence while the gate holds queued requests. */
+	readMarketPrice?(): Promise<bigint | null>
 }
 
 type Request = {
@@ -47,6 +66,11 @@ type Request = {
 	refreshing?: boolean
 	/** Enqueue order. A request that returns to the queue is placed by this number, so concurrent returns keep FIFO. */
 	seq: number
+	gas?: ClusterGas
+	/** True while the gate holds this request as leased. */
+	gateLeased?: boolean
+	/** The lease kind the gate reported. A reserved lease owns the force-release window. */
+	gateSlot?: 'none' | 'reserved'
 }
 
 function preSignWalletOf(error: unknown): string | undefined {
@@ -73,6 +97,9 @@ export class WalletCluster {
 	private readonly parkMs: number
 	private readonly priceBackoffMs: number
 	private readonly completionRetryMs: number
+	/** Latest market price read for the gate. Null until the first successful read. */
+	private marketPriceWei: bigint | null = null
+	private priceTimer?: { cancel(): void }
 
 	constructor(private readonly deps: WalletClusterDeps) {
 		this.parkMs = deps.parkMs ?? 60_000
@@ -125,10 +152,31 @@ export class WalletCluster {
 	}
 
 	run<T>(key: string, run: (wallet: string, lease: ClusterLease) => Promise<T>, accepts: (wallet: string) => boolean = () => true,
-		refresh?: () => Promise<void>, gasRefusalGate: () => 'closed' | 'open' | 'unknown' = () => 'open'): Promise<T> {
+		refresh?: () => Promise<void>, gasRefusalGate: () => 'closed' | 'open' | 'unknown' = () => 'open', gas?: ClusterGas): Promise<T> {
 		return new Promise<T>((resolve, reject) => {
-			this.requests.push({ key, accepts, gasRefusalGate, run, resolve: resolve as (value: unknown) => void, reject, notBefore: 0, refresh, refreshRequired: false, seq: this.nextSeq++ })
+			const seq = this.nextSeq++
+			const gate = this.deps.gasStandby
+			if (gas !== undefined && gas.hand === 'first' && gate !== undefined) {
+				const stale = gate.pendingSeq(gas.gasRequestId)
+				// A stale gate entry for the same key is replaced only for a terminal re-presentation (reissue) and only while it still waits.
+				// Otherwise the run is refused.
+				const replaceable = stale !== null && gas.reissue === true && gate.waitingOrder().includes(gas.gasRequestId)
+				if (stale !== null && (!replaceable || !this.supersedeWaiting(gas.gasRequestId))) {
+					this.deps.audit?.({ event: 'cl.cluster.gas_entry_refused', reason: 'duplicate_gate_entry' })
+					reject(denied('CL gas gate already holds this request; the re-presentation is refused'))
+					return
+				}
+				// The gate mirrors the cluster seq (the gate counts from 1). Any other position means the two orders have diverged, so the run is refused.
+				const admitted = gate.admit({ requestId: gas.gasRequestId, lane: 'cl_queue', capWei: gas.capWei, seq: seq + 1 })
+				if (!admitted.accepted || admitted.seq !== seq + 1 || gate.pendingSeq(gas.gasRequestId) !== seq + 1) {
+					this.deps.audit?.({ event: 'cl.cluster.gas_seq_mismatch', accepted: admitted.accepted })
+					reject(denied('CL gas gate and cluster queue disagree on the position; the run is refused'))
+					return
+				}
+			}
+			this.requests.push({ key, accepts, gasRefusalGate, run, resolve: resolve as (value: unknown) => void, reject, notBefore: 0, refresh, refreshRequired: false, seq, gas })
 			this.deps.queueChanged?.()
+			this.armPriceRead()
 			this.pump()
 		})
 	}
@@ -144,6 +192,7 @@ export class WalletCluster {
 		if (index < 0) return false
 		const [request] = this.requests.splice(index,1)
 		this.deps.queueChanged?.()
+		this.cancelGateWaiting(request!)
 		request!.reject(error)
 		this.pump()
 		return true
@@ -179,6 +228,7 @@ export class WalletCluster {
 				if (gate === 'closed') {
 					this.requests.shift()
 					this.deps.queueChanged?.()
+					this.cancelGateWaiting(head)
 					head.reject(new SignerError(ErrorCode.POLICY_DENIED,'CL withdrawal was already durably closed for gas-limit refusal',{ reason:'gas_limit_exceeded' }))
 					continue
 				}
@@ -193,6 +243,10 @@ export class WalletCluster {
 				}
 				const index = this.findLeasable(head)
 				if (index < 0) return
+				// The gas gate is asked only now: after a wallet is available and before the wallet is taken.
+				const judged = this.judgeGate(head, now)
+				if (judged === 'wait') return
+				if (judged === 'dropped') continue
 				const [wallet] = this.wallets.splice(index, 1)
 				this.requests.shift()
 				this.deps.queueChanged?.()
@@ -235,6 +289,8 @@ export class WalletCluster {
 		try {
 			const value = await request.run(wallet, lease)
 			current = false
+			this.markGateFirstBroadcast(request)
+			this.gateDone(request)
 			this.release(wallet, occupied)
 			request.resolve(value)
 		} catch (error) {
@@ -250,25 +306,47 @@ export class WalletCluster {
 			if (confirmedForLease) {
 				if (confirmation?.stage === 'stop-wait' || confirmation?.stage === 'durability-unknown') {
 					// Restore the waiting request at the FIFO head before making its wallet visible again.
+					if (!this.gateReturn(request)) {
+						this.gateDone(request)
+						this.release(wallet, false)
+						request.reject(error)
+						return
+					}
 					this.requeue(request, this.priceBackoffMs + this.jitter())
 					this.release(wallet, false)
 					return
 				}
+				this.gateDone(request)
 				this.release(wallet, false)
 				request.reject(error)
 				return
 			}
 			if (preSignWalletOf(error) === wallet) {
+				if (!this.gateReturn(request)) {
+					this.gateDone(request)
+					this.park(wallet)
+					request.reject(error)
+					return
+				}
 				this.park(wallet)
 				this.requeue(request, 0)
 				return
 			}
 			if (isPriceWait(error)) {
-				this.release(wallet, false)
+				// The request returns to its FIFO place before its wallet is released, so no later request can take the wallet first.
+				if (!this.gateReturn(request)) {
+					this.gateDone(request)
+					this.release(wallet, false)
+					request.reject(error)
+					return
+				}
 				this.requeue(request, this.priceBackoffMs + this.jitter())
+				this.release(wallet, false)
 				return
 			}
 			// Untagged: the failure may follow signing, so the wallet waits for completion.
+			this.markGateFirstBroadcast(request)
+			this.gateDone(request)
 			this.release(wallet, true)
 			request.reject(error)
 		}
@@ -325,6 +403,137 @@ export class WalletCluster {
 			this.wakeTimer = undefined
 			this.pump()
 		})
+	}
+
+	/**
+	 * Asks the gas gate about the head. Only a first hand-off with a gas descriptor is judged. Returns `lease` when the request may
+	 * take its wallet, `wait` when standby holds it, and `dropped` when the gate no longer has it: the request is then rejected
+	 * instead of blocking the queue.
+	 */
+	private judgeGate(head: Request, now: number): 'lease' | 'wait' | 'dropped' {
+		const gas = head.gas
+		const gate = this.deps.gasStandby
+		if (gas === undefined || gas.hand !== 'first' || gate === undefined) return 'lease'
+		// Entry is judged on the latest known price. Before the first reading the gate does not enter standby; the txManager price cap
+		// (GAS_PRICE_TOO_HIGH, a price wait) is the backstop until the first reading arrives.
+		const decision = gate.decideLease({ now, requestId: gas.gasRequestId, lane: 'cl_queue', source: 'cl_normal', capWei: gas.capWei, marketPriceWei: this.marketPriceWei })
+		this.auditGate(decision.alerts)
+		if (decision.action === 'lease') {
+			head.gateLeased = true
+			head.gateSlot = decision.slot
+			return 'lease'
+		}
+		if (decision.action === 'hold') {
+			if (decision.nextSlotAt !== null) this.wakeAt(decision.nextSlotAt)
+			this.armPriceRead()
+			return 'wait'
+		}
+		this.requests.shift()
+		this.deps.queueChanged?.()
+		this.deps.audit?.({ event: 'cl.cluster.gas_gate_not_waiting', action: decision.action })
+		head.reject(new SignerError(ErrorCode.POLICY_DENIED, 'CL request is no longer waiting at the gas standby gate', { reason: 'gas_gate_not_waiting' }))
+		return 'dropped'
+	}
+
+	/**
+	 * On a terminal re-presentation, removes the stale waiting entry of the same request from the gate and from the cluster queue.
+	 * The superseded run is rejected. False when the gate no longer holds the request as waiting.
+	 */
+	private supersedeWaiting(gasRequestId: string): boolean {
+		const gate = this.deps.gasStandby
+		if (gate === undefined || !gate.cancelWaiting(gasRequestId)) return false
+		const index = this.requests.findIndex((request) => request.gas?.gasRequestId === gasRequestId && request.gas.hand === 'first' && !request.gateLeased)
+		if (index >= 0) {
+			const [superseded] = this.requests.splice(index, 1)
+			this.deps.queueChanged?.()
+			superseded!.reject(denied('CL request superseded by a terminal re-presentation'))
+		}
+		return true
+	}
+
+	/** Removes a request from the gate's waiting queue when the cluster rejects it while it still waits. */
+	private cancelGateWaiting(request: Request): void {
+		const gas = request.gas
+		if (gas === undefined || gas.hand !== 'first' || this.deps.gasStandby === undefined || request.gateLeased) return
+		this.deps.gasStandby.cancelWaiting(gas.gasRequestId)
+	}
+
+	/**
+	 * Returns a leased request to the gate's waiting queue at its arrival place. Only used on paths that did not reach the RPC.
+	 * A window reserved for such a run goes back first. False when the gate refuses (already broadcast).
+	 */
+	private gateReturn(request: Request): boolean {
+		const gas = request.gas
+		const gate = this.deps.gasStandby
+		if (!request.gateLeased || gas === undefined || gate === undefined) return true
+		gate.releaseUnused(gas.gasRequestId)
+		const result = gate.returnLease(gas.gasRequestId)
+		if (!result.returned) return false
+		request.gateLeased = false
+		request.gateSlot = undefined
+		return true
+	}
+
+	private gateDone(request: Request): void {
+		const gas = request.gas
+		const gate = this.deps.gasStandby
+		if (!request.gateLeased || gas === undefined || gate === undefined) return
+		gate.complete(gas.gasRequestId)
+		request.gateLeased = false
+		request.gateSlot = undefined
+	}
+
+	/**
+	 * Records the first hand-off of a gate-leased request. Called only where the run may have reached the RPC: a success, or an untagged
+	 * failure. Every such lease is marked broadcast; only the holder of a reserved window consumes it, and the next window starts here.
+	 */
+	private markGateFirstBroadcast(request: Request): void {
+		const gas = request.gas
+		const gate = this.deps.gasStandby
+		if (!request.gateLeased || gas === undefined || gate === undefined) return
+		gate.markBroadcast({ now: this.now(), requestId: gas.gasRequestId, purpose: 'first' })
+	}
+
+	/** Arms the gate's price read while the gate holds queued requests or stands by. Idle queues arm no timer. */
+	private armPriceRead(): void {
+		const gate = this.deps.gasStandby
+		if (this.priceTimer !== undefined || gate === undefined || this.deps.readMarketPrice === undefined) return
+		if (gate.head() === null && !gate.snapshot().active) return
+		this.priceTimer = this.schedule(GAS_STANDBY_PRICE_READ_MS, () => {
+			this.priceTimer = undefined
+			void this.readPriceTick()
+		})
+	}
+
+	private async readPriceTick(): Promise<void> {
+		const gate = this.deps.gasStandby
+		const read = this.deps.readMarketPrice
+		if (gate === undefined || read === undefined) return
+		const token = gate.beginPriceRead(this.now())
+		if (token !== null) {
+			let price: bigint | null = null
+			try { price = await read() } catch { price = null }
+			if (price !== null && price >= 0n) this.marketPriceWei = price
+			this.auditGate(gate.finishPriceRead(token, { now: this.now(), priceWei: price }).alerts)
+		}
+		this.auditGate(gate.tick(this.now()))
+		this.armPriceRead()
+		this.pump()
+	}
+
+	/** Gate alerts carry no request ids, signatures or payment content. */
+	private auditGate(alerts: readonly GasStandbyAlert[]): void {
+		for (const alert of alerts) {
+			this.deps.audit?.({
+				event: 'cl.gas_standby',
+				kind: alert.kind,
+				lineId: alert.lineId,
+				durationMs: alert.durationMs,
+				knownPriceWei: alert.knownPriceWei?.toString() ?? null,
+				capWei: alert.capWei?.toString() ?? null,
+				queueDepth: alert.queueDepth,
+			})
+		}
 	}
 
 	private isForbidden(address: string): boolean {
