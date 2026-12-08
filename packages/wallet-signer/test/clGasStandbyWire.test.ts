@@ -1,14 +1,26 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { chmodSync, chownSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer as createSocketServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { Transaction, Wallet } from 'ethers'
+import { Interface, keccak256, Transaction, Wallet } from 'ethers'
 import { AuditLog } from '../src/audit'
+import { initializeClAdmission } from '../src/clAdmission'
 import { ClGasStandbyGate } from '../src/clGasStandby'
-import type { Keyring } from '../src/keyring'
+import type { GuardedClIngress, VerifiedClRequest } from '../src/clPaymentIngress'
+import { CL_WITHDRAW_VERSION, clWithdrawKey, type ClWithdrawRow } from '../src/clWithdrawAdmission'
+import type { ScopeWork } from '../src/clScopeStop'
+import { loadConfig } from '../src/config'
 import { ErrorCode, SignerError } from '../src/errors'
+import { HdRoot, mnemonicToEntropyBytes, newMnemonic } from '../src/hd'
+import { Keyring } from '../src/keyring'
+import { addArray, emptyRegistry, saveRegistry, signRegistry } from '../src/registry'
+import { SignerService } from '../src/service'
 import { TxManager, type SendRequest } from '../src/txManager'
+import { createVaultJson } from '../src/vault'
 import { WalletCluster, type ClusterLease } from '../src/walletCluster'
 
 // The CL line cap is 0.03 Gwei (CL_WITHDRAW_MAX_GAS_PRICE_GWEI); the high price is 0.05 Gwei.
@@ -422,4 +434,295 @@ test('[协议50] 门在首次读价前放行（价未知，fail-open）：超上
 	assert.equal(a.state, 'resolved')
 	assert.equal(c.counts.signs, 1)
 	assert.equal(c.txm.get({ client: CLIENT, idempotencyKey: 'fallback-first' })?.nonce, 0)
+})
+
+// ---------------------------------------------------------------------------
+// Service layer (protocol 50): a real SignerService with the CL cluster attached. The fixture follows
+// clWithdrawBatchService.test.ts, except that the RPC gas price is mutable, so a test can move the market reading.
+// ---------------------------------------------------------------------------
+
+const SVC_CLIENT = 'vdr-payout'
+const SVC_ARRAY = 'beamio_vdr_payout'
+const SVC_CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
+const SVC_POOL = '0x32bE583C8e778FFfC5107BF34820c2B225336201'
+const SVC_PROJECT = '0x12621b7b90d2a8b1911eEA9B1755C78D7D213464'
+const SVC_OUTSIDE = '0x000000000000000000000000000000000000dead'
+const SVC_PASSWORD = 'gas-standby-service-password-123'
+const SVC_RECEIPT_BLOCK = 16
+const SVC_LOW_HEX = '0x989680' // 0.01 Gwei, under the 0.03 Gwei CL cap
+const SVC_HIGH_HEX = '0x' + HIGH.toString(16) // 0.05 Gwei, over the cap
+const SVC_BATCH = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
+const SVC_AUTH = {} as VerifiedClRequest
+const SVC_RULE = {
+	to: SVC_CONTRACT,
+	selectors: ['withdrawNativeBatch(address[],uint256[])'],
+	maxValueWei: '0',
+	maxGas: 1000000,
+	args: { '0': { minItems: 1, maxItems: 50 }, '1': { minItems: 1, maxItems: 50 } },
+	equalArrays: [0, 1],
+}
+
+type SvcChain = {
+	gasPrice: string
+	finalized: number
+	receiptBlock: number
+	blockHash: string
+	receipts: Map<string, Record<string, unknown>>
+}
+
+type SvcInternals = {
+	clPool: unknown
+	clCluster?: { addWallet(address: string): boolean }
+	clWorker?: unknown
+	clWithdrawLastFailures: Map<string, unknown>
+	clWithdrawRefusals: Map<string, unknown>
+	openClStop: (request: unknown, forSigning?: boolean) => { recheck(): Promise<void>; close(): void }
+	activeAddresses(array: string): string[]
+	createClCluster(pool: unknown): { addWallet(address: string): boolean }
+	dispatchClJobs(): void
+	clStop: { withWork(route: unknown, callback: (work: ScopeWork) => unknown): Promise<unknown> }
+}
+
+function svcSleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function svcWaitUntil(condition: () => boolean, timeoutMs: number): Promise<void> {
+	const deadline = Date.now() + timeoutMs
+	while (!condition()) {
+		if (Date.now() > deadline) throw new Error('condition not reached in time')
+		await svcSleep(25)
+	}
+}
+
+function svcBlock(n: number, hash: string) {
+	return {
+		hash, parentHash: '0x' + '22'.repeat(32), number: '0x' + n.toString(16), timestamp: '0x65', nonce: '0x0000000000000000', difficulty: '0x0',
+		gasLimit: '0x1c9c380', gasUsed: '0x0', miner: '0x' + '00'.repeat(20), extraData: '0x', baseFeePerGas: '0x1', transactions: [],
+	}
+}
+
+function svcAnswer(method: string, params: unknown[], chain: SvcChain): unknown {
+	switch (method) {
+		case 'eth_chainId':
+			return '0x36ca6'
+		case 'eth_blockNumber':
+			return '0x' + SVC_RECEIPT_BLOCK.toString(16)
+		case 'eth_gasPrice':
+			return chain.gasPrice
+		case 'eth_maxPriorityFeePerGas':
+			return SVC_LOW_HEX
+		case 'eth_getBalance':
+			return '0x3635c9adc5dea00000'
+		case 'eth_getTransactionCount':
+			return '0x0'
+		case 'eth_call':
+			return '0x'
+		case 'eth_estimateGas':
+			return '0x7a120'
+		case 'eth_sendRawTransaction':
+			return keccak256(String(params[0]))
+		case 'eth_getTransactionReceipt':
+			return chain.receipts.get(String(params[0]).toLowerCase()) ?? null
+		case 'eth_getBlockByNumber': {
+			const tag = String(params[0])
+			const n = tag === 'finalized' ? chain.finalized : tag.startsWith('0x') ? parseInt(tag, 16) : SVC_RECEIPT_BLOCK
+			return svcBlock(n, n === chain.receiptBlock ? chain.blockHash : '0x' + n.toString(16).padStart(64, '0'))
+		}
+		default:
+			return null
+	}
+}
+
+async function svcStartRpc(raws: string[], chain: SvcChain): Promise<{ url: string; close(): Promise<void> }> {
+	const server = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
+		const chunks: Buffer[] = []
+		req.on('data', (chunk: Buffer) => chunks.push(chunk))
+		req.on('end', () => {
+			const msg = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: number; method: string; params?: unknown[] }
+			if (msg.method === 'eth_sendRawTransaction') raws.push(String(msg.params?.[0]))
+			const body = JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: svcAnswer(msg.method, msg.params ?? [], chain) })
+			res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+			res.end(body)
+		})
+	})
+	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+	const address = server.address()
+	if (!address || typeof address === 'string') throw new Error('rpc mock did not bind')
+	return { url: `http://127.0.0.1:${address.port}`, close: () => new Promise<void>((done) => server.close(() => done())) }
+}
+
+function svcStopProjection(uid: number, stop: boolean): string {
+	const projection = {
+		version: 4,
+		signerControl: { stop },
+		writer: {
+			bootId: '00000000-0000-4000-8000-000000000000', pid: 1, startTicks: '1', uid,
+			generation: '0'.repeat(32), lockDev: 0, lockIno: 1, witnessDev: 0, witnessIno: 1,
+		},
+	}
+	return JSON.stringify(projection, null, 2) + '\n'
+}
+
+function svcCountSignatures(t: TestContext): { count: number } {
+	const counter = { count: 0 }
+	const original = Keyring.prototype.signDigest
+	Keyring.prototype.signDigest = function (this: Keyring, address: string, digest: string) {
+		counter.count++
+		return original.call(this, address, digest)
+	}
+	t.after(() => { Keyring.prototype.signDigest = original })
+	return counter
+}
+
+function svcRowAt(i: number): ClWithdrawRow {
+	return { blockNumber: 500, withdrawalIndex: i, to: i % 2 === 0 ? SVC_POOL : SVC_PROJECT, amountWei: BigInt(i + 1) }
+}
+
+function svcRequest(rows: readonly ClWithdrawRow[]) {
+	const data = SVC_BATCH.encodeFunctionData('withdrawNativeBatch', [rows.map((row) => row.to), rows.map((row) => row.amountWei)])
+	return {
+		admissionVersion: CL_WITHDRAW_VERSION, keyArray: SVC_ARRAY, chainId: CHAIN, to: SVC_CONTRACT, data, value: '0',
+		idempotencyKey: clWithdrawKey(CHAIN, SVC_CONTRACT, rows),
+		clWithdrawRows: rows.map((row) => ({ blockNumber: row.blockNumber, withdrawalIndex: row.withdrawalIndex, to: row.to, amountWei: row.amountWei.toString() })),
+	}
+}
+
+/** An unlocked service with two cluster wallets, the CL fence open and STOP never refusing. */
+async function svcFixture(t: TestContext) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'gas-standby-svc-')))
+	const uid = process.getuid!()
+	const gid = process.getgid!()
+	const raws: string[] = []
+	const chain: SvcChain = { gasPrice: SVC_LOW_HEX, finalized: SVC_RECEIPT_BLOCK - 1, receiptBlock: SVC_RECEIPT_BLOCK, blockHash: '0x' + 'ab'.repeat(32), receipts: new Map() }
+	const rpc = await svcStartRpc(raws, chain)
+	const challenge = join(dir, 'challenge.sock')
+	const lease = join(dir, 'lease')
+	const projection = join(dir, 'stop.json')
+	const listener: Server = createSocketServer()
+	let svc: SignerService | undefined
+	let worker: ReturnType<typeof setInterval> | undefined
+	t.after(async () => {
+		if (worker) clearInterval(worker)
+		svc?.stop()
+		await svcSleep(400)
+		await new Promise<void>((done) => listener.close(() => done()))
+		await rpc.close()
+		rmSync(dir, { recursive: true, force: true })
+	})
+	await new Promise<void>((resolve) => listener.listen(challenge, () => resolve()))
+	chmodSync(challenge, 0o620)
+	writeFileSync(lease, '', { mode: 0o640 })
+	writeFileSync(projection, svcStopProjection(uid, true), { mode: 0o640 })
+	for (const file of [challenge, lease, projection]) {
+		chownSync(file, uid, gid)
+		if (file !== challenge) chmodSync(file, 0o640)
+	}
+	chownSync(dir, uid, gid)
+	chmodSync(dir, 0o2710)
+
+	const phrase = newMnemonic()
+	const hd = HdRoot.fromEntropy(mnemonicToEntropyBytes(phrase))
+	const keyring = new Keyring()
+	keyring.load(hd, null)
+	const body = addArray(emptyRegistry(keyring.pmAddress, keyring.attestorAddress), hd, SVC_ARRAY, 2, [CHAIN])
+	saveRegistry(join(dir, 'registry.json'), signRegistry(keyring, body))
+	keyring.wipe()
+	hd.wipe()
+	writeFileSync(join(dir, 'vault.json'), await createVaultJson(mnemonicToEntropyBytes(phrase), SVC_PASSWORD, 2 ** 12), { mode: 0o600 })
+	writeFileSync(join(dir, 'policy.json'), JSON.stringify({
+		version: 1,
+		clients: { [SVC_CLIENT]: { arrays: { [SVC_ARRAY]: { chains: [CHAIN], maxInflightPerKey: 8, allow: [SVC_RULE], maxGasPriceGwei: { [String(CHAIN)]: 0.03 } } } } },
+	}))
+	const ledgerId = 'cd'.repeat(16)
+	const ledgerInstanceId = initializeClAdmission(dir, { ledgerId })
+	writeFileSync(join(dir, 'config.json'), JSON.stringify({
+		dataDir: dir,
+		logDir: dir,
+		adminSocket: join(dir, 'admin.sock'),
+		policyFile: join(dir, 'policy.json'),
+		rpc: {},
+		chains: { [String(CHAIN)]: { rpcUrls: [rpc.url] } },
+		gasKeeper: { enabled: false, refusedOwners: [SVC_OUTSIDE], intervalMs: 60000, chains: {} },
+		clScopeStop: true,
+		clWithdrawBatch: true,
+		clAdmission: { ledgerId, ledgerInstanceId },
+		clSignerPool: { clusterTopUp: true,
+			client: SVC_CLIENT, keyArray: SVC_ARRAY, contract: SVC_CONTRACT, minWallets: 2, maxWallets: 2, growAtPending: 2,
+			minGasBalanceWei: '1', maxGrantGasPriceWei: '20000000',
+		},
+		claimStopObservation: {
+			client: SVC_CLIENT, array: SVC_ARRAY, chainId: CHAIN, projectionFile: projection, writerLeaseFile: lease,
+			challengeSocket: challenge, expectedUid: uid, expectedGid: gid,
+		},
+	}))
+	const ingress = { isListening: () => true } as unknown as GuardedClIngress
+	const service = new SignerService(loadConfig(join(dir, 'config.json')), undefined, ingress)
+	svc = service
+	await service.unlock(SVC_PASSWORD)
+	// darwin has no flock, so the open phase is written in the product's durable format, and the fence passes through.
+	const generation = randomUUID()
+	const temp = join(dir, 'cl-scope-stop', `state-${randomUUID()}.tmp`)
+	writeFileSync(temp, JSON.stringify({ generation, phase: 'open' }), { mode: 0o600 })
+	renameSync(temp, join(dir, 'cl-scope-stop', 'state.json'))
+	const passFence = { effect: async (_key: string, invoke: () => unknown) => invoke() } as unknown as ScopeWork
+	const internals = service as unknown as SvcInternals
+	internals.clStop.withWork = async (_route: unknown, callback: (work: ScopeWork) => unknown) => callback(passFence)
+	internals.clCluster = internals.createClCluster(internals.clPool)
+	const members = internals.activeAddresses(SVC_ARRAY)
+	assert.equal(members.length, 2)
+	for (const member of members) internals.clCluster!.addWallet(member)
+	const ticker = setInterval(() => internals.dispatchClJobs(), 500)
+	ticker.unref()
+	worker = ticker
+	internals.clWorker = ticker
+	return { svc: service, internals, chain, raws, signatures: svcCountSignatures(t) }
+}
+
+test('[协议50] 服务层：签前复核判 hold 时，提现不记 O1 失败、不记拒绝、不耗 nonce；放行后按原位签出一次', async (t) => {
+	const { svc, internals, chain, raws, signatures } = await svcFixture(t)
+	internals.openClStop = () => ({ recheck: async () => {}, close: () => {} })
+	// The cluster's market reading is set directly: the gate's 10-second read cadence runs on the real clock here, so a test cannot advance it.
+	const cluster = internals.clCluster as unknown as { marketPriceWei: bigint | null; readPriceTick(): Promise<void> }
+	const txm = svc.txm as unknown as { send(req: SendRequest): Promise<unknown> }
+	const realSend = txm.send.bind(svc.txm)
+	let holds = 0
+	let armed = true
+	txm.send = async (req: SendRequest) => {
+		const recheck = (req as { clRetryLease?: ClusterLease }).clRetryLease?.signRecheck
+		if (armed && recheck !== undefined) {
+			armed = false
+			// The market reading turns over cap after the lease and before the key, so the sign-time re-judgement holds the request.
+			chain.gasPrice = SVC_HIGH_HEX
+			cluster.marketPriceWei = HIGH
+			if (recheck() === 'hold') {
+				holds++
+				// The same refusal the transaction manager raises before key use on a hold.
+				throw new SignerError(ErrorCode.UPSTREAM, 'CL gas standby held the request before key use', { clGasStandbyHold: true })
+			}
+		}
+		return realSend(req)
+	}
+	const request = svcRequest([svcRowAt(1), svcRowAt(2)])
+	await svc.acceptClPayment(SVC_CLIENT, request as never, SVC_AUTH, {} as ScopeWork)
+	await svcWaitUntil(() => holds === 1, 5000)
+	await svcSleep(400)
+	assert.equal(holds, 1, 'the sign-time re-judgement held the request once')
+	assert.equal(signatures.count, 0, 'nothing reaches the key while the request is held')
+	assert.equal(raws.length, 0, 'nothing is broadcast while the request is held')
+	assert.equal(svc.txm.clWithdrawRecord(SVC_CLIENT, request.idempotencyKey).record, undefined, 'no record: the held attempt consumed no nonce')
+	assert.equal(internals.clWithdrawLastFailures.size, 0, 'a sign-time hold is not an O1 last failure')
+	assert.equal(internals.clWithdrawRefusals.size, 0, 'a sign-time hold is not a refusal')
+	// The market reading falls back under cap. The gate resumes on its next allowed read, so reads repeat until it signs.
+	chain.gasPrice = SVC_LOW_HEX
+	const released = Date.now() + 30_000
+	while (signatures.count === 0 && Date.now() < released) {
+		await cluster.readPriceTick()
+		await svcSleep(500)
+	}
+	await svcWaitUntil(() => signatures.count === 1, 5000)
+	await svcSleep(300)
+	assert.equal(svc.txm.clWithdrawRecord(SVC_CLIENT, request.idempotencyKey).record?.nonce, 0, 'the first signature uses nonce 0')
+	assert.equal(internals.clWithdrawLastFailures.size, 0, 'still no O1 last failure after the release')
+	assert.equal(internals.clWithdrawRefusals.size, 0, 'still no refusal after the release')
 })
