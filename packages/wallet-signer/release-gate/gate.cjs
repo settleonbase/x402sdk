@@ -439,7 +439,7 @@ function checkCoverage(ctx, opts = {}) {
 	const tokens = reg.excludedTokens || []
 	const schemaSources = ['closure', 'markers', 'excludedTokens', 'genericPatterns', 'envWhitelist', 'productionAnchors', 'markerSegments', 'waivers', 'detectorLiterals', 'kdf', 'negativeControls', 'registeredRemotes', 'checkerExclusions', 'declarationInputs', 'nonTsBuildInputs', 'staticScanFiles']
 	const waiverFields = ['file', 'id', 'line', 'sha256', 'count', 'reason']
-	const ncIds = [...Array.from({ length: 26 }, (_unused, i) => `NC${i + 1}`), 'NC-A', 'NC-B', 'NC-C', 'NC-D', 'NC-E1', 'NC-E2', 'NC-F1', 'NC-F2', 'NC-F3', ...'GHIJKLMNOPQRST'.split('').map((letter) => `NC-${letter}`)]
+	const ncIds = [...Array.from({ length: 26 }, (_unused, i) => `NC${i + 1}`), 'NC-A', 'NC-B', 'NC-C', 'NC-D', 'NC-E1', 'NC-E2', 'NC-F1', 'NC-F2', 'NC-F3', ...'GHIJKLMNOPQRSTU'.split('').map((letter) => `NC-${letter}`)]
 	if (reg.schemaVersion !== 1) problems.push('exclusion-list schemaVersion must be 1')
 	for (const name of schemaSources) if (!(reg.ruleSources || []).includes(name)) problems.push(`exclusion-list ruleSources is missing ${name}`)
 	for (const name of ['test/**', 'p0/**', 'release-gate/tests/**']) if (!(reg.allowedTestPaths || []).includes(name)) problems.push(`exclusion-list allowedTestPaths is missing ${name}`)

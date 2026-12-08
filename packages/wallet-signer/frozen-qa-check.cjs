@@ -459,6 +459,16 @@ async function runInternalControls({ packageDir, toolchain, gate, registry, temp
 		controls.push(caught)
 	}
 	{
+		const childWork = path.join(tempRoot, 'fixture-NC-U-work')
+		fs.mkdirSync(childWork)
+		const r = await run(process.execPath, [__filename, args.commit, '--remote', repo, '--ref', args.ref, '--work', childWork], { cwd: repo, env, category: 'checker-entry-negative-control', stage: 'NC-U-local-remote-rejection', timeoutMs: 30000, path: 'local-repository-path' })
+		const out = `${r.stdout.toString('utf8')}${r.stderr.toString('utf8')}`
+		const expected = `unregistered remote rejected: ${repo}`
+		const caught = r.status === 1 && !r.timedOut && out.includes(expected)
+		printControl('NC-U', `main-entry remote=${repo}`, 'local repository URL rejected before ls-remote', `exit=${r.status}; exactReject=${out.includes(expected)}`, caught)
+		controls.push(caught)
+	}
+	{
 		const changedChecker = path.join(tempRoot, 'fixture-NC-H-mutated-checker.cjs')
 		fs.copyFileSync(__filename, changedChecker)
 		fs.appendFileSync(changedChecker, '\n// one-byte checker drift\n')
