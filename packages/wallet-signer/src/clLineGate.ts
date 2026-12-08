@@ -8,6 +8,9 @@
 /** Minimum wait before the first read-only recheck of a fault, and again after each finished recheck. */
 export const LINE_RECHECK_INTERVAL_MS = 60_000
 
+/** A recheck whose result has not arrived this long after it started is lost and is reclaimed (review M2). */
+export const LINE_CHECK_TIMEOUT_MS = 5 * 60_000
+
 /** Reason value carried by a refused intake (POLICY_DENIED, data.reason) and by readiness.reasons. */
 export const LINE_REFUSAL_REASON = 'line' as const
 
@@ -16,6 +19,15 @@ export const LINE_REASON_PAYMENT_EVIDENCE = 'S5_PAYMENT_EVIDENCE' as const
 
 /** Line reason opened by an unprovable finalized nonce advance (protocol 47, S3). */
 export const LINE_REASON_CANCEL_UNPROVEN = 'S3_CANCEL_UNPROVEN' as const
+
+/**
+ * Terminal outcomes that may release an S3 cancel-unproven entry (protocol 47; ruling J983 2):
+ * - own_cancel_final: the own zero-value cancellation is valid, on the canonical chain and finalized;
+ * - original_final: the original payment reached a final outcome, success or revert alike.
+ */
+export const CANCEL_RELEASE_EVIDENCE = ['own_cancel_final', 'original_final'] as const
+
+export type CancelReleaseEvidence = (typeof CANCEL_RELEASE_EVIDENCE)[number]
 
 export type LineReason = typeof LINE_REASON_PAYMENT_EVIDENCE | typeof LINE_REASON_CANCEL_UNPROVEN
 
@@ -48,7 +60,10 @@ export type FaultEvidence =
 	| { readonly lane: 'settlement'; readonly cause: SettlementCause }
 	| { readonly lane: 'withdraw'; readonly cause: WithdrawCause }
 
-/** Settlement: only the row-level evidence conflicts of protocol 43 trigger. Withdraw: only the explicit mismatches. */
+/**
+ * Settlement: only the row-level evidence conflicts of protocol 43 trigger. The tables are typed as Record over the
+ * cause unions, so a cause added without a row is a compile error (ruling J983 3).
+ */
 const SETTLEMENT_TRIGGERS: Record<SettlementCause, boolean> = {
 	valid_paid: false,
 	no_event_paid: false,
@@ -139,6 +154,7 @@ export interface CheckTicket {
 	readonly key: string
 	readonly generation: number
 	readonly epoch: number
+	readonly checkSeq: number
 	readonly recordId: string
 	readonly identity: string
 }
@@ -161,6 +177,9 @@ interface Fault {
 	readonly identity: string
 	readonly openedAt: number
 	readonly generation: number
+	/** Sequence of the recheck in flight: bumped when a recheck starts and when a lost one is reclaimed. */
+	checkSeq: number
+	checkStartedAt: number
 	nextCheckAt: number | null
 	checking: boolean
 	proofSaving: boolean
@@ -231,16 +250,24 @@ export class ClLineGate {
 	}
 
 	/**
-	 * Releases one S3 cancel-unproven entry by its own identity. Only the S3 owner calls this, on its own
-	 * terminal evidence; this module does not verify that evidence. A payment-evidence proof never reaches here.
+	 * Releases one S3 cancel-unproven entry by its own identity (protocol 47; ruling J983 2). Only the two terminal
+	 * outcomes named by `evidence` release it, and only once S3 has durably saved that outcome (`terminalPersisted`;
+	 * protocol 48: save first). This module does not verify the evidence itself. A payment-evidence proof never
+	 * reaches here.
 	 */
-	releaseCancelUnproven(input: { line: string; recordId: string; identity: string }): {
-		released: boolean
-		lineReopened: boolean
-	} {
+	releaseCancelUnproven(input: {
+		readonly line: string
+		readonly recordId: string
+		readonly identity: string
+		readonly evidence: CancelReleaseEvidence
+		readonly terminalPersisted: boolean
+	}): { released: boolean; lineReopened: boolean } {
+		if (!input.terminalPersisted) return { released: false, lineReopened: false }
+		if (!CANCEL_RELEASE_EVIDENCE.includes(input.evidence)) return { released: false, lineReopened: false }
 		const key = faultKey(input.line, LINE_REASON_CANCEL_UNPROVEN, input.recordId, input.identity)
 		if (!this.faults.has(key)) return { released: false, lineReopened: false }
 		this.faults.delete(key)
+		this.alerted.delete(key)
 		return { released: true, lineReopened: !this.isHeld(input.line) }
 	}
 
@@ -279,6 +306,7 @@ export class ClLineGate {
 	dueFaultKeys(now: number): string[] {
 		const keys: string[] = []
 		for (const fault of this.faults.values()) {
+			this.reclaimIfLost(fault, now)
 			if (fault.reason !== LINE_REASON_PAYMENT_EVIDENCE || fault.checking || fault.nextCheckAt === null) continue
 			if (now >= fault.nextCheckAt) keys.push(fault.key)
 		}
@@ -288,9 +316,20 @@ export class ClLineGate {
 	/** Starts one read-only recheck if the entry is due and idle. At most one recheck per entry is in flight. */
 	beginCheck(key: string, now: number): CheckTicket | null {
 		const fault = this.faults.get(key)
-		if (!fault || fault.checking || fault.nextCheckAt === null || now < fault.nextCheckAt) return null
+		if (!fault) return null
+		this.reclaimIfLost(fault, now)
+		if (fault.checking || fault.nextCheckAt === null || now < fault.nextCheckAt) return null
 		fault.checking = true
-		return { key, generation: fault.generation, epoch: this.epoch, recordId: fault.recordId, identity: fault.identity }
+		fault.checkSeq++
+		fault.checkStartedAt = now
+		return {
+			key,
+			generation: fault.generation,
+			epoch: this.epoch,
+			checkSeq: fault.checkSeq,
+			recordId: fault.recordId,
+			identity: fault.identity,
+		}
 	}
 
 	/**
@@ -314,6 +353,7 @@ export class ClLineGate {
 		const fault = this.live(ticket)
 		if (!fault || !fault.proofSaving) return { kind: 'discarded' }
 		this.faults.delete(fault.key)
+		this.alerted.delete(fault.key)
 		return { kind: 'cleared', lineReopened: !this.isHeld(fault.line) }
 	}
 
@@ -358,6 +398,8 @@ export class ClLineGate {
 			identity,
 			openedAt,
 			generation: this.generationSeq,
+			checkSeq: 0,
+			checkStartedAt: 0,
 			nextCheckAt,
 			checking: false,
 			proofSaving: false,
@@ -366,11 +408,22 @@ export class ClLineGate {
 		return fault
 	}
 
-	/** Returns the entry only if the ticket is still the one in flight: same entry, generation, lifecycle and identity. */
+	/**
+	 * Reclaims a recheck whose result never came back (the read threw without finishing, or hung). Once it is
+	 * LINE_CHECK_TIMEOUT_MS old it is dropped, its ticket dies with it, and the next recheck is a minute after the reclaim.
+	 */
+	private reclaimIfLost(fault: Fault, now: number): void {
+		if (!fault.checking || now - fault.checkStartedAt < LINE_CHECK_TIMEOUT_MS) return
+		fault.checking = false
+		fault.checkSeq++
+		fault.nextCheckAt = now + LINE_RECHECK_INTERVAL_MS
+	}
+
+	/** Returns the entry only if the ticket is still the one in flight: same entry, generation, check, lifecycle and identity. */
 	private live(ticket: CheckTicket): Fault | undefined {
 		const fault = this.faults.get(ticket.key)
 		if (!fault || !fault.checking) return undefined
-		if (ticket.epoch !== this.epoch || ticket.generation !== fault.generation) return undefined
+		if (ticket.epoch !== this.epoch || ticket.generation !== fault.generation || ticket.checkSeq !== fault.checkSeq) return undefined
 		if (ticket.recordId !== fault.recordId || ticket.identity !== fault.identity) return undefined
 		return fault
 	}

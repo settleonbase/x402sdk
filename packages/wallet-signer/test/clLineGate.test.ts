@@ -6,6 +6,7 @@ import {
   LINE_REASON_PAYMENT_EVIDENCE,
   LINE_RECHECK_INTERVAL_MS,
   triggersLineGate,
+  type CancelReleaseEvidence,
   type CheckTicket,
   type DenyOutcome,
   type FaultEvidence,
@@ -63,22 +64,9 @@ function startCheck(gate: ClLineGate, recordId: string, now: number): CheckTicke
   return must(gate.beginCheck(keyOf(gate, recordId), now), `check for ${recordId} at ${now} must start`)
 }
 
-/** Input of releaseCancelUnproven under the J983 signature (evidence kind and persisted terminal outcome). */
-type CancelRelease = {
-  readonly line: string
-  readonly recordId: string
-  readonly identity: string
-  readonly evidence: 'own_cancel_final' | 'original_final' | 'other'
-  readonly terminalPersisted: boolean
-}
-
-/**
- * Calls releaseCancelUnproven with the J983 arguments. The cast lets this red commit compile against the
- * pre-change signature, which ignores the extra fields, so the assertions fail on behaviour, not on types.
- */
-function releaseS3(gate: ClLineGate, input: CancelRelease): { released: boolean; lineReopened: boolean } {
-  const release = gate.releaseCancelUnproven as unknown as (i: CancelRelease) => { released: boolean; lineReopened: boolean }
-  return release.call(gate, input)
+/** An evidence value outside the two allowed kinds, to exercise the runtime guard of releaseCancelUnproven. */
+function unknownEvidence(value: string): CancelReleaseEvidence {
+  return value as unknown as CancelReleaseEvidence
 }
 
 // --- A. Gate decisions while held (protocol 49, case 1 and 2) ---
@@ -344,7 +332,7 @@ test('(protocol 49, case 8) a payment proof never clears the S3 cancel-unproven 
   assert.equal(gate.isHeld(LINE), true)
   assert.deepEqual(gate.decide(LINE, 'intake'), deny('reject_intake'))
   assert.deepEqual(
-    gate.releaseCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel' }),
+    gate.releaseCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence: 'own_cancel_final', terminalPersisted: true }),
     { released: true, lineReopened: true },
   )
   assert.deepEqual(gate.decide(LINE, 'intake'), ALLOW)
@@ -357,12 +345,12 @@ test('(protocol 47, 49) cancel-unproven is released only by its own identity and
   assert.equal(gate.isHeld(LINE), true)
   assert.deepEqual(gate.dueFaultKeys(T0 + 10 * MIN), [])
   assert.deepEqual(
-    gate.releaseCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-OTHER' }),
+    gate.releaseCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-OTHER', evidence: 'own_cancel_final', terminalPersisted: true }),
     { released: false, lineReopened: false },
   )
   assert.equal(gate.isHeld(LINE), true)
   assert.deepEqual(
-    gate.releaseCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel' }),
+    gate.releaseCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence: 'own_cancel_final', terminalPersisted: true }),
     { released: true, lineReopened: true },
   )
 })
@@ -502,7 +490,7 @@ test('(J983 ②, protocol 47) an S3 entry is not released unless its terminal ou
   const gate = new ClLineGate()
   gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
   assert.deepEqual(
-    releaseS3(gate, { line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence: 'own_cancel_final', terminalPersisted: false }),
+    gate.releaseCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence: 'own_cancel_final', terminalPersisted: false }),
     { released: false, lineReopened: false },
   )
   assert.equal(gate.isHeld(LINE), true)
@@ -513,7 +501,7 @@ test('(J983 ②, protocol 47) the own cancellation or the original payment final
     const gate = new ClLineGate()
     gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
     assert.deepEqual(
-      releaseS3(gate, { line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence, terminalPersisted: true }),
+      gate.releaseCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence, terminalPersisted: true }),
       { released: true, lineReopened: true },
       evidence,
     )
@@ -525,7 +513,7 @@ test('(J983 ②, protocol 47) any other evidence does not release an S3 entry, e
   const gate = new ClLineGate()
   gate.openCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', now: T0 })
   assert.deepEqual(
-    releaseS3(gate, { line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence: 'other', terminalPersisted: true }),
+    gate.releaseCancelUnproven({ line: LINE, recordId: 'rec-A', identity: 'rec-A/cancel', evidence: unknownEvidence('other'), terminalPersisted: true }),
     { released: false, lineReopened: false },
   )
   assert.equal(gate.isHeld(LINE), true)
