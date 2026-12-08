@@ -1,7 +1,9 @@
 // Line gate for the unified CL payment line (protocol 43, 46, 47, 49; S5).
 //
-// Skeleton: exported signatures only. Every body returns a wrong value on purpose, so the
-// behaviour cases in test/clLineGate.test.ts fail on their assertions before the implementation lands.
+// Pure module: no I/O, no timers, no imports of transaction, service or cluster code.
+// Callers pass time as Unix milliseconds and act on the returned decisions; the gate itself
+// never signs, broadcasts, persists or changes wallets. State lives in memory only, so a new
+// instance is a process restart.
 
 /** Minimum wait before the first read-only recheck of a fault, and again after each finished recheck. */
 export const LINE_RECHECK_INTERVAL_MS = 60_000
@@ -46,13 +48,50 @@ export type FaultEvidence =
 	| { readonly lane: 'settlement'; readonly cause: SettlementCause }
 	| { readonly lane: 'withdraw'; readonly cause: WithdrawCause }
 
+/** Settlement: only the row-level evidence conflicts of protocol 43 trigger. Withdraw: only the explicit mismatches. */
+const SETTLEMENT_TRIGGERS: Record<SettlementCause, boolean> = {
+	valid_paid: false,
+	no_event_paid: false,
+	valid_skipped: false,
+	duplicate_event: true,
+	conflicting_event: true,
+	decode_or_field_invalid: true,
+	suspicious_attribution: true,
+	binding_conflict: true,
+	two_final_settled: true,
+}
+
+/** Waiting, missing data, read failure and a real rollback never trigger; they are handled by the S3 path or by waiting. */
+const WITHDRAW_TRIGGERS: Record<WithdrawCause, boolean> = {
+	success_matched: false,
+	not_finalized: false,
+	receipt_missing: false,
+	block_missing: false,
+	canonical_empty: false,
+	read_failure: false,
+	valid_rollback: false,
+	hash_mismatch: true,
+	from_mismatch: true,
+	to_mismatch: true,
+	block_mismatch: true,
+	block_field_invalid: true,
+}
+
 /** True only for the evidence conflicts that protocol 43 and the withdraw mismatches list as real. */
-export function triggersLineGate(_evidence: FaultEvidence): boolean {
-	return false
+export function triggersLineGate(evidence: FaultEvidence): boolean {
+	return evidence.lane === 'settlement' ? SETTLEMENT_TRIGGERS[evidence.cause] : WITHDRAW_TRIGGERS[evidence.cause]
 }
 
 export type GateAction = 'intake' | 'lease' | 'sign' | 'broadcast' | 'replace' | 'observe'
 
+/**
+ * What the caller does with work refused by the gate:
+ * - reject_intake: the new intake is refused with POLICY_DENIED, data.reason 'line'; nothing is queued.
+ * - keep_queued: a queued job is not leased.
+ * - requeue_unsigned: a leased job that is not yet signed goes back to the queue head and its wallet is released.
+ * - hold_signed: an already signed record is kept for observation; never rebroadcast, never resigned, never swapped.
+ * - hold_record: a replacement is not signed; the original record stays as it is.
+ */
 export type DenyOutcome = 'reject_intake' | 'keep_queued' | 'requeue_unsigned' | 'hold_signed' | 'hold_record'
 
 export type GateDecision =
@@ -114,75 +153,231 @@ export type SaveResult =
 	| { readonly kind: 'kept' }
 	| { readonly kind: 'cleared'; readonly lineReopened: boolean }
 
-const EMPTY_VIEW: LineFaultView = {
-	key: '',
-	line: '',
-	reason: LINE_REASON_PAYMENT_EVIDENCE,
-	recordId: '',
-	identity: '',
-	openedAt: 0,
-	nextCheckAt: null,
-	checking: false,
-	proofSaving: false,
+interface Fault {
+	readonly key: string
+	readonly line: string
+	readonly reason: LineReason
+	readonly recordId: string
+	readonly identity: string
+	readonly openedAt: number
+	readonly generation: number
+	nextCheckAt: number | null
+	checking: boolean
+	proofSaving: boolean
 }
 
-/** In-memory only. A new instance is a process restart: nothing is restored from journal or disk. */
+const DENY_OUTCOME: Record<Exclude<GateAction, 'observe'>, DenyOutcome> = {
+	intake: 'reject_intake',
+	lease: 'keep_queued',
+	sign: 'requeue_unsigned',
+	broadcast: 'hold_signed',
+	replace: 'hold_record',
+}
+
+function faultKey(line: string, reason: LineReason, recordId: string, identity: string): string {
+	return JSON.stringify([line, reason, recordId, identity])
+}
+
+function viewOf(fault: Fault): LineFaultView {
+	return {
+		key: fault.key,
+		line: fault.line,
+		reason: fault.reason,
+		recordId: fault.recordId,
+		identity: fault.identity,
+		openedAt: fault.openedAt,
+		nextCheckAt: fault.nextCheckAt,
+		checking: fault.checking,
+		proofSaving: fault.proofSaving,
+	}
+}
+
+/**
+ * In-memory line gate. Faults are keyed by line, reason, record and evidence identity, so the same fault
+ * is idempotent and different faults are kept apart. Lines are independent of each other.
+ */
 export class ClLineGate {
-	open(_input: OpenFaultInput): OpenResult {
-		return { held: false, reason: 'not_triggering', alert: false }
+	private readonly faults = new Map<string, Fault>()
+	private readonly alerted = new Set<string>()
+	private generationSeq = 0
+	private epoch = 0
+
+	/**
+	 * Opens a payment-evidence fault. Only a real trigger holds the line, and only for a payment this process signed.
+	 * A trigger on a record signed elsewhere (an old journal record) is alerted once and holds nothing.
+	 */
+	open(input: OpenFaultInput): OpenResult {
+		if (!triggersLineGate(input.evidence)) return { held: false, reason: 'not_triggering', alert: false }
+		const key = faultKey(input.line, LINE_REASON_PAYMENT_EVIDENCE, input.recordId, input.identity)
+		if (!input.signedByThisProcess) {
+			return { held: false, reason: 'not_signed_by_this_process', alert: this.firstAlert(key) }
+		}
+		const existing = this.faults.get(key)
+		if (existing) return { held: true, created: false, alert: false, fault: viewOf(existing) }
+		const fault = this.add(key, input.line, LINE_REASON_PAYMENT_EVIDENCE, input.recordId, input.identity, input.now, input.now + LINE_RECHECK_INTERVAL_MS)
+		return { held: true, created: true, alert: this.firstAlert(key), fault: viewOf(fault) }
 	}
 
-	openCancelUnproven(_input: { line: string; recordId: string; identity: string; now: number }): {
+	/** Opens an S3 cancel-unproven entry (protocol 47). It is not rechecked by the minute tick; its owner releases it. */
+	openCancelUnproven(input: { line: string; recordId: string; identity: string; now: number }): {
 		created: boolean
 		fault: LineFaultView
 	} {
-		return { created: false, fault: EMPTY_VIEW }
+		const key = faultKey(input.line, LINE_REASON_CANCEL_UNPROVEN, input.recordId, input.identity)
+		const existing = this.faults.get(key)
+		if (existing) return { created: false, fault: viewOf(existing) }
+		const fault = this.add(key, input.line, LINE_REASON_CANCEL_UNPROVEN, input.recordId, input.identity, input.now, null)
+		return { created: true, fault: viewOf(fault) }
 	}
 
-	releaseCancelUnproven(_input: { line: string; recordId: string; identity: string }): {
+	/**
+	 * Releases one S3 cancel-unproven entry by its own identity. Only the S3 owner calls this, on its own
+	 * terminal evidence; this module does not verify that evidence. A payment-evidence proof never reaches here.
+	 */
+	releaseCancelUnproven(input: { line: string; recordId: string; identity: string }): {
 		released: boolean
 		lineReopened: boolean
 	} {
-		return { released: false, lineReopened: false }
+		const key = faultKey(input.line, LINE_REASON_CANCEL_UNPROVEN, input.recordId, input.identity)
+		if (!this.faults.has(key)) return { released: false, lineReopened: false }
+		this.faults.delete(key)
+		return { released: true, lineReopened: !this.isHeld(input.line) }
 	}
 
-	decide(_line: string, _action: GateAction): GateDecision {
-		return { allow: true }
+	/** Decision for one action on a line. Read-only observation is always allowed; every other action is refused while held. */
+	decide(line: string, action: GateAction): GateDecision {
+		if (action === 'observe' || !this.isHeld(line)) return { allow: true }
+		return {
+			allow: false,
+			refusalReason: LINE_REFUSAL_REASON,
+			outcome: DENY_OUTCOME[action],
+			countsAsFailure: false,
+		}
 	}
 
-	isHeld(_line: string): boolean {
+	isHeld(line: string): boolean {
+		for (const fault of this.faults.values()) {
+			if (fault.line === line) return true
+		}
 		return false
 	}
 
-	readinessReasons(_line: string): readonly 'line'[] {
-		return []
+	/** Readiness reasons for a line: 'line' while held, which also makes the line not ready. */
+	readinessReasons(line: string): readonly 'line'[] {
+		return this.isHeld(line) ? [LINE_REFUSAL_REASON] : []
 	}
 
-	views(_line?: string): readonly LineFaultView[] {
-		return []
+	views(line?: string): readonly LineFaultView[] {
+		const out: LineFaultView[] = []
+		for (const fault of this.faults.values()) {
+			if (line === undefined || fault.line === line) out.push(viewOf(fault))
+		}
+		return out
 	}
 
-	dueFaultKeys(_now: number): string[] {
-		return []
+	/** Payment-evidence entries whose recheck is due and which have no recheck in flight. */
+	dueFaultKeys(now: number): string[] {
+		const keys: string[] = []
+		for (const fault of this.faults.values()) {
+			if (fault.reason !== LINE_REASON_PAYMENT_EVIDENCE || fault.checking || fault.nextCheckAt === null) continue
+			if (now >= fault.nextCheckAt) keys.push(fault.key)
+		}
+		return keys
 	}
 
-	beginCheck(_key: string, _now: number): CheckTicket | null {
-		return null
+	/** Starts one read-only recheck if the entry is due and idle. At most one recheck per entry is in flight. */
+	beginCheck(key: string, now: number): CheckTicket | null {
+		const fault = this.faults.get(key)
+		if (!fault || fault.checking || fault.nextCheckAt === null || now < fault.nextCheckAt) return null
+		fault.checking = true
+		return { key, generation: fault.generation, epoch: this.epoch, recordId: fault.recordId, identity: fault.identity }
 	}
 
-	finishCheck(_ticket: CheckTicket, _verdict: RecheckVerdict, _now: number): FinishResult {
-		return { kind: 'discarded' }
+	/**
+	 * Applies a recheck result. A proof does not clear the entry yet: the caller must persist the proof and then
+	 * call confirmSaved (or saveFailed). Other results keep the entry; the next recheck is a minute after this one ends.
+	 */
+	finishCheck(ticket: CheckTicket, verdict: RecheckVerdict, now: number): FinishResult {
+		const fault = this.live(ticket)
+		if (!fault || fault.proofSaving) return { kind: 'discarded' }
+		if (verdict === 'proven') {
+			fault.proofSaving = true
+			return { kind: 'save_required' }
+		}
+		fault.checking = false
+		fault.nextCheckAt = now + LINE_RECHECK_INTERVAL_MS
+		return { kind: 'kept', verdict }
 	}
 
-	confirmSaved(_ticket: CheckTicket): SaveResult {
-		return { kind: 'discarded' }
+	/** The proof was persisted: clear this entry only. The line reopens when no entry remains. */
+	confirmSaved(ticket: CheckTicket): SaveResult {
+		const fault = this.live(ticket)
+		if (!fault || !fault.proofSaving) return { kind: 'discarded' }
+		this.faults.delete(fault.key)
+		return { kind: 'cleared', lineReopened: !this.isHeld(fault.line) }
 	}
 
-	saveFailed(_ticket: CheckTicket, _now: number): SaveResult {
-		return { kind: 'discarded' }
+	/** Saving the proof failed: the entry stays held and is rechecked a minute after this failure. */
+	saveFailed(ticket: CheckTicket, now: number): SaveResult {
+		const fault = this.live(ticket)
+		if (!fault || !fault.proofSaving) return { kind: 'discarded' }
+		fault.proofSaving = false
+		fault.checking = false
+		fault.nextCheckAt = now + LINE_RECHECK_INTERVAL_MS
+		return { kind: 'kept' }
 	}
 
-	invalidateInFlight(_now: number): void {
-		return
+	/**
+	 * Service lifecycle reset (timer stop, lock, STOP switch). In-flight results from before the reset are
+	 * discarded and the next recheck is a minute later. Faults are not cleared: this is not a process restart.
+	 */
+	invalidateInFlight(now: number): void {
+		this.epoch++
+		for (const fault of this.faults.values()) {
+			fault.checking = false
+			fault.proofSaving = false
+			if (fault.nextCheckAt !== null) fault.nextCheckAt = now + LINE_RECHECK_INTERVAL_MS
+		}
+	}
+
+	private add(
+		key: string,
+		line: string,
+		reason: LineReason,
+		recordId: string,
+		identity: string,
+		openedAt: number,
+		nextCheckAt: number | null,
+	): Fault {
+		this.generationSeq++
+		const fault: Fault = {
+			key,
+			line,
+			reason,
+			recordId,
+			identity,
+			openedAt,
+			generation: this.generationSeq,
+			nextCheckAt,
+			checking: false,
+			proofSaving: false,
+		}
+		this.faults.set(key, fault)
+		return fault
+	}
+
+	/** Returns the entry only if the ticket is still the one in flight: same entry, generation, lifecycle and identity. */
+	private live(ticket: CheckTicket): Fault | undefined {
+		const fault = this.faults.get(ticket.key)
+		if (!fault || !fault.checking) return undefined
+		if (ticket.epoch !== this.epoch || ticket.generation !== fault.generation) return undefined
+		if (ticket.recordId !== fault.recordId || ticket.identity !== fault.identity) return undefined
+		return fault
+	}
+
+	private firstAlert(key: string): boolean {
+		if (this.alerted.has(key)) return false
+		this.alerted.add(key)
+		return true
 	}
 }
