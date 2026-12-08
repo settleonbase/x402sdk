@@ -67,7 +67,7 @@ export interface GasStandbyPriceRead {
 
 export type GasStandbyAdmitResult =
 	| { accepted: true; seq: number }
-	| { accepted: false; reason: 'lane_not_queued' | 'duplicate' }
+	| { accepted: false; reason: 'lane_not_queued' | 'duplicate' | 'seq_conflict' | 'invalid_seq' }
 
 export type GasStandbyHoldReason =
 	| 'gas_standby_entered'
@@ -175,7 +175,7 @@ export class ClGasStandbyGate {
 	}
 
 	/** Queues a CL request at its arrival position. Only `cl_queue` is accepted. */
-	admit(input: { requestId: string; lane: GasStandbyLane; capWei: bigint | null }): GasStandbyAdmitResult {
+	admit(input: { requestId: string; lane: GasStandbyLane; capWei: bigint | null; seq?: number }): GasStandbyAdmitResult {
 		if (input.lane !== 'cl_queue') return { accepted: false, reason: 'lane_not_queued' }
 		if (this.indexOfWaiting(input.requestId) >= 0 || this.leased.has(input.requestId)) {
 			return { accepted: false, reason: 'duplicate' }

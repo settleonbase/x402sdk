@@ -574,3 +574,276 @@ test('[协议50] 完成后的请求离开登记：complete 返回 true 一次，
 	assert.deepEqual(g.returnLease('A'), { returned: false, reason: 'not_leased' })
 	assert.deepEqual(g.waitingOrder(), [])
 })
+
+// Sets X at the head, judged over cap while no standby exists, and vetoed by `hold` at T0.
+// The veto must win: no standby entry, no enter alert, no state change.
+function assertVetoedBeforeStandby(hold: GasStandbyHold, reason: string): void {
+	const g = newGate()
+	admitCl(g, 'X', CAP_003)
+	const d = narrow(leaseCl(g, T0, 'X', CAP_003, CAP_003 + 1n, hold), 'hold')
+	assert.equal(d.reason, reason)
+	assert.deepEqual(d.alerts, [])
+	assert.deepEqual(g.snapshot(), { active: false, since: null })
+	assert.deepEqual(g.waitingOrder(), ['X'])
+}
+
+// Sign-time recheck counterpart: a leased X judged over cap while no standby exists, vetoed by `hold`.
+function assertRecheckVetoedBeforeStandby(hold: GasStandbyHold, reason: string): void {
+	const g = newGate()
+	admitCl(g, 'X', CAP_003)
+	narrow(leaseCl(g, T0, 'X', CAP_003, CAP_003), 'lease')
+	const r = narrow(signCl(g, T0, 'X', CAP_003, CAP_003 + 1n, hold), 'requeue')
+	assert.equal(r.reason, reason)
+	assert.deepEqual(r.alerts, [])
+	assert.deepEqual(g.snapshot(), { active: false, since: null })
+	assert.deepEqual(g.waitingOrder(), ['X'])
+}
+
+test('[协议50·必修1] 正常模式（无名额）首次广播即登记：此后返回已广播拒绝，不可退回、释放或再签', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003), 'lease')
+	assert.deepEqual(g.markBroadcast({ now: T0, requestId: 'A', purpose: 'first' }), {
+		consumed: false,
+		reason: 'no_reservation',
+		nextSlotAt: null,
+	})
+	assert.deepEqual(g.returnLease('A'), { returned: false, reason: 'already_broadcast' })
+	assert.deepEqual(g.releaseUnused('A'), { released: false, reason: 'already_broadcast' })
+	assert.equal(narrow(signCl(g, T0, 'A', CAP_003, CAP_003), 'reject').reason, 'already_broadcast')
+	assert.deepEqual(g.waitingOrder(), [])
+})
+
+test('[协议50·必修1] 待机中名额被新窗口覆盖后，已广播请求仍不可退回、释放或再签', () => {
+	const g = newGate()
+	enterWithX(g, CAP_003)
+	admitCl(g, 'Y', CAP_003)
+	const at = T0 + 5 * MIN
+	narrow(leaseCl(g, at, 'X', CAP_003, CAP_003 + 1n), 'lease')
+	const sentAt = at + 3_000
+	assert.equal(g.markBroadcast({ now: sentAt, requestId: 'X', purpose: 'first' }).consumed, true)
+	// The next window goes to Y and overwrites the reservation that carried X's consumed mark.
+	narrow(leaseCl(g, sentAt + 5 * MIN, 'Y', CAP_003, CAP_003 + 1n), 'lease')
+
+	assert.deepEqual(g.returnLease('X'), { returned: false, reason: 'already_broadcast' })
+	assert.deepEqual(g.releaseUnused('X'), { released: false, reason: 'already_broadcast' })
+	assert.equal(narrow(signCl(g, sentAt + 5 * MIN, 'X', CAP_003, CAP_003 + 1n), 'reject').reason, 'already_broadcast')
+	assert.deepEqual(g.waitingOrder(), [])
+})
+
+test('[协议50·必修1] replay 同一 raw 也登记已广播，不可退回', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003), 'lease')
+	assert.deepEqual(g.markBroadcast({ now: T0, requestId: 'A', purpose: 'replay' }), {
+		consumed: false,
+		reason: 'not_first_broadcast',
+		nextSlotAt: null,
+	})
+	assert.deepEqual(g.returnLease('A'), { returned: false, reason: 'already_broadcast' })
+})
+
+test('[协议50·J983②] 外部序号：S3 重提的单按集群原序号回队首；序号冲突与非法序号被拒；自动续号取已见最大值加一', () => {
+	const g = newGate()
+	assert.deepEqual(g.admit({ requestId: 'A', lane: 'cl_queue', capWei: CAP_003 }), { accepted: true, seq: 1 })
+	assert.deepEqual(g.admit({ requestId: 'B', lane: 'cl_queue', capWei: CAP_003 }), { accepted: true, seq: 2 })
+	assert.deepEqual(g.admit({ requestId: 'C', lane: 'cl_queue', capWei: CAP_003 }), { accepted: true, seq: 3 })
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003), 'lease')
+	assert.equal(g.complete('A'), true)
+	// The cluster re-presents A at its original seq 1 and A returns to the head.
+	assert.deepEqual(g.admit({ requestId: 'A', lane: 'cl_queue', capWei: CAP_003, seq: 1 }), { accepted: true, seq: 1 })
+	assert.deepEqual(g.waitingOrder(), ['A', 'B', 'C'])
+	assert.equal(g.head()?.requestId, 'A')
+
+	assert.deepEqual(g.admit({ requestId: 'D', lane: 'cl_queue', capWei: CAP_003, seq: 2 }), {
+		accepted: false,
+		reason: 'seq_conflict',
+	})
+	assert.deepEqual(g.admit({ requestId: 'D', lane: 'cl_queue', capWei: CAP_003, seq: 0 }), {
+		accepted: false,
+		reason: 'invalid_seq',
+	})
+	assert.deepEqual(g.admit({ requestId: 'D', lane: 'cl_queue', capWei: CAP_003, seq: 1.5 }), {
+		accepted: false,
+		reason: 'invalid_seq',
+	})
+	assert.deepEqual(g.waitingOrder(), ['A', 'B', 'C'])
+
+	// Automatic numbering continues from the highest seq seen, here 3, so the next is 4.
+	assert.deepEqual(g.admit({ requestId: 'E', lane: 'cl_queue', capWei: CAP_003 }), { accepted: true, seq: 4 })
+	assert.deepEqual(g.admit({ requestId: 'F', lane: 'cl_queue', capWei: CAP_003, seq: 10 }), { accepted: true, seq: 10 })
+	assert.deepEqual(g.admit({ requestId: 'G', lane: 'cl_queue', capWei: CAP_003 }), { accepted: true, seq: 11 })
+	assert.deepEqual(g.waitingOrder(), ['A', 'B', 'C', 'E', 'F', 'G'])
+})
+
+test('[协议50·J983③] 未待机时 STOP、锁定、线待机挡住超限请求：先否决，不记入待机、不发进入告警、状态不变', () => {
+	assertVetoedBeforeStandby({ stop: true }, 'stop')
+	assertVetoedBeforeStandby({ locked: true }, 'locked')
+	assertVetoedBeforeStandby({ lineStandby: true }, 'line_standby')
+})
+
+test('[协议50·J983③] 签前复核：未待机时锁定、线待机挡住超限请求，原样退回且不记入待机', () => {
+	assertRecheckVetoedBeforeStandby({ locked: true }, 'locked')
+	assertRecheckVetoedBeforeStandby({ lineStandby: true }, 'line_standby')
+})
+
+// ---- Review gap tests (复核第四节 T1–T13). Behaviour already holds; each gets an independent negative control.
+
+test('[协议50·复核T1] 签前复核被线待机否决：持名额请求原样退回、名额释放，同一窗口可再次预留放行', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	admitCl(g, 'B', CAP_003)
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003), 'lease')
+	narrow(leaseCl(g, T0, 'B', CAP_003, CAP_003 + 1n), 'hold')
+	const at = T0 + 5 * MIN
+	narrow(leaseCl(g, at, 'B', CAP_003, CAP_003 + 1n), 'lease')
+
+	const r = narrow(signCl(g, at, 'B', CAP_003, CAP_003 + 1n, { lineStandby: true }), 'requeue')
+	assert.equal(r.reason, 'line_standby')
+	assert.equal(r.consumesNonce, false)
+	assert.equal(r.countsFailure, false)
+	assert.equal(r.withdrawn, false)
+	assert.deepEqual(g.waitingOrder(), ['B'])
+	assert.equal(narrow(leaseCl(g, at, 'B', CAP_003, CAP_003 + 1n), 'lease').slot, 'reserved')
+})
+
+test('[协议50·复核T2] 持名额者直接 returnLease（未调 releaseUnused）：名额随之释放，同一窗口它可再次预留', () => {
+	const g = newGate()
+	enterWithX(g, CAP_003)
+	const at = T0 + 5 * MIN
+	narrow(leaseCl(g, at, 'X', CAP_003, CAP_003 + 1n), 'lease')
+	assert.deepEqual(g.returnLease('X'), { returned: true, reason: 'requeued' })
+	assert.deepEqual(g.waitingOrder(), ['X'])
+	assert.equal(narrow(leaseCl(g, at, 'X', CAP_003, CAP_003 + 1n), 'lease').slot, 'reserved')
+})
+
+test('[协议50·复核T2] 持名额者 complete 后：同一窗口队首可以预留放行', () => {
+	const g = newGate()
+	enterWithX(g, CAP_003)
+	admitCl(g, 'Y', CAP_003)
+	const at = T0 + 5 * MIN
+	narrow(leaseCl(g, at, 'X', CAP_003, CAP_003 + 1n), 'lease')
+	assert.equal(g.complete('X'), true)
+	assert.equal(narrow(leaseCl(g, at, 'Y', CAP_003, CAP_003 + 1n), 'lease').slot, 'reserved')
+})
+
+test('[协议50·复核T4] 否决顺序：锁定先于线待机，STOP 先于锁定', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	admitCl(g, 'B', CAP_003)
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003), 'lease')
+	narrow(leaseCl(g, T0, 'B', CAP_003, CAP_003 + 1n), 'hold')
+	const at = T0 + 5 * MIN
+	assert.equal(narrow(leaseCl(g, at, 'B', CAP_003, CAP_003 + 1n, { locked: true, lineStandby: true }), 'hold').reason, 'locked')
+	assert.equal(narrow(leaseCl(g, at, 'B', CAP_003, CAP_003 + 1n, { stop: true, locked: true }), 'hold').reason, 'stop')
+})
+
+test('[协议50·复核T6] 非持有者调用 markBroadcast first 不消耗他人名额，持有者名额仍可释放', () => {
+	const g = newGate()
+	enterWithX(g, CAP_003)
+	admitCl(g, 'Y', CAP_003)
+	const at = T0 + 5 * MIN
+	narrow(leaseCl(g, at, 'X', CAP_003, CAP_003 + 1n), 'lease')
+	assert.deepEqual(g.markBroadcast({ now: at, requestId: 'Y', purpose: 'first' }), {
+		consumed: false,
+		reason: 'no_reservation',
+		nextSlotAt: T0 + 5 * MIN,
+	})
+	assert.deepEqual(g.releaseUnused('X'), { released: true, reason: 'released' })
+})
+
+test('[协议50·复核T7] 非持有者调用 releaseUnused 不释放他人名额', () => {
+	const g = newGate()
+	enterWithX(g, CAP_003)
+	admitCl(g, 'Y', CAP_003)
+	const at = T0 + 5 * MIN
+	narrow(leaseCl(g, at, 'X', CAP_003, CAP_003 + 1n), 'lease')
+	assert.deepEqual(g.releaseUnused('Y'), { released: false, reason: 'no_reservation' })
+	assert.deepEqual(g.markBroadcast({ now: at, requestId: 'X', purpose: 'first' }), {
+		consumed: true,
+		reason: 'consumed',
+		nextSlotAt: at + 5 * MIN,
+	})
+})
+
+test('[协议50·复核T8] 读价节拍：令牌发出后不足 10 秒不得再发，满 10 秒才发新令牌', () => {
+	const g = newGate()
+	enterWithX(g, CAP_003)
+	mustRead(g, T0 + 10_000)
+	assert.equal(g.beginPriceRead(T0 + 10_000 + 9_999), null)
+	assert.notEqual(g.beginPriceRead(T0 + 20_000), null)
+})
+
+test('[协议50·复核T9] 负价格读数视为读失败，不恢复', () => {
+	const g = newGate()
+	enterWithX(g, CAP_003)
+	const read = mustRead(g, T0 + 10_000)
+	const bad = g.finishPriceRead(read, { now: T0 + 10_000, priceWei: -1n })
+	assert.equal(bad.resumed, false)
+	assert.equal(bad.reason, 'no_price')
+	assert.equal(g.snapshot().active, true)
+})
+
+test('[协议50·复核T10] 恢复正常后名额清除：持名额者之后的首次广播不再消耗窗口', () => {
+	const g = newGate()
+	enterWithX(g, CAP_003)
+	const at = T0 + 5 * MIN
+	narrow(leaseCl(g, at, 'X', CAP_003, CAP_003 + 1n), 'lease')
+	const resumed = g.finishPriceRead(mustRead(g, at + 10_000), { now: at + 10_000, priceWei: CAP_003 })
+	assert.equal(resumed.resumed, true)
+	assert.deepEqual(g.markBroadcast({ now: at + 20_000, requestId: 'X', purpose: 'first' }), {
+		consumed: false,
+		reason: 'no_reservation',
+		nextSlotAt: null,
+	})
+})
+
+test('[协议50·复核T11] 持续告警逐字段：价格为最近一次已知读数，上限为触发上限，队列深度为当前队列', () => {
+	const g = newGate()
+	enterWithX(g, CAP_003)
+	const alerts = g.tick(T0 + 10 * MIN)
+	assert.equal(alerts.length, 1)
+	const ongoing = alerts[0]
+	assert.equal(ongoing?.kind, 'ongoing')
+	assert.equal(ongoing?.lineId, LINE)
+	assert.equal(ongoing?.durationMs, 10 * MIN)
+	assert.equal(ongoing?.knownPriceWei, CAP_003 + 1n)
+	assert.equal(ongoing?.capWei, CAP_003)
+	assert.equal(ongoing?.queueDepth, 1)
+})
+
+test('[协议50·复核T11] 恢复告警逐字段：恢复读数、上限、队列深度与持续时长', () => {
+	const g = newGate()
+	enterWithX(g, CAP_003)
+	const resumed = g.finishPriceRead(mustRead(g, T0 + 10_000), { now: T0 + 10_000, priceWei: CAP_003 })
+	assert.equal(resumed.resumed, true)
+	const alert = resumed.alerts[0]
+	assert.equal(alert?.kind, 'resume')
+	assert.equal(alert?.lineId, LINE)
+	assert.equal(alert?.durationMs, 10_000)
+	assert.equal(alert?.knownPriceWei, CAP_003)
+	assert.equal(alert?.capWei, CAP_003)
+	assert.equal(alert?.queueDepth, 1)
+})
+
+test('[协议50·复核T12] 已租未完成的编号再次入队被拒绝；完成后同编号可重新入队', () => {
+	const g = newGate()
+	admitCl(g, 'A', CAP_003)
+	narrow(leaseCl(g, T0, 'A', CAP_003, CAP_003), 'lease')
+	assert.deepEqual(g.admit({ requestId: 'A', lane: 'cl_queue', capWei: CAP_003 }), {
+		accepted: false,
+		reason: 'duplicate',
+	})
+	assert.equal(g.complete('A'), true)
+	admitCl(g, 'A', CAP_003)
+	assert.deepEqual(g.waitingOrder(), ['A'])
+})
+
+test('[协议50·复核T13] 未待机时非队首请求不放行，队列不变', () => {
+	const g = newGate()
+	admitCl(g, 'B', CAP_003)
+	admitCl(g, 'C', CAP_003)
+	assert.equal(narrow(leaseCl(g, T0, 'C', CAP_003, CAP_003), 'hold').reason, 'not_head')
+	assert.deepEqual(g.waitingOrder(), ['B', 'C'])
+	assert.deepEqual(g.snapshot(), { active: false, since: null })
+})
