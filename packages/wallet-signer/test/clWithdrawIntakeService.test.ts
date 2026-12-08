@@ -455,13 +455,13 @@ test('the batch withdraw maps to the pool STOP identity; every other request kee
 
 test('the withdraw key no longer fails on the binding; only the observation itself can refuse it', async (t) => {
 	const { internals } = await fixture(t, { stop: false })
-	let message = ''
-	try { internals.openClStop(withdrawRequest(), false).close() } catch (error) { message = (error as Error).message }
-	assert.doesNotMatch(message, /binding unknown/)
+	assert.throws(() => internals.openClStop(withdrawRequest(), false).close(), (error: unknown) =>
+		error instanceof SignerError && error.code === ErrorCode.POLICY_DENIED && error.message === 'Claim STOP state unavailable')
 })
 
 test('on the open projection the batch withdraw key opens the real CL STOP observation (Linux)', linuxOnly, async (t) => {
 	const { internals } = await fixture(t, { stop: false })
+	openStopForTest(internals)
 	const lease = internals.openClStop(withdrawRequest(), false)
 	await lease.recheck()
 	lease.close()

@@ -356,6 +356,7 @@ export class ClSignerPool {
 	 * Gas from the last event read or signing-time record. The readiness answer reads only these facts, never the chain.
 	 */
 	private readonly known = new Map<string, { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }>()
+	private qualificationVersionValue = 0
 	private readonly enrollments = new Map<number, Enrollment>()
 	private managing = false
 	private running = false
@@ -419,6 +420,9 @@ export class ClSignerPool {
 		return { route: this.route, journalAvailable: this.journalAvailable, pendingRequests: this.deps.signQueue(), enrollments }
 	}
 
+	/** Monotone version of event-maintained role and balance facts used by send-time qualification snapshots. */
+	qualificationVersion(): number { return this.qualificationVersionValue }
+
 	async eligibleWallets(): Promise<string[]> {
 		return (await this.assessWallets()).wallets
 	}
@@ -440,15 +444,30 @@ export class ClSignerPool {
 	 * The result is recorded for `assessWallets`.
 	 */
 	async isRedeemAdmin(address: string): Promise<boolean> {
-		await this.checkChain()
-		const redeemAdmin = await this.role(address, 'latest')
-		this.known.set(address.toLowerCase(), { ...this.known.get(address.toLowerCase()), redeemAdmin })
-		return redeemAdmin
+		try {
+			await this.checkChain()
+			const redeemAdmin = await this.role(address, 'latest')
+			const key = address.toLowerCase()
+			const prior = this.known.get(key)
+			this.known.set(key, { ...prior, redeemAdmin })
+			if (prior?.redeemAdmin !== redeemAdmin) this.qualificationVersionValue++
+			return redeemAdmin
+		} catch (error) {
+			this.forgetRole(address, 'redeemAdmin')
+			throw error
+		}
+	}
+
+	adminFactKnown(address: string): boolean {
+		return this.known.get(address.toLowerCase())?.admin !== undefined
 	}
 
 	/** Records the Gas balance of one member as its signing read found it, or at admission. The gas keeper reports each such read here; this reads nothing. */
 	noteBalance(address: string, balanceWei: bigint): void {
-		this.known.set(address.toLowerCase(), { ...this.known.get(address.toLowerCase()), balance: balanceWei })
+		const key = address.toLowerCase()
+		const prior = this.known.get(key)
+		this.known.set(key, { ...prior, balance: balanceWei })
+		if (prior?.balance !== balanceWei) this.qualificationVersionValue++
 	}
 
 	/**
@@ -456,21 +475,45 @@ export class ClSignerPool {
 	 * the last signing-time record, both already recorded. Only the estimate itself reads the chain. `complete` means every ACTIVE member has both facts,
 	 * so a split is decided only on a full picture.
 	 */
-	async assessWallets(): Promise<{ wallets: string[]; complete: boolean }> {
+	async assessWallets(): Promise<{ wallets: string[]; complete: boolean; version: number }> {
 		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
 		if (!this.deps.canManage()) throw denied('CL wallet pool is not available for signing')
-		const minimum = BigInt(this.config.minGasBalanceWei)
-		const members = this.activeAddresses().map((address) => ({ address, known: this.known.get(address.toLowerCase()) }))
-		// A member without the redeem role is fully known once its role is read; a member with it also needs its recorded Gas.
-		const complete = members.every(({ known }) => known?.redeemAdmin === false || (known?.redeemAdmin === true && known.balance !== undefined))
-		const usable = members.filter(({ known }) => known?.redeemAdmin === true && known.balance !== undefined && known.balance >= minimum).map(({ address }) => address)
-		if (!usable.length) {
-			if (!complete) {
-				throw new SignerError(ErrorCode.UPSTREAM, 'CL signing wallet readiness unavailable')
-			}
+		const assessment = this.settlementWalletAssessment()
+		if (!assessment.wallets.length) {
+			if (!assessment.complete) throw new SignerError(ErrorCode.UPSTREAM, 'CL signing wallet readiness unavailable')
 			throw new SignerError(ErrorCode.NO_IDLE_KEY, 'no authorized CL signing wallet with configured Gas')
 		}
-		return { wallets: usable, complete }
+		return assessment
+	}
+
+	/** Final synchronous qualification check for the specified fact version; it performs no RPC or await. */
+	isEligibleAtVersion(address: string, lane: 'settlement' | 'withdraw', version: number): boolean {
+		if (version !== this.qualificationVersionValue) return false
+		const current = lane === 'settlement' ? this.settlementWalletAssessment() : this.withdrawWalletAssessment()
+		return current.version === version && current.wallets.some((wallet) => wallet.toLowerCase() === address.toLowerCase())
+	}
+
+	/** WithdrawNativeBatch requires the admin role, not the settlement redeem role. The read-free assessment is re-evaluated by FIFO predicates. */
+	async assessWithdrawWallets(): Promise<{ wallets: string[]; complete: boolean; version: number }> {
+		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
+		if (!this.deps.canManage()) throw denied('CL wallet pool is not available for signing')
+		return this.withdrawWalletAssessment()
+	}
+
+	withdrawWalletAssessment(): { wallets: string[]; complete: boolean; version: number } {
+		const minimum = BigInt(this.config.minGasBalanceWei)
+		const members = this.activeAddresses().map((address) => ({ address, known: this.known.get(address.toLowerCase()) }))
+		const complete = members.every(({ known }) => known?.admin === false || (known?.admin === true && known.balance !== undefined))
+		const wallets = members.filter(({ known }) => known?.admin === true && known.balance !== undefined && known.balance >= minimum).map(({ address }) => address)
+		return { wallets, complete, version: this.qualificationVersionValue }
+	}
+
+	private settlementWalletAssessment(): { wallets: string[]; complete: boolean; version: number } {
+		const minimum = BigInt(this.config.minGasBalanceWei)
+		const members = this.activeAddresses().map((address) => ({ address, known: this.known.get(address.toLowerCase()) }))
+		const complete = members.every(({ known }) => known?.redeemAdmin === false || (known?.redeemAdmin === true && known.balance !== undefined))
+		const wallets = members.filter(({ known }) => known?.redeemAdmin === true && known.balance !== undefined && known.balance >= minimum).map(({ address }) => address)
+		return { wallets, complete, version: this.qualificationVersionValue }
 	}
 
 	/**
@@ -485,15 +528,28 @@ export class ClSignerPool {
 			this.noteFacts(address, { admin })
 			return admin
 		} catch (error) {
-			this.noteFacts(address, { admin: false })
+			// A failed RPC read invalidates the stale role fact but is not evidence that this member lacks the admin role.
+			this.forgetRole(address, 'admin')
 			throw error
 		}
+	}
+
+	private forgetRole(address: string, role: 'admin' | 'redeemAdmin'): void {
+		const lower = address.toLowerCase()
+		const facts = { ...this.known.get(lower) }
+		const changed = facts[role] !== undefined
+		delete facts[role]
+		this.known.set(lower, facts)
+		if (changed) this.qualificationVersionValue++
 	}
 
 	/** Records facts that an event has just proved, such as a finalized grant event. Reads nothing. */
 	private noteFacts(address: string, facts: { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }): void {
 		const lower = address.toLowerCase()
-		this.known.set(lower, { ...this.known.get(lower), ...facts })
+		const prior = this.known.get(lower)
+		const changed = Object.entries(facts).some(([key, value]) => prior?.[key as 'admin' | 'redeemAdmin' | 'balance'] !== value)
+		this.known.set(lower, { ...prior, ...facts })
+		if (changed) this.qualificationVersionValue++
 	}
 
 	/**

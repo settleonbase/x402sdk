@@ -7,7 +7,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { AbiCoder, Interface, keccak256 } from 'ethers'
+import { AbiCoder, Interface, Transaction, keccak256 } from 'ethers'
 import { CL_JOB_VERSION, ClAdmission, clJobFingerprint, clJobSourceRows, clParentFailureReason, clSourceRows, initializeClAdmission } from '../src/clAdmission'
 import { loadConfig } from '../src/config'
 import { ErrorCode, SignerError, denied } from '../src/errors'
@@ -91,6 +91,8 @@ const passThroughWork = { effect: (_key: string, run: () => unknown) => run() } 
  * path changes; each replacement is local to one service instance.
  */
 type Internals = {
+	keyring: Keyring
+	activeAddresses(array: string): string[]
 	clAdmission: {
 		acceptJob(reservation: unknown, call: unknown, rows: unknown): void
 		nextJobs(limit: number): { sequence: number; job: { client: string; paymentKey: string; childId: string } }[]
@@ -377,16 +379,34 @@ test('an answer over 15 KB fails closed as proof_too_large, and an answer under 
 		error instanceof SignerError && error.code === ErrorCode.INTERNAL && (error.data as { reason?: unknown } | undefined)?.reason === 'proof_too_large')
 })
 
-test('a held row carries reason reverted only when it has its transaction', async (t) => {
+test('a held proof row is bound to a real signed child transaction and its durable parent ownership', async (t) => {
 	const svc = await service(t)
 	const internal = svc as unknown as Internals
-	internal.clAdmission.jobStatus = () => ({ status: 'HELD', rows: [
-		{ eventKey: '0x01', status: 'HELD', txHash: HASH },
-		{ eventKey: '0x02', status: 'HELD' },
-		{ eventKey: '0x03', status: 'PAID', txHash: HASH },
-	] })
-	const proof = svc.getClPaymentProof(CLIENT, parentOf(), true) as { rows: { reason?: string }[] }
-	assert.deepEqual(proof.rows.map((row) => row.reason), ['reverted', undefined, undefined])
+	const request = guardedRequest([[123, 7, 99n]])
+	const call = { array: ARRAY, to: CONTRACT, data: request.data, sources: request.sources }
+	const parent = { client: CLIENT, paymentKey: request.idempotencyKey, fingerprint: clJobFingerprint(call) }
+	const rows = clJobSourceRows(call.data, call.sources).rows
+	internal.clAdmission.acceptJob(parent, call, rows)
+	const job = internal.clAdmission.nextJobs(1)[0]!.job as unknown as { client: string; paymentKey: string; fingerprint: string; childId: string; indexes: number[]; call: typeof call }
+	const from = internal.activeAddresses(ARRAY)[0]!
+	const nonce = 1
+	const raw = internal.keyring.signTransaction(from, Transaction.from({ chainId: CHAIN, nonce, type: 2, to: CONTRACT,
+		data: call.data, value: 0n, gasLimit: 200_000n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }))
+	const terminalHash = Transaction.from(raw).hash!
+	;(internal.clAdmission as unknown as { beginSigning(job: unknown, wallet: string, nonce: number): void }).beginSigning(job, from, nonce)
+	;(internal.clAdmission as unknown as { recordSigned(job: unknown, wallet: string, nonce: number, hash: string): void }).recordSigned(job, from, nonce, terminalHash)
+	;(internal.clAdmission as unknown as { recordChildReverted(job: unknown, wallet: string, nonce: number, hash: string): void }).recordChildReverted(job, from, nonce, terminalHash)
+	;(internal.txm as unknown as { save(record: unknown): void }).save({
+		id: `${CHAIN}:${from.toLowerCase()}:${nonce}`, client: CLIENT, idempotencyKey: job.childId, array: ARRAY, chainId: CHAIN,
+		from, to: CONTRACT, data: call.data, value: '0', nonce, gasLimit: '200000', type: 2, maxFeePerGas: '4', maxPriorityFeePerGas: '1',
+		hash: terminalHash, hashes: [terminalHash], raw, status: 'reverted', resends: 0, clHandoffComplete: true,
+		createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastSentAt: 0,
+		clReservation: { client: CLIENT, paymentKey: parent.paymentKey, fingerprint: parent.fingerprint, childId: job.childId },
+	})
+	const proof = svc.getClPaymentProof(CLIENT, { paymentKey: parent.paymentKey, requestFingerprint: parent.fingerprint }, true) as {
+		rows: { eventKey: string; status: string; reason?: string; txHash?: string }[]
+	}
+	assert.deepEqual(proof.rows, [{ eventKey: rows[0]!.eventKey, status: 'HELD', txHash: terminalHash, reason: 'reverted' }])
 })
 
 test('the proof is answered only on the Unix socket', async (t) => {
@@ -469,7 +489,12 @@ test('each refusal of the settlement route carries its own reason, and a rate re
 		const { svc, internal } = await routed(t)
 		internal.policy.checkCall = () => ({ grant: {}, maxGas: '100000' })
 		internal.txm.getTrustedTransaction = () => ({})
-		assert.equal(reasonOfRefusal(await refusalOf(svc, params(), auth)), 'key_conflict', 'a key with legacy signer history is a key_conflict refusal')
+		// The trusted journal holds this parent key but SQLite owns nothing: the query point reports that history, so the route refuses.
+		;(internal.txm as unknown as { hasClJournalHistory(client: string, key: string): boolean }).hasClJournalHistory = () => true
+		internal.openClStop = () => ({ recheck: async () => undefined, close: () => undefined })
+		const refusal = await refusalOf(svc, params(), auth)
+		assert.ok(refusal instanceof SignerError)
+		assert.equal(refusal.code, ErrorCode.UPSTREAM, 'signer history without SQLite ownership must not create a new job')
 	}
 	{
 		const { svc, internal } = await routed(t)

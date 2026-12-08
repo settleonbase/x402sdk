@@ -39,6 +39,7 @@ function managerFor(dir: string, signer: Wallet, counters: Counters, funds: Fund
 	}
 	const txm = new TxManager({ [CHAIN]: { rpcUrls: ['http://127.0.0.1:1'], resendAfterMs: 0, maxResends: 2, receiptPollMs: 1000 } },
 		key as unknown as Keyring, { write: noop } as unknown as AuditLog, { send: noop } as unknown as Alerter, join(dir, 'journal'), 0, stop as never)
+	txm.setClDailyBudgetResolver(() => null)
 	Object.assign(txm.provider(CHAIN), {
 		getBalance: async () => {
 			if (funds.balance instanceof Error) throw funds.balance
@@ -104,7 +105,7 @@ test('a failed balance read reaches no observer and fails the payment before any
 	assert.equal(counters.broadcasts.length, 0)
 })
 
-test('a reserved settlement refused at its first broadcast stays sent, replays only its original raw, and is mined once its receipt is seen', async (t: TestContext) => {
+test('a reserved settlement refused at its first broadcast is replaced next tick, while an original receipt still wins', async (t: TestContext) => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-observer-first-'))
 	t.after(() => rmSync(dir, { recursive: true, force: true }))
 	const signer = new Wallet(SIGNER_KEY)
@@ -141,26 +142,33 @@ test('a reserved settlement refused at its first broadcast stays sent, replays o
 		gasLimit: 200_000n, maxInflightPerKey: 1, skipSimulation: true, skipPostSignCheck: true, idempotencyKey: reservation.paymentKey, clReservation: reservation,
 		clGasLimits: new Map([[signer.address, 200_000n]]),
 	}
-	await assert.rejects(txm.send(request), /remains reserved after broadcast rejection/)
+	await assert.rejects(txm.send(request))
 	assert.deepEqual(noted, [], 'a refused broadcast, insufficient funds included, is not recorded as a failure of its parent')
 	assert.equal(current()?.status, 'sent', 'a refused first broadcast leaves the reserved record sent')
+	assert.equal(current()?.firstBroadcastRejected, true, 'the refusal is durably distinguished from an unknown broadcast result')
+	assert.equal(txm.inflightCount(CHAIN, signer.address), 1, 'the signed settlement keeps its original nonce occupied')
 	assert.equal(counters.signs, 1, 'the payment is signed once')
 	assert.equal(counters.broadcasts.length, 1, 'the first broadcast was refused')
 	const nonce = current()?.nonce
 	const raw = counters.broadcasts[0]!
 	await tick()
-	assert.equal(counters.broadcasts.length, 2, 'the tick replays the refused payment once')
-	assert.equal(counters.broadcasts[1], raw, 'the replay carries the original raw')
-	assert.equal(counters.signs, 1, 'the replay signs nothing')
-	assert.equal(current()?.nonce, nonce, 'the nonce is unchanged')
+	assert.equal(counters.broadcasts.length, 2, 'the next tick attempts a zero-value same-nonce replacement')
+	const cancelRaw = current()?.cancel?.raw
+	assert.ok(cancelRaw)
+	assert.equal(counters.broadcasts[1], cancelRaw, 'the refused original is not replayed after certain rejection')
+	assert.notEqual(cancelRaw, raw)
+	assert.equal(Transaction.from(cancelRaw).value, 0n)
+	assert.equal(counters.signs, 2, 'the one required replacement is signed once')
+	assert.equal(current()?.nonce, nonce, 'the replacement keeps the original nonce')
 	refuse = false
 	await tick()
-	assert.equal(counters.broadcasts.length, 3, 'once the node accepts, the same raw is replayed again')
-	assert.equal(counters.broadcasts[2], raw)
+	assert.equal(counters.broadcasts.length, 3, 'the same replacement raw is rebroadcast')
+	assert.equal(counters.broadcasts[2], cancelRaw)
+	assert.equal(counters.signs, 2, 'replaying the replacement signs nothing')
 	receipt = { hash: Transaction.from(raw).hash!, from: signer.address, to: CL_TARGET, status: 1, blockNumber: 10, blockHash: BLOCK, logs: [], gasUsed: 21_000n, gasPrice: 4n }
 	await tick()
-	assert.equal(current()?.status, 'mined', 'the receipt of the original transaction mines the record')
-	assert.equal(counters.signs, 1, 'no payment is signed at any step')
+	assert.equal(current()?.status, 'mined', 'the receipt of the original payment wins over its replacement')
+	assert.equal(counters.signs, 2, 'no second payment is signed')
 	assert.deepEqual(noted, [], 'no step of the replayed payment records a failure')
 })
 

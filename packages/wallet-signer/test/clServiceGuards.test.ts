@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { connect } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { Interface } from 'ethers'
+import { Interface, Transaction } from 'ethers'
 import { ClCompletionWaiters } from '../src/clCompletionWaiters'
 import { initializeClAdmission } from '../src/clAdmission'
 import { loadConfig } from '../src/config'
@@ -20,6 +20,7 @@ import type { GuardedClIngress } from '../src/clPaymentIngress'
 import { addArray, emptyRegistry, saveRegistry, signRegistry } from '../src/registry'
 import { startAdminServer } from '../src/adminServer'
 import { CLUSTER_RETRY_MIN_INTERVAL_MS } from '../src/gasKeeper'
+import { WalletCluster } from '../src/walletCluster'
 import { SignerService } from '../src/service'
 import { createVaultJson } from '../src/vault'
 
@@ -29,7 +30,6 @@ const CHAIN = 224422
 const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
 const PASSWORD = 'service-guards-password-123'
 const RECIPIENT = '0x000000000000000000000000000000000000dEaD'
-const HASH = `0x${'9'.repeat(64)}`
 const BLOCK = `0x${'6'.repeat(64)}`
 /** A cluster wallet whose top-up hold stays open: its top-up is refused, so it is not funded and not admitted to the cluster. */
 const HELD_TOPUP = '0x00000000000000000000000000000000000000c1'
@@ -44,6 +44,7 @@ type GasKeeperProbe = {
 	attemptClusterHold(address: string): void
 }
 const batch = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
+const guarded = new Interface(['function settleNodeRewardsGuarded(uint256[],uint256[],bytes32[],address[])'])
 const BATCH_DATA = batch.encodeFunctionData('withdrawNativeBatch', [[RECIPIENT], [1n]])
 
 type ServiceOptions = { pool: boolean; scopeStop?: boolean }
@@ -106,6 +107,7 @@ type ClusterLike = {
 	run<T>(key: string, run: (wallet: string, lease: { occupy(): void }) => Promise<T>, accepts?: (wallet: string) => boolean): Promise<T>
 }
 type Internals = {
+	keyring: Keyring
 	registry: { pm: string; arrays: { name: string; addresses?: string[] }[] }
 	clPool: unknown
 	clCluster?: ClusterLike
@@ -164,6 +166,28 @@ test('a cluster completion waits on events and arms no timer: an event on a busy
 	} finally {
 		timers.restore()
 	}
+})
+
+test('a queued second request refreshes its qualification when it becomes the FIFO head', async () => {
+	const cluster = new WalletCluster({ completion: async () => undefined })
+	cluster.addWallet('0xwallet')
+	let releaseFirst!: () => void
+	const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+	const first = cluster.run('first', async () => { await firstGate })
+	await flush()
+	let eligible = false
+	let refreshes = 0
+	let sent = 0
+	const second = cluster.run('second', async () => { sent++ }, () => eligible, async () => {
+		refreshes++
+		eligible = true
+	})
+	await flush()
+	assert.equal(refreshes, 1, 'the successor is freshly assessed as soon as it becomes the queue head')
+	releaseFirst()
+	await Promise.all([first, second])
+	assert.equal(sent, 1)
+	assert.equal(refreshes, 1, 'the fresh snapshot is reused until its version changes')
 })
 
 // A locked service answers readiness as not ready, with the reason `locked`, and reads no pool state.
@@ -233,14 +257,9 @@ test('direct sendTransaction and signTransaction refuse the batch withdraw selec
 test('a batch withdraw whose nonce another transaction took becomes STUCK and is not replayed', async (t) => {
 	const { svc } = await service(t, { pool: false })
 	const internals = internalsOf(svc)
-	const from = internals.activeAddresses(ARRAY)[0]!
-	// The journal check needs the wallet's own signed bytes, which this fixture does not hold. The check is not what this test is about, so it is stubbed
-	// on this instance only. The nonce identification and the replay order are the real code.
+	const rec = batchRecord(internals, 'service-guards-batch')
+	const from = String(rec.from)
 	internals.txm.verifyPreviousTransaction = () => undefined
-	const rec: Record<string, unknown> = {
-		id: 'service-guards-batch', client: CLIENT, array: ARRAY, chainId: CHAIN, from, to: CONTRACT, data: BATCH_DATA, nonce: 5, hash: HASH, hashes: [HASH],
-		raw: '0x02', status: 'sent', resends: 0, createdAt: 0, updatedAt: 0, lastSentAt: 0, method: 'cl.withdrawNativeBatch', idempotencyKey: 'service-guards-key',
-	}
 	internals.txm.records.set(rec.id as string, rec)
 	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)
 	let broadcasts = 0
@@ -254,14 +273,19 @@ test('a batch withdraw whose nonce another transaction took becomes STUCK and is
 	await internals.txm.trackAfterReceipt({ provider, cfg: { resendAfterMs: 0, maxResends: 3 } }, rec)
 	assert.equal(internals.txm.records.get(rec.id as string)?.status, 'stuck')
 	assert.equal(broadcasts, 0, 'the taken nonce is not replayed')
-	assert.equal(internals.txm.inflightCount(CHAIN, from), 0, 'the wallet no longer waits on this record')
+	assert.equal(internals.txm.inflightCount(CHAIN, from), 1, 'STUCK keeps the nonce occupied pending trusted evidence')
 })
 
 /** A batch withdraw record whose nonce the account has used, for the STUCK tests below (the same shape as the STUCK test above). */
-function batchRecord(from: string, id: string): Record<string, unknown> {
+function batchRecord(internals: Internals, id: string): Record<string, unknown> {
+	const from = internals.activeAddresses(ARRAY)[0]!
+	const raw = internals.keyring.signTransaction(from, Transaction.from({ chainId: CHAIN, nonce: 5, type: 2, to: CONTRACT,
+		data: BATCH_DATA, value: 0n, gasLimit: 200_000n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }))
+	const signed = Transaction.from(raw)
 	return {
-		id, client: CLIENT, array: ARRAY, chainId: CHAIN, from, to: CONTRACT, data: BATCH_DATA, nonce: 5, hash: HASH, hashes: [HASH],
-		raw: '0x02', status: 'sent', resends: 0, createdAt: '2026-12-06T00:00:00.000Z', updatedAt: '2026-12-06T00:00:00.000Z', lastSentAt: 0, method: 'cl.withdrawNativeBatch', idempotencyKey: `${id}-key`,
+		id, client: CLIENT, array: ARRAY, chainId: CHAIN, from, to: CONTRACT, data: BATCH_DATA, value: '0', gasLimit: '200000', type: 2,
+		maxFeePerGas: '4', maxPriorityFeePerGas: '1', nonce: 5, hash: signed.hash, hashes: [signed.hash], raw,
+		status: 'sent', resends: 0, createdAt: '2026-12-06T00:00:00.000Z', updatedAt: '2026-12-06T00:00:00.000Z', lastSentAt: 0, method: 'cl.withdrawNativeBatch', idempotencyKey: `${id}-key`,
 	}
 }
 
@@ -269,12 +293,12 @@ async function settle(): Promise<void> {
 	for (let i = 0; i < 30; i++) await flush()
 }
 
-test('a batch withdraw that becomes STUCK wakes the cluster completion that waits on its wallet', async (t) => {
+test('a batch withdraw that becomes STUCK keeps the cluster completion waiting on its wallet', async (t) => {
 	const { svc } = await service(t, { pool: false })
 	const internals = internalsOf(svc)
 	const from = internals.activeAddresses(ARRAY)[0]!
 	internals.txm.verifyPreviousTransaction = () => undefined
-	const rec = batchRecord(from, 'stuck-wake')
+	const rec = batchRecord(internals, 'stuck-wake')
 	internals.txm.records.set(rec.id as string, rec)
 	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)
 	const provider = {
@@ -291,7 +315,8 @@ test('a batch withdraw that becomes STUCK wakes the cluster completion that wait
 	await internals.txm.trackAfterReceipt({ provider, cfg: { resendAfterMs: 0, maxResends: 3 } }, rec)
 	await settle()
 	assert.equal(internals.txm.records.get(rec.id as string)?.status, 'stuck')
-	assert.equal(woke, true, 'the STUCK mark releases the in-flight count, and the waiting completion resolves')
+	assert.equal(woke, false, 'STUCK retains the in-flight count, so the waiting completion stays blocked')
+	assert.equal(internals.txm.inflightCount(CHAIN, from), 1)
 })
 
 test('a batch withdraw whose nonce was taken, with a receipt of its own hash visible, is not STUCK and is settled by the mined path', async (t) => {
@@ -299,16 +324,23 @@ test('a batch withdraw whose nonce was taken, with a receipt of its own hash vis
 	const internals = internalsOf(svc)
 	const from = internals.activeAddresses(ARRAY)[0]!
 	internals.txm.verifyPreviousTransaction = () => undefined
-	const rec = batchRecord(from, 'receipt-visible')
+	const rec = batchRecord(internals, 'receipt-visible')
+	Object.assign(rec, { value: '0', gasLimit: '200000', type: 2, maxFeePerGas: '4', maxPriorityFeePerGas: '1' })
+	const raw = internals.keyring.signTransaction(from, Transaction.from({ chainId: CHAIN, nonce: 5, type: 2, to: CONTRACT,
+		data: BATCH_DATA, value: 0n, gasLimit: 200_000n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }))
+	const signedPayment = Transaction.from(raw)
+	rec.raw = raw
+	rec.hash = signedPayment.hash!
+	rec.hashes = [signedPayment.hash!]
 	internals.txm.records.set(rec.id as string, rec)
 	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)
-	const receipt = { hash: HASH, from, to: CONTRACT, status: 1, blockNumber: 10, blockHash: BLOCK, gasUsed: 21000n, gasPrice: 1n, logs: [] }
+	const receipt = { hash: signedPayment.hash!, from, to: CONTRACT, status: 1, blockNumber: 10, blockHash: BLOCK, gasUsed: 21000n, gasPrice: 1n, logs: [] }
 	let broadcasts = 0
 	const provider = {
 		getTransactionCount: async () => 6,
 		// The node cannot find the transaction (it is behind, or its index is pruned), but the receipt of its hash is visible.
 		getTransaction: async () => null,
-		getTransactionReceipt: async (hash: string) => (hash === HASH ? receipt : null),
+		getTransactionReceipt: async (hash: string) => (hash === signedPayment.hash ? receipt : null),
 		getBlock: async (tag: unknown) => (tag === 'finalized' ? { number: 20 } : { number: 10, hash: BLOCK }),
 		broadcastTransaction: async () => { broadcasts++; return null },
 	}
@@ -329,17 +361,19 @@ test('a batch withdraw whose nonce was taken, with a receipt of its own hash tha
 	const internals = internalsOf(svc)
 	const from = internals.activeAddresses(ARRAY)[0]!
 	internals.txm.verifyPreviousTransaction = () => undefined
-	const rec = batchRecord(from, 'receipt-mismatch')
+	const rec = batchRecord(internals, 'receipt-mismatch')
 	internals.txm.records.set(rec.id as string, rec)
 	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)
 	// The receipt of the record's own hash names another sender, so track skips it. Before this check the record stayed sent for ever.
 	const other = '0x000000000000000000000000000000000000bEEF'
-	const receipt = { hash: HASH, from: other, to: CONTRACT, status: 1, blockNumber: 10, blockHash: BLOCK, gasUsed: 21000n, gasPrice: 1n, logs: [] }
+	const ownHash = String(rec.hash)
+	const receipt = { hash: ownHash, from: other, to: CONTRACT, status: 1, blockNumber: 10, blockHash: BLOCK, gasUsed: 21000n, gasPrice: 1n, logs: [] }
+	let receiptReads = 0
 	let broadcasts = 0
 	const provider = {
 		getTransactionCount: async () => 6,
 		getTransaction: async () => null,
-		getTransactionReceipt: async (hash: string) => (hash === HASH ? receipt : null),
+		getTransactionReceipt: async (hash: string) => { receiptReads++; return hash.toLowerCase() === ownHash.toLowerCase() ? receipt : null },
 		getBlock: async (tag: unknown) => (tag === 'finalized' ? { number: 20 } : { number: 10, hash: BLOCK }),
 		broadcastTransaction: async () => { broadcasts++; return null },
 	}
@@ -348,16 +382,17 @@ test('a batch withdraw whose nonce was taken, with a receipt of its own hash tha
 	await internals.txm.trackAfterReceipt({ provider, cfg: { resendAfterMs: 0, maxResends: 3 } }, rec)
 	assert.equal(internals.txm.records.get(rec.id as string)?.status, 'stuck', 'a receipt that fails the track checks does not hold the record in sent')
 	assert.equal(broadcasts, 0, 'the record is not resent')
-	assert.equal(internals.txm.inflightCount(CHAIN, from), 0, 'the wallet no longer waits on this record')
+	assert.equal(internals.txm.inflightCount(CHAIN, from), 1, 'the mismatched receipt keeps the nonce occupied in STUCK')
+	assert.ok(receiptReads > 0, 'the observer actually reads the correctly hashed receipt before judging its sender')
 	assert.ok(alerts.mock.calls.some((call) => call.arguments[0] === 'critical' && String(call.arguments[1]).startsWith('receipt:')), 'a critical alert names the receipt')
 })
 
-test('a batch withdraw that becomes STUCK still announces the in-flight release when the journal write fails', async (t) => {
+test('a batch withdraw that becomes STUCK remains occupied when the journal write fails', async (t) => {
 	const { svc } = await service(t, { pool: false })
 	const internals = internalsOf(svc)
 	const from = internals.activeAddresses(ARRAY)[0]!
 	internals.txm.verifyPreviousTransaction = () => undefined
-	const rec = batchRecord(from, 'stuck-save-fails')
+	const rec = batchRecord(internals, 'stuck-save-fails')
 	internals.txm.records.set(rec.id as string, rec)
 	internals.txm.state(CHAIN, from).inflight.add(rec.id as string)
 	const provider = {
@@ -374,7 +409,8 @@ test('a batch withdraw that becomes STUCK still announces the in-flight release 
 	assert.equal(woke, false, 'the record is still in flight, so the completion keeps waiting')
 	await assert.rejects(internals.txm.trackAfterReceipt({ provider, cfg: { resendAfterMs: 0, maxResends: 3 } }, rec), /journal write failed/)
 	await settle()
-	assert.equal(woke, true, 'the in-flight release is announced even though the save threw')
+	assert.equal(woke, false, 'a failed STUCK save does not release the in-flight reservation')
+	assert.equal(internals.txm.inflightCount(CHAIN, from), 1)
 })
 
 test('a transaction query and a readiness query run no sweep and read no chain, even with a deferred sweep and a held wallet', async (t) => {
@@ -460,4 +496,238 @@ test('the admin gas run sweeps held top-ups once inside the window, with the gas
 	} finally {
 		await new Promise<void>((resolve) => srv.close(() => resolve()))
 	}
+})
+
+test('real TxManager and FIFO cluster refresh a stale cancelled-wallet plan across a STOP wait', async (t) => {
+	const { svc } = await service(t, { pool: false })
+	const internal = internalsOf(svc)
+	const [original, alternate] = internal.activeAddresses(ARRAY)
+	assert.ok(original && alternate)
+	const paymentKey = `vdr-settle:0x${'31'.repeat(32)}`
+	const fingerprint = `0x${'42'.repeat(32)}`
+	const childId = `child:${'53'.repeat(16)}`
+	const reservation = { client: CLIENT, paymentKey, fingerprint, childId }
+	const eventKey = `0x${'64'.repeat(32)}`
+	const data = guarded.encodeFunctionData('settleNodeRewardsGuarded', [[5n], [1n], [eventKey], [original]])
+	const originalRaw = internal.keyring.signTransaction(original, Transaction.from({ chainId: CHAIN, nonce: 0, type: 2, to: CONTRACT,
+		data, value: 0n, gasLimit: 200_000n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }))
+	const originalTx = Transaction.from(originalRaw)
+	const cancellationRaw = internal.keyring.signTransaction(original, Transaction.from({ chainId: CHAIN, nonce: 0, type: 2, to: original,
+		data: '0x', value: 0n, gasLimit: 21_000n, maxFeePerGas: 5n, maxPriorityFeePerGas: 1n }))
+	const cancellation = Transaction.from(cancellationRaw)
+	const terminal = {
+		id: `${CHAIN}:${original.toLowerCase()}:0`, client: CLIENT, array: ARRAY, chainId: CHAIN, from: original, to: CONTRACT, data,
+		value: '0', gasLimit: '200000', type: 2, maxFeePerGas: '4', maxPriorityFeePerGas: '1', nonce: 0,
+		hash: originalTx.hash!, hashes: [originalTx.hash!], raw: originalRaw, idempotencyKey: childId,
+		status: 'cancelled', resends: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastSentAt: Date.now(),
+		clHandoffComplete: true, clReservation: reservation,
+		cancel: { hash: cancellation.hash!, raw: cancellationRaw, createdAt: new Date().toISOString(), lastSentAt: Date.now(),
+			gasLimit: '21000', type: 2, maxFeePerGas: '5', maxPriorityFeePerGas: '1' },
+	}
+	;(internal.txm as unknown as { save(record: unknown): void }).save(terminal)
+
+	let available = [original]
+	let qualificationVersion = 0
+	const pool = {
+		assessWallets: async () => ({ wallets: [...available], complete: true, version: qualificationVersion }),
+		qualificationVersion: () => qualificationVersion,
+		isEligibleAtVersion: (wallet: string, _lane: string, version: number) => version === qualificationVersion && available.includes(wallet),
+		stop: () => undefined,
+	}
+	const manager = internal.txm as unknown as {
+		setClAdmission(ledger: unknown, open: (request: unknown) => unknown, protectedSettlements: boolean): void
+		setWalletOwnership: unknown
+		provider(chain: number): Record<string, unknown>
+		estimateClGas(request: unknown, wallets: readonly string[]): Promise<unknown>
+		clStop: { withWork(scope: unknown, run: (work: unknown) => unknown): Promise<unknown> }
+	}
+	const effectWork = { effect: (_key: string, run: () => unknown) => run() }
+	manager.clStop = { withWork: async (_scope, run) => run(effectWork) }
+	let releaseStop!: () => void
+	let enterStop!: () => void
+	const stopGate = new Promise<void>((resolve) => { releaseStop = resolve })
+	const stopEntered = new Promise<void>((resolve) => { enterStop = resolve })
+	let stopChecks = 0
+	const openStop = () => ({ recheck: async () => {
+		stopChecks++
+		// sendClChild performs the first STOP observation; TxManager's first signing
+		// gate is the second one, after the initial eligibility read.
+		if (stopChecks === 2) { enterStop(); await stopGate }
+	}, close: () => undefined })
+	manager.setClAdmission({
+		isQueued: () => true, walletHasUncertainClaim: () => false, beginSigning: () => undefined,
+		recordSigned: () => undefined, clearLastFailure: () => undefined,
+	}, openStop, true)
+	const provider = manager.provider(CHAIN)
+	const broadcasts: string[] = []
+	Object.assign(provider, {
+		getTransactionCount: async () => 0,
+		getFeeData: async () => ({ gasPrice: 4n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }),
+		getBalance: async () => 10n ** 30n,
+		getTransaction: async () => null,
+		getTransactionReceipt: async () => null,
+		broadcastTransaction: async (raw: string) => { broadcasts.push(raw); return { hash: Transaction.from(raw).hash } },
+	})
+	;(internal.txm as unknown as { estimateClGas(request: unknown, wallets: readonly string[]): Promise<unknown> }).estimateClGas = async (_request, wallets) => ({
+		limits: new Map(wallets.filter((wallet) => available.some((item) => item.toLowerCase() === wallet.toLowerCase())).map((wallet) => [wallet, 100_000n])),
+		allOverCap: false, complete: true,
+	})
+	const signatureCounts = new Map<string, number>()
+	const sign = internal.keyring.signTransaction.bind(internal.keyring)
+	internal.keyring.signTransaction = ((from: string, tx: Transaction) => {
+		signatureCounts.set(from.toLowerCase(), (signatureCounts.get(from.toLowerCase()) ?? 0) + 1)
+		return sign(from, tx)
+	}) as Keyring['signTransaction']
+	const cluster = new WalletCluster({ completion: async () => undefined, parkMs: 0 })
+	cluster.addWallet(original)
+	cluster.addWallet(alternate)
+	const mutable = svc as unknown as { clCluster: WalletCluster; clPool: unknown; openClStop: typeof openStop }
+	mutable.clCluster = cluster
+	mutable.clPool = pool
+	mutable.openClStop = openStop
+	const request = {
+		client: CLIENT, array: ARRAY, chainId: CHAIN, candidates: [], to: CONTRACT, data, value: 0n,
+		gasLimit: 200_000n, maxGas: 200_000n, idempotencyKey: childId, maxInflightPerKey: 1,
+		method: 'settleNodeRewardsGuarded', clReservation: reservation, skipSimulation: true,
+	}
+	const sender = internal as unknown as { sendClChild(job: unknown, plan: { request: typeof request; limits: ReadonlyMap<string, bigint>; qualificationVersion: number }): Promise<void> }
+	const sending = sender.sendClChild({ client: CLIENT, paymentKey, fingerprint, childId }, { request, limits: new Map([[original, 100_000n]]), qualificationVersion })
+	await stopEntered
+	available = []
+	qualificationVersion++
+	releaseStop()
+	await settle()
+	assert.equal(signatureCounts.get(original.toLowerCase()) ?? 0, 0, 'a temporarily unavailable original wallet cannot sign after the STOP wait')
+	available = [alternate]
+	qualificationVersion++
+	cluster.wake()
+	const completed = await Promise.race([sending.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1_000))])
+	assert.equal(completed, true, 'a readiness event refreshes the FIFO head instead of retrying its expired wallet predicate')
+	assert.equal(signatureCounts.get(alternate.toLowerCase()), 1, 'the FIFO request refreshes and signs once with the newly qualified wallet')
+	assert.equal(broadcasts.length, 1)
+	assert.equal(Transaction.from(broadcasts[0]!).from, alternate)
+})
+
+/**
+ * Real Service, real TxManager and real FIFO cluster with one qualified wallet. The settlement estimate is 100,000 for the first
+ * lease and 150,000 from the first refresh inside the send. Each refresh replaces the live limits Map, so the lease that carried the
+ * old Map reaches the key-use gate with a stale gasLimit. The only wallet stays the same, so only the gas snapshot changes.
+ */
+async function replacedGasRun(t: TestContext, kind: 'child' | 'parent') {
+	const { svc } = await service(t, { pool: false })
+	const internal = internalsOf(svc)
+	const [wallet] = internal.activeAddresses(ARRAY)
+	assert.ok(wallet)
+	const paymentKey = `vdr-settle:0x${'31'.repeat(32)}`
+	const fingerprint = `0x${'42'.repeat(32)}`
+	const childId = `child:${'53'.repeat(16)}`
+	const key = kind === 'child' ? childId : paymentKey
+	const eventKey = `0x${'64'.repeat(32)}`
+	const data = guarded.encodeFunctionData('settleNodeRewardsGuarded', [[5n], [1n], [eventKey], [wallet]])
+	const originalRaw = internal.keyring.signTransaction(wallet, Transaction.from({ chainId: CHAIN, nonce: 0, type: 2, to: CONTRACT,
+		data, value: 0n, gasLimit: 200_000n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }))
+	const originalTx = Transaction.from(originalRaw)
+	const cancellationRaw = internal.keyring.signTransaction(wallet, Transaction.from({ chainId: CHAIN, nonce: 0, type: 2, to: wallet,
+		data: '0x', value: 0n, gasLimit: 21_000n, maxFeePerGas: 5n, maxPriorityFeePerGas: 1n }))
+	const cancellation = Transaction.from(cancellationRaw)
+	// A legacy parent retry needs its one-time authorization: the reservation names the cancelled hash it retries, and admission holds it.
+	const reservation: { client: string; paymentKey: string; fingerprint: string; childId?: string; legacyRetryOf?: string } =
+		kind === 'child' ? { client: CLIENT, paymentKey, fingerprint, childId } : { client: CLIENT, paymentKey, fingerprint, legacyRetryOf: originalTx.hash! }
+	const terminal = {
+		id: `${CHAIN}:${wallet.toLowerCase()}:0`, client: CLIENT, array: ARRAY, chainId: CHAIN, from: wallet, to: CONTRACT, data,
+		value: '0', gasLimit: '200000', type: 2, maxFeePerGas: '4', maxPriorityFeePerGas: '1', nonce: 0,
+		hash: originalTx.hash!, hashes: [originalTx.hash!], raw: originalRaw, idempotencyKey: key,
+		status: 'cancelled', resends: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastSentAt: Date.now(),
+		clHandoffComplete: true, clReservation: reservation,
+		cancel: { hash: cancellation.hash!, raw: cancellationRaw, createdAt: new Date().toISOString(), lastSentAt: Date.now(),
+			gasLimit: '21000', type: 2, maxFeePerGas: '5', maxPriorityFeePerGas: '1' },
+	}
+	;(internal.txm as unknown as { save(record: unknown): void }).save(terminal)
+
+	const pool = {
+		assessWallets: async () => ({ wallets: [wallet], complete: true, version: 0 }),
+		qualificationVersion: () => 0,
+		isEligibleAtVersion: (candidate: string, _lane: string, version: number) => version === 0 && candidate === wallet,
+		stop: () => undefined,
+	}
+	let stopChecks = 0
+	const openStop = () => ({ recheck: async () => { stopChecks++ }, close: () => undefined })
+	const manager = internal.txm as unknown as {
+		setClAdmission(ledger: unknown, open: (request: unknown) => unknown, protectedSettlements: boolean): void
+		provider(chain: number): Record<string, unknown>
+		estimateClGas(request: unknown, wallets: readonly string[]): Promise<unknown>
+		clStop: { withWork(scope: unknown, run: (work: unknown) => unknown): Promise<unknown> }
+	}
+	const effectWork = { effect: (_key: string, run: () => unknown) => run() }
+	manager.clStop = { withWork: async (_scope, run) => run(effectWork) }
+	// Every signing intent that the key-use gate lets through is counted; a refused attempt must open none.
+	let signingIntents = 0
+	manager.setClAdmission({ isQueued: () => true, hasLegacyParentRetry: () => true, walletHasUncertainClaim: () => false,
+		beginSigning: () => { signingIntents++ }, recordSigned: () => undefined, clearLastFailure: () => undefined }, openStop, true)
+	const provider = manager.provider(CHAIN)
+	const broadcasts: string[] = []
+	Object.assign(provider, {
+		getTransactionCount: async () => 0,
+		getFeeData: async () => ({ gasPrice: 4n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }),
+		getBalance: async () => 10n ** 30n,
+		getTransaction: async () => null,
+		getTransactionReceipt: async () => null,
+		broadcastTransaction: async (raw: string) => { broadcasts.push(raw); return { hash: Transaction.from(raw).hash } },
+	})
+	// The first estimate is the one the lease starts from; every later refresh, including the one inside the send, returns 150,000.
+	let estimateCalls = 0
+	manager.estimateClGas = async (_request, wallets) => {
+		estimateCalls++
+		const value = estimateCalls === 1 ? 100_000n : 150_000n
+		return { limits: new Map(wallets.filter((candidate) => candidate === wallet).map((candidate) => [candidate, value])), allOverCap: false, complete: true }
+	}
+	const signedGas: bigint[] = []
+	const sign = internal.keyring.signTransaction.bind(internal.keyring)
+	internal.keyring.signTransaction = ((from: string, tx: Transaction) => {
+		signedGas.push(tx.gasLimit)
+		return sign(from, tx)
+	}) as Keyring['signTransaction']
+	const cluster = new WalletCluster({ completion: async () => undefined, parkMs: 0 })
+	cluster.addWallet(wallet)
+	const mutable = svc as unknown as { clCluster: WalletCluster; clPool: unknown; openClStop: typeof openStop }
+	mutable.clCluster = cluster
+	mutable.clPool = pool
+	mutable.openClStop = openStop
+	const request = {
+		client: CLIENT, array: ARRAY, chainId: CHAIN, candidates: [], to: CONTRACT, data, value: 0n,
+		gasLimit: 200_000n, maxGas: 200_000n, idempotencyKey: key, maxInflightPerKey: 1,
+		method: 'settleNodeRewardsGuarded', clReservation: reservation, skipSimulation: true,
+	}
+	const plan = { request, limits: new Map([[wallet, 100_000n]]), qualificationVersion: 0 }
+	const sender = internal as unknown as {
+		sendClChild(job: unknown, plan: { request: unknown; limits: ReadonlyMap<string, bigint>; qualificationVersion: number }): Promise<void>
+		sendClLegacyParent(reservation: unknown, plan: { request: unknown; limits: ReadonlyMap<string, bigint>; qualificationVersion: number }): Promise<void>
+	}
+	const sending = kind === 'child'
+		? sender.sendClChild({ client: CLIENT, paymentKey, fingerprint, childId }, plan)
+		: sender.sendClLegacyParent(reservation, plan)
+	// A rejected send reports its message, so a fixture refusal is never mistaken for the gas judgement.
+	const completed = Promise.race([sending.then(() => true, (error: unknown) => `rejected: ${(error as Error).message}`),
+		new Promise<string | boolean>((resolve) => setTimeout(() => resolve('timed out'), 1_000))])
+	return { completed, signedGas, broadcasts, stopChecks: () => stopChecks, signingIntents: () => signingIntents }
+}
+
+test('the settlement child rechecks a replaced gas map at key use', async (t) => {
+	const run = await replacedGasRun(t, 'child')
+	assert.equal(await run.completed, true, 'the FIFO child completes once the live estimate is used')
+	assert.deepEqual(run.signedGas, [150_000n], 'the replaced 100,000 estimate never reaches the signer; the live estimate signs once')
+	assert.equal(run.signingIntents(), 1, 'the refused attempt opens no signing intent; only the live attempt does')
+	assert.equal(run.broadcasts.length, 1)
+	assert.equal(Transaction.from(run.broadcasts[0]!).gasLimit, 150_000n)
+	assert.equal(Transaction.from(run.broadcasts[0]!).nonce, 0, 'a refused attempt does not advance the wallet nonce')
+})
+
+test('the legacy parent rechecks a replaced gas map at key use', async (t) => {
+	const run = await replacedGasRun(t, 'parent')
+	assert.equal(await run.completed, true, 'the FIFO legacy parent completes once the live estimate is used')
+	assert.deepEqual(run.signedGas, [150_000n], 'the replaced 100,000 estimate never reaches the signer; the live estimate signs once')
+	assert.equal(run.signingIntents(), 1, 'the refused attempt opens no signing intent; only the live attempt does')
+	assert.equal(run.broadcasts.length, 1)
+	assert.equal(Transaction.from(run.broadcasts[0]!).gasLimit, 150_000n)
+	assert.equal(Transaction.from(run.broadcasts[0]!).nonce, 0, 'a refused attempt does not advance the wallet nonce')
 })

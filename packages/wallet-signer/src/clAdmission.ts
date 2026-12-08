@@ -216,7 +216,12 @@ type SourceRow = { blockNumber: number; withdrawalIndex: number }
 type JobSourceRow = SourceRow & { beneficiary: string }
 type Row = { blockNumber: number; eventKey: string; amount: bigint }
 type Prior = { fingerprint: string; state: 'queued' | 'signing' | 'signed' | 'paid'; wallet: string | null; nonce: number | null; hash: string | null }
-export type ClReservation = { client: string; paymentKey: string; fingerprint: string; childId?: string }
+export type ClReservation = { client: string; paymentKey: string; fingerprint: string; childId?: string; legacyRetryOf?: string }
+
+/** A refusal the admission database has definitely rolled back: nothing was committed, so no scope intent may remain for it. */
+export class ClAdmissionNoCommit extends SignerError {
+	constructor(message: string) { super(ErrorCode.UPSTREAM, message) }
+}
 export const CL_JOB_VERSION = 'cl-job-v1'
 export type ClJobCall = { array: string; to: string; data: string; sources: JobSourceRow[] }
 export type ClJobChild = ClReservation & { childId: string; indexes: number[]; call: ClJobCall }
@@ -728,7 +733,10 @@ export class ClAdmission {
 		return this.db.prepare('SELECT 1 FROM jobs WHERE client=? AND payment_key=?').get(client, paymentKey) !== undefined
 	}
 
-	acceptJob(reservation: ClReservation, call: ClJobCall, rows: readonly Row[], takeRate?: () => void, authentication?: VerifiedClRequest): void {
+	acceptJob(reservation: ClReservation, call: ClJobCall, rows: readonly Row[], takeRate?: () => void, authentication?: VerifiedClRequest,
+		isCurrentTerminal: (childId: string, hash: string) => boolean = () => false,
+		isLegacyParentRetryable: (prior: Prior) => boolean = () => false,
+		hasSignerHistory: () => boolean = () => false): void {
 		this.write(() => {
 			if (authentication) {
 				const added = this.db.prepare('INSERT OR IGNORE INTO request_nonces VALUES (?,?)').run(authentication.nonce, authentication.signedAt)
@@ -736,10 +744,36 @@ export class ClAdmission {
 			}
 			const prior = this.prior(reservation)
 			if (prior) {
-				if (!this.jobOwned(reservation.client, reservation.paymentKey)) throw refusal('key_conflict', 'CL key belongs to a legacy signer request')
-				this.requeueTerminalChildren(reservation)
+				const owned = this.jobOwned(reservation.client, reservation.paymentKey)
+				const hasChild = this.db.prepare('SELECT 1 FROM children WHERE client=? AND payment_key=?')
+					.get(reservation.client, reservation.paymentKey) !== undefined
+				if (!owned || !hasChild) {
+					if (prior.fingerprint !== reservation.fingerprint) throw refusal('key_conflict', 'legacy CL parent binds different request content')
+					if (owned && !hasChild && prior.state !== 'queued') return
+					if (prior.state !== 'queued' || typeof prior.wallet !== 'string' || !Number.isSafeInteger(prior.nonce) ||
+						typeof prior.hash !== 'string' || !isLegacyParentRetryable(prior)) {
+						throw new ClAdmissionNoCommit('legacy CL parent continuation lacks an exact persisted terminal attempt')
+					}
+					const ownedRows = this.db.prepare('SELECT event_key,block_number,amount FROM events WHERE client=? AND payment_key=? ORDER BY block_number,event_key')
+						.all(reservation.client,reservation.paymentKey) as { event_key: string; block_number: number; amount: string }[]
+					const requestedRows = [...rows].sort((a,b) => a.blockNumber - b.blockNumber || a.eventKey.localeCompare(b.eventKey))
+					if (ownedRows.length !== requestedRows.length || ownedRows.some((row,index) =>
+						row.event_key !== requestedRows[index]!.eventKey || row.block_number !== requestedRows[index]!.blockNumber ||
+						row.amount !== requestedRows[index]!.amount.toString())) {
+						throw new ClAdmissionNoCommit('legacy CL parent source rows cannot be matched to the authenticated retry')
+					}
+					if (owned && this.hasLegacyParentRetry(reservation, prior.hash)) return
+					takeRate?.()
+					// Keep this as the old parent-key attempt: do not invent a child id or child row. The payload binds the one authorized terminal.
+					this.db.prepare(`INSERT INTO jobs VALUES (?,?,?)
+						ON CONFLICT(client,payment_key) DO UPDATE SET payload=excluded.payload`)
+						.run(reservation.client,reservation.paymentKey,JSON.stringify({ ...call, legacyRetryOf: prior.hash }))
+					return
+				}
+				this.requeueTerminalChildren(reservation, isCurrentTerminal)
 				return
 			}
+			if (hasSignerHistory()) throw new ClAdmissionNoCommit('legacy CL signer history has no matching admission owner')
 			if (this.preflightState(reservation)) throw refusal('key_conflict', 'CL key has a legacy preflight requiring review')
 			this.checkRows(rows)
 			takeRate?.()
@@ -797,15 +831,39 @@ export class ClAdmission {
 		}))
 	}
 
+	/**
+	 * One authorization for one terminal: the re-admission binds the exact terminal hash it continues (payload.legacyRetryOf), and only the
+	 * queued parent whose handoff hash is that same hash may sign. Signing clears the hash, so a later terminal needs a new submission.
+	 */
+	hasLegacyParentRetry(reservation: ClReservation, hash: string): boolean {
+		if (reservation.childId) return false
+		return this.db.prepare(`SELECT 1 FROM requests r JOIN jobs j USING(client,payment_key)
+			WHERE r.client=? AND r.payment_key=? AND r.fingerprint=? AND r.state='queued' AND r.hash=?
+			AND json_extract(j.payload,'$.legacyRetryOf')=r.hash AND NOT EXISTS (
+				SELECT 1 FROM children c WHERE c.client=r.client AND c.payment_key=r.payment_key)`)
+			.get(reservation.client,reservation.paymentKey,reservation.fingerprint,hash) !== undefined
+	}
+
+	/** Durable continuation queue for a pre-child parent whose exact terminal attempt was authenticated at re-admission. */
+	nextLegacyParentJobs(limit: number, after = 0): { sequence: number; reservation: ClReservation; call: ClJobCall }[] {
+		const rows = this.db.prepare(`SELECT r.rowid AS sequence,r.client,r.payment_key,r.fingerprint,j.payload
+			FROM requests r JOIN jobs j USING(client,payment_key)
+			WHERE r.state='queued' AND r.rowid>? AND json_extract(j.payload,'$.legacyRetryOf')=r.hash AND NOT EXISTS (
+				SELECT 1 FROM children c WHERE c.client=r.client AND c.payment_key=r.payment_key)
+			ORDER BY r.rowid LIMIT ?`).all(after,limit)
+		return rows.map((row) => ({ sequence: Number(row.sequence),
+			reservation: { client: String(row.client), paymentKey: String(row.payment_key), fingerprint: String(row.fingerprint) },
+			call: JSON.parse(String(row.payload)) as ClJobCall,
+		}))
+	}
+
 	private child(reservation: ClReservation): ClChildRow | undefined {
 		if (!this.prior(reservation)) return undefined
 		return this.db.prepare('SELECT child_id,indexes,state,wallet,nonce,hash FROM children WHERE client=? AND payment_key=? AND child_id=?')
 			.get(reservation.client,reservation.paymentKey,reservation.childId!) as ClChildRow | undefined
 	}
 
-	private requeueTerminalChildren(reservation: ClReservation): void {
-		const failure = this.failures.get(reservation.client + '\n' + reservation.paymentKey)
-		if (!failure?.hashes.length) return
+	private requeueTerminalChildren(reservation: ClReservation, isCurrentTerminal: (childId: string, hash: string) => boolean): void {
 		const parent = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)
 		if (!parent) return
 		const call = JSON.parse(String(parent.payload)) as ClJobCall
@@ -813,7 +871,7 @@ export class ClAdmission {
 		const children = this.db.prepare("SELECT child_id,indexes,hash FROM children WHERE client=? AND payment_key=? AND state='held'")
 			.all(reservation.client,reservation.paymentKey) as { child_id: string; indexes: string; hash: string | null }[]
 		for (const child of children) {
-			if (typeof child.hash !== 'string' || !failure.hashes.includes(child.hash)) continue
+			if (typeof child.hash !== 'string' || !isCurrentTerminal(child.child_id, child.hash)) continue
 			const keys = (JSON.parse(child.indexes) as number[]).map((index) => String(eventKeys[index]).toLowerCase())
 			const resolved = keys.some((eventKey) => this.db.prepare('SELECT 1 FROM paid_events WHERE event_key=? UNION ALL SELECT 1 FROM skipped_events WHERE event_key=? LIMIT 1')
 				.get(eventKey,eventKey) !== undefined)
@@ -860,6 +918,21 @@ export class ClAdmission {
 		})
 	}
 
+	currentChildForEvent(reservation: ClReservation, eventKey: string, hash: string): string | undefined {
+		const prior = this.prior(reservation)
+		if (!prior) return undefined
+		const parent = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)
+		if (!parent) return undefined
+		const call = JSON.parse(String(parent.payload)) as ClJobCall
+		const [, , eventKeys] = decodePayment(call.data)
+		const index = eventKeys.findIndex((value: unknown) => String(value).toLowerCase() === eventKey.toLowerCase())
+		if (index < 0) return undefined
+		const matches = (this.db.prepare("SELECT child_id,indexes,hash FROM children WHERE client=? AND payment_key=? AND state<>'split'")
+			.all(reservation.client,reservation.paymentKey) as { child_id: string; indexes: string; hash: string | null }[])
+			.filter((child) => child.hash?.toLowerCase() === hash.toLowerCase() && (JSON.parse(child.indexes) as number[]).includes(index))
+		return matches.length === 1 ? matches[0]!.child_id : undefined
+	}
+
 	childPayees(reservation: ClReservation): { index: number; guardianId: bigint; beneficiary: string; eventKey: string }[] {
 		const child = this.child(reservation)
 		const parent = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)
@@ -881,6 +954,14 @@ export class ClAdmission {
 		if (!this.prior(reservation)) return empty
 		const job = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)
 		if (!job) {
+			const prior = this.prior(reservation)
+			const parentEvents = this.db.prepare('SELECT event_key FROM events WHERE client=? AND payment_key=? ORDER BY block_number,event_key')
+				.all(reservation.client,reservation.paymentKey) as { event_key: string }[]
+			if (prior && parentEvents.length && prior.hash) {
+				if (prior.state === 'queued') return { status: 'HELD', rows: parentEvents.map((row) => ({ eventKey: row.event_key, status: 'HELD' as const, txHash: prior.hash! })) }
+				if (prior.state === 'signed') return { status: 'PENDING', rows: parentEvents.map((row) => ({ eventKey: row.event_key, status: 'SIGNED' as const, txHash: prior.hash! })) }
+				if (prior.state === 'paid') return { status: 'SETTLED', rows: parentEvents.map((row) => ({ eventKey: row.event_key, status: 'PAID' as const, txHash: prior.hash! })) }
+			}
 			const migrated = this.db.prepare(`SELECT e.event_key,p.tx_hash AS paid_hash,h.event_key AS hold_key,h.tx_hash AS held_hash
 				FROM events e LEFT JOIN paid_events p USING(event_key) LEFT JOIN migrated_holds h USING(event_key)
 				WHERE e.client=? AND e.payment_key=? ORDER BY e.event_key`).all(reservation.client,reservation.paymentKey)
@@ -897,6 +978,18 @@ export class ClAdmission {
 		const projected = new Map<number,{ status: ClJobRowStatus; txHash?: string }>()
 		const children = this.db.prepare("SELECT indexes,state,hash FROM children WHERE client=? AND payment_key=? AND state<>'split'")
 			.all(reservation.client,reservation.paymentKey)
+		if (children.length === 0) {
+			const parent = this.prior(reservation)
+			if (!parent || parent.state === 'signing' || (parent.state === 'signed' && typeof parent.hash !== 'string')) {
+				return { status: 'UNKNOWN', rows: Array.from(eventKeys, (key) => ({ eventKey: String(key), status: 'UNKNOWN' as const })) }
+			}
+			if (parent.state === 'paid') return { status: 'SETTLED', rows: Array.from(eventKeys, (key) => ({ eventKey: String(key), status: 'PAID' as const,
+				...(parent.hash ? { txHash: parent.hash } : {}) })) }
+			if (parent.state === 'signed') return { status: 'PENDING', rows: Array.from(eventKeys, (key) => ({ eventKey: String(key), status: 'SIGNED' as const,
+				...(parent.hash ? { txHash: parent.hash } : {}) })) }
+			if (parent.hash) return { status: 'HELD', rows: Array.from(eventKeys, (key) => ({ eventKey: String(key), status: 'HELD' as const, txHash: parent.hash! })) }
+			return { status: 'PENDING', rows: Array.from(eventKeys, (key) => ({ eventKey: String(key), status: 'PENDING' as const })) }
+		}
 		for (const child of children) {
 			const state = String(child.state)
 			const status: ClJobRowStatus = state === 'paid' ? 'PAID' : state === 'signed' ? 'SIGNED' : (state === 'signing' || state === 'unknown') ? 'UNKNOWN' :
@@ -982,7 +1075,12 @@ export class ClAdmission {
 		const prior = this.prior(reservation)
 		// Imported legacy rows can be represented as queued for fingerprint continuity without
 		// owning a signer job. Never report those historical rows as live admitted work.
-		if (prior) return prior.state === 'queued' && this.jobOwned(reservation.client,reservation.paymentKey) ? 'ADMITTED_WAITING' : undefined
+		if (prior) {
+				if (prior.state !== 'queued' || !this.jobOwned(reservation.client,reservation.paymentKey)) return undefined
+				// A pre-child parent waits only while its one authorized terminal is pending; a later terminal awaits a new submission.
+				const hasChild = this.db.prepare('SELECT 1 FROM children WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey) !== undefined
+				return hasChild || (prior.hash !== null && this.hasLegacyParentRetry(reservation, prior.hash)) ? 'ADMITTED_WAITING' : undefined
+			}
 		const marker = this.preflightState(reservation)
 		return marker === 'closed' ? 'GAS_CAP_CLOSED' : marker === 'open' ? 'PREFLIGHT_RETRY' : undefined
 	}
@@ -1010,9 +1108,15 @@ export class ClAdmission {
 					.run(address,nonce,reservation.client,reservation.paymentKey,reservation.childId)
 				return
 			}
-			if (this.jobOwned(reservation.client,reservation.paymentKey) || this.db.prepare('SELECT 1 FROM children WHERE wallet=? AND nonce=?').get(address,nonce) ||
+			const legacyParentContinuation = this.jobOwned(reservation.client,reservation.paymentKey) &&
+				this.db.prepare('SELECT 1 FROM children WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey) === undefined
+			if (legacyParentContinuation && (reservation.legacyRetryOf === undefined || !this.hasLegacyParentRetry(reservation, reservation.legacyRetryOf))) {
+				throw new SignerError(ErrorCode.UPSTREAM, 'legacy CL parent has no authorization for this attempt')
+			}
+			if ((this.jobOwned(reservation.client,reservation.paymentKey) && !legacyParentContinuation) ||
+				this.db.prepare('SELECT 1 FROM children WHERE wallet=? AND nonce=?').get(address,nonce) ||
 				this.prior(reservation)?.state !== 'queued') throw new SignerError(ErrorCode.UPSTREAM, 'CL request already claimed; signature outcome may be unknown')
-			this.db.prepare("UPDATE requests SET state='signing',wallet=?,nonce=? WHERE client=? AND payment_key=?")
+			this.db.prepare("UPDATE requests SET state='signing',wallet=?,nonce=?,hash=NULL WHERE client=? AND payment_key=?")
 				.run(wallet.toLowerCase(), nonce, reservation.client, reservation.paymentKey)
 		})
 	}
@@ -1115,6 +1219,24 @@ export class ClAdmission {
 			this.updateChild(reservation,'held',paymentHash)
 		})
 		this.noteCancelledHash(reservation, paymentHash)
+	}
+
+	/** Older S3 journals have a parent reservation without a child row; reopen only that bound parent attempt. */
+	recordParentRetryableFailure(reservation: ClReservation, wallet: string, nonce: number, paymentHash: string, cancelled: boolean): void {
+		this.write(() => {
+			const prior = this.prior(reservation)
+			if (!prior) throw new SignerError(ErrorCode.UPSTREAM, 'legacy CL parent attempt is missing')
+			if (prior.state === 'queued' && prior.wallet === wallet.toLowerCase() && prior.nonce === nonce && prior.hash === paymentHash) return
+			if ((prior.state !== 'signing' && prior.state !== 'signed') || prior.wallet !== wallet.toLowerCase() || prior.nonce !== nonce ||
+				(prior.hash !== null && prior.hash !== paymentHash)) {
+				throw new SignerError(ErrorCode.UPSTREAM, `legacy CL ${cancelled ? 'cancelled' : 'reverted'} attempt does not match its parent record`)
+			}
+			// Keep the exact old wallet/nonce/hash as durable handoff evidence while the same parent key waits.
+			this.db.prepare("UPDATE requests SET state='queued',hash=? WHERE client=? AND payment_key=?")
+				.run(paymentHash,reservation.client,reservation.paymentKey)
+		})
+		if (cancelled) this.noteCancelledHash(reservation, paymentHash)
+		else this.noteRevertedHash(reservation, paymentHash)
 	}
 
 	recordChildPayments(reservation: ClReservation, wallet: string, nonce: number, hash: string, provenKeys: readonly string[], skippedKeys: readonly string[] = [], executedData?: string): void {

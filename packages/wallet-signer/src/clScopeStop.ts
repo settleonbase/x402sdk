@@ -14,7 +14,7 @@ type State = { generation: string; phase: Phase }
 type LockIdentity = { dev: number; ino: number }
 export type ScopeLease = { assertCurrent(): void }
 export type ScopeWork = {
-	effect<T>(key: string, invoke: () => T | Promise<T>, verified?: (result: T) => boolean): Promise<T>
+	effect<T>(key: string, invoke: () => T | Promise<T>, verified?: (result: T) => boolean, resumeExisting?: boolean): Promise<T>
 }
 export type ScopeCoverage = { pending: number; unknown: number }
 export type ScopeStatus = {
@@ -202,6 +202,21 @@ export class ClScopeStop {
 		syncDir(this.intents)
 	}
 
+	/** Only an explicitly replay-safe operation may resume its own unresolved intent. Its key must bind the identical durable payload. */
+	private beginOrResume(path: string, generation: string, resumeExisting: boolean): void {
+		try {
+			this.begin(path, generation)
+			return
+		} catch (error) {
+			if (!resumeExisting || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+		}
+		const fd = openSync(path, READ)
+		try {
+			const st = checkedFile(fd, this.uid)
+			if (st.size !== Buffer.byteLength(generation, 'utf8') || readFileSync(fd, 'utf8') !== generation) throw denied()
+		} finally { closeSync(fd) }
+	}
+
 	private completed(path: string): void {
 		this.checkRoot()
 		this.checkDir(this.intents)
@@ -245,11 +260,11 @@ export class ClScopeStop {
 			}
 			assertOpen()
 			return callback({
-				effect: async <U>(key: string, invoke: () => U | Promise<U>, verified: (value: U) => boolean = () => true) => {
+				effect: async <U>(key: string, invoke: () => U | Promise<U>, verified: (value: U) => boolean = () => true, resumeExisting = false) => {
 					const path = this.intent(key)
 					const entered = await this.metadata(() => {
 						assertOpen()
-						this.begin(path, admitted.generation)
+						this.beginOrResume(path, admitted.generation, resumeExisting)
 						// Capture invocation before releasing metadata, without waiting on external IO under it.
 						const pending = Promise.resolve(invoke())
 						void pending.catch(() => undefined)
@@ -335,6 +350,50 @@ export class ClScopeStop {
 		})
 		if (!held) throw denied()
 		return held.value
+	}
+
+	async reconcileEffects<T>(keys: readonly string[], verifyReadOnly: () => T | null | undefined | Promise<T | null | undefined>): Promise<
+		{ kind: 'absent' | 'unknown' } | { kind: 'verified'; evidence: T }
+	> {
+		if (!this.initialize) return { kind: 'unknown' }
+		const held = await this.withLock('activity.lock', true, async (assertLock) => {
+			assertLock()
+			const state = this.read()
+			if (state.phase === 'open') return { kind: 'unknown' } as const
+			const paths: string[] = []
+			for (const key of keys) {
+				const path = this.intent(key)
+				let fd: number
+				try { fd = openSync(path, READ) }
+				catch (error) {
+					if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+					return { kind: 'unknown' } as const
+				}
+				try {
+					const st = checkedFile(fd, this.uid)
+					if (st.size !== 36) return { kind: 'unknown' } as const
+					const priorGeneration = readFileSync(fd, 'utf8')
+					if (!UUID.test(priorGeneration) || priorGeneration === state.generation) return { kind: 'unknown' } as const
+					paths.push(path)
+				} finally { closeSync(fd) }
+			}
+			if (paths.length === 0) return { kind: 'absent' } as const
+			// One successful observation is shared by all exact intents. Unknown or failed reads preserve every intent.
+			let evidence: T | null | undefined
+			try { evidence = await verifyReadOnly() } catch { return { kind: 'unknown' } as const }
+			if (evidence === null || evidence === undefined) return { kind: 'unknown' } as const
+			assertLock()
+			const current = this.read()
+			if (current.phase === 'open' || current.generation !== state.generation) return { kind: 'unknown' } as const
+			for (const path of paths) this.completed(path)
+			return { kind: 'verified', evidence } as const
+		})
+		return held?.value ?? { kind: 'unknown' }
+	}
+
+	async reconcileEffect(key: string, verifyReadOnly: () => boolean | Promise<boolean>): Promise<boolean> {
+		const result = await this.reconcileEffects([key], async () => await verifyReadOnly() ? true : null)
+		return result.kind === 'verified'
 	}
 
 	async release(generation: string, coverage: CheckCoverage): Promise<ScopeStatus> {

@@ -3,7 +3,7 @@ import { ErrorCode, SignerError, denied } from './errors'
 /**
  * CL signing-wallet cluster. Requests and wallets are each served first in, first out.
  * - A request leases the first idle wallet, in queue order, that it accepts. Skipped wallets keep their place.
- * - A pre-signing failure tagged with that wallet (preSignWallet) parks only that wallet, and the request returns to the head.
+ * - A pre-signing failure tagged with that wallet (preSignWallet) parks only that wallet, and the request returns to its original FIFO place.
  * - GAS_PRICE_TOO_HIGH is a wait: the wallet returns at once and the request retries at the head after a jittered backoff.
  * - Any other failure, or a run that called lease.occupy(), keeps the wallet occupied until completion. Completion means the
  *   txManager has no unfinished signed transaction for the wallet, and the wallet then returns to the queue tail.
@@ -11,7 +11,11 @@ import { ErrorCode, SignerError, denied } from './errors'
  * - Forbidden addresses (the PM, the settlement contract, denied addresses) are never members and never leased.
  * - Idle queues arm no timers. A request with no accepted wallet waits without a timeout; wake() or addWallet() resumes it.
  */
-export type ClusterLease = { occupy(): void }
+/**
+ * occupy() keeps the wallet until its signed transaction completes. isCurrent() is true only while the run function is in progress,
+ * so a send that outlives its lease can be refused at the key-use boundary.
+ */
+export type ClusterLease = { occupy(): void; isCurrent(): boolean }
 export type WalletClusterDeps = {
 	/** Resolves when the wallet has no unfinished signed transaction (txManager record terminal and receipt finalized). */
 	completion(wallet: string): Promise<void>
@@ -37,6 +41,11 @@ type Request = {
 	resolve: (value: unknown) => void
 	reject: (reason: unknown) => void
 	notBefore: number
+	refresh?: () => Promise<void>
+	refreshRequired: boolean
+	refreshing?: boolean
+	/** Enqueue order. A request that returns to the queue is placed by this number, so concurrent returns keep FIFO. */
+	seq: number
 }
 
 function preSignWalletOf(error: unknown): string | undefined {
@@ -56,7 +65,9 @@ export class WalletCluster {
 	/** Membership changes (adds and forbidden removals). Exposed as membershipVersion; it is not the readiness epoch. */
 	private membershipVersion = 0
 	private wakeTimer?: { cancel(): void }
+	private lastRefreshHead?: Request
 	private pumping = false
+	private nextSeq = 0
 	private readonly parkMs: number
 	private readonly priceBackoffMs: number
 	private readonly completionRetryMs: number
@@ -77,6 +88,7 @@ export class WalletCluster {
 		this.members.add(address)
 		this.membershipVersion++
 		this.wallets.push(address)
+		this.requestRefresh()
 		this.pump()
 		return true
 	}
@@ -106,15 +118,22 @@ export class WalletCluster {
 
 	/** Re-evaluates the queue after an external change, such as STOP ending or a gate opening. */
 	wake(): void {
+		this.requestRefresh()
 		this.pump()
 	}
 
-	run<T>(key: string, run: (wallet: string, lease: ClusterLease) => Promise<T>, accepts: (wallet: string) => boolean = () => true): Promise<T> {
+	run<T>(key: string, run: (wallet: string, lease: ClusterLease) => Promise<T>, accepts: (wallet: string) => boolean = () => true,
+		refresh?: () => Promise<void>): Promise<T> {
 		return new Promise<T>((resolve, reject) => {
-			this.requests.push({ key, accepts, run, resolve: resolve as (value: unknown) => void, reject, notBefore: 0 })
+			this.requests.push({ key, accepts, run, resolve: resolve as (value: unknown) => void, reject, notBefore: 0, refresh, refreshRequired: false, seq: this.nextSeq++ })
 			this.deps.queueChanged?.()
 			this.pump()
 		})
+	}
+
+	private requestRefresh(): void {
+		const head = this.requests[0]
+		if (head?.refresh) head.refreshRequired = true
 	}
 
 	private pump(): void {
@@ -123,7 +142,24 @@ export class WalletCluster {
 		try {
 			for (;;) {
 				const head = this.requests[0]
+				if (head !== this.lastRefreshHead) {
+					this.lastRefreshHead = head
+					if (head?.refresh) head.refreshRequired = true
+				}
 				if (!head || this.deps.mayLease?.() === false) return
+				if (head.refreshRequired && head.refresh) {
+					if (head.refreshing) return
+					head.refreshRequired = false
+					head.refreshing = true
+					void head.refresh().then(() => {
+						head.refreshing = false
+						this.pump()
+					}).catch((error: unknown) => {
+						head.refreshing = false
+						this.deps.audit?.({ event: 'cl.cluster.plan_refresh_wait', key: head.key, reason: (error as Error).message })
+					})
+					return
+				}
 				const now = this.now()
 				if (head.notBefore > now) {
 					this.wakeAt(head.notBefore)
@@ -168,12 +204,15 @@ export class WalletCluster {
 
 	private async execute(request: Request, wallet: string): Promise<void> {
 		let occupied = false
-		const lease: ClusterLease = { occupy: () => { occupied = true } }
+		let current = true
+		const lease: ClusterLease = { occupy: () => { occupied = true }, isCurrent: () => current }
 		try {
 			const value = await request.run(wallet, lease)
+			current = false
 			this.release(wallet, occupied)
 			request.resolve(value)
 		} catch (error) {
+			current = false
 			if (preSignWalletOf(error) === wallet) {
 				this.park(wallet)
 				this.requeue(request, 0)
@@ -227,7 +266,11 @@ export class WalletCluster {
 
 	private requeue(request: Request, delayMs: number): void {
 		request.notBefore = this.now() + delayMs
-		this.requests.unshift(request)
+		if (request.refresh) request.refreshRequired = true
+		// Back to its enqueue place, ahead of every later request. Requests that return out of order therefore keep their relative order.
+		const index = this.requests.findIndex((queued) => queued.seq > request.seq)
+		if (index < 0) this.requests.push(request)
+		else this.requests.splice(index, 0, request)
 		this.pump()
 	}
 

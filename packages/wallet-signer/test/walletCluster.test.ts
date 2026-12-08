@@ -80,6 +80,63 @@ test('FIFO: one wallet serves requests in enqueue order', async () => {
 	assert.deepEqual(order, ['r1', 'r2', 'r3'])
 })
 
+test('requests refused before signing keep their original FIFO position when they return in the reverse order', async () => {
+	const { cluster } = make()
+	cluster.addWallet(W[0]!)
+	cluster.addWallet(W[1]!)
+	const leased: string[] = []
+	const gateA = deferred()
+	const gateB = deferred()
+	// The first lease of each request is refused before signing; its second lease succeeds, so each request is leased exactly twice.
+	const run = (key: string, gate: ReturnType<typeof deferred>) => cluster.run(key, async (wallet) => {
+		leased.push(key)
+		if (leased.filter((item) => item === key).length > 1) return wallet
+		await gate.promise
+		throw tagged(wallet)
+	})
+	const a = run('a', gateA)
+	const b = run('b', gateB)
+	await flush()
+	assert.deepEqual(leased, ['a', 'b'], 'both requests hold a wallet')
+	// a returns first and b second, which is the order that a head-only unshift reverses.
+	gateA.resolve()
+	await flush()
+	gateB.resolve()
+	await flush()
+	cluster.addWallet(W[2]!)
+	await flush()
+	assert.deepEqual(leased, ['a', 'b', 'a', 'b'], 'the refused requests lease again in their original enqueue order')
+	await Promise.all([a, b])
+})
+
+test('requests refused before signing keep their original FIFO position when the later request returns first', async () => {
+	const { cluster } = make()
+	cluster.addWallet(W[0]!)
+	cluster.addWallet(W[1]!)
+	const leased: string[] = []
+	const gateA = deferred()
+	const gateB = deferred()
+	// The same two refusals as the test above, but the later request b returns first. Appending on refusal would lease b before a.
+	const run = (key: string, gate: ReturnType<typeof deferred>) => cluster.run(key, async (wallet) => {
+		leased.push(key)
+		if (leased.filter((item) => item === key).length > 1) return wallet
+		await gate.promise
+		throw tagged(wallet)
+	})
+	const a = run('a', gateA)
+	const b = run('b', gateB)
+	await flush()
+	assert.deepEqual(leased, ['a', 'b'], 'both requests hold a wallet')
+	gateB.resolve()
+	await flush()
+	gateA.resolve()
+	await flush()
+	cluster.addWallet(W[2]!)
+	await flush()
+	assert.deepEqual(leased, ['a', 'b', 'a', 'b'], 'the refused requests lease again in their original enqueue order, whichever returns first')
+	await Promise.all([a, b])
+})
+
 test('concurrency: four wallets run four requests on distinct wallets; the fifth waits for the first returned wallet', async () => {
 	const { cluster } = make()
 	for (const wallet of W) cluster.addWallet(wallet)
