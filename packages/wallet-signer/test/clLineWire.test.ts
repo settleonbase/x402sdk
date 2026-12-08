@@ -18,6 +18,18 @@ const BLOCK_HASH = `0x${'c3'.repeat(32)}`
 const SIGNER_KEY = `0x${'22'.repeat(32)}`
 const noop = () => undefined
 
+// Protocol 43 reasons on a settlement row. A binding or terminal conflict holds the line on a record this process signed;
+// repeats, field and decode failures, suspicious attribution and commit failures never hold it.
+const SETTLEMENT_HOLD_REASONS = [
+	'durable_child_conflict', 'durable_owner_evidence_conflict', 'receipt_identity_mismatch', 'transaction_mismatch',
+	'duplicate_terminal_settled', 'legacy_durable_binding_mismatch',
+] as const
+const SETTLEMENT_NO_HOLD_REASONS = [
+	'duplicate', 'conflict', 'field_mismatch', 'decode_failure', 'suspicious_attribution', 'commit_failed', 'terminal_commit_failed',
+	'journal_commit_failed', 'row_commit_failed', 'canonical_block_mismatch', 'missing_evidence', 'key_set_unavailable',
+	'journal_untrusted', 'legacy_reason_missing',
+] as const
+
 type Alert = { level: string; code: string; message: string }
 
 type Internals = {
@@ -29,7 +41,9 @@ type Internals = {
 	releaseClS3Fault(rec: TxRecord, evidence: 'own_cancel_final' | 'original_final'): void
 	markStuckIfNonceTaken(ctx: unknown, rec: TxRecord): Promise<boolean>
 	observeClOriginal(ctx: unknown, rec: TxRecord): Promise<{ kind: string; cause?: string }>
+	recheckClWithdrawFault(ctx: unknown, rec: TxRecord): Promise<string>
 	finishObservedClOriginal(ctx: unknown, rec: TxRecord, receipt: unknown): Promise<void>
+	clLineDenies(action: string, request: unknown): boolean
 }
 
 /** A withdrawal signed by a test key, so the original raw binds every field the record carries. */
@@ -88,11 +102,11 @@ test('S5: a protocol 43 conflict on a record this process signed holds the line 
 		const rec = settlementRecord('settle-1')
 		h.internals.records.set(rec.id, rec)
 		h.internals.clSignedHere.add(rec.id)
-		h.internals.emitClObservation(evidenceConflict(rec.id, 'duplicate'))
+		h.internals.emitClObservation(evidenceConflict(rec.id, 'durable_child_conflict'))
 		assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), true)
 		assert.equal(alerts.filter((a) => a.level === 'critical').length, 1)
 		// The same fault again: still held, no second alert (O8).
-		h.internals.emitClObservation(evidenceConflict(rec.id, 'duplicate'))
+		h.internals.emitClObservation(evidenceConflict(rec.id, 'durable_child_conflict'))
 		assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), true)
 		assert.equal(alerts.length, 1)
 	} finally { h.cleanup() }
@@ -104,8 +118,8 @@ test('S5: a conflict on a record signed elsewhere holds nothing and warns once',
 	try {
 		const rec = settlementRecord('settle-2')
 		h.internals.records.set(rec.id, rec)
-		h.internals.emitClObservation(evidenceConflict(rec.id, 'duplicate'))
-		h.internals.emitClObservation(evidenceConflict(rec.id, 'duplicate'))
+		h.internals.emitClObservation(evidenceConflict(rec.id, 'durable_child_conflict'))
+		h.internals.emitClObservation(evidenceConflict(rec.id, 'durable_child_conflict'))
 		assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), false)
 		assert.deepEqual(alerts.map((a) => a.level), ['warn'])
 	} finally { h.cleanup() }
@@ -124,12 +138,65 @@ test('S5: a reason outside the protocol 43 list is not a trigger and holds nothi
 	} finally { h.cleanup() }
 })
 
+test('S5: each binding or terminal reason of protocol 43 holds the line on a record this process signed', () => {
+	for (const reason of SETTLEMENT_HOLD_REASONS) {
+		const alerts: Alert[] = []
+		const h = harness(alerts)
+		try {
+			const rec = settlementRecord(`settle-hold-${reason}`)
+			h.internals.records.set(rec.id, rec)
+			h.internals.clSignedHere.add(rec.id)
+			h.internals.emitClObservation(evidenceConflict(rec.id, reason))
+			assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), true, reason)
+		} finally { h.cleanup() }
+	}
+})
+
+test('S5: repeats, field and decode failures, suspicious attribution and commit failures hold nothing, even on a record this process signed', () => {
+	for (const reason of SETTLEMENT_NO_HOLD_REASONS) {
+		const alerts: Alert[] = []
+		const h = harness(alerts)
+		try {
+			const rec = settlementRecord(`settle-keep-${reason}`)
+			h.internals.records.set(rec.id, rec)
+			h.internals.clSignedHere.add(rec.id)
+			h.internals.emitClObservation(evidenceConflict(rec.id, reason))
+			assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), false, reason)
+			assert.equal(alerts.length, 0, reason)
+		} finally { h.cleanup() }
+	}
+})
+
+test('S5: a legacy binding mismatch holds only when this process signed the payment; on an older record it warns once', () => {
+	const signedAlerts: Alert[] = []
+	const signedHarness = harness(signedAlerts)
+	try {
+		const rec = settlementRecord('settle-legacy-own')
+		signedHarness.internals.records.set(rec.id, rec)
+		signedHarness.internals.clSignedHere.add(rec.id)
+		signedHarness.internals.emitClObservation(evidenceConflict(rec.id, 'legacy_durable_binding_mismatch'))
+		assert.equal(signedHarness.gate.isHeld(CL_PAYMENT_LINE), true)
+		assert.equal(signedAlerts.filter((a) => a.level === 'critical').length, 1)
+	} finally { signedHarness.cleanup() }
+	const olderAlerts: Alert[] = []
+	const olderHarness = harness(olderAlerts)
+	try {
+		const rec = settlementRecord('settle-legacy-old')
+		olderHarness.internals.records.set(rec.id, rec)
+		olderHarness.internals.emitClObservation(evidenceConflict(rec.id, 'legacy_durable_binding_mismatch'))
+		olderHarness.internals.emitClObservation(evidenceConflict(rec.id, 'legacy_durable_binding_mismatch'))
+		assert.equal(olderHarness.gate.isHeld(CL_PAYMENT_LINE), false)
+		assert.deepEqual(olderAlerts.map((a) => a.level), ['warn'])
+	} finally { olderHarness.cleanup() }
+})
+
 test('S3: an open cancel-unproven entry holds the line; its own terminal outcome releases it and reopens the line once', () => {
 	const alerts: Alert[] = []
 	const h = harness(alerts)
 	try {
 		const rec = withdrawRecord('w-1')
 		h.internals.records.set(rec.id, rec)
+		h.internals.clSignedHere.add(rec.id)
 		h.internals.openClS3Fault(rec)
 		assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), true)
 		assert.equal(alerts.filter((a) => a.level === 'critical').length, 1)
@@ -141,12 +208,42 @@ test('S3: an open cancel-unproven entry holds the line; its own terminal outcome
 	} finally { h.cleanup() }
 })
 
+test('S3: repeated STUCK in one process holds one entry and alerts critical once', () => {
+	const alerts: Alert[] = []
+	const h = harness(alerts)
+	try {
+		const rec = withdrawRecord('w-stuck-twice')
+		h.internals.records.set(rec.id, rec)
+		h.internals.clSignedHere.add(rec.id)
+		h.internals.openClS3Fault(rec)
+		h.internals.openClS3Fault(rec)
+		assert.equal(h.gate.views(CL_PAYMENT_LINE).length, 1)
+		assert.equal(alerts.filter((a) => a.level === 'critical').length, 1)
+	} finally { h.cleanup() }
+})
+
+test('S3: a STUCK on a record signed by an earlier process holds nothing, warns once, and leaves replacement and replay open', () => {
+	const alerts: Alert[] = []
+	const h = harness(alerts)
+	try {
+		const rec = withdrawRecord('w-prior')
+		h.internals.records.set(rec.id, rec)
+		h.internals.openClS3Fault(rec)
+		h.internals.openClS3Fault(rec)
+		assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), false)
+		assert.deepEqual(alerts.map((a) => [a.level, a.code]), [['warn', `cl-line-s3-prior:${rec.id}`]])
+		assert.equal(h.internals.clLineDenies('replace', rec), false)
+		assert.equal(h.internals.clLineDenies('broadcast', rec), false)
+	} finally { h.cleanup() }
+})
+
 test('S3: a finalized nonce advance without own proof opens the entry from markStuckIfNonceTaken', async () => {
 	const alerts: Alert[] = []
 	const h = harness(alerts)
 	try {
 		const rec = withdrawRecord('w-2')
 		h.internals.records.set(rec.id, rec)
+		h.internals.clSignedHere.add(rec.id)
 		const ctx = h.internals.chains.get(CHAIN)!
 		// Finalized nonce moved past the record's nonce; no receipt and no raw evidence can prove our own transaction.
 		Object.assign(ctx.provider, {
@@ -170,6 +267,7 @@ test('S3: the own original finalizing releases its entry, and the line reopens o
 	try {
 		const rec = withdrawRecord('w-3')
 		h.internals.records.set(rec.id, rec)
+		h.internals.clSignedHere.add(rec.id)
 		h.internals.openClS3Fault(rec)
 		assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), true)
 		const ctx = h.internals.chains.get(CHAIN)!
@@ -199,5 +297,51 @@ test('withdraw: a chain-evidence conflict on a withdrawal this process signed ho
 		assert.equal(observed.cause, 'hash_mismatch')
 		assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), true)
 		assert.equal(alerts.filter((a) => a.level === 'critical').length, 1)
+	} finally { h.cleanup() }
+})
+
+test('withdraw: a chain transaction that differs from the signed raw holds the line', async () => {
+	const alerts: Alert[] = []
+	const h = harness(alerts)
+	try {
+		const signed = await signedWithdraw(3)
+		const rec = withdrawRecord('w-chain', { from: signed.from, raw: signed.raw, hash: signed.hash, hashes: [signed.hash] })
+		h.internals.records.set(rec.id, rec)
+		h.internals.clSignedHere.add(rec.id)
+		const ctx = h.internals.chains.get(CHAIN)!
+		const otherHash = `0x${'ee'.repeat(32)}`
+		Object.assign(ctx.provider, {
+			getTransactionReceipt: async () => ({ hash: signed.hash, from: signed.from, to: CL_WITHDRAW_TARGET, status: 1, blockNumber: 10, blockHash: BLOCK_HASH, gasUsed: 21_000n, gasPrice: 5n, logs: [] }),
+			getTransaction: async () => ({ hash: otherHash, from: signed.from, to: CL_WITHDRAW_TARGET, chainId: BigInt(CHAIN), nonce: 3, value: 0n, data: WITHDRAW_DATA }),
+			getBlock: async () => null,
+		})
+		const observed = await h.internals.observeClOriginal(ctx, rec)
+		assert.equal(observed.kind, 'conflict')
+		assert.equal(observed.cause, 'hash_mismatch')
+		assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), true)
+	} finally { h.cleanup() }
+})
+
+test('withdraw: a canonical block mismatch is an unfinal wait; it holds nothing and the recheck stays pending', async () => {
+	const alerts: Alert[] = []
+	const h = harness(alerts)
+	try {
+		const signed = await signedWithdraw(3)
+		const rec = withdrawRecord('w-block', { from: signed.from, raw: signed.raw, hash: signed.hash, hashes: [signed.hash] })
+		h.internals.records.set(rec.id, rec)
+		h.internals.clSignedHere.add(rec.id)
+		const ctx = h.internals.chains.get(CHAIN)!
+		const otherBlock = `0x${'dd'.repeat(32)}`
+		Object.assign(ctx.provider, {
+			getTransactionReceipt: async () => ({ hash: signed.hash, from: signed.from, to: CL_WITHDRAW_TARGET, status: 1, blockNumber: 10, blockHash: BLOCK_HASH, gasUsed: 21_000n, gasPrice: 5n, logs: [] }),
+			getTransaction: async () => null,
+			getBlock: async (tag: unknown) => (tag === 'finalized' ? { number: 20, hash: otherBlock } : { number: 10, hash: otherBlock }),
+		})
+		const observed = await h.internals.observeClOriginal(ctx, rec)
+		assert.equal(observed.kind, 'conflict')
+		assert.equal(observed.cause, 'block_mismatch')
+		assert.equal(h.gate.isHeld(CL_PAYMENT_LINE), false)
+		assert.equal(await h.internals.recheckClWithdrawFault(ctx, rec), 'pending')
+		assert.equal(alerts.length, 0)
 	} finally { h.cleanup() }
 })

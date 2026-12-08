@@ -206,6 +206,8 @@ test('S3: the own cancellation finalizing releases its entry, and the line reope
 	const f = managerFixture(t)
 	const rec = cancelledRecord(f.wallet, 'k-cancel-final', makeWithdraw().data)
 	f.internals.records.set(rec.id, rec)
+	// The S3 hold applies to a payment this process signed; a prior-process record only alerts.
+	f.internals.clSignedHere.add(rec.id)
 	f.internals.openClS3Fault(rec)
 	assert.equal(f.gate.isHeld(CL_PAYMENT_LINE), true)
 	const cancelReceipt = receipt(rec.cancel!.hash, rec.from, rec.from)
@@ -291,8 +293,8 @@ test('recheck: a settlement that stands keeps the line held, and a proven S4 obs
 	const f = managerFixture(t)
 	const rec = clReservedRecord(f.wallet, 'k-settle-recheck')
 	f.internals.records.set(rec.id, rec)
-	f.gate.open({ line: CL_PAYMENT_LINE, evidence: { lane: 'settlement', cause: 'duplicate_event' }, recordId: rec.id,
-		identity: `duplicate_event|${rec.hash.toLowerCase()}|`, signedByThisProcess: true, now: Date.now() })
+	f.gate.open({ line: CL_PAYMENT_LINE, evidence: { lane: 'settlement', cause: 'two_final_settled' }, recordId: rec.id,
+		identity: `two_final_settled|${rec.hash.toLowerCase()}|`, signedByThisProcess: true, now: Date.now() })
 	// Stubbed: the chain reads and the S4 reconcile. The check verdict and the save-before-clear order are what this test exercises.
 	const stub = f.internals as unknown as {
 		observeClOriginal(ctx: unknown, rec: TxRecord): Promise<{ kind: string; receipt?: ReceiptShape; cause?: string }>
