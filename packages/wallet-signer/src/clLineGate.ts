@@ -21,7 +21,7 @@ export const LINE_REASON_PAYMENT_EVIDENCE = 'S5_PAYMENT_EVIDENCE' as const
 export const LINE_REASON_CANCEL_UNPROVEN = 'S3_CANCEL_UNPROVEN' as const
 
 /**
- * Terminal outcomes that may release an S3 cancel-unproven entry (protocol 47; ruling J983 2):
+ * Terminal outcomes that may release an S3 cancel-unproven entry (protocol 47, note under line 84, Peter 2026-12-08):
  * - own_cancel_final: the own zero-value cancellation is valid, on the canonical chain and finalized;
  * - original_final: the original payment reached a final outcome, success or revert alike.
  */
@@ -103,7 +103,7 @@ export type GateAction = 'intake' | 'lease' | 'sign' | 'broadcast' | 'replace' |
  * What the caller does with work refused by the gate:
  * - reject_intake: the new intake is refused with POLICY_DENIED, data.reason 'line'; nothing is queued.
  * - keep_queued: a queued job is not leased.
- * - requeue_unsigned: a leased job that is not yet signed goes back to the queue head and its wallet is released.
+ * - requeue_unsigned: a leased job that is not yet signed goes back to the queue head and the wallet is parked by the cluster.
  * - hold_signed: an already signed record is kept for observation; never rebroadcast, never resigned, never swapped.
  * - hold_record: a replacement is not signed; the original record stays as it is.
  */
@@ -153,7 +153,6 @@ export type OpenResult =
 export interface CheckTicket {
 	readonly key: string
 	readonly generation: number
-	readonly epoch: number
 	readonly checkSeq: number
 	readonly recordId: string
 	readonly identity: string
@@ -177,7 +176,7 @@ interface Fault {
 	readonly identity: string
 	readonly openedAt: number
 	readonly generation: number
-	/** Sequence of the recheck in flight: bumped when a recheck starts and when a lost one is reclaimed. */
+	/** Sequence of the recheck in flight: bumped when a recheck starts, so a ticket from an earlier check fails live(). */
 	checkSeq: number
 	checkStartedAt: number
 	nextCheckAt: number | null
@@ -224,7 +223,6 @@ export class ClLineGate {
 	private readonly faults = new Map<string, Fault>()
 	private readonly alerted = new Set<string>()
 	private generationSeq = 0
-	private epoch = 0
 
 	/**
 	 * Opens a payment-evidence fault. Only a real trigger holds the line, and only for a payment this process signed.
@@ -257,7 +255,7 @@ export class ClLineGate {
 	}
 
 	/**
-	 * Releases one S3 cancel-unproven entry by its own identity (protocol 47; ruling J983 2). Only the two terminal
+	 * Releases one S3 cancel-unproven entry by its own identity (protocol 47 note, Peter 2026-12-08). Only the two terminal
 	 * outcomes named by `evidence` release it, and only once S3 has durably saved that outcome (`terminalPersisted`;
 	 * protocol 48: save first). This module does not verify the evidence itself. A payment-evidence proof never
 	 * reaches here.
@@ -274,7 +272,6 @@ export class ClLineGate {
 		const key = faultKey(input.line, LINE_REASON_CANCEL_UNPROVEN, input.recordId, input.identity)
 		if (!this.faults.has(key)) return { released: false, lineReopened: false }
 		this.faults.delete(key)
-		this.alerted.delete(key)
 		return { released: true, lineReopened: !this.isHeld(input.line) }
 	}
 
@@ -334,7 +331,6 @@ export class ClLineGate {
 		return {
 			key,
 			generation: fault.generation,
-			epoch: this.epoch,
 			checkSeq: fault.checkSeq,
 			recordId: fault.recordId,
 			identity: fault.identity,
@@ -384,7 +380,6 @@ export class ClLineGate {
 	 */
 	invalidateInFlight(now: number): void {
 		requireFiniteTime('invalidateInFlight', now)
-		this.epoch++
 		for (const fault of this.faults.values()) {
 			fault.checking = false
 			fault.proofSaving = false
@@ -429,15 +424,17 @@ export class ClLineGate {
 		if (!fault.checking || now - fault.checkStartedAt < LINE_CHECK_TIMEOUT_MS) return
 		fault.checking = false
 		fault.proofSaving = false
-		fault.checkSeq++
 		fault.nextCheckAt = now + LINE_RECHECK_INTERVAL_MS
 	}
 
-	/** Returns the entry only if the ticket is still the one in flight: same entry, generation, check, lifecycle and identity. */
+	/**
+	 * Returns the entry only if the ticket is still the one in flight: same entry, generation, check and identity.
+	 * A lifecycle reset or a reclaim clears `checking`, and every new check bumps `checkSeq`, so an older ticket fails here.
+	 */
 	private live(ticket: CheckTicket): Fault | undefined {
 		const fault = this.faults.get(ticket.key)
 		if (!fault || !fault.checking) return undefined
-		if (ticket.epoch !== this.epoch || ticket.generation !== fault.generation || ticket.checkSeq !== fault.checkSeq) return undefined
+		if (ticket.generation !== fault.generation || ticket.checkSeq !== fault.checkSeq) return undefined
 		if (ticket.recordId !== fault.recordId || ticket.identity !== fault.identity) return undefined
 		return fault
 	}
