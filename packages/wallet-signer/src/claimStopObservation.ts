@@ -2,7 +2,12 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, rea
 import { randomBytes } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
-import { denied } from './errors'
+import { denied, SignerError, ErrorCode } from './errors'
+
+const stopDenied = (message: string) => denied(message,{ reason:'stop', clFailureKind:'STOP' })
+const isStopDenied = (error: unknown): boolean => error instanceof SignerError && error.code === ErrorCode.POLICY_DENIED &&
+	(error.data as { reason?: unknown; clFailureKind?: unknown } | undefined)?.reason === 'stop' &&
+	(error.data as { clFailureKind?: unknown } | undefined)?.clFailureKind === 'STOP'
 
 export type ClaimStopObservation = Readonly<{
 	client: string
@@ -59,7 +64,7 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 	if (!claimKey || !observation || !routeMatches || !observation.projectionFile || !observation.writerLeaseFile || !observation.challengeSocket ||
 		typeof expectedUid !== 'number' || !Number.isSafeInteger(expectedUid) || expectedUid < 0 ||
 		typeof observation.expectedGid !== 'number' || !Number.isSafeInteger(observation.expectedGid) || observation.expectedGid < 0) {
-		throw denied('Claim STOP state binding unknown')
+		throw stopDenied('Claim STOP state binding unknown')
 	}
 	const absolute = resolve(observation.projectionFile)
 	const parent = dirname(absolute)
@@ -69,12 +74,12 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 		if (realpathSync(parent) !== parent || absolute !== observation.projectionFile ||
 			dirname(writerLeaseFile) !== parent || dirname(challengeSocket) !== parent ||
 			writerLeaseFile !== observation.writerLeaseFile || challengeSocket !== observation.challengeSocket) {
-			throw denied('Claim STOP path binding unknown')
+			throw stopDenied('Claim STOP path binding unknown')
 		}
 		assertSharedObservationPaths(observation, absolute, writerLeaseFile, challengeSocket)
 	} catch (error) {
-		if (error instanceof Error && error.message.startsWith('Claim STOP')) throw error
-		throw denied('Claim STOP state unavailable')
+		if (isStopDenied(error)) throw error
+		throw stopDenied('Claim STOP state unavailable')
 	}
 	let fd: number | undefined
 	try {
@@ -90,13 +95,13 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 		const afterReadPath = lstatSync(absolute)
 		if (!sameStableFile(beforeFd, afterReadFd) || !sameStableFile(beforeFd, afterReadPath)) throw new Error('projection changed during open read')
 		const initial = parseProjection(originalBytes, observation, writerLeaseFile)
-		if (initial.stop) throw denied('Claim STOP is active')
+		if (initial.stop) throw stopDenied('Claim STOP is active')
 		const heldFd = openedFd
 		fd = undefined
 		let closed = false
 		return Object.freeze({
 				async recheck(): Promise<void> {
-				if (closed) throw denied('Claim STOP observation closed')
+				if (closed) throw stopDenied('Claim STOP observation closed')
 				try {
 					assertNoStopFence(absolute)
 					const pathBefore = lstatSync(absolute)
@@ -125,7 +130,7 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 						throw new Error('final projection bytes or path changed')
 					}
 				} catch {
-					throw denied('Claim STOP state unavailable')
+					throw stopDenied('Claim STOP state unavailable')
 				}
 			},
 			close(): void {
@@ -135,8 +140,8 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 			},
 		})
 	} catch (error) {
-		if (error instanceof Error && error.message.startsWith('Claim STOP')) throw error
-		throw denied('Claim STOP state unavailable')
+		if (isStopDenied(error)) throw error
+		throw stopDenied('Claim STOP state unavailable')
 	} finally {
 		if (fd !== undefined) closeSync(fd)
 	}
@@ -145,11 +150,11 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 function assertNoStopFence(stateFile: string): void {
 	try {
 		lstatSync(`${stateFile}.fence`)
-		throw denied('Claim STOP fence is active')
+		throw stopDenied('Claim STOP fence is active')
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return
-		if (error instanceof Error && error.message === 'Claim STOP fence is active') throw error
-		throw denied('Claim STOP fence state unavailable')
+		if (isStopDenied(error)) throw error
+		throw stopDenied('Claim STOP fence state unavailable')
 	}
 }
 

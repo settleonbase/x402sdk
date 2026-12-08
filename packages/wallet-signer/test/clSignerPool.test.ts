@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { Interface, getAddress, toQuantity, zeroPadValue } from 'ethers'
 import { CL_POOL_CHAIN_ID, ClSignerPool, normalizeClSignerPoolConfig, type ClSignerPoolDeps } from '../src/clSignerPool'
-import { ErrorCode } from '../src/errors'
+import { ErrorCode, SignerError } from '../src/errors'
 import type { SendRequest } from '../src/txManager'
 import { CL_CLUSTER_GAS_TOPUP_WEI } from '../src/gasKeeper'
 
@@ -169,6 +169,49 @@ async function seed(pool: ClSignerPool, addresses: string[] = [FIRST, SECOND]): 
 		pool.noteBalance(address, 100n)
 	}
 }
+
+test('a required role or admission-balance read fault is O1, while known no-role and low balance are not faults', async (t) => {
+	const failed = fixture(t)
+	const failedPool = failed.create()
+	for (const address of [FIRST,SECOND]) {
+		failed.failReads.add(address)
+		await assert.rejects(failedPool.isRedeemAdmin(address))
+	}
+	await assert.rejects(failedPool.assessWallets(),(error:unknown) => {
+		assert.ok(error instanceof SignerError)
+		assert.equal(error.code,ErrorCode.UPSTREAM)
+		assert.deepEqual(error.data,{ clLastFailure:true,clFailureKind:'O1',clFailureStage:'redeem-role-read',wallet:FIRST })
+		return true
+	})
+
+	const balanceFault = fixture(t)
+	const balanceFaultPool = balanceFault.create()
+	await seed(balanceFaultPool)
+	balanceFaultPool.noteRequiredReadFailure(FIRST,'admission-balance-read')
+	balanceFaultPool.noteRequiredReadFailure(SECOND,'admission-balance-read')
+	await assert.rejects(balanceFaultPool.assessWallets(),(error:unknown) =>
+		error instanceof SignerError && (error.data as { clFailureStage?:unknown }).clFailureStage === 'admission-balance-read')
+
+	const noRole = fixture(t)
+	const noRolePool = noRole.create()
+	noRole.latest.delete(FIRST)
+	assert.equal(await noRolePool.isRedeemAdmin(FIRST),false)
+	assert.equal(await noRolePool.isRedeemAdmin(SECOND),true)
+	noRolePool.noteBalance(SECOND,100n)
+	assert.deepEqual(await noRolePool.assessWallets(),{ wallets:[SECOND],complete:true },'a successful false role result is known, not a read fault')
+
+	const low = fixture(t)
+	const lowPool = low.create()
+	await seed(lowPool)
+	lowPool.noteBalance(FIRST,0n)
+	lowPool.noteBalance(SECOND,0n)
+	await assert.rejects(lowPool.assessWallets(),(error:unknown) => {
+		assert.ok(error instanceof SignerError)
+		assert.equal(error.code,ErrorCode.NO_IDLE_KEY)
+		assert.equal((error.data as { clLastFailure?:unknown } | undefined)?.clLastFailure,undefined,'known insufficient balance is not O1')
+		return true
+	})
+})
 
 test('CL pool stages one grant, reconciles a lost response after restart, and admits only after exact chain proof and Gas', async (t) => {
 	const f = fixture(t)

@@ -295,6 +295,13 @@ export function clGasCapRefusal(reservation: ClReservation): SignerError {
 	})
 }
 
+export const CL_GAS_LIMIT_REFUSAL_MESSAGE = 'CL batch exceeds the policy gas limit; submit smaller batches'
+export function clGasLimitRefusal(reservation: ClReservation): SignerError {
+	return new SignerError(ErrorCode.POLICY_DENIED, CL_GAS_LIMIT_REFUSAL_MESSAGE, {
+		reason: 'gas_limit_exceeded', paymentKey: reservation.paymentKey, requestFingerprint: reservation.fingerprint,
+	})
+}
+
 export function clSourceRows(data: string, source: unknown): Row[] {
 	if (!Array.isArray(source) || source.length < 1 || source.length > 29) throw refusal('format', 'CL source rows are required')
 	try {
@@ -359,7 +366,11 @@ export function initializeClAdmission(dataDir: string, config: ClAdmissionInitCo
 			CREATE TABLE blocked_sources (block_number INTEGER PRIMARY KEY);
 			CREATE TABLE migrated_holds (event_key TEXT PRIMARY KEY, tx_hash TEXT, FOREIGN KEY(event_key) REFERENCES events(event_key));
 			CREATE TABLE request_nonces (nonce TEXT PRIMARY KEY, signed_at INTEGER NOT NULL);
-			CREATE TABLE skipped_events (event_key TEXT PRIMARY KEY, tx_hash TEXT NOT NULL, FOREIGN KEY(event_key) REFERENCES events(event_key));`)
+			CREATE TABLE skipped_events (event_key TEXT PRIMARY KEY, tx_hash TEXT NOT NULL, FOREIGN KEY(event_key) REFERENCES events(event_key));
+			CREATE TABLE cl_gas_limit_refusals (client TEXT NOT NULL, payment_key TEXT NOT NULL, child_id TEXT NOT NULL,
+				request_fingerprint TEXT NOT NULL, event_keys TEXT NOT NULL, PRIMARY KEY(client,payment_key,child_id));
+			CREATE TABLE cl_gas_limit_refusal_schema (enabled INTEGER NOT NULL CHECK(enabled=1));
+			INSERT INTO cl_gas_limit_refusal_schema VALUES(1);`)
 		db.prepare('INSERT INTO identity VALUES (?,?,?,?,?,?)').run(config.ledgerId, CL_REWARD_WEI.toString(), null, instanceId, null,
 			mode === 'new' ? 'ready-new' : 'pending-import')
 		db.exec('COMMIT')
@@ -501,9 +512,6 @@ export const CL_FAILURE_REASON_MAX = 200
 /** The last failure of a parent. `hash` is present only for a failure that has a transaction. */
 export type ClFailureNote = { hash?: string; reason: string; at: number }
 
-/** The message prefixes of the STOP observation refusals. The send path raises them with no reason, so the message is what names them. */
-const CL_STOP_MESSAGE_PREFIXES = ['Claim STOP', 'CL STOP', 'CL route or STOP'] as const
-
 /**
  * The reason a settlement failure records, or undefined when the error is not a failure of the parent. Only a refusal (POLICY_DENIED) is one:
  * gas price, rate, budget and STOP observation waits are retried in the cluster and never reach the record.
@@ -512,10 +520,8 @@ export function clParentFailureReason(error: unknown): string | undefined {
 	if (!(error instanceof SignerError) || error.code !== ErrorCode.POLICY_DENIED) return undefined
 	const reason = (error.data as { reason?: unknown } | undefined)?.reason
 	// A STOP observation failure met in the background is a wait: the parent is retried, and nothing is recorded.
-	if (reason === 'stop') return undefined
+	if (reason === 'stop' || reason === 'gas_limit_exceeded') return undefined
 	if (typeof reason === 'string') return reason
-	// A STOP observation failure met on the send path carries no reason, but its message names the observation: the same wait.
-	if (CL_STOP_MESSAGE_PREFIXES.some((prefix) => error.message.startsWith(prefix))) return undefined
 	return error.message
 }
 
@@ -581,6 +587,38 @@ export class ClAdmission {
 					!/^[0-9a-f]{64}$/.test(marker[0].digest) || marker[0].digest !== config.checkpointSha256) {
 					throw new Error('CL admission legacy identity binding is not complete')
 				}
+			}
+			if (!this.importMode) {
+				const integrity = this.db.prepare('PRAGMA integrity_check').get() as { integrity_check?: string } | undefined
+				if (integrity?.integrity_check !== 'ok') throw new Error('CL admission ledger integrity check failed')
+				const hasRefusalTable = migrationTables.has('cl_gas_limit_refusals')
+				const hasActivationMarker = migrationTables.has('cl_gas_limit_refusal_schema')
+				if (hasActivationMarker && !hasRefusalTable) throw new Error('CL gas-limit refusal evidence table is missing after S6 activation')
+				if (!hasActivationMarker) {
+					// No marker and no table is a genuine pre-S6 ledger. A table without the marker is preserved, never cleared.
+					// Recheck under the SQLite writer lock so concurrent first-open upgrades remain idempotent.
+					this.db.exec('BEGIN IMMEDIATE')
+					try {
+						const lockedTables = new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((row) => row.name))
+						const lockedHasRefusalTable = lockedTables.has('cl_gas_limit_refusals')
+						const lockedHasActivationMarker = lockedTables.has('cl_gas_limit_refusal_schema')
+						if (lockedHasActivationMarker && !lockedHasRefusalTable) throw new Error('CL gas-limit refusal evidence table is missing after S6 activation')
+						if (!lockedHasRefusalTable) this.db.exec('CREATE TABLE IF NOT EXISTS cl_gas_limit_refusals (client TEXT NOT NULL, payment_key TEXT NOT NULL, child_id TEXT NOT NULL, request_fingerprint TEXT NOT NULL, event_keys TEXT NOT NULL, PRIMARY KEY(client,payment_key,child_id))')
+						if (!lockedHasActivationMarker) {
+							this.db.exec('CREATE TABLE IF NOT EXISTS cl_gas_limit_refusal_schema (enabled INTEGER NOT NULL CHECK(enabled=1))')
+							this.db.prepare('INSERT INTO cl_gas_limit_refusal_schema VALUES(1)').run()
+						}
+						this.db.exec('COMMIT')
+					} catch (error) {
+						try { this.db.exec('ROLLBACK') } catch { /* preserve the original migration failure */ }
+						throw error
+					}
+				}
+				const markers = this.db.prepare('SELECT enabled FROM cl_gas_limit_refusal_schema').all() as { enabled: number }[]
+				if (markers.length !== 1 || markers[0]?.enabled !== 1) throw new Error('CL gas-limit refusal activation marker is malformed')
+				const columns = this.db.prepare('PRAGMA table_info(cl_gas_limit_refusals)').all() as { name: string; pk: number }[]
+				if (columns.map((column) => column.name).join(',') !== 'client,payment_key,child_id,request_fingerprint,event_keys' ||
+					columns.map((column) => column.pk).join(',') !== '1,2,3,0,0') throw new Error('CL gas-limit refusal schema is incompatible')
 			}
 		} catch (error) {
 			this.db.close()
@@ -737,6 +775,7 @@ export class ClAdmission {
 			const prior = this.prior(reservation)
 			if (prior) {
 				if (!this.jobOwned(reservation.client, reservation.paymentKey)) throw refusal('key_conflict', 'CL key belongs to a legacy signer request')
+				if (this.allGasLimitRefused(reservation)) throw clGasLimitRefusal(reservation)
 				this.requeueTerminalChildren(reservation)
 				return
 			}
@@ -837,6 +876,168 @@ export class ClAdmission {
 			}
 			return true
 		})
+	}
+
+	/** Durable handoff evidence. Settlement rows and the held child transition commit atomically; withdrawal uses child_id='' for the whole request. */
+	recordGasLimitRefusal(reservation: ClReservation, eventKeys: readonly string[]): boolean {
+		return this.write(() => {
+			const childId = reservation.childId ?? ''
+			const normalized = eventKeys.map((key) => key.toLowerCase())
+			if (normalized.some((key) => !/^0x[0-9a-f]{64}$/.test(key)) || new Set(normalized).size !== normalized.length) {
+				throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit refusal event keys are malformed')
+			}
+			const existing = this.db.prepare('SELECT request_fingerprint,event_keys FROM cl_gas_limit_refusals WHERE client=? AND payment_key=? AND child_id=?')
+				.get(reservation.client,reservation.paymentKey,childId) as { request_fingerprint: string; event_keys: string } | undefined
+			if (existing) {
+				if (existing.request_fingerprint !== reservation.fingerprint || existing.event_keys !== JSON.stringify(normalized)) {
+					throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit refusal conflicts with durable evidence')
+				}
+				if (childId) {
+					const verified = this.gasLimitRefusals(reservation.client,reservation.paymentKey,reservation.fingerprint)
+					if (!verified.some((group) => JSON.stringify(group.eventKeys) === JSON.stringify(normalized))) {
+						throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit refusal durable child evidence is inconsistent')
+					}
+				} else if (normalized.length !== 0) {
+					throw new SignerError(ErrorCode.UPSTREAM, 'CL withdrawal gas-limit refusal must bind the entire request')
+				}
+				return true
+			}
+			if (reservation.childId) {
+				const parent = this.db.prepare('SELECT r.fingerprint,j.payload FROM requests r JOIN jobs j USING(client,payment_key) WHERE r.client=? AND r.payment_key=?')
+					.get(reservation.client,reservation.paymentKey) as { fingerprint: string; payload: string } | undefined
+				const row = this.db.prepare('SELECT indexes,state FROM children WHERE client=? AND payment_key=? AND child_id=?')
+					.get(reservation.client,reservation.paymentKey,reservation.childId) as { indexes: string; state: string } | undefined
+				if (!parent || parent.fingerprint !== reservation.fingerprint || !row || row.state !== 'queued') return false
+				const indexes = JSON.parse(row.indexes) as number[]
+				if (indexes.length < 2 || childKey(reservation.paymentKey,indexes) !== reservation.childId) return false
+				const call = JSON.parse(parent.payload) as ClJobCall
+				if (clJobFingerprint(call) !== reservation.fingerprint) return false
+				const [, , allKeys] = decodePayment(call.data)
+				const expected = indexes.map((index) => String(allKeys[index]).toLowerCase())
+				if (JSON.stringify(expected) !== JSON.stringify(normalized)) return false
+				this.db.prepare('INSERT INTO cl_gas_limit_refusals VALUES (?,?,?,?,?)')
+					.run(reservation.client,reservation.paymentKey,childId,reservation.fingerprint,JSON.stringify(normalized))
+				const changed = this.db.prepare("UPDATE children SET state='held',wallet=NULL,nonce=NULL,hash=NULL WHERE client=? AND payment_key=? AND child_id=? AND state='queued'")
+					.run(reservation.client,reservation.paymentKey,reservation.childId)
+				if (changed.changes !== 1) throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit child changed during durable closure')
+				return true
+			}
+			if (normalized.length !== 0) throw new SignerError(ErrorCode.UPSTREAM, 'CL withdrawal gas-limit refusal must bind the entire request')
+			this.db.prepare('INSERT INTO cl_gas_limit_refusals VALUES (?,?,?,?,?)')
+				.run(reservation.client,reservation.paymentKey,'',reservation.fingerprint,'[]')
+			return true
+		})
+	}
+
+	private allGasLimitRefused(reservation: ClReservation): boolean {
+		const events = this.db.prepare('SELECT event_key FROM events WHERE client=? AND payment_key=?')
+			.all(reservation.client,reservation.paymentKey) as { event_key: string }[]
+		if (!events.length) return false
+		const refusals = this.gasLimitRefusals(reservation.client,reservation.paymentKey,reservation.fingerprint)
+		const refused = new Set(refusals.flatMap((row) => row.eventKeys))
+		return events.every((row) => refused.has(row.event_key.toLowerCase()))
+	}
+
+	gasLimitRefusals(client: string, paymentKey: string, fingerprint: string): { code: number; reason: 'gas_limit_exceeded'; eventKeys: string[] }[] {
+		const rows = this.db.prepare("SELECT child_id,event_keys,request_fingerprint FROM cl_gas_limit_refusals WHERE client=? AND payment_key=? AND child_id<>'' ORDER BY rowid")
+			.all(client,paymentKey) as { child_id: string; event_keys: string; request_fingerprint: string }[]
+		if (!rows.length) return []
+		const parent = this.db.prepare('SELECT r.fingerprint,j.payload FROM requests r JOIN jobs j USING(client,payment_key) WHERE r.client=? AND r.payment_key=?')
+			.get(client,paymentKey) as { fingerprint: string; payload: string } | undefined
+		if (!parent || parent.fingerprint !== fingerprint) throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit proof has no matching durable parent')
+		const call = JSON.parse(parent.payload) as ClJobCall
+		if (clJobFingerprint(call) !== fingerprint) throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit proof parent fingerprint is inconsistent')
+		const [, , allKeys] = decodePayment(call.data)
+		const expectedKeys = allKeys.map((key: unknown) => String(key).toLowerCase())
+		const seen = new Set<string>()
+		return rows.map((marker) => {
+			let eventKeys: string[]
+			let indexes: number[]
+			try {
+				if (marker.request_fingerprint !== fingerprint) throw new Error('gas-limit refusal fingerprint does not match')
+				eventKeys = JSON.parse(marker.event_keys) as string[]
+				const child = this.db.prepare('SELECT indexes,state,hash FROM children WHERE client=? AND payment_key=? AND child_id=?')
+					.get(client,paymentKey,marker.child_id) as { indexes: string; state: string; hash: string | null } | undefined
+				if (!child || child.state !== 'held' || child.hash !== null) throw new Error('closed child no longer matches refusal')
+				indexes = JSON.parse(child.indexes) as number[]
+				if (indexes.length < 2 || childKey(paymentKey,indexes) !== marker.child_id ||
+					JSON.stringify(indexes.map((index) => expectedKeys[index])) !== JSON.stringify(eventKeys) ||
+					eventKeys.some((key: unknown) => typeof key !== 'string' || seen.has(key) ||
+						this.db.prepare('SELECT 1 FROM paid_events WHERE event_key=? UNION ALL SELECT 1 FROM skipped_events WHERE event_key=? LIMIT 1').get(key,key) !== undefined)) {
+					throw new Error('refusal rows do not match the current held child')
+				}
+			} catch {
+				throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit proof does not match durable uncompleted child evidence')
+			}
+			for (const key of eventKeys) seen.add(key)
+			return { code: ErrorCode.POLICY_DENIED, reason: 'gas_limit_exceeded', eventKeys }
+		})
+	}
+
+	gasLimitRefusalJobs(): ClJobChild[] {
+		const rows = this.db.prepare(`SELECT r.client,r.payment_key,r.fingerprint,j.payload,c.child_id,c.indexes
+			FROM cl_gas_limit_refusals g JOIN requests r USING(client,payment_key) JOIN jobs j USING(client,payment_key)
+			JOIN children c ON c.client=g.client AND c.payment_key=g.payment_key AND c.child_id=g.child_id
+			WHERE g.child_id<>'' ORDER BY g.rowid`).all() as {
+			client: string; payment_key: string; fingerprint: string; payload: string; child_id: string; indexes: string
+		}[]
+		return rows.map((row) => {
+			const child: ClJobChild = {
+				client: row.client, paymentKey: row.payment_key, fingerprint: row.fingerprint, childId: row.child_id,
+				indexes: JSON.parse(row.indexes) as number[], call: JSON.parse(row.payload) as ClJobCall,
+			}
+			const groups = this.gasLimitRefusals(child.client,child.paymentKey,child.fingerprint)
+			if (!groups.some((group) => JSON.stringify(group.eventKeys) === JSON.stringify(this.childPayees(child).map((payee) => payee.eventKey)))) {
+				throw new SignerError(ErrorCode.UPSTREAM,'CL gas-limit recovery intent lacks matching durable child evidence')
+			}
+			return child
+		})
+	}
+
+	gasLimitRefusalIntentOutcomeByChild(childId: string): 'committed' | 'not-committed' | 'unknown' {
+		const parent = this.db.prepare('SELECT c.client,c.payment_key,r.fingerprint FROM children c JOIN requests r USING(client,payment_key) WHERE c.child_id=? LIMIT 1')
+			.get(childId) as { client: string; payment_key: string; fingerprint: string } | undefined
+		if (!parent) return 'unknown'
+		return this.gasLimitRefusalIntentOutcome(parent.client,parent.payment_key,childId,parent.fingerprint)
+	}
+
+	gasLimitRefusalIntentOutcome(client: string, paymentKey: string, childId: string, fingerprint: string): 'committed' | 'not-committed' | 'unknown' {
+		const marker = this.db.prepare('SELECT request_fingerprint,event_keys FROM cl_gas_limit_refusals WHERE client=? AND payment_key=? AND child_id=?')
+			.get(client,paymentKey,childId) as { request_fingerprint: string; event_keys: string } | undefined
+		if (marker) {
+			if (marker.request_fingerprint !== fingerprint) return 'unknown'
+			try {
+				const groups = this.gasLimitRefusals(client,paymentKey,fingerprint)
+				const keys = JSON.parse(marker.event_keys) as string[]
+				return groups.some((group) => JSON.stringify(group.eventKeys) === JSON.stringify(keys)) ? 'committed' : 'unknown'
+			} catch { return 'unknown' }
+		}
+		const parent = this.db.prepare(`SELECT r.fingerprint,j.payload,c.indexes,c.state,c.hash FROM requests r JOIN jobs j USING(client,payment_key)
+			JOIN children c ON c.client=r.client AND c.payment_key=r.payment_key AND c.child_id=? WHERE r.client=? AND r.payment_key=?`)
+			.get(childId,client,paymentKey) as { fingerprint: string; payload: string; indexes: string; state: string; hash: string | null } | undefined
+		if (!parent || parent.fingerprint !== fingerprint || parent.state !== 'queued' || parent.hash !== null) return 'unknown'
+		try {
+			const call = JSON.parse(parent.payload) as ClJobCall
+			const indexes = JSON.parse(parent.indexes) as number[]
+			return clJobFingerprint(call) === fingerprint && indexes.length > 1 && childKey(paymentKey,indexes) === childId ? 'not-committed' : 'unknown'
+		} catch { return 'unknown' }
+	}
+
+	gasLimitWithdrawIntentOutcome(client: string, paymentKey: string, fingerprint: string): 'committed' | 'not-committed' | 'unknown' {
+		const row = this.db.prepare("SELECT request_fingerprint,event_keys FROM cl_gas_limit_refusals WHERE client=? AND payment_key=? AND child_id=''")
+			.get(client,paymentKey) as { request_fingerprint: string; event_keys: string } | undefined
+		if (!row) return 'not-committed'
+		return row.request_fingerprint === fingerprint && row.event_keys === '[]' ? 'committed' : 'unknown'
+	}
+
+	gasLimitWithdrawRefusal(client: string, paymentKey: string, fingerprint?: string): { code: number; reason: 'gas_limit_exceeded'; requestFingerprint: string } | null {
+		const row = fingerprint === undefined
+			? this.db.prepare("SELECT request_fingerprint,event_keys FROM cl_gas_limit_refusals WHERE client=? AND payment_key=? AND child_id='' LIMIT 1").get(client,paymentKey)
+			: this.db.prepare("SELECT request_fingerprint,event_keys FROM cl_gas_limit_refusals WHERE client=? AND payment_key=? AND child_id='' AND request_fingerprint=?").get(client,paymentKey,fingerprint)
+		if (!row) return null
+		const refusal = row as { request_fingerprint: string; event_keys: string }
+		if (refusal.event_keys !== '[]') throw new SignerError(ErrorCode.UPSTREAM,'CL withdrawal gas-limit proof does not bind the entire request')
+		return { code: ErrorCode.POLICY_DENIED, reason: 'gas_limit_exceeded', requestFingerprint: refusal.request_fingerprint }
 	}
 
 	/** Retain any changed beneficiary without blocking independently verified siblings. */

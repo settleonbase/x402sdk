@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { Interface, JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, keccak256, toUtf8Bytes, type TransactionReceipt, type TransactionRequest } from 'ethers'
+import { Interface, JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, keccak256, toQuantity, toUtf8Bytes, type TransactionReceipt, type TransactionRequest } from 'ethers'
 import { randomBytes } from 'node:crypto'
 import { canonicalHash } from './canonical'
 import { CL_SCOPE, scopeOf, type ClScopeStop, type ScopeCoverage, type ScopeWork } from './clScopeStop'
@@ -97,12 +97,40 @@ export type SendRequest = {
 	args?: string[]
 	/** Skip eth_call simulation (plain value transfers from the gas keeper). */
 	skipSimulation?: boolean
+	/** Internal-only: CL signing simulations intentionally omit the policy gas cap. Never serialized or included in request identity. */
+	uncappedSimulation?: boolean
+	/** Internal-only: multi-row CL withdrawal comparison metadata. */
+	clWithdrawBatchCount?: number
+	clRequestFingerprint?: string
 	/** Internal-only: do not run the post-sign wallet check for the check's own PM transfer. */
 	skipPostSignCheck?: boolean
 	/** Internal-only preflight assertion used by fixed, reviewed PM send flows. */
 	expectedNonce?: number
 	/** Internal-only, canonical-header-derived EIP-1559 fees for the fixed Lab initial-Gas route. */
 	fixedEip1559Fees?: { baseFeePerGas: bigint; maxPriorityFeePerGas: bigint; maxFeePerGas: bigint }
+}
+
+export type VerifiedClWithdrawGasRefusal = Readonly<{
+	client: string
+	paymentKey: string
+	requestFingerprint: string
+	rowCount: number
+}>
+type ClWithdrawRefusalRegistration = { evidence: VerifiedClWithdrawGasRefusal; request: SendRequest; attempt: object }
+const clWithdrawGasRefusals = new WeakMap<SignerError, ClWithdrawRefusalRegistration>()
+
+export function verifiedClWithdrawGasRefusal(error: unknown): VerifiedClWithdrawGasRefusal | undefined {
+	if (!(error instanceof SignerError)) return undefined
+	const registration = clWithdrawGasRefusals.get(error)
+	if (!registration || !registration.attempt || typeof registration.attempt !== 'object') return undefined
+	const { evidence, request } = registration
+	const data = error.data && typeof error.data === 'object' ? error.data as { reason?: unknown; paymentKey?: unknown; requestFingerprint?: unknown } : undefined
+	if (error.code !== ErrorCode.POLICY_DENIED || data?.reason !== 'gas_limit_exceeded' ||
+		request.client !== evidence.client || request.idempotencyKey !== evidence.paymentKey ||
+		request.clRequestFingerprint !== evidence.requestFingerprint || request.clWithdrawBatchCount !== evidence.rowCount ||
+		data.paymentKey !== evidence.paymentKey || data.requestFingerprint !== evidence.requestFingerprint ||
+		!Number.isSafeInteger(evidence.rowCount) || evidence.rowCount <= 1) return undefined
+	return evidence
 }
 
 export type TxStatus = 'sent' | 'mined' | 'reverted' | 'stuck' | 'rejected' | 'cancelled'
@@ -216,6 +244,61 @@ export function claimFirstObservationTicket(req: Pick<SendRequest, 'array' | 'ch
 
 const BUMP_NUM = 1125n
 const BUMP_DEN = 1000n
+
+function withdrawalRevertData(error: unknown): 'absent' | 'empty' | 'nonempty' | 'invalid' {
+	if (!error || typeof error !== 'object') return 'invalid'
+	const outer = error as { info?: unknown; error?: unknown; data?: unknown }
+	const infoError = outer.info && typeof outer.info === 'object' ? (outer.info as { error?: unknown }).error : undefined
+	const candidates = [infoError, outer.error, outer]
+	let sawEmpty = false
+	for (const candidate of candidates) {
+		if (!candidate || typeof candidate !== 'object') continue
+		const data = (candidate as { data?: unknown }).data
+		if (data === undefined) continue
+		if (data === '0x') { sawEmpty = true; continue }
+		if (typeof data !== 'string' || !/^0x(?:[0-9a-fA-F]{2})+$/.test(data)) return 'invalid'
+		return 'nonempty'
+	}
+	return sawEmpty ? 'empty' : 'absent'
+}
+
+function withdrawalHasStructuredExecutionFailure(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return false
+	const outer = error as { info?: unknown; error?: unknown }
+	const infoError = outer.info && typeof outer.info === 'object' ? (outer.info as { error?: unknown }).error : undefined
+	const nested = [infoError, outer.error].filter((candidate): candidate is object => candidate !== null && typeof candidate === 'object')
+	// An ethers CALL_EXCEPTION wrapper cannot overrule a concrete RPC/internal error carried inside it.
+	if (nested.some((candidate) => {
+		const code = (candidate as { code?: unknown }).code
+		return code !== undefined && code !== 'CALL_EXCEPTION'
+	})) return false
+	return [infoError, outer.error, error].some((candidate) => candidate !== null && typeof candidate === 'object' &&
+		(candidate as { code?: unknown }).code === 'CALL_EXCEPTION')
+}
+
+function validRpcQuantity(value: unknown): value is string {
+	return typeof value === 'string' && /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$/.test(value)
+}
+
+function validEthCallResult(result: unknown): result is string {
+	return typeof result === 'string' && /^0x(?:[0-9a-fA-F]{2})*$/.test(result)
+}
+
+function rpcFailureDetails(error: unknown): Record<string, unknown> {
+	if (!error || typeof error !== 'object') return {}
+	const outer = error as { info?: unknown; error?: unknown; code?: unknown; data?: unknown }
+	const candidates = [outer.info && typeof outer.info === 'object' ? (outer.info as { error?: unknown }).error : undefined, outer.error, error]
+	for (const candidate of candidates) {
+		if (!candidate || typeof candidate !== 'object') continue
+		const detail = candidate as { code?: unknown; data?: unknown }
+		const code = detail.code
+		const data = detail.data
+		if ((typeof code === 'string' || typeof code === 'number') && typeof data === 'string' && /^0x(?:[0-9a-fA-F]{2})*$/.test(data)) {
+			return { rpcCode: code, revertData: data }
+		}
+	}
+	return {}
+}
 
 export class TxManager {
 	private chains = new Map<number, ChainCtx>()
@@ -427,9 +510,12 @@ export class TxManager {
 		return [...this.records.values()].filter((r) => !r.rewardLib).sort((a, b) => b.lastSentAt - a.lastSentAt).slice(0, limit)
 	}
 
-	async estimateClGas(request: SendRequest, candidates: readonly string[]): Promise<{ limits: ReadonlyMap<string, bigint>; allOverCap: boolean }> {
-		const ceiling = request.gasLimit
-		if (ceiling === undefined || ceiling <= 0n) throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL gas ceiling is required')
+	async estimateClGas(request: SendRequest, candidates: readonly string[]): Promise<{
+		limits: ReadonlyMap<string, bigint>; allOverCap: boolean; allEstimateFailed?: boolean; failureReason?: string; failedCandidates?: number
+	}> {
+		const configured = request.gasLimit
+		if (configured === undefined || configured <= 0n) throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL gas ceiling is required')
+		const ceiling = request.maxGas !== undefined && request.maxGas < configured ? request.maxGas : configured
 		const provider = this.chain(request.chainId).provider
 		const observations = await Promise.allSettled(candidates.map(async (from) => {
 			const estimate = await provider.estimateGas({ from, to: request.to, data: request.data, value: request.value, chainId: request.chainId })
@@ -437,12 +523,23 @@ export class TxManager {
 			return [getAddress(from), (estimate * 120n) / 100n + 50_000n] as const
 		}))
 		const eligible = new Map<string, bigint>()
+		const failures: string[] = []
+		let allSuccessful = candidates.length > 0
 		for (const observation of observations) {
-			if (observation.status !== 'fulfilled') continue
+			if (observation.status !== 'fulfilled') {
+				allSuccessful = false
+				failures.push(errorMessage(observation.reason))
+				continue
+			}
 			const [from, limit] = observation.value
-			if (limit <= ceiling && (request.maxGas === undefined || limit <= request.maxGas)) eligible.set(from, limit)
+			if (limit <= ceiling) eligible.set(from, limit)
 		}
-		return { limits: eligible, allOverCap: !eligible.size && observations.length > 0 && observations.every((observation) => observation.status === 'fulfilled') }
+		return {
+			limits: eligible,
+			allOverCap: allSuccessful && observations.length > 0 && observations.every((observation) => observation.status === 'fulfilled' && observation.value[1] > ceiling),
+			allEstimateFailed: candidates.length > 0 && failures.length === candidates.length,
+			...(failures.length ? { failureReason: failures.join('; ').slice(0, 200), failedCandidates:failures.length } : {}),
+		}
 	}
 
 	getTrustedTransaction(client: string, key: string): TxRecord | undefined {
@@ -450,10 +547,53 @@ export class TxManager {
 		return this.get({ client, idempotencyKey: key })
 	}
 
+	clWithdrawGasRefusalIntentOutcome(client: string, paymentKey: string, fingerprint: string): 'committed' | 'not-committed' | 'unknown' {
+		try { return this.clAdmission?.gasLimitWithdrawIntentOutcome(client,paymentKey,fingerprint) ?? 'unknown' }
+		catch { return 'unknown' }
+	}
+
+	clWithdrawGasRefusalState(client: string, paymentKey: string, fingerprint: string): 'closed' | 'open' | 'unknown' {
+		const outcome = this.clWithdrawGasRefusalIntentOutcome(client,paymentKey,fingerprint)
+		if (outcome === 'committed') return 'closed'
+		if (outcome === 'unknown') return 'unknown'
+		try {
+			if (this.clStop?.hasIntent('cl-withdraw-gas-refusal:' + paymentKey)) return 'unknown'
+		} catch { return 'unknown' }
+		return 'open'
+	}
+
 	canCloseClGas(reservation: ClReservation): boolean {
 		const key = reservation.childId ?? reservation.paymentKey
-		return this.clJournalTrusted && !this.get({ client: reservation.client, idempotencyKey: key }) &&
-			!this.clTicketForPayment(reservation.client, key)
+		const scope = idempotencyScopeId(reservation.client, key)
+		return this.clJournalTrusted && !this.pending.has(scope) && !this.keyLocks.has(scope) &&
+			!this.get({ client: reservation.client, idempotencyKey: key }) && !this.clTicketForPayment(reservation.client, key)
+	}
+
+	private assertNoDurableGasRefusal(req: SendRequest): void {
+		if (!req.clReservation && !req.clRequestFingerprint) return
+		if (!this.clAdmission) throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal ledger is unavailable',{ clGasRefusalPending:true })
+		try {
+			if (req.clReservation) {
+				if (!req.clReservation.childId || this.clAdmission.childPayees(req.clReservation).length < 2) return
+				const outcome = this.clAdmission.gasLimitRefusalIntentOutcome(req.clReservation.client,req.clReservation.paymentKey,req.clReservation.childId ?? '',req.clReservation.fingerprint)
+				if (outcome === 'unknown') throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal status is unreadable or inconsistent',{ clGasRefusalPending:true })
+				if (outcome === 'committed') throw new SignerError(ErrorCode.POLICY_DENIED,'CL batch was durably closed for gas-limit refusal',{ reason:'gas_limit_exceeded',gasLimitRefusal:true,paymentKey:req.idempotencyKey,requestFingerprint:req.clReservation.fingerprint })
+				return
+			}
+			const paymentKey = req.idempotencyKey ?? ''
+			const fingerprint = req.clRequestFingerprint ?? ''
+			const state = this.clWithdrawGasRefusalState(req.client,paymentKey,fingerprint)
+			if (state === 'unknown') throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal intent is unresolved; the original key must wait',{ clGasRefusalPending:true })
+			if (state === 'open') return
+			const refusal = this.clAdmission.gasLimitWithdrawRefusal(req.client,paymentKey)
+			if (!refusal || refusal.requestFingerprint !== fingerprint) throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal evidence is inconsistent',{ clGasRefusalPending:true })
+			throw new SignerError(ErrorCode.POLICY_DENIED,'CL withdrawal was durably closed for gas-limit refusal',{ reason:'gas_limit_exceeded',gasLimitRefusal:true,paymentKey,requestFingerprint:refusal.requestFingerprint })
+		} catch (error) {
+			if (error instanceof SignerError && (error.data as { reason?: unknown } | undefined)?.reason === 'gas_limit_exceeded') throw error
+			if (error instanceof SignerError && (error.data as { reason?: unknown } | undefined)?.reason === 'key_conflict') throw error
+			if (error instanceof SignerError && (error.data as { clGasRefusalPending?: unknown } | undefined)?.clGasRefusalPending === true) throw error
+			throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal status could not be verified',{ clGasRefusalPending:true })
+		}
 	}
 
 	stuck(): TxRecord[] {
@@ -840,7 +980,7 @@ export class TxManager {
 			}
 		}
 		const key = req.idempotencyKey
-		if (!key) return this.doSend(req, work)
+		if (!key) return this.doSend(req, work, undefined, Object.freeze({}))
 		const scope = idempotencyScopeId(req.client, key)
 		const fingerprint = requestFingerprint(req)
 		const ticketForKey = this.clTicketForPayment(req.client, key)
@@ -862,7 +1002,7 @@ export class TxManager {
 		if (req.clReservation && existing && (existing.clReservation?.fingerprint !== req.clReservation.fingerprint ||
 			((existing.status === 'reverted' || existing.status === 'rejected' || existing.status === 'cancelled') && !clRetryableTerminal) ||
 			(clRetryableTerminal && existing.requestHash !== undefined && existing.requestHash !== fingerprint))) {
-			throw new SignerError(ErrorCode.UPSTREAM, 'CL request has unresolved or terminal previously signed history')
+			throw new SignerError(ErrorCode.UPSTREAM, 'CL request has unresolved or terminal previously signed history', { clFailureKind: 'S3_PENDING' })
 		}
 		const existingCanReply = existing && existing.status !== 'reverted' && existing.status !== 'rejected' && existing.status !== 'cancelled'
 		if (existing && (existingCanReply || (req.ticketRef !== undefined && existing.requestHash !== undefined))) {
@@ -912,6 +1052,7 @@ export class TxManager {
 		}
 		// A known reverted or rejected record with the exact request digest can follow the existing retry path.
 		const attempt = ticket ? this.openClAttempt(ticket) : undefined
+		const refusalAttempt = Object.freeze({})
 		let resolveInflight!: (value: SendResult) => void
 		let rejectInflight!: (reason: unknown) => void
 		const promise = new Promise<SendResult>((resolve, reject) => {
@@ -920,7 +1061,7 @@ export class TxManager {
 		})
 		void promise.catch(() => undefined)
 		this.pending.set(scope, { fingerprint, promise })
-		const run = this.doSend(req, work, attempt)
+		const run = this.doSend(req, work, attempt, refusalAttempt)
 		void run.then(resolveInflight, rejectInflight)
 		try {
 			const result = await run
@@ -941,7 +1082,7 @@ export class TxManager {
 		}
 	}
 
-	private async doSend(req: SendRequest, work?: ScopeWork, attempt?: ClAttempt): Promise<SendResult> {
+	private async doSend(req: SendRequest, work?: ScopeWork, attempt?: ClAttempt, refusalAttempt: object = Object.freeze({})): Promise<SendResult> {
 		const ctx = this.chain(req.chainId)
 		const reservation = `reserve:${Math.random().toString(36).slice(2)}`
 		const from = await this.reserveKey(req, reservation)
@@ -953,10 +1094,18 @@ export class TxManager {
 			if (req.clReservation && gasLimit === undefined) {
 				throw new SignerError(ErrorCode.UPSTREAM, 'selected CL wallet lacks an accepted gas estimate', { preSignWallet: from })
 			}
+			this.assertNoDurableGasRefusal(req)
+			let comparisonSimulated = false
+			if (req.clWithdrawBatchCount !== undefined && req.clWithdrawBatchCount > 1) {
+				const comparison = await this.simulateClWithdrawGasComparison(ctx, req, from, gasLimit!, refusalAttempt)
+				comparisonSimulated = comparison === 'simulation-completed'
+			}
 			try {
-				if (!req.skipSimulation) await this.simulate(ctx, { ...base, gasLimit })
+				if (!req.skipSimulation && !comparisonSimulated) {
+					await this.simulate(ctx, { ...base, ...(!req.uncappedSimulation && gasLimit !== undefined ? { gasLimit } : {}) })
+				}
 			} catch (error) {
-				if (req.clReservation && error instanceof SignerError) throw new SignerError(error.code, error.message, { preSignWallet: from })
+				if (req.clReservation || req.clWithdrawBatchCount !== undefined || req.clRequestFingerprint) throw this.clSigningFailure(error, from, 'simulation')
 				throw error
 			}
 			if (gasLimit === undefined) {
@@ -969,7 +1118,14 @@ export class TxManager {
 			if (req.maxGas !== undefined && gasLimit > req.maxGas) {
 				throw new SignerError(ErrorCode.POLICY_DENIED, `gas ${gasLimit} above policy max ${req.maxGas}`)
 			}
-			const fees = await this.fees(ctx, req.maxGasPriceWei, req.fixedEip1559Fees)
+			let fees: { type: number; gasPrice?: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint }
+			try { fees = await this.fees(ctx, req.maxGasPriceWei, req.fixedEip1559Fees) }
+			catch (error) {
+				if ((req.clReservation || req.clWithdrawBatchCount !== undefined || req.clRequestFingerprint) && error instanceof SignerError && error.code === ErrorCode.UPSTREAM) {
+					throw this.clSigningFailure(error, from, 'fee-data')
+				}
+				throw error
+			}
 			const priceForBudget = fees.maxFeePerGas ?? fees.gasPrice ?? 0n
 			const budgetCost = gasLimit * priceForBudget
 			const worstCaseWei = gasLimit * priceForBudget + req.value
@@ -977,7 +1133,9 @@ export class TxManager {
 			try {
 				balance = await ctx.provider.getBalance(from)
 			} catch (e) {
-				throw new SignerError(ErrorCode.UPSTREAM, `balance read failed: ${errorMessage(e)}`)
+				const failure = new SignerError(ErrorCode.UPSTREAM, `balance read failed: ${errorMessage(e)}`)
+				if (req.clReservation || req.clWithdrawBatchCount !== undefined || req.clRequestFingerprint) throw this.clSigningFailure(failure, from, 'balance-read')
+				throw failure
 			}
 			// The observer sees the balance this signing read found, before the worst-case check. Its failure is contained and never blocks the payment.
 			try {
@@ -1002,14 +1160,14 @@ export class TxManager {
 					value: req.value.toString(),
 				})
 				this.alerter.send('warn', `gas-skip:${from}`, reason)
-				throw new SignerError(ErrorCode.RATE_LIMITED, reason, { preSignWallet: from })
+				throw new SignerError(ErrorCode.RATE_LIMITED, reason, { preSignWallet: from, clFailureKind: 'INSUFFICIENT_BALANCE' })
 			}
 			let budgetHeld = 0n
 			if (req.dailyBudgetWei !== undefined) {
 				const block = this.reserveOrExplain(req.chainId, from, budgetCost, req.dailyBudgetWei)
 				if (block) {
 					this.alerter.send('warn', `budget:${req.chainId}:${from}`, `${block} for ${req.array} ${from}`)
-					throw new SignerError(ErrorCode.RATE_LIMITED, block, { preSignWallet: from })
+					throw new SignerError(ErrorCode.RATE_LIMITED, block, { preSignWallet: from, clFailureKind: 'BUDGET' })
 				}
 				budgetHeld = budgetCost
 			}
@@ -1032,7 +1190,15 @@ export class TxManager {
 							throw new SignerError(ErrorCode.UPSTREAM, 'PM journal nonce floor is newer than Lab initial-Gas preflight; refusing to sign')
 						}
 						st.next = pendingNonce
-					} else if (st.next === null) st.next = await ctx.provider.getTransactionCount(from, 'pending')
+					} else if (st.next === null) {
+						try { st.next = await ctx.provider.getTransactionCount(from, 'pending') }
+						catch (error) {
+							if (req.clReservation || req.clWithdrawBatchCount !== undefined || req.clRequestFingerprint) {
+								throw this.clSigningFailure(new SignerError(ErrorCode.UPSTREAM, `nonce read failed: ${errorMessage(error)}`), from, 'nonce-read')
+							}
+							throw error
+						}
+					}
 					if (st.next < st.floor) st.next = st.floor
 					const nonce = st.next
 					const tx = Transaction.from({
@@ -1047,9 +1213,18 @@ export class TxManager {
 							? { maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas }
 							: { gasPrice: fees.gasPrice }),
 					})
-					await this.checkClStop(req)
+					try { await this.checkClStop(req) }
+					catch (error) {
+						if (!req.clRequestFingerprint && !req.clReservation) throw error
+						const original = error instanceof SignerError ? error : new SignerError(ErrorCode.POLICY_DENIED,errorMessage(error),{ reason:'stop',clFailureKind:'STOP' })
+						const data = original.data && typeof original.data === 'object' ? original.data as Record<string,unknown> : {}
+						throw new SignerError(original.code,original.message,{ ...data,clPreSignStop:true })
+					}
+					this.assertNoDurableGasRefusal(req)
 					if (fixedPoolGrant) await this.confirmPoolNonce(ctx.provider, from, nonce)
 					const persistSigned = (): TxRecord => {
+						// This synchronous callback runs after the effect metadata lock and immediately before any signing-state mutation.
+					this.assertNoDurableGasRefusal(req)
 						if (req.clReservation) {
 							if (!work || !this.clAdmission || !this.clJournalTrusted) {
 								throw new SignerError(ErrorCode.UPSTREAM, 'CL signing journal or scope is unavailable')
@@ -1150,7 +1325,7 @@ export class TxManager {
 		if (first === 'accepted') return
 		if (first === 'absent-reject') {
 			if (rec.clReservation || isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
-				throw new SignerError(ErrorCode.UPSTREAM, 'CL signed transaction remains reserved after broadcast rejection')
+				throw new SignerError(ErrorCode.UPSTREAM, 'CL signed transaction remains reserved after broadcast rejection', { clFailureKind: 'BROADCAST_REJECTED' })
 			}
 			this.abandonRejected(st, rec)
 			throw new SignerError(ErrorCode.UPSTREAM, 'broadcast rejected')
@@ -1166,7 +1341,7 @@ export class TxManager {
 	private async checkClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method' | 'clReservation' | 'data'>): Promise<void> {
 		// A batch withdraw is checked at signing and again at broadcast, like a settlement.
 		if (!request.clReservation && request.method !== 'clPool.addRedeemAdmin' && !isClWithdrawBatchCall(request.chainId, request.to, request.data)) return
-		if (!this.openClStop) throw new SignerError(ErrorCode.POLICY_DENIED, 'CL STOP observation unavailable')
+		if (!this.openClStop) throw new SignerError(ErrorCode.POLICY_DENIED, 'CL STOP observation unavailable',{ reason:'stop',clFailureKind:'STOP' })
 		const lease = this.openClStop(request)
 		try { await lease.recheck() }
 		finally { lease.close() }
@@ -1330,6 +1505,62 @@ export class TxManager {
 			if (Date.now() >= deadline) throw new SignerError(ErrorCode.NO_IDLE_KEY, `all keys of ${req.array} busy`)
 			await sleep(200)
 		}
+	}
+
+	private clSigningFailure(error: unknown, wallet: string, stage: string): SignerError {
+		const original = error instanceof SignerError ? error : new SignerError(ErrorCode.UPSTREAM, errorMessage(error))
+		const data = original.data && typeof original.data === 'object' ? original.data as Record<string, unknown> : {}
+		return new SignerError(original.code, original.message, { ...data, clLastFailure: true, clFailureKind: 'O1', clFailureStage: stage, wallet })
+	}
+
+	private canCloseClWithdrawGasDuringAttempt(req: SendRequest): boolean {
+		const key = req.idempotencyKey
+		if (!key || !this.clJournalTrusted) return false
+		return !this.get({ client:req.client,idempotencyKey:key }) && !this.clTicketForPayment(req.client,key)
+	}
+
+	private async simulateClWithdrawGasComparison(ctx: ChainCtx, req: SendRequest, from: string, ceiling: bigint, attempt: object): Promise<'simulation-completed' | 'resume-original-simulation'> {
+		// This probe is evidence gathering only. Every non-conclusive branch resumes the ordinary
+		// signing simulation with the original key; probe failures are not payment failures.
+		if (!attempt || typeof attempt !== 'object' || ceiling <= 0n || req.maxGas !== ceiling || !req.clRequestFingerprint || !req.idempotencyKey ||
+			typeof req.clWithdrawBatchCount !== 'number' || req.clWithdrawBatchCount <= 1) return 'resume-original-simulation'
+		let snapshot
+		try { snapshot = await ctx.provider.getBlock('latest') } catch { return 'resume-original-simulation' }
+		if (!snapshot || !Number.isSafeInteger(snapshot.number) || snapshot.number < 0 || typeof snapshot.hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(snapshot.hash)) return 'resume-original-simulation'
+		const blockRef = { blockHash: snapshot.hash, requireCanonical: true }
+		const baseRequest = () => ({ from: getAddress(from), to: getAddress(req.to), data: req.data, value: toQuantity(req.value) })
+		let estimateResult: unknown
+		try { estimateResult = await ctx.provider.send('eth_estimateGas', [baseRequest(), blockRef]) } catch { return 'resume-original-simulation' }
+		if (!validRpcQuantity(estimateResult)) return 'resume-original-simulation'
+		const estimate = BigInt(estimateResult)
+		if (estimate <= 0n || estimate <= ceiling) return 'resume-original-simulation'
+
+		const cappedRequest = { ...baseRequest(), gas: toQuantity(ceiling) }
+		let cappedResult: unknown
+		let cappedError: unknown
+		try { cappedResult = await ctx.provider.send('eth_call', [cappedRequest, blockRef]) } catch (error) { cappedError = error }
+		if (cappedError === undefined) return validEthCallResult(cappedResult) ? 'simulation-completed' : 'resume-original-simulation'
+		const revertData = withdrawalRevertData(cappedError)
+		if ((revertData !== 'absent' && revertData !== 'empty') || !withdrawalHasStructuredExecutionFailure(cappedError)) return 'resume-original-simulation'
+
+		const base = estimate > ceiling ? estimate : ceiling
+		const higher = base + (base > 50_000n ? base / 2n : 50_001n)
+		if (higher <= ceiling) return 'resume-original-simulation'
+		let higherResult: unknown
+		try { higherResult = await ctx.provider.send('eth_call', [{ ...baseRequest(), gas: toQuantity(higher) }, blockRef]) }
+		catch { return 'resume-original-simulation' }
+		if (!validEthCallResult(higherResult) || !this.canCloseClWithdrawGasDuringAttempt(req)) return 'resume-original-simulation'
+		const evidence: VerifiedClWithdrawGasRefusal = Object.freeze({
+			client: req.client, paymentKey: req.idempotencyKey, requestFingerprint: req.clRequestFingerprint,
+			rowCount: req.clWithdrawBatchCount,
+		})
+		const refusalData: Record<string,unknown> = {
+			reason: 'gas_limit_exceeded', gasLimitRefusal: true, paymentKey: req.idempotencyKey,
+			requestFingerprint: req.clRequestFingerprint, cappedRevertData: revertData === 'empty' ? '0x' : undefined, estimate: estimateResult,
+		}
+		const refusal = new SignerError(ErrorCode.POLICY_DENIED, 'CL batch exceeds the policy gas limit; submit smaller batches', refusalData)
+		clWithdrawGasRefusals.set(refusal,{ evidence,request:req,attempt })
+		throw refusal
 	}
 
 	private async simulate(ctx: ChainCtx, tx: TransactionRequest): Promise<void> {

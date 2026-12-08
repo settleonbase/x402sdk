@@ -14,7 +14,7 @@ type State = { generation: string; phase: Phase }
 type LockIdentity = { dev: number; ino: number }
 export type ScopeLease = { assertCurrent(): void }
 export type ScopeWork = {
-	effect<T>(key: string, invoke: () => T | Promise<T>, verified?: (result: T) => boolean): Promise<T>
+	effect<T>(key: string, invoke: () => T | Promise<T>, verified?: (result: T) => boolean, resumeExactIntent?: boolean): Promise<T>
 }
 export type ScopeCoverage = { pending: number; unknown: number }
 export type ScopeStatus = {
@@ -197,9 +197,91 @@ export class ClScopeStop {
 		return join(this.intents, createHash('sha256').update(key).digest('hex'))
 	}
 
-	private begin(path: string, generation: string): void {
-		fsyncNew(path, generation)
-		syncDir(this.intents)
+	hasIntent(key: string): boolean {
+		const path = this.intent(key)
+		try { lstatSync(path); return true }
+		catch (error) {
+			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+			throw denied()
+		}
+	}
+
+	pendingIntentKeys(): string[] {
+		this.checkRoot()
+		this.checkDir(this.intents)
+		const keys: string[] = []
+		for (const name of readdirSync(this.intents)) {
+			if (!/^[a-f0-9]{64}$/.test(name)) throw denied()
+			const fd = openSync(join(this.intents,name),READ)
+			try {
+				const st = checkedFile(fd,this.uid)
+				if (st.size === 0 || st.size > 1024) throw denied()
+				const text = readFileSync(fd,'utf8')
+				if (/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(text)) continue
+				const parsed = JSON.parse(text) as Partial<{ generation: string; key: string }>
+				if (!parsed || Object.keys(parsed).sort().join(',') !== 'generation,key' || typeof parsed.generation !== 'string' ||
+					!UUID.test(parsed.generation) || typeof parsed.key !== 'string' || createHash('sha256').update(parsed.key).digest('hex') !== name) throw denied()
+				keys.push(parsed.key)
+			} finally { closeSync(fd) }
+		}
+		return keys
+	}
+
+	async recoverIntent(
+		route: Route,
+		key: string,
+		verify: () => Promise<'committed' | 'not-committed' | 'unknown'> | 'committed' | 'not-committed' | 'unknown',
+	): Promise<'committed' | 'not-committed' | 'unknown'> {
+		if (scopeOf(route) === 'other') return 'unknown'
+		if (!this.initialize) throw denied()
+		const admitted = this.read()
+		const path = this.intent(key)
+		try {
+			const fd = openSync(path,READ)
+			try {
+				const st = checkedFile(fd,this.uid)
+				if (st.size === 0 || st.size > 1024) throw denied()
+				const text = readFileSync(fd,'utf8')
+				if (!UUID.test(text)) {
+					const parsed = JSON.parse(text) as Partial<{ generation: string; key: string }>
+					if (!parsed || Object.keys(parsed).sort().join(',') !== 'generation,key' || parsed.key !== key || !UUID.test(String(parsed.generation))) throw denied()
+				}
+			} finally { closeSync(fd) }
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'unknown'
+			throw denied()
+		}
+		const held = await this.withLock('activity.lock',true,async (assertLock) => {
+			assertLock()
+			const current = this.read()
+			if (current.generation !== admitted.generation) return 'unknown' as const
+			const result = await verify()
+			if (result !== 'unknown') this.completed(path)
+			return result
+		})
+		return held?.value ?? 'unknown'
+	}
+
+	private begin(path: string, generation: string, key: string, resumeExactIntent = false): void {
+		const body = JSON.stringify({ generation, key })
+		try {
+			fsyncNew(path, body)
+			syncDir(this.intents)
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+			if (!resumeExactIntent) throw denied()
+			// An existing intent is resumable only for the exact scope generation and operation key. Never unlink or overwrite unknown evidence.
+			const fd = openSync(path, READ)
+			try {
+				const st = checkedFile(fd, this.uid)
+				if (st.size === 0 || st.size > 1024) throw denied()
+				const text = readFileSync(fd, 'utf8')
+				if (text !== generation) {
+					const parsed = JSON.parse(text) as Partial<{ generation: string; key: string }>
+					if (!parsed || Object.keys(parsed).sort().join(',') !== 'generation,key' || parsed.generation !== generation || parsed.key !== key) throw denied()
+				}
+			} finally { closeSync(fd) }
+		}
 	}
 
 	private completed(path: string): void {
@@ -245,11 +327,11 @@ export class ClScopeStop {
 			}
 			assertOpen()
 			return callback({
-				effect: async <U>(key: string, invoke: () => U | Promise<U>, verified: (value: U) => boolean = () => true) => {
+				effect: async <U>(key: string, invoke: () => U | Promise<U>, verified: (value: U) => boolean = () => true, resumeExactIntent = false) => {
 					const path = this.intent(key)
 					const entered = await this.metadata(() => {
 						assertOpen()
-						this.begin(path, admitted.generation)
+						this.begin(path, admitted.generation, key, resumeExactIntent)
 						// Capture invocation before releasing metadata, without waiting on external IO under it.
 						const pending = Promise.resolve(invoke())
 						void pending.catch(() => undefined)
@@ -322,12 +404,13 @@ export class ClScopeStop {
 				const state = this.read()
 				if (state.phase !== 'acquired' || state.generation !== generation) throw denied()
 			}
-			const path = this.intent('consume:' + generation)
+			const key = 'consume:' + generation
+			const path = this.intent(key)
 			try {
 				assertCurrent()
 				if ((await coverage()).unknown !== 0 || this.unfinished() !== 0) throw denied()
 				assertCurrent()
-				this.begin(path, generation)
+				this.begin(path, generation,key)
 				const result = await run({ assertCurrent })
 				this.completed(path)
 				return result

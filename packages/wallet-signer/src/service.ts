@@ -40,18 +40,30 @@ import {
 	type RegistryFile,
 } from './registry'
 import { WalletAllocator } from './walletAllocation'
-import { TxManager, type SendRequest, type SendResult, type TxRecord } from './txManager'
+import { TxManager, verifiedClWithdrawGasRefusal, type SendRequest, type SendResult, type TxRecord, type VerifiedClWithdrawGasRefusal } from './txManager'
 import { TypedDataReplayLog, resolveTypedDataNonce } from './typedDataReplay'
 import { openVault, readVaultFile } from './vault'
 
 import { openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { WalletCluster, type ClusterLease } from './walletCluster'
-import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, clWithdrawRequeues, clWithdrawStopIdentity, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
+import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
 
 /** A settlement child prepared inside the job scope and ready for a cluster lease. */
-type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint> }
-import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
+type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint>; atCeiling?: boolean }
+
+function matchesVerifiedClWithdrawRefusal(evidence: VerifiedClWithdrawGasRefusal, client: string, identity: ReturnType<typeof parseClWithdrawRequest>): boolean {
+	return evidence.client === client && evidence.paymentKey === identity.key && evidence.requestFingerprint === identity.fingerprint &&
+		evidence.rowCount === identity.rows.length && identity.rows.length > 1
+}
+
+/** Only a structured STOP observation proves the queue-wait condition; a generic POLICY_DENIED from an overridden or broken opener is reported. */
+function isStructuredStopObservationFailure(error: unknown): boolean {
+	if (!(error instanceof SignerError) || error.code !== ErrorCode.POLICY_DENIED || !error.data || typeof error.data !== 'object') return false
+	return (error.data as { reason?: unknown; clFailureKind?: unknown }).reason === 'stop' &&
+		(error.data as { clFailureKind?: unknown }).clFailureKind === 'STOP'
+}
+import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, clGasLimitRefusal, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 import { ClCompletionWaiters } from './clCompletionWaiters'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
@@ -95,11 +107,12 @@ export class SignerService {
 	private clWorker?: ReturnType<typeof setInterval>
 	private clWorkerCursor = 0
 	private readonly clActiveChildren = new Set<string>()
+	private readonly clGasRefusalRecovery = new Set<string>()
 	/** FIFO lease of settlement wallets. Completion is watched in the cluster, not inside the job scope. */
 	private clCluster?: WalletCluster
 	/**cl-withdraw-v1 requests not yet finished, by (client, key). Dedupes queued and sending requests; an entry leaves when its run ends. */
 	/** Queued cl-withdraw-v1 requests by client and key. phase is 'signing' once a wallet is leased. */
-	private readonly clWithdrawQueued = new Map<string, { fingerprint: string; phase: 'queued' | 'signing' }>()
+	private readonly clWithdrawQueued = new Map<string, { fingerprint: string; phase: 'queued' | 'signing'; client: string; paymentKey: string }>()
 	/**cl-withdraw-v1 requests waiting for a wallet (not yet leased). Intake answers QUEUE_FULL at CL_WITHDRAW_PENDING_MAX. */
 	private clWithdrawPending = 0
 	/**
@@ -111,6 +124,7 @@ export class SignerService {
 	private readonly clCompletion = new ClCompletionWaiters((wallet) => this.txm.inflightCount(CL_CHAIN_ID, wallet))
 	/** Last failure per withdraw key before a transaction record exists, shown as `refusal` on UNKNOWN. Bounded by CL_WITHDRAW_REFUSAL_MAX. */
 	private readonly clWithdrawRefusals = new Map<string, { code: number; reason: string }>()
+	private readonly clWithdrawLastFailures = new Map<string, { reason: string; at: number }>()
 	private readonly p: ReturnType<typeof paths>
 	private readonly clStop: ClScopeStop
 	private readonly walletAllocator: WalletAllocator
@@ -801,7 +815,7 @@ export class SignerService {
 	private openClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method'> & { data?: string }, forSigning = true): ClaimStopObservationLease {
 		const observation = this.config.claimStopObservation
 		const pool = this.config.clSignerPool
-		if (this.config.clScopeStop !== true || !observation || !pool || !this.clAdmission || (forSigning && this.state !== 'unlocked')) throw denied('CL route or STOP observation is unavailable')
+		if (this.config.clScopeStop !== true || !observation || !pool || !this.clAdmission || (forSigning && this.state !== 'unlocked')) throw denied('CL route or STOP observation is unavailable',{ reason:'stop',clFailureKind:'STOP' })
 		this.authorizeClient(pool.client)
 		// A missing grant is a policy refusal, not a STOP refusal.
 		this.withdrawPolicy(() => this.policy.grant(pool.client, pool.keyArray, CL_CHAIN_ID))
@@ -811,7 +825,7 @@ export class SignerService {
 			// The batch withdraw reads the same pool STOP observation at intake, before each send, before signing and before broadcast.
 			: clWithdrawStopIdentity(request, pool) ?? request
 		const lease = openClaimStopObservation(identity, observation)
-		if (!lease) throw denied('CL STOP state binding is unknown')
+		if (!lease) throw denied('CL STOP state binding is unknown',{ reason:'stop', clFailureKind:'STOP' })
 		return lease
 	}
 
@@ -868,7 +882,7 @@ export class SignerService {
 	 */
 	async acceptClWithdraw(client: string, p: SendParams & { admissionVersion: unknown }, authentication: VerifiedClRequest | null, work?: ScopeWork) {
 		const cluster = this.clCluster
-		if (!authentication || !this.guardedClIngress || !work || !this.clPool || !cluster || this.config.clWithdrawBatch !== true || this.config.clScopeStop !== true) {
+		if (!authentication || !this.guardedClIngress || !work || !this.clAdmission || !this.clPool || !cluster || this.config.clWithdrawBatch !== true || this.config.clScopeStop !== true) {
 			throw denied('CL withdraw admission is unavailable', { reason: 'policy' })
 		}
 		// Without the cluster top-up switch no cluster wallet is topped up, so a withdraw could never be paid. Refused before any other step (the switch is
@@ -883,6 +897,33 @@ export class SignerService {
 			{ denied: this.denied, registry: this.registrySet() }))
 		if (!decision.maxGas) throw denied('CL signer policy must define a positive maximum gas', { reason: 'policy' })
 		const seen = client + '\n' + identity.key
+		const refusalIntent = 'cl-withdraw-gas-refusal:' + identity.key
+		const recoverDurableRefusalIntent = async () => {
+			let pending: boolean
+			try { pending = this.clStop.hasIntent(refusalIntent) }
+			catch { throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal intent is unreadable; the original key must wait',{ clGasRefusalPending:true }) }
+			if (pending) {
+				let outcome: 'committed' | 'not-committed' | 'unknown'
+				try {
+					outcome = await this.clStop.recoverIntent(CL_SCOPE,refusalIntent,() =>
+						this.txm.clWithdrawGasRefusalIntentOutcome(client,identity.key,identity.fingerprint))
+				} catch { outcome = 'unknown' }
+				if (outcome === 'unknown') throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal intent is unresolved; the original key must wait',{ clGasRefusalPending:true })
+			}
+			const state = this.txm.clWithdrawGasRefusalState(client,identity.key,identity.fingerprint)
+			if (state === 'unknown') throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal status is unresolved; the original key must wait',{ clGasRefusalPending:true })
+			if (state === 'closed') throw clGasLimitRefusal({ client, paymentKey: identity.key, fingerprint: identity.fingerprint })
+		}
+		await recoverDurableRefusalIntent()
+		const checkPersistentGasRefusal = () => {
+			const state = this.txm.clWithdrawGasRefusalState(client,identity.key,identity.fingerprint)
+			if (state === 'unknown') throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal status is unreadable or unresolved; the original key must wait',{ clGasRefusalPending:true })
+			if (state === 'open') return
+			const refusal = this.clAdmission?.gasLimitWithdrawRefusal(client,identity.key)
+			if (!refusal || refusal.requestFingerprint !== identity.fingerprint) throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal evidence is inconsistent',{ clGasRefusalPending:true })
+			throw clGasLimitRefusal({ client, paymentKey: identity.key, fingerprint: identity.fingerprint })
+		}
+		checkPersistentGasRefusal()
 		const answer = { admissionVersion: CL_WITHDRAW_VERSION, paymentKey: identity.key, requestFingerprint: identity.fingerprint, status: 'ACCEPTED' }
 		const sameRequest = (known: { fingerprint: string }) => {
 			if (known.fingerprint !== identity.fingerprint) throw denied('CL withdraw key is already bound to a different request', { reason: 'key_conflict' })
@@ -893,6 +934,7 @@ export class SignerService {
 		const stop = this.withdrawStop(() => this.openClStop({ client, array: identity.array, chainId, to: identity.to, idempotencyKey: identity.key, data: identity.data }, false))
 		try { await stop.recheck().catch((error: unknown) => { throw withdrawDenied('stop', error) }) }
 		finally { stop.close() }
+		checkPersistentGasRefusal()
 		// The STOP check awaited, so duplicate and capacity are decided again on the synchronous path that queues the request.
 		const again = this.clWithdrawQueued.get(seen)
 		if (again) return sameRequest(again)
@@ -908,11 +950,12 @@ export class SignerService {
 		}
 		const request: SendRequest = {
 			client, array: identity.array, chainId, to: identity.to, data: identity.data, value: 0n, gasLimit: ceiling, maxGas: ceiling, candidates: [],
+			uncappedSimulation: true, clWithdrawBatchCount: identity.rows.length, clRequestFingerprint: identity.fingerprint,
 			idempotencyKey: identity.key, maxInflightPerKey: decision.grant.maxInflightPerKey ?? 1, method: decision.method, args: decision.args,
 			maxGasPriceWei: price === undefined ? undefined : BigInt(Math.round(price * 1e9)),
 			dailyBudgetWei: decision.grant.dailyGasBudgetWei?.[String(chainId)] === undefined ? undefined : BigInt(decision.grant.dailyGasBudgetWei[String(chainId)]!),
 		}
-		const entry: { fingerprint: string; phase: 'queued' | 'signing' } = { fingerprint: identity.fingerprint, phase: 'queued' }
+		const entry: { fingerprint: string; phase: 'queued' | 'signing'; client: string; paymentKey: string } = { fingerprint: identity.fingerprint, phase: 'queued', client, paymentKey: identity.key }
 		this.clWithdrawQueued.set(seen, entry)
 		this.clWithdrawRefusals.delete(seen)
 		this.clWithdrawPending++
@@ -932,19 +975,154 @@ export class SignerService {
 				acceptsWallet = () => false
 			}
 		}
+		// Final durable refusal check after every preceding await and immediately before queue publication.
+		try { checkPersistentGasRefusal() }
+		catch (error) {
+			if (waiting) this.clWithdrawPending--
+			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
+			throw error
+		}
 		void cluster.run(identity.key, async (wallet: string, lease: ClusterLease) => {
 			if (waiting) { waiting = false; this.clWithdrawPending-- }
 			entry.phase = 'signing'
+			const recheckDurableRefusal = () => {
+				try { checkPersistentGasRefusal() }
+				catch (error) {
+					const reason = error instanceof SignerError ? (error.data as { reason?: unknown; clGasRefusalPending?: unknown } | undefined) : undefined
+					if (reason?.reason === 'gas_limit_exceeded' || reason?.clGasRefusalPending === true) {
+						throw this.confirmedUnsentError(error,wallet,lease,reason.reason === 'gas_limit_exceeded' ? 'gas-limit-refusal' : 'durability-unknown')
+					}
+					throw error
+				}
+			}
 			try {
-				// Each send is checked against the STOP observation on its own. The cluster releases the wallet only after the signed transaction completes.
-				const sendStop = this.withdrawStop(() => this.openClStop(request))
+				recheckDurableRefusal()
+				// Each send is checked against STOP before any signature state can change.
+				let sendStop: ClaimStopObservationLease
+				try { sendStop = this.withdrawStop(() => this.openClStop(request)) }
+				catch (error) {
+					if (isStructuredStopObservationFailure(error)) throw this.confirmedUnsentError(error,wallet,lease,'stop-wait')
+					throw error
+				}
 				try {
-					await sendStop.recheck().catch((error: unknown) => { throw withdrawDenied('stop', error) })
+					try { await this.recheckStop(sendStop) }
+					catch (error) {
+						if (isStructuredStopObservationFailure(error)) throw this.confirmedUnsentError(error,wallet,lease,'stop-wait')
+						throw error
+					}
+					let readiness: { wallets:string[]; complete:boolean; readFailures?: { wallet:string; stage:string }[] } | undefined
+					let readinessError: unknown
+					try { readiness = await this.clPool!.assessWallets() }
+					catch (error) { readinessError = error }
+					try { await this.recheckStop(sendStop) }
+					catch (error) {
+						if (isStructuredStopObservationFailure(error)) throw this.confirmedUnsentError(error,wallet,lease,'stop-wait')
+						throw error
+					}
+					recheckDurableRefusal()
+					if (readinessError !== undefined) {
+						const data = readinessError instanceof SignerError && readinessError.data && typeof readinessError.data === 'object'
+							? readinessError.data as Record<string,unknown> : {}
+						if (data.clLastFailure === true && data.clFailureKind === 'O1') {
+							const delivered = new SignerError(readinessError instanceof SignerError ? readinessError.code : ErrorCode.UPSTREAM,
+								(readinessError as Error).message,{ ...data,wallet })
+							throw this.confirmedUnsentError(delivered,wallet,lease,'pre-sign-fault')
+						}
+					}
+					if (readiness && readiness.wallets.length > 0 && !readiness.wallets.some((candidate) => candidate.toLowerCase() === wallet.toLowerCase())) {
+						throw new SignerError(ErrorCode.NO_IDLE_KEY,'leased CL wallet is not currently eligible; wait on the original withdrawal key',{ preSignWallet:wallet })
+					}
 					await this.txm.send({ ...request, candidates: [wallet] })
 				} finally { sendStop.close() }
 				lease.occupy()
+				this.clearWithdrawLastFailure(client,identity.key)
 			} catch (error) {
-				if (clWithdrawRequeues(error, wallet)) {
+				const refusalData = error instanceof SignerError && error.data && typeof error.data === 'object'
+					? error.data as { reason?: unknown; gasLimitRefusal?: unknown; clGasRefusalPending?: unknown; clPreSignStop?: unknown; paymentKey?: unknown; requestFingerprint?: unknown; clLastFailure?: unknown; clFailureKind?: unknown; wallet?: unknown }
+					: undefined
+				if (refusalData?.clLastFailure === true && refusalData.clFailureKind === 'O1' && refusalData.wallet === wallet) {
+					throw this.confirmedUnsentError(error,wallet,lease,'pre-sign-fault')
+				}
+				if (refusalData?.clPreSignStop === true && refusalData.reason === 'stop') {
+					waiting = true
+					entry.phase = 'queued'
+					this.clWithdrawQueued.set(seen,entry)
+					this.clWithdrawPending++
+					throw this.confirmedUnsentError(error,wallet,lease,'stop-wait')
+				}
+				if (refusalData?.clGasRefusalPending === true) {
+					if (!waiting) { waiting = true; entry.phase = 'queued'; this.clWithdrawQueued.set(seen,entry); this.clWithdrawPending++ }
+					throw this.confirmedUnsentError(error,wallet,lease,'durability-unknown')
+				}
+				const verifiedRefusal = verifiedClWithdrawGasRefusal(error)
+				if (!verifiedRefusal && refusalData?.reason === 'gas_limit_exceeded' && refusalData.paymentKey === identity.key &&
+					refusalData.requestFingerprint === identity.fingerprint && refusalData.gasLimitRefusal === true) {
+					let existing: { code:number; reason:string; requestFingerprint:string } | null | undefined
+					try { existing = this.clAdmission?.gasLimitWithdrawRefusal(client,identity.key) }
+					catch { existing = undefined }
+					if (existing?.requestFingerprint === identity.fingerprint) {
+						if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
+						throw this.confirmedUnsentError(error,wallet,lease,'gas-limit-refusal')
+					}
+					if (!waiting) { waiting = true; entry.phase = 'queued'; this.clWithdrawQueued.set(seen,entry); this.clWithdrawPending++ }
+					throw this.confirmedUnsentError(new SignerError(ErrorCode.UPSTREAM,'CL gas-limit refusal lacks its private verified registration and durable closure',{ clGasRefusalPending:true }),wallet,lease,'durability-unknown')
+				}
+				if (verifiedRefusal) {
+					if (!(error instanceof SignerError) || error.code !== ErrorCode.POLICY_DENIED || !matchesVerifiedClWithdrawRefusal(verifiedRefusal,client,identity) ||
+						refusalData?.paymentKey !== identity.key || refusalData.requestFingerprint !== identity.fingerprint) {
+						if (!waiting) { waiting = true; entry.phase = 'queued'; this.clWithdrawQueued.set(seen,entry); this.clWithdrawPending++ }
+						throw this.confirmedUnsentError(new SignerError(ErrorCode.UPSTREAM, 'CL withdrawal gas-limit refusal identity does not match the queued request', { clGasRefusalPending: true }),wallet,lease,'durability-unknown')
+					}
+					let persisted = false
+					let persistError: unknown
+					let persistStop: ClaimStopObservationLease | undefined
+					try {
+						persistStop = this.withdrawStop(() => this.openClStop(request))
+						persisted = await this.clStop.withWork(CL_SCOPE, async (scopeWork) => {
+							if (!scopeWork || !this.clAdmission || !verifiedRefusal || !matchesVerifiedClWithdrawRefusal(verifiedRefusal,client,identity) ||
+								!this.txm.canCloseClGas({ client, paymentKey: identity.key, fingerprint: identity.fingerprint })) return false
+						await this.recheckStop(persistStop!)
+						return scopeWork.effect(refusalIntent, async () => {
+							await this.recheckStop(persistStop!)
+							if (!matchesVerifiedClWithdrawRefusal(verifiedRefusal,client,identity)) return false
+							const durable = this.clAdmission!.gasLimitWithdrawRefusal(client,identity.key)
+							if (durable) return durable.requestFingerprint === identity.fingerprint
+							if (!this.txm.canCloseClGas({ client, paymentKey: identity.key, fingerprint: identity.fingerprint })) return false
+							return this.clAdmission!.recordGasLimitRefusal({ client, paymentKey: identity.key, fingerprint: identity.fingerprint }, [])
+						}, (result) => result === true, true)
+						})
+					} catch (errorDuringPersistence) { persistError = errorDuringPersistence }
+					finally { persistStop?.close() }
+					if (!persisted) {
+						try {
+							persisted = this.clAdmission?.gasLimitWithdrawIntentOutcome(client,identity.key,identity.fingerprint) === 'committed'
+						} catch { /* unreadable SQLite outcome stays unknown and retains the intent */ }
+					}
+					if (!persisted) {
+						const detail = persistError instanceof SignerError ? persistError.data as { reason?: unknown } | undefined : undefined
+						const stopWait = detail?.reason === 'stop'
+						const waitError = stopWait
+							? new SignerError(ErrorCode.POLICY_DENIED, persistError instanceof Error ? persistError.message : 'Claim STOP prevents durable gas refusal', { reason: 'stop', clGasRefusalPending: true })
+							: new SignerError(ErrorCode.UPSTREAM, 'CL withdrawal gas-limit refusal persistence is not confirmed; retrying the same key', { clGasRefusalPending: true })
+						// This throw is inside the gas-refusal catch, so it cannot reach the later outer-catch state update.
+						// Publish the waiting entry before handing this exact lease back to the cluster FIFO.
+						waiting = true
+						entry.phase = 'queued'
+						this.clWithdrawQueued.set(seen,entry)
+						this.clWithdrawPending++
+						throw this.confirmedUnsentError(waitError,wallet,lease,stopWait ? 'stop-wait' : 'durability-unknown')
+					}
+					if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
+					throw this.confirmedUnsentError(error,wallet,lease,'gas-limit-refusal')
+				}
+				const unconfirmed = error instanceof SignerError && error.data && typeof error.data === 'object'
+					? (error.data as { clConfirmedUnsent?: unknown }).clConfirmedUnsent as { stage?: unknown } | undefined : undefined
+				if (unconfirmed?.stage === 'stop-wait' || unconfirmed?.stage === 'durability-unknown') {
+					waiting = true
+					entry.phase = 'queued'
+					this.clWithdrawQueued.set(seen,entry)
+					this.clWithdrawPending++
+				} else if (clWithdrawRequeues(error, wallet)) {
 					// The cluster runs this request again at its head, so it is waiting again.
 					waiting = true
 					entry.phase = 'queued'
@@ -953,10 +1131,34 @@ export class SignerService {
 				throw error
 			}
 			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
-		}, acceptsWallet).catch((error: unknown) => {
-			this.noteWithdrawRefusal(client, identity.key, error)
-			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: (error as Error).message } as never)
+		}, acceptsWallet, () => this.txm.clWithdrawGasRefusalState(client,identity.key,identity.fingerprint)).catch((error: unknown) => {
+			if (waiting) { waiting = false; this.clWithdrawPending-- }
+			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
+			const data = error instanceof SignerError && error.data && typeof error.data === 'object' ? error.data as {
+				reason?: unknown; clLastFailure?: unknown; clFailureKind?: unknown; clPreLeaseReadFailure?: unknown; clConfirmedUnsent?: unknown
+			} : undefined
+			const confirmation = data?.clConfirmedUnsent && typeof data.clConfirmedUnsent === 'object'
+				? data.clConfirmedUnsent as { stage?: unknown } : undefined
+			const failureKind = classifyClWithdrawFailure(error)
+			if ((failureKind === 'O1' && confirmation?.stage === 'pre-sign-fault') ||
+				(failureKind === 'O1' && data?.clPreLeaseReadFailure === true && data.clLastFailure === true)) {
+				this.noteWithdrawLastFailure(client,identity.key,(error as Error).message)
+			}
+			const message = error instanceof Error ? error.message : String(error)
+			let noDurableTransaction = false
+			if (failureKind === 'STOP' && confirmation?.stage !== 'durability-unknown' && confirmation?.stage !== 'stop-wait') {
+				try {
+					const observed = this.txm.clWithdrawRecord(client,identity.key)
+					noDurableTransaction = observed.trusted && observed.record === undefined
+				} catch { /* an unreadable journal cannot establish a terminal unsigned STOP refusal */ }
+			}
+			const reportStopRefusal = failureKind === 'STOP' && noDurableTransaction
+			const reportRefusal = reportStopRefusal || (failureKind === undefined && data?.reason !== 'gas_limit_exceeded' && data?.reason !== 'stop' &&
+				confirmation?.stage !== 'durability-unknown' && confirmation?.stage !== 'stop-wait')
+			if (reportRefusal) this.noteWithdrawRefusal(client, identity.key, error)
+			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: message } as never)
 		})
+		this.reportQueuedWithdrawReadFault()
 		// A new signing request arriving is an event: held top-ups get one retry each. No timer is involved.
 		this.gasKeeper.retryClusterHolds()
 		return answer
@@ -1001,18 +1203,39 @@ export class SignerService {
 		return refusal === undefined ? {} : { refusal: { ...refusal } }
 	}
 
+	private noteWithdrawLastFailure(client: string, paymentKey: string, reason: string): void {
+		const name = client + '\n' + paymentKey
+		this.clWithdrawLastFailures.delete(name)
+		this.clWithdrawLastFailures.set(name, { reason: reason.slice(0, 200), at: Date.now() })
+		while (this.clWithdrawLastFailures.size > CL_WITHDRAW_REFUSAL_MAX) this.clWithdrawLastFailures.delete(this.clWithdrawLastFailures.keys().next().value!)
+	}
+
+	private clearWithdrawLastFailure(client: string, paymentKey: string): void {
+		this.clWithdrawLastFailures.delete(client + '\n' + paymentKey)
+	}
+
+	private withdrawLastFailureField(client: string, paymentKey: string): { lastFailure?: { reason: string; at: number } } {
+		const lastFailure = this.clWithdrawLastFailures.get(client + '\n' + paymentKey)
+		return lastFailure === undefined ? {} : { lastFailure: { ...lastFailure } }
+	}
+
 	getClWithdrawProof(client: string, p: { paymentKey: unknown }, trustedUnix: boolean) {
 		if (!trustedUnix || this.config.clSignerPool?.client !== client) throw denied('CL withdraw proof is unavailable', { reason: 'route' })
-		if (!this.clPool || this.config.clWithdrawBatch !== true) throw denied('CL withdraw proof is unavailable', { reason: 'policy' })
+		if (!this.clPool || !this.clAdmission || this.config.clWithdrawBatch !== true) throw denied('CL withdraw proof is unavailable', { reason: 'policy' })
 		this.authorizeClient(client)
 		if (!p || Object.keys(p).join() !== 'paymentKey' || typeof p.paymentKey !== 'string' || !/^vdr-withdraw:0x[0-9a-f]{64}$/.test(p.paymentKey)) {
 			throw new SignerError(ErrorCode.INVALID_PARAMS, 'invalid CL withdraw identity')
 		}
 		const { trusted, record } = this.txm.clWithdrawRecord(client, p.paymentKey)
 		const failure = trusted ? this.txm.clWithdrawFailureOf(client, p.paymentKey) : { failures: [], cancelledFailures: [] }
+		const gasLimitRefusal = trusted ? this.clAdmission.gasLimitWithdrawRefusal(client,p.paymentKey) : null
 		const queued = this.clWithdrawQueued.get(client + '\n' + p.paymentKey)
+		if (trusted && gasLimitRefusal && (queued || (record && ['sent','mined','stuck'].includes(record.status)))) {
+			throw new SignerError(ErrorCode.UPSTREAM,'CL withdrawal gas-limit proof conflicts with a current queue or transaction')
+		}
 		let status: string
 		if (!trusted) status = 'UNKNOWN_UNTRUSTED'
+		else if (gasLimitRefusal) status = 'UNKNOWN'
 		else if (record?.status === 'sent') status = 'SENT'
 		else if (record?.status === 'mined') status = 'MINED'
 		else if (record?.status === 'stuck') status = 'STUCK'
@@ -1021,10 +1244,12 @@ export class SignerService {
 		else status = 'UNKNOWN'
 		const body = {
 			admissionVersion: CL_WITHDRAW_VERSION, paymentKey: p.paymentKey, epoch: this.readinessEpoch, status,
+			gasLimitRefusal,
 			failures: failure.failures, cancelledFailures: failure.cancelledFailures,
+			...(trusted ? this.withdrawLastFailureField(client,p.paymentKey) : {}),
 			...(trusted && record && (status === 'SENT' || status === 'MINED' || status === 'STUCK')
 				? { hash: record.hash, from: record.from, nonce: record.nonce } : {}),
-			...(trusted && status === 'UNKNOWN' && failure.failures.length === 0 ? this.withdrawRefusalField(client, p.paymentKey) : {}),
+			...(trusted && status === 'UNKNOWN' && !gasLimitRefusal && failure.failures.length === 0 ? this.withdrawRefusalField(client, p.paymentKey) : {}),
 		}
 		if (Buffer.byteLength(JSON.stringify(body), 'utf8') > 15 * 1024) {
 			throw new SignerError(ErrorCode.INTERNAL, 'CL withdraw proof exceeds its size limit', { reason: 'proof_too_large' })
@@ -1040,10 +1265,18 @@ export class SignerService {
 		const name = client + '\n' + paymentKey
 		const data = error instanceof SignerError ? (error.data as { reason?: unknown } | undefined) : undefined
 		const message = error instanceof Error ? error.message : String(error)
-		const reason = typeof data?.reason === 'string' ? data.reason : message.slice(0, 200)
+		const reason = classifyClWithdrawFailure(error) === 'STOP' ? 'stop' : typeof data?.reason === 'string' ? data.reason : message.slice(0, 200)
 		this.clWithdrawRefusals.delete(name)
 		this.clWithdrawRefusals.set(name, { code: error instanceof SignerError ? error.code : ErrorCode.INTERNAL, reason })
 		while (this.clWithdrawRefusals.size > CL_WITHDRAW_REFUSAL_MAX) this.clWithdrawRefusals.delete(this.clWithdrawRefusals.keys().next().value!)
+	}
+
+	private confirmedUnsentError(error: unknown, wallet: string, lease: ClusterLease, stage: 'gas-limit-refusal' | 'pre-sign-fault' | 'stop-wait' | 'durability-unknown'): SignerError {
+		const original = error instanceof SignerError ? error : new SignerError(ErrorCode.UPSTREAM, (error as Error)?.message ?? String(error))
+		const data = original.data && typeof original.data === 'object' ? original.data as Record<string, unknown> : {}
+		return new SignerError(original.code, original.message, {
+			...data, clConfirmedUnsent: { stage, wallet, leaseId: lease.id },
+		})
 	}
 
 	/** Runs one STOP-observation step of a CL route; a failure is refused as POLICY_DENIED with reason stop. */
@@ -1100,9 +1333,16 @@ export class SignerService {
 			? status.rows.map((row) => row.status === 'HELD' && row.txHash !== undefined
 				? { ...row, reason: cancelledSet.has(row.txHash) ? 'cancelled' : 'reverted' } : row)
 			: status.rows.map((row) => ({ eventKey: row.eventKey, status: 'UNKNOWN' }))
+		const gasLimitRefusals = trusted ? this.clAdmission.gasLimitRefusals(client,p.paymentKey,p.requestFingerprint) : []
+		if (trusted && gasLimitRefusals.length > 0) {
+			const rowsByKey = new Map(status.rows.map((row) => [row.eventKey,row.status === 'HELD' && row.txHash === undefined] as const))
+			if (status.status === 'SETTLED' || gasLimitRefusals.some((group) => group.eventKeys.some((eventKey) => rowsByKey.get(eventKey) !== true))) {
+				throw new SignerError(ErrorCode.UPSTREAM,'CL gas-limit proof conflicts with the current settlement row status')
+			}
+		}
 		const body = {
 			admissionVersion: CL_JOB_VERSION, paymentKey: p.paymentKey, requestFingerprint: p.requestFingerprint,
-			status: trusted ? status.status : 'UNKNOWN_UNTRUSTED', rows, ...reported,
+			status: trusted ? status.status : 'UNKNOWN_UNTRUSTED', rows, gasLimitRefusals, ...reported,
 			failures: reported.failures ?? [], cancelledFailures: reported.cancelledFailures ?? [],
 			...(this.hasGuardedClPolicy() ? { settlementSelector: CL_GUARDED_SELECTOR } : {}),
 		}
@@ -1206,6 +1446,23 @@ export class SignerService {
 		})
 	}
 
+	/** Sends a required pre-lease pool read fault to each still-waiting accepted withdraw whose proof is blocked by that read. */
+	private reportQueuedWithdrawReadFault(): void {
+		const pool = this.clPool
+		const cluster = this.clCluster
+		if (!pool || !cluster) return
+		for (const entry of this.clWithdrawQueued.values()) {
+			if (entry.phase !== 'queued') continue
+			void pool.assessWallets().then(() => undefined).catch((error: unknown) => {
+				if (!(error instanceof SignerError)) return
+				const data = error.data && typeof error.data === 'object' ? error.data as Record<string,unknown> : {}
+				if (data.clLastFailure !== true || data.clFailureKind !== 'O1') return
+				const delivered = new SignerError(error.code,error.message,{ ...data,clPreLeaseReadFailure:true })
+				cluster.failQueued(entry.paymentKey,delivered)
+			})
+		}
+	}
+
 	/**
 	 * Admits one ACTIVE pool member to the cluster, the way the unlock sync does: a member not yet in the cluster is checked once
 	 * for its redeem role; if it has the role, its balance is recorded and a low balance requests its top-up. It then joins the
@@ -1228,6 +1485,7 @@ export class SignerService {
 			return this.admitClusterWallet(pool, cluster, wallet)
 		}).catch((error: unknown) => {
 			this.audit.write({ event: 'cl.cluster.refused', reason: (error as Error).message } as never)
+			this.reportQueuedWithdrawReadFault()
 		})
 	}
 
@@ -1257,7 +1515,12 @@ export class SignerService {
 			return
 		}
 		await this.clWalletCompletion(wallet)
-		const balance = await this.gasKeeper.readClusterBalance(wallet)
+		let balance: bigint
+		try { balance = await this.gasKeeper.readClusterBalance(wallet) }
+		catch (error) {
+			pool.noteRequiredReadFailure(wallet,'admission-balance-read')
+			throw error
+		}
 		if (clusterTopUpNeeded(balance)) {
 			const funded = this.gasKeeper.holdClusterWallet(wallet)
 			if (balance < BigInt(pool.config.minGasBalanceWei)) await funded
@@ -1310,8 +1573,79 @@ export class SignerService {
 		}
 	}
 
+	private recoverClGasRefusalIntents(): void {
+		const admission = this.clAdmission
+		if (!admission) return
+		let keys: string[]
+		try { keys = this.clStop.pendingIntentKeys() }
+		catch (error) {
+			this.audit.write({ event: 'cl.gas-refusal.recovery-unavailable', reason: (error as Error).message })
+			return
+		}
+		for (const key of keys) {
+			const withdrawPrefix = 'cl-withdraw-gas-refusal:'
+			const settlementPrefix = 'cl-gas-refusal:'
+			if (!key.startsWith(withdrawPrefix) && !key.startsWith(settlementPrefix)) continue
+			if (this.clGasRefusalRecovery.has(key)) continue
+			this.clGasRefusalRecovery.add(key)
+			void this.clStop.recoverIntent(CL_SCOPE,key,() => {
+				if (key.startsWith(settlementPrefix)) return admission.gasLimitRefusalIntentOutcomeByChild(key.slice(settlementPrefix.length))
+				const paymentKey = key.slice(withdrawPrefix.length)
+				const refusal = admission.gasLimitWithdrawRefusal(CL_SCOPE.client,paymentKey)
+				if (refusal) return admission.gasLimitWithdrawIntentOutcome(CL_SCOPE.client,paymentKey,refusal.requestFingerprint)
+				const prior = this.txm.clWithdrawRecord(CL_SCOPE.client,paymentKey)
+				return prior.trusted && !prior.record ? 'not-committed' : 'unknown'
+			}).then((outcome) => {
+				if (outcome === 'unknown') this.audit.write({ event: 'cl.gas-refusal.recovery-wait', key })
+			}).catch((error: unknown) => {
+				this.audit.write({ event: 'cl.gas-refusal.recovery-wait', key, reason: (error as Error).message })
+			}).finally(() => this.clGasRefusalRecovery.delete(key))
+		}
+	}
+
+	private resumeClGasRefusalIntents(): void {
+		const admission = this.clAdmission
+		if (!admission) return
+		let jobs: ClJobChild[]
+		try { jobs = admission.gasLimitRefusalJobs() }
+		catch (error) {
+			this.audit.write({ event: 'cl.gas-refusal.recovery-unavailable', reason: (error as Error).message })
+			return
+		}
+		for (const job of jobs) {
+			const effectKey = 'cl-gas-refusal:' + job.childId
+			try { if (!this.clStop.hasIntent(effectKey)) continue }
+			catch (error) {
+				this.audit.write({ event: 'cl.gas-refusal.recovery-unavailable', paymentKey: job.paymentKey, reason: (error as Error).message })
+				continue
+			}
+			if (this.clGasRefusalRecovery.has(effectKey)) continue
+			this.clGasRefusalRecovery.add(effectKey)
+			const data = clChildCalldata(job.call.data,job.indexes,job.call.sources.map((row) => row.beneficiary))
+			const request: SendRequest = {
+				client: job.client, array: job.call.array, chainId: CL_CHAIN_ID, to: job.call.to, data, value: 0n, candidates: [], maxInflightPerKey: 1,
+				idempotencyKey: job.childId, clReservation: { client: job.client, paymentKey: job.paymentKey, fingerprint: job.fingerprint, childId: job.childId },
+			}
+			void this.clStop.withWork(CL_SCOPE, async (work) => {
+				if (!work) throw denied('CL scope is stopped, changing or cannot be verified')
+				const stop = this.withdrawStop(() => this.openClStop(request))
+				try {
+					await this.recheckStop(stop)
+					await work.effect(effectKey, async () => {
+						await this.recheckStop(stop)
+						return admission.recordGasLimitRefusal(job,admission.childPayees(job).map((row) => row.eventKey))
+					}, (result) => result === true, true)
+				} finally { stop.close() }
+		}).catch((error: unknown) => {
+			this.audit.write({ event: 'cl.gas-refusal.recovery-wait', paymentKey: job.paymentKey, child: job.childId, reason: (error as Error).message })
+		}).finally(() => this.clGasRefusalRecovery.delete(effectKey))
+		}
+	}
+
 	private dispatchClJobs(): void {
 		if (!this.guardedClIngress?.isListening() || !this.clWorker || this.state !== 'unlocked' || !this.clPool || !this.clAdmission) return
+		this.recoverClGasRefusalIntents()
+		this.resumeClGasRefusalIntents()
 		// Re-evaluate the queue on every tick, so requests resume when STOP ends without any new event.
 		this.clCluster?.wake()
 		const parallelism = Math.min(32, Math.max(this.clPool.config.maxWallets, this.clPool.config.growAtPending))
@@ -1331,8 +1665,9 @@ export class SignerService {
 					if (!work) throw denied('CL background work requires the durable stop scope')
 					return this.runClChild(job, work)
 				}).then((plan) => plan ? this.sendClChild(job, plan) : undefined).catch((error: unknown) => {
-					// Only a refusal of the parent is a failure: price, balance and budget waits are retried in the cluster and are not recorded.
-					const failure = clParentFailureReason(error)
+					// Only explicit real pre-sign RPC failures and durable policy refusals enter lastFailure; waits never do.
+					const data = error instanceof SignerError ? error.data as { clLastFailure?: unknown; clFailureKind?: unknown } | undefined : undefined
+					const failure = data?.clLastFailure === true && data.clFailureKind === 'O1' ? (error as Error).message : clParentFailureReason(error)
 					if (failure !== undefined) this.clAdmission?.noteFailure(job, failure)
 					this.audit.write({ event: 'cl.job.wait', paymentKey: job.paymentKey, child: job.childId, reason: (error as Error).message })
 				}).finally(() => this.clActiveChildren.delete(job.childId))
@@ -1342,9 +1677,20 @@ export class SignerService {
 		}
 	}
 
+	private clSettlementGasRefusalState(job: ClJobChild): 'open' | 'closed' {
+		if (!Array.isArray(job.indexes) || job.indexes.length < 2) return 'open'
+		try {
+			const outcome = this.clAdmission!.gasLimitRefusalIntentOutcome(job.client,job.paymentKey,job.childId,job.fingerprint)
+			if (outcome === 'committed') return 'closed'
+			if (outcome === 'not-committed') return 'open'
+		} catch { /* unreadable evidence is not permission to compare or sign */ }
+		throw new SignerError(ErrorCode.UPSTREAM,'CL durable settlement gas-refusal state is unknown; retain the original child key')
+	}
+
 	/** Prepares one settlement child inside the job scope. Returns the cluster send plan, or undefined when the child finished here. */
 	private async runClChild(job: ClJobChild, work: ScopeWork): Promise<ClSendPlan | undefined> {
 		const { array, to } = job.call
+		if (this.clSettlementGasRefusalState(job) === 'closed') return
 		// Never carry an incomplete legacy parent across the guarded boundary.
 		const legacy = !isGuardedClSettlement(job.call.data)
 		const prior = this.txm.getTrustedTransaction(job.client,job.childId)
@@ -1369,6 +1715,7 @@ export class SignerService {
 		const ceiling = BigInt(check.maxGas)
 		const request: SendRequest = {
 			client: job.client, array, chainId, to, data, value: 0n, gasLimit: ceiling, maxGas: ceiling, candidates: [],
+			...(job.indexes.length === 1 ? { uncappedSimulation: true } : {}),
 			idempotencyKey: job.childId, clReservation: { client: job.client, paymentKey: job.paymentKey, fingerprint: job.fingerprint, childId: job.childId },
 			maxInflightPerKey: check.grant.maxInflightPerKey ?? 1, method: check.method, args: check.args,
 			maxGasPriceWei: check.grant.maxGasPriceGwei?.[String(chainId)] === undefined ? undefined : BigInt(Math.round(check.grant.maxGasPriceGwei[String(chainId)]! * 1e9)),
@@ -1378,9 +1725,15 @@ export class SignerService {
 		const stop = this.withdrawStop(() => this.openClStop(request))
 		try {
 			await this.recheckStop(stop)
-			// The estimate covers the eligible set; the cluster then leases one wallet from the estimated set.
+			if (this.clSettlementGasRefusalState(job) === 'closed') return
+			// The estimate covers the assessed candidate set; a partial successful set remains usable, never grounds a batch refusal.
 			const eligible = await this.clPool!.assessWallets()
-			const estimated = await this.txm.estimateClGas(request,eligible.wallets)
+			if (this.clSettlementGasRefusalState(job) === 'closed') return
+			const alternatives = prior?.status === 'cancelled'
+				? eligible.wallets.filter((wallet) => wallet.toLowerCase() !== prior.from.toLowerCase()) : [...eligible.wallets]
+			const estimateCandidates = alternatives.length ? alternatives : eligible.wallets
+			const estimated = await this.txm.estimateClGas(request,estimateCandidates)
+			if (this.clSettlementGasRefusalState(job) === 'closed') return
 			let limits = estimated.limits
 			if (prior?.status === 'cancelled') {
 				const alternatives = new Map([...limits].filter(([wallet]) => wallet.toLowerCase() !== prior.from.toLowerCase()))
@@ -1391,15 +1744,39 @@ export class SignerService {
 					limits = new Map()
 				}
 			}
-			if (!limits.size) {
-				if (eligible.complete && estimated.allOverCap && this.txm.canCloseClGas(request.clReservation!)) {
+			if (!limits.size && ((estimated.failedCandidates ?? 0) > 0 || estimated.allEstimateFailed === true)) {
+				throw new SignerError(ErrorCode.UPSTREAM, `CL wallet gas estimation failed: ${estimated.failureReason ?? 'candidate estimate unavailable'}`, {
+					clLastFailure: true, clFailureKind: 'O1', clFailureStage: 'estimate',
+				})
+			}
+			if (!limits.size && (eligible.readFailures?.length ?? 0) > 0) {
+				const failed = eligible.readFailures![0]!
+				throw new SignerError(ErrorCode.UPSTREAM, `CL required wallet ${failed.stage} failed`, {
+					clLastFailure:true, clFailureKind:'O1', clFailureStage:failed.stage, wallet:failed.wallet,
+				})
+			}
+			let atCeiling = false
+			if (!limits.size && eligible.complete && eligible.wallets.length > 0 && estimated.allOverCap) {
+				if (job.indexes.length === 1) {
+					limits = new Map(estimateCandidates.map((wallet) => [getAddress(wallet), ceiling]))
+					atCeiling = true
+				} else if (job.indexes.length > 1 && this.txm.canCloseClGas(request.clReservation!)) {
 					await this.recheckStop(stop)
-					await work.effect('cl-split:' + job.childId, () => this.clAdmission!.splitOrHold(job))
+					if (this.clSettlementGasRefusalState(job) === 'closed') return
+					const eventKeys = this.clAdmission!.childPayees(request.clReservation!).map((row) => row.eventKey)
+					const closed = await work.effect('cl-gas-refusal:' + job.childId, async () => {
+						if (!this.txm.canCloseClGas(request.clReservation!)) return false
+						await this.recheckStop(stop)
+						if (this.clSettlementGasRefusalState(job) === 'closed') return true
+						if (!this.txm.canCloseClGas(request.clReservation!)) return false
+						return this.clAdmission!.recordGasLimitRefusal(request.clReservation!,eventKeys)
+					}, (result) => result === true, true)
+					if (!closed) throw new SignerError(ErrorCode.UPSTREAM,'CL gas-limit closure could not be confirmed safely')
 					return undefined
 				}
-				throw new SignerError(ErrorCode.UPSTREAM,'CL estimate awaits an eligible signing wallet')
 			}
-			return { request, limits }
+			if (!limits.size) throw new SignerError(ErrorCode.UPSTREAM,'CL estimate awaits an eligible signing wallet')
+			return { request, limits, ...(atCeiling ? { atCeiling: true } : {}) }
 		} finally { stop.close() }
 	}
 
@@ -1409,10 +1786,26 @@ export class SignerService {
 	 */
 	private async sendClChild(job: ClJobChild, plan: ClSendPlan): Promise<void> {
 		await this.clCluster!.run(job.childId, async (wallet: string, lease: ClusterLease) => {
-			const stop = this.withdrawStop(() => this.openClStop(plan.request))
+			if (this.clSettlementGasRefusalState(job) === 'closed') return
+			let stop: ClaimStopObservationLease
+			// A failed send-time STOP check is a normal rejected child. The admission ledger retains its original child key,
+			// so dispatch can retry it after STOP without leaving an unobservable Promise in the cluster FIFO.
+			stop = this.withdrawStop(() => this.openClStop(plan.request))
 			try {
 				await this.recheckStop(stop)
-				await this.txm.send({ ...plan.request, candidates: [wallet], clGasLimits: plan.limits })
+				if (this.clSettlementGasRefusalState(job) === 'closed') return
+				try { await this.txm.send({ ...plan.request, candidates: [wallet], clGasLimits: plan.limits }) }
+				catch (error) {
+					const data = error instanceof SignerError && error.data && typeof error.data === 'object'
+						? error.data as { clLastFailure?: unknown; clFailureKind?: unknown; clPreSignStop?: unknown; reason?: unknown; wallet?: unknown } : undefined
+					if (data?.clPreSignStop === true && data.reason === 'stop') {
+						throw this.confirmedUnsentError(error,wallet,lease,'stop-wait')
+					}
+					if (data?.clLastFailure === true && data.clFailureKind === 'O1' && data.wallet === wallet) {
+						throw this.confirmedUnsentError(error,wallet,lease,'pre-sign-fault')
+					}
+					throw error
+				}
 			} finally { stop.close() }
 			lease.occupy()
 		}, (wallet) => plan.limits.has(wallet))

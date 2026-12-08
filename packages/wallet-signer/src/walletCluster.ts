@@ -11,7 +11,7 @@ import { ErrorCode, SignerError, denied } from './errors'
  * - Forbidden addresses (the PM, the settlement contract, denied addresses) are never members and never leased.
  * - Idle queues arm no timers. A request with no accepted wallet waits without a timeout; wake() or addWallet() resumes it.
  */
-export type ClusterLease = { occupy(): void }
+export type ClusterLease = { readonly id: string; occupy(): void }
 export type WalletClusterDeps = {
 	/** Resolves when the wallet has no unfinished signed transaction (txManager record terminal and receipt finalized). */
 	completion(wallet: string): Promise<void>
@@ -33,6 +33,7 @@ export type WalletClusterDeps = {
 type Request = {
 	key: string
 	accepts: (wallet: string) => boolean
+	gasRefusalGate: () => 'closed' | 'open' | 'unknown'
 	run: (wallet: string, lease: ClusterLease) => Promise<unknown>
 	resolve: (value: unknown) => void
 	reject: (reason: unknown) => void
@@ -57,6 +58,7 @@ export class WalletCluster {
 	private membershipVersion = 0
 	private wakeTimer?: { cancel(): void }
 	private pumping = false
+	private leaseSequence = 0
 	private readonly parkMs: number
 	private readonly priceBackoffMs: number
 	private readonly completionRetryMs: number
@@ -109,12 +111,24 @@ export class WalletCluster {
 		this.pump()
 	}
 
-	run<T>(key: string, run: (wallet: string, lease: ClusterLease) => Promise<T>, accepts: (wallet: string) => boolean = () => true): Promise<T> {
+	run<T>(key: string, run: (wallet: string, lease: ClusterLease) => Promise<T>, accepts: (wallet: string) => boolean = () => true,
+		gasRefusalGate: () => 'closed' | 'open' | 'unknown' = () => 'open'): Promise<T> {
 		return new Promise<T>((resolve, reject) => {
-			this.requests.push({ key, accepts, run, resolve: resolve as (value: unknown) => void, reject, notBefore: 0 })
+			this.requests.push({ key, accepts, gasRefusalGate, run, resolve: resolve as (value: unknown) => void, reject, notBefore: 0 })
 			this.deps.queueChanged?.()
 			this.pump()
 		})
+	}
+
+	/** Rejects an accepted request only while it is still waiting in the FIFO and has no leased wallet. */
+	failQueued(key: string, error: unknown): boolean {
+		const index = this.requests.findIndex((request) => request.key === key)
+		if (index < 0) return false
+		const [request] = this.requests.splice(index,1)
+		this.deps.queueChanged?.()
+		request!.reject(error)
+		this.pump()
+		return true
 	}
 
 	private pump(): void {
@@ -125,6 +139,19 @@ export class WalletCluster {
 				const head = this.requests[0]
 				if (!head || this.deps.mayLease?.() === false) return
 				const now = this.now()
+				let gate: 'closed' | 'open' | 'unknown'
+				try { gate = head.gasRefusalGate() } catch { gate = 'unknown' }
+				if (gate === 'closed') {
+					this.requests.shift()
+					this.deps.queueChanged?.()
+					head.reject(new SignerError(ErrorCode.POLICY_DENIED,'CL withdrawal was already durably closed for gas-limit refusal',{ reason:'gas_limit_exceeded' }))
+					continue
+				}
+				if (gate === 'unknown') {
+					head.notBefore = Math.max(head.notBefore,now + Math.max(1,this.priceBackoffMs))
+					this.wakeAt(head.notBefore)
+					return
+				}
 				if (head.notBefore > now) {
 					this.wakeAt(head.notBefore)
 					return
@@ -168,12 +195,31 @@ export class WalletCluster {
 
 	private async execute(request: Request, wallet: string): Promise<void> {
 		let occupied = false
-		const lease: ClusterLease = { occupy: () => { occupied = true } }
+		const lease: ClusterLease = { id: `${++this.leaseSequence}`, occupy: () => { occupied = true } }
 		try {
 			const value = await request.run(wallet, lease)
 			this.release(wallet, occupied)
 			request.resolve(value)
 		} catch (error) {
+			const clData = error instanceof SignerError && error.data && typeof error.data === 'object'
+				? error.data as { clLastFailure?: unknown; gasLimitRefusal?: unknown; clConfirmedUnsent?: unknown }
+				: undefined
+			const confirmation = clData?.clConfirmedUnsent && typeof clData.clConfirmedUnsent === 'object'
+				? clData.clConfirmedUnsent as { stage?: unknown; wallet?: unknown; leaseId?: unknown }
+				: undefined
+			const confirmedForLease = confirmation?.wallet === wallet && confirmation.leaseId === lease.id &&
+				(['gas-limit-refusal','pre-sign-fault','stop-wait','durability-unknown'] as unknown[]).includes(confirmation.stage)
+			if (confirmedForLease) {
+				if (confirmation?.stage === 'stop-wait' || confirmation?.stage === 'durability-unknown') {
+					// Restore the waiting request at the FIFO head before making its wallet visible again.
+					this.requeue(request, this.priceBackoffMs + this.jitter())
+					this.release(wallet, false)
+					return
+				}
+				this.release(wallet, false)
+				request.reject(error)
+				return
+			}
 			if (preSignWalletOf(error) === wallet) {
 				this.park(wallet)
 				this.requeue(request, 0)
