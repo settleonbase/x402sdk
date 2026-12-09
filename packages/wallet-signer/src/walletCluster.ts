@@ -1,5 +1,5 @@
 import { ErrorCode, SignerError, denied } from './errors'
-import { GAS_STANDBY_PRICE_READ_MS, type ClGasStandbyGate, type GasStandbyAlert } from './clGasStandby'
+import { GAS_STANDBY_PRICE_READ_MS, type ClGasStandbyGate, type GasStandbyAlert, type GasStandbySnapshot } from './clGasStandby'
 
 /**
  * CL signing-wallet cluster. Requests and wallets are each served first in, first out.
@@ -141,8 +141,14 @@ export class WalletCluster {
 		return this.wallets.length
 	}
 
-	status(): { queued: number; idle: number; members: number; parked: number; completing: number; membershipVersion: number } {
-		return { queued: this.requests.length, idle: this.wallets.length, members: this.members.size, parked: this.parked.size, completing: this.completing.size, membershipVersion: this.membershipVersion }
+	/**
+	 * Counts and membership version. With a gas gate it also states `gasStandby` (protocol 50): the gate snapshot, read from memory only.
+	 * A cluster built without a gate carries no such field, and the readiness answer reads that as not stated.
+	 */
+	status(): { queued: number; idle: number; members: number; parked: number; completing: number; membershipVersion: number; gasStandby?: GasStandbySnapshot } {
+		const counts = { queued: this.requests.length, idle: this.wallets.length, members: this.members.size, parked: this.parked.size, completing: this.completing.size, membershipVersion: this.membershipVersion }
+		const gate = this.deps.gasStandby
+		return gate === undefined ? counts : { ...counts, gasStandby: gate.snapshot() }
 	}
 
 	/** Re-evaluates the queue after an external change, such as STOP ending or a gate opening. */
