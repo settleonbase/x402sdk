@@ -225,7 +225,7 @@ echo "step 7: exact product path set and lock synchronization"
 run_bounded node "$STAGE/release-gate/gate.cjs" --check-product "$PRODUCT_STAGE" --source "$STAGE" || fail "formal product path set or shape failed"
 (
 	cd "$PRODUCT_STAGE"
-	run_bounded env -i PATH="$PATH" HOME="$CHECK_WORK/checker-run/npm-home" npm_config_cache="$NPM_CACHE" npm_config_registry=https://registry.npmjs.org/ npm_config_userconfig="$CHECK_WORK/checker-run/npmrc-empty" npm_config_globalconfig="$CHECK_WORK/checker-run/npmrc-empty" npm_config_ignore_scripts=true npm ci --omit=dev --dry-run --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/
+	run_bounded env -i PATH="$PATH" HOME="$CHECK_WORK/checker-run/npm-home" npm_config_cache="$NPM_CACHE" npm_config_registry=https://registry.npmjs.org/ npm_config_userconfig="$CHECK_WORK/checker-run/npmrc-empty" npm_config_globalconfig="$CHECK_WORK/checker-run/npmrc-global-empty" npm_config_ignore_scripts=true npm ci --omit=dev --dry-run --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/
 ) > "$WORK/sync.log" 2>&1 || { sed -n '1,120p' "$WORK/sync.log"; fail "product package/lock synchronization failed"; }
 echo "step 8: checkNoWebSocket against the private product"
 run_bounded node "$STAGE/scripts/checkNoWebSocket.mjs" --dist "$PRODUCT_STAGE" || fail "checkNoWebSocket --dist failed"
