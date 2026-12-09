@@ -3,7 +3,7 @@
 	"schemaVersion": 1,
 	"registeredRemotes": [
 		{
-			"url": "https://github.com/CoNET-project/conet-wallet-signer.git"
+			"url": "https://github.com/settleonbase/x402sdk.git"
 		}
 	],
 	"checkerExclusions": [
