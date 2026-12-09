@@ -101,6 +101,8 @@ async function exec(svc: SignerService, cmd: string, a: Record<string, unknown>)
 			return svc.pmLabInitialGas()
 		case 'pm.reconcile':
 			return svc.pmReconcile(a.target)
+		case 'pm.fixedOps.retire':
+			return svc.pmFixedOpsRetire(a)
 		case 'status':
 			return svc.status()
 		case 'unlock': {

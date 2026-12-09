@@ -195,6 +195,11 @@ export function runRegisteredPmGrantAdmin(deps: PmGrantDeps, targetIn: unknown, 
 	return grantSerialized(deps, () => checkRegisteredDerivedTarget(targetIn, deps.pmAddress, deps.cfg, facts()))
 }
 
+/** True only when the trusted journal answers and holds no record for this key. An untrusted journal (a throw) is not proof. */
+function journalProvesAbsent(deps: PmGrantDeps, key: string): boolean {
+	try { return deps.journalLookup(key) === undefined } catch { return false }
+}
+
 /** Shared grant body. Runs only inside pmGrantSerial; `resolveTarget` performs the variant's refusal checks first. */
 function grantSerialized(deps: PmGrantDeps, resolveTarget: () => string): Promise<GrantResult> {
 	return pmGrantSerial(async () => {
@@ -257,6 +262,10 @@ function grantSerialized(deps: PmGrantDeps, resolveTarget: () => string): Promis
 		} catch (e) {
 			// Price cap refusal happens before signing and broadcast: no transaction exists, so the attempt is retryable.
 			if (e instanceof SignerError && e.code === ErrorCode.GAS_PRICE_TOO_HIGH) abort(null, e)
+			// A deterministic refusal (policy, auth, lock) is thrown before any signature. It is retryable only when the TRUSTED
+			// journal proves this key was never recorded. A journal that cannot be read keeps the attempt uncertain.
+			if (e instanceof SignerError && (e.code === ErrorCode.POLICY_DENIED || e.code === ErrorCode.UNAUTHORIZED || e.code === ErrorCode.LOCKED) &&
+				journalProvesAbsent(deps, key)) abort(null, e)
 			// Anything else is ambiguous: the tx may or may not have reached the network. Do not re-sign. Reconcile by key.
 			state[target.toLowerCase()] = { ...state[target.toLowerCase()]!, status: 'uncertain' }
 			writeState(deps.statePath, state)

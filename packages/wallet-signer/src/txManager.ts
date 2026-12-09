@@ -104,11 +104,61 @@ const upgradedEvent = new Interface(['event Upgraded(address indexed implementat
 
 type RewardLibResult = {
 	operation: string
-	stage: 'unattempted' | 'unknown' | 'signed'
+	stage: 'unattempted' | 'unknown' | 'signed' | 'retired'
 	nonce?: number
 	expectedCreate?: string
 	expectedImplementation?: string
 	hash?: string
+}
+
+/** pm.fixedOps.retire marker, written on a copy of each of the three original PM rows (no new event type). */
+type FixedRetireMarker = { version: 1; retireId: string; operator: string; reason: string; retiredAt: string; ids: string[] }
+const FIXED_PM_OPERATIONS: readonly FixedPmOperation[] = [PM_REWARD_LIB_OPERATION, PM_VDR_IMPLEMENTATION_OPERATION, PM_VDR_UPGRADE_OPERATION]
+
+export type FixedRetireMeta = Omit<FixedRetireMarker, 'version' | 'ids'>
+export type FixedRetireOperation = { operation: FixedPmOperation; id: string; nonce: number; hash: string; checks: { archive: boolean; chain: boolean } }
+export type FixedRetireCheck = {
+	retired: boolean
+	partial: boolean
+	eligible: boolean
+	stopActive: boolean
+	blockers: string[]
+	pmLatestNonce?: number
+	pmPendingNonce?: number
+	operations: FixedRetireOperation[]
+	meta?: FixedRetireMeta
+}
+
+/** Stable JSON: sorted object keys, bigint as the journal writes it. Used to compare a retire copy with its original row. */
+function stableRetireJson(value: unknown): string {
+	return JSON.stringify(value, (key, v: unknown) => {
+		const plain = bigintReplacer(key, v)
+		if (plain && typeof plain === 'object' && !Array.isArray(plain)) {
+			const sorted: Record<string, unknown> = {}
+			for (const k of Object.keys(plain).sort()) sorted[k] = (plain as Record<string, unknown>)[k]
+			return sorted
+		}
+		return plain
+	})
+}
+
+function withoutRetireMarker(row: TxRecord): TxRecord {
+	const { fixedOpsRetired: _marker, ...base } = row as TxRecord & { fixedOpsRetired?: unknown }
+	return base as TxRecord
+}
+
+/** Validates a retire marker against the three expected record ids. Anything else is not a retire marker. */
+function parseFixedRetireMarker(raw: unknown, expectedIds: string[]): FixedRetireMarker | undefined {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+	const m = raw as Record<string, unknown>
+	if (m.version !== 1 || typeof m.retireId !== 'string' || !/^[0-9a-f]{32}$/.test(m.retireId) ||
+		typeof m.operator !== 'string' || !/^[A-Za-z0-9_.:@-]{1,64}$/.test(m.operator) ||
+		typeof m.reason !== 'string' || m.reason.length < 1 || m.reason.length > 200 || /[\u0000-\u001f\u007f]/.test(m.reason) ||
+		typeof m.retiredAt !== 'string' || !Number.isFinite(Date.parse(m.retiredAt)) || !Array.isArray(m.ids)) return undefined
+	const ids = [...(m.ids as unknown[])].map(String).sort()
+	const want = [...expectedIds].sort()
+	if (ids.length !== want.length || ids.some((id, i) => id !== want[i])) return undefined
+	return { version: 1, retireId: m.retireId, operator: m.operator, reason: m.reason, retiredAt: m.retiredAt, ids: want }
 }
 
 export type SendRequest = {
@@ -398,6 +448,13 @@ export class TxManager {
 	private readonly fixedCreateStorage: Record<FixedPmOperation, FixedCreateStorage>
 	private readonly rewardLibFrom: string
 	private readonly poolTerminals: PoolTerminals
+	/** pm.fixedOps.retire: record ids of the three fixed PM operations, once a complete retire group is in the trusted journal. */
+	private fixedRetiredIds = new Set<string>()
+	private fixedRetireMeta?: FixedRetireMeta
+	/** A retire group that is present but incomplete (a crash between copies). Not retired; apply again to finish. */
+	private fixedRetirePartial = false
+	/** Latest retire marker per record id (loadJournal). Only a copy that equals its prior row apart from the marker is kept. */
+	private readonly fixedRetireMarkers = new Map<string, FixedRetireMarker>()
 	private ownsWallet?: (array:string,address:string,recovery:boolean) => boolean
 	private walletSigning?: <T>(array:string,address:string,sign:()=>T) => T
 	private postSignHook?: (client: string, address: string, internal: boolean) => Promise<void>
@@ -961,18 +1018,50 @@ export class TxManager {
 		return [...this.records.values()].filter((r) => r.status === 'sent' && now - r.lastSentAt > 120_000)
 	}
 
-	private pendingRewardLib(operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): TxRecord | undefined {
+	/** The live fixed PM operation record. Retired operations are included here; `pendingRewardLib` excludes them. */
+	private fixedOpRecord(operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): TxRecord | undefined {
 		for (const record of this.records.values()) if (record.rewardLib && record.client === operation) return record
 	}
 
+	private pendingRewardLib(operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): TxRecord | undefined {
+		if (this.fixedOpRetired(operation)) return undefined
+		return this.fixedOpRecord(operation)
+	}
+
+	/** Record id of a fixed PM operation, from the pinned terminal (never from the caller). */
+	private fixedOpId(operation: FixedPmOperation): string {
+		const terminal = operation === PM_REWARD_LIB_OPERATION ? this.poolTerminals.rewardLib
+			: operation === PM_VDR_IMPLEMENTATION_OPERATION ? this.poolTerminals.implementation : this.poolTerminals.upgrade
+		return `${PM_REWARD_LIB_CHAIN}:${this.rewardLibFrom.toLowerCase()}:${terminal.nonce}`
+	}
+
+	private fixedOpIds(): string[] {
+		return FIXED_PM_OPERATIONS.map((op) => this.fixedOpId(op))
+	}
+
+	private fixedOpRetired(operation: FixedPmOperation): boolean {
+		return this.fixedRetiredIds.has(this.fixedOpId(operation))
+	}
+
 	private rewardLibMayHaveStarted(operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): boolean {
+		if (this.fixedOpRetired(operation)) return false
 		const storage = this.fixedCreateStorage[operation]
 		return storage.reservationUncertain || rewardLibStorageMayContain(storage.claim) || rewardLibStorageMayContain(storage.archive)
 	}
 
+	/**
+	 * The single PM-lock judgement for the send path and for preview. Operations already retired are skipped.
+	 * The caller keeps the chain check for the send path; preview passes the same PM address.
+	 */
+	fixedPmLockActive(from: string): boolean {
+		if (from !== this.rewardLibFrom) return false
+		return FIXED_PM_OPERATIONS.some((op) => this.pendingRewardLib(op) !== undefined || this.rewardLibMayHaveStarted(op))
+	}
+
 	rewardLibStatus(operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): RewardLibResult {
 		const storage = this.fixedCreateStorage[operation]
-		const record = this.pendingRewardLib(operation)
+		const retired = this.fixedOpRetired(operation)
+		const record = this.fixedOpRecord(operation)
 		if (!record?.rewardLib) return { operation, stage: this.rewardLibMayHaveStarted(operation) ? 'unknown' : 'unattempted' }
 		const address = record.rewardLib.expectedCreate
 		const status = operation === PM_VDR_UPGRADE_OPERATION
@@ -983,7 +1072,7 @@ export class TxManager {
 		}
 		try {
 			const hash = sameRewardLibArchive(storage.archive, record.from, record.rewardLib.unsignedHash, record.hash || undefined, false, operation)
-			return { ...status, stage: 'signed', hash }
+			return { ...status, stage: retired ? 'retired' : 'signed', hash }
 		} catch {
 			return { ...status, stage: 'unknown' }
 		}
@@ -1035,6 +1124,8 @@ export class TxManager {
 		const from = this.rewardLibFrom
 		const st = this.state(PM_REWARD_LIB_CHAIN, from)
 		return this.withLock(st, async () => {
+			// A retired operation is never signed again: its status is the answer (pm.fixedOps.retire).
+			if (this.fixedOpRetired(operation)) return this.rewardLibStatus(operation)
 			const prior = this.pendingRewardLib(operation)
 			if (prior && this.rewardLibMayRecoverReceipt(operation)) return this.recoverRewardLibReceipt(operation, prior, approval, recheck)
 			if (prior || this.rewardLibMayHaveStarted(operation)) return this.rewardLibStatus(operation)
@@ -1175,7 +1266,8 @@ export class TxManager {
 
 	private verifyPoolGrantArchive(operation: FixedPmOperation, from: string, expected: PmTerminal): string {
 		const { nonce, hash, address } = expected
-		const record = this.pendingRewardLib(operation)
+		// fixedOpRecord, not pendingRewardLib: a retired row keeps its original status and still binds the pool grant (pm.fixedOps.retire).
+		const record = this.fixedOpRecord(operation)
 		const storage = this.fixedCreateStorage[operation]
 		const id = `${PM_REWARD_LIB_CHAIN}:${from.toLowerCase()}:${nonce}`
 		const to = operation === PM_VDR_UPGRADE_OPERATION ? VDR_PROXY : ''
@@ -1292,6 +1384,176 @@ export class TxManager {
 			if (latest === nonce && pending === nonce) return
 		} catch { /* Refuse before key use even if the second read only failed to decode. */ }
 		throw new SignerError(ErrorCode.UPSTREAM, 'CL pool grant PM nonce changed or could not be reconfirmed')
+	}
+
+	/** Same rule as requirePoolGrantNonce for PM nonces above the fixed operations. Kept separate so that reviewed path is untouched. */
+	private async requireRetireInterveningAttempts(provider: JsonRpcProvider, from: string, later: TxRecord[]): Promise<void> {
+		for (const row of later) {
+			const [tx, receipt] = await Promise.all([provider.getTransaction(row.hash), provider.getTransactionReceipt(row.hash)])
+			if (!receipt || tx?.from !== from || tx.chainId !== BigInt(PM_REWARD_LIB_CHAIN) || tx.nonce !== row.nonce ||
+				tx.hash !== row.hash || receipt.hash !== row.hash || receipt.from !== from ||
+				receipt.status !== (row.status === 'mined' ? 1 : 0) || tx.blockHash !== receipt.blockHash ||
+				tx.blockNumber !== receipt.blockNumber || !Number.isSafeInteger(receipt.blockNumber) ||
+				receipt.blockNumber < 1 || typeof receipt.blockHash !== 'string' || !/^0x[0-9a-f]{64}$/.test(receipt.blockHash)) {
+				throw new SignerError(ErrorCode.UPSTREAM, 'intervening PM attempt could not be bound')
+			}
+			const canonical = await provider.getBlock(receipt.blockNumber)
+			if (canonical?.number !== receipt.blockNumber || canonical.hash !== receipt.blockHash) {
+				throw new SignerError(ErrorCode.UPSTREAM, 'intervening PM block is not canonical')
+			}
+		}
+	}
+
+	/** Retire only: the creation transaction body must match the pinned terminal. requireCreationReceipt itself is unchanged. */
+	private async requireRetireCreationTx(provider: JsonRpcProvider, from: string, label: string, expected: PmCreationTerminal): Promise<void> {
+		let bound: boolean
+		try {
+			const tx = await provider.getTransaction(expected.hash)
+			bound = tx?.hash === expected.hash && tx.from === from && tx.to === null && tx.nonce === expected.nonce &&
+				tx.chainId === BigInt(PM_REWARD_LIB_CHAIN) && tx.value === 0n &&
+				tx.blockNumber === expected.blockNumber && tx.blockHash === expected.blockHash
+		} catch {
+			throw new SignerError(ErrorCode.UPSTREAM, 'original ' + label + ' transaction is unavailable')
+		}
+		if (!bound) throw new SignerError(ErrorCode.POLICY_DENIED, 'original ' + label + ' transaction body could not be bound')
+	}
+
+	/**
+	 * pm.fixedOps.retire gates, read-only. Blockers are collected rather than thrown, so a preview lists them all.
+	 * Apply runs this under the PM nonce lock and writes only when no blocker is left.
+	 */
+	private async fixedRetireCheck(from: string, stopGate: () => void): Promise<FixedRetireCheck> {
+		const blockers: string[] = []
+		const { rewardLib, implementation, upgrade } = this.poolTerminals
+		const plan: Array<{ operation: FixedPmOperation; terminal: PmCreationTerminal | PmTerminal; label: string }> = [
+			{ operation: PM_REWARD_LIB_OPERATION, terminal: rewardLib, label: 'RewardLib' },
+			{ operation: PM_VDR_IMPLEMENTATION_OPERATION, terminal: implementation, label: 'VDR implementation' },
+			{ operation: PM_VDR_UPGRADE_OPERATION, terminal: upgrade, label: 'VDR upgrade' },
+		]
+		const operations: FixedRetireOperation[] = plan.map(({ operation, terminal }) => ({
+			operation, id: this.fixedOpId(operation), nonce: terminal.nonce, hash: terminal.hash, checks: { archive: false, chain: false },
+		}))
+		const retired = this.fixedRetiredIds.size === plan.length && operations.every((op) => this.fixedRetiredIds.has(op.id))
+		const out: FixedRetireCheck = {
+			retired, partial: !retired && this.fixedRetirePartial, eligible: false, stopActive: false, blockers, operations,
+			...(retired && this.fixedRetireMeta ? { meta: this.fixedRetireMeta } : {}),
+		}
+		if (!this.clJournalTrusted) blockers.push('transaction journal is not trusted')
+		if (!this.keyring.unlocked || this.keyring.info(from)?.role !== 'pm') blockers.push('PM key is not unlocked with the pm role')
+		for (const [i, { operation, terminal, label }] of plan.entries()) {
+			try {
+				this.verifyPoolGrantArchive(operation, from, terminal)
+				operations[i]!.checks.archive = true
+			} catch (error) {
+				blockers.push(`${label} archive: ${errorMessage(error)}`)
+			}
+		}
+		try { stopGate(); out.stopActive = true } catch { out.stopActive = false }
+		if (retired) {
+			// Already retired: the archives must still bind and each status must read as retired. No nonce or STOP gate applies to a no-op.
+			for (const { operation, label } of plan) {
+				if (this.rewardLibStatus(operation).stage !== 'retired') blockers.push(`${label} status is not retired`)
+			}
+			out.eligible = blockers.length === 0
+			return out
+		}
+		if (!out.stopActive) blockers.push('conet-cl STOP is not active or its state cannot be read')
+		let provider: JsonRpcProvider
+		try { provider = this.chain(PM_REWARD_LIB_CHAIN).provider }
+		catch { blockers.push('chain 224422 provider is unavailable'); return out }
+		let chain: unknown, latest: number, pending: number
+		try {
+			[chain, latest, pending] = await Promise.all([
+				provider.send('eth_chainId', []), this.readPoolNonce(provider, from, 'latest'), this.readPoolNonce(provider, from, 'pending'),
+			])
+		} catch {
+			blockers.push('PM nonce or chain id is unavailable')
+			return out
+		}
+		out.pmLatestNonce = Number.isSafeInteger(latest) ? latest : undefined
+		out.pmPendingNonce = Number.isSafeInteger(pending) ? pending : undefined
+		if (chain !== '0x36ca6') blockers.push('chain id is not 224422')
+		for (const [i, { terminal, label }] of plan.entries()) {
+			try {
+				if (i === 2) await this.requireFinalizedPoolUpgrade(provider, from, terminal)
+				else {
+					await this.requireCreationReceipt(provider, from, label, terminal as PmCreationTerminal)
+					await this.requireRetireCreationTx(provider, from, label, terminal as PmCreationTerminal)
+				}
+				operations[i]!.checks.chain = true
+			} catch (error) {
+				blockers.push(`${label} finality: ${errorMessage(error)}`)
+			}
+		}
+		const nonceOk = Number.isSafeInteger(latest) && Number.isSafeInteger(pending) && latest > upgrade.nonce
+		if (!nonceOk) {
+			blockers.push('PM nonce has not passed the three fixed operations')
+		} else {
+			if (latest !== pending) blockers.push('PM latest and pending nonces differ')
+			const settled = new Set(operations.map((op) => op.id))
+			const st = this.state(PM_REWARD_LIB_CHAIN, from)
+			const pmRows = [...this.records.values()].filter((row) => row.chainId === PM_REWARD_LIB_CHAIN && row.from === from)
+			if (pmRows.some((row) => (row.status === 'sent' || row.status === 'stuck') && !settled.has(row.id))) {
+				blockers.push('PM has sent or stuck records outside the three fixed operations')
+			}
+			if ([...st.inflight].some((id) => !id.startsWith('reserve:') && !settled.has(id))) {
+				blockers.push('PM in-flight slot is held outside the three fixed operations')
+			}
+			if (st.floor > latest) blockers.push('PM journal nonce floor is ahead of the chain')
+			if (st.next !== null && st.next > latest) blockers.push('PM next nonce is ahead of the chain')
+			const first = upgrade.nonce + 1
+			const later = pmRows.filter((row) => row.nonce > upgrade.nonce && row.nonce < latest && (row.status === 'mined' || row.status === 'reverted'))
+				.sort((a, b) => a.nonce - b.nonce)
+			if (later.length !== latest - first || later.some((row, i) => row.nonce !== first + i)) {
+				blockers.push('PM nonces above the fixed operations are not all accounted for')
+			} else {
+				try { await this.requireRetireInterveningAttempts(provider, from, later) }
+				catch (error) { blockers.push(errorMessage(error)) }
+			}
+		}
+		out.eligible = blockers.length === 0
+		return out
+	}
+
+	/** pm.fixedOps.retire preview: read-only (no journal, no state). The PM lock is read through the same function as the send path. */
+	async fixedOpsRetirePreview(from: string, stopGate: () => void): Promise<FixedRetireCheck> {
+		return this.withLock(this.state(PM_REWARD_LIB_CHAIN, from), () => this.fixedRetireCheck(from, stopGate))
+	}
+
+	/**
+	 * pm.fixedOps.retire apply. Under the PM nonce lock: re-check every gate, read the STOP again in the same turn,
+	 * then append the three copies in one durable write, and only then publish them in memory.
+	 */
+	async fixedOpsRetireApply(from: string, input: { operator: string; reason: string; stopGate: () => void }):
+		Promise<FixedRetireCheck & { idempotent: boolean }> {
+		return this.withLock(this.state(PM_REWARD_LIB_CHAIN, from), async () => {
+			const check = await this.fixedRetireCheck(from, input.stopGate)
+			if (!check.eligible) throw new SignerError(ErrorCode.POLICY_DENIED, 'fixed PM retire refused: ' + check.blockers.join('; '), { blockers: check.blockers })
+			if (check.retired) return { ...check, idempotent: true }
+			input.stopGate()
+			const retiredAt = new Date().toISOString()
+			const retireId = randomBytes(16).toString('hex')
+			const ids = check.operations.map((op) => op.id)
+			const marker: FixedRetireMarker = { version: 1, retireId, operator: input.operator, reason: input.reason, retiredAt, ids }
+			const copies = check.operations.map((op) => {
+				const record = this.records.get(op.id)
+				if (!record) throw new SignerError(ErrorCode.POLICY_DENIED, 'fixed PM record is missing')
+				return withoutRetireMarker(record)
+			})
+			const text = copies.map((copy) => `${JSON.stringify({ ...copy, fixedOpsRetired: marker }, bigintReplacer)}\n`).join('')
+			try {
+				appendDurableJournalLine(this.journalPath, text)
+			} catch (err) {
+				throw new SignerError(ErrorCode.UPSTREAM, `tx journal persist failed: ${errorMessage(err)}`)
+			}
+			// Published only after the durable write. The records keep their original shape; the marker lives in fixedRetireMarkers.
+			for (const copy of copies) this.records.set(copy.id, copy)
+			for (const id of ids) this.fixedRetireMarkers.set(id, marker)
+			this.fixedRetiredIds = new Set(ids)
+			this.fixedRetireMeta = { retireId, operator: input.operator, reason: input.reason, retiredAt }
+			this.fixedRetirePartial = false
+			return { ...check, retired: true, partial: false, meta: this.fixedRetireMeta, idempotent: false }
+		})
 	}
 
 	async send(req: SendRequest): Promise<SendResult> {
@@ -1554,9 +1816,7 @@ export class TxManager {
 				const rec = await this.withLock(st, async () => {
 					const fixedPoolGrant = req.chainId === PM_REWARD_LIB_CHAIN && from === this.rewardLibFrom && req.method === 'clPool.addRedeemAdmin'
 					if (req.chainId === PM_REWARD_LIB_CHAIN && from === this.rewardLibFrom &&
-						(req.method === 'clPool.addRedeemAdmin' || this.pendingRewardLib() || this.rewardLibMayHaveStarted() ||
-							this.pendingRewardLib(PM_VDR_IMPLEMENTATION_OPERATION) || this.rewardLibMayHaveStarted(PM_VDR_IMPLEMENTATION_OPERATION) ||
-							this.pendingRewardLib(PM_VDR_UPGRADE_OPERATION) || this.rewardLibMayHaveStarted(PM_VDR_UPGRADE_OPERATION))) {
+						(req.method === 'clPool.addRedeemAdmin' || this.fixedPmLockActive(from))) {
 						st.next = await this.requirePoolGrantNonce(ctx, req, from, st, work)
 					}
 					if (req.expectedNonce !== undefined) {
@@ -3244,6 +3504,8 @@ export class TxManager {
 	}
 
 	private save(rec: TxRecord, notifyTerminal = true): void {
+		// A retired fixed PM row is final: a later write would be an unmarked row that drops the retire on restart.
+		if (this.fixedRetiredIds.has(rec.id)) throw new SignerError(ErrorCode.POLICY_DENIED, 'retired fixed PM record is immutable')
 		const previous = this.records.get(rec.id)
 		// Durable intent first. A failed fsync must not publish the idempotency key or broadcast.
 		try {
@@ -3410,6 +3672,35 @@ export class TxManager {
 		}
 	}
 
+	/**
+	 * A retire copy is trusted only when it is the three original rows' faithful copy: the same fields as the row before it,
+	 * apart from the marker. Anything else (bad marker, wrong ids, no prior row) fails closed.
+	 */
+	private noteFixedRetireRow(rec: TxRecord, previous: TxRecord | undefined, raw: unknown): void {
+		const ids = this.fixedOpIds()
+		const parsed = parseFixedRetireMarker(raw, ids)
+		const faithful = previous !== undefined && stableRetireJson(withoutRetireMarker(rec)) === stableRetireJson(withoutRetireMarker(previous))
+		if (!parsed || !faithful || !ids.includes(rec.id)) {
+			this.fixedRetireMarkers.delete(rec.id)
+			this.markClJournalUnknown()
+			return
+		}
+		this.fixedRetireMarkers.set(rec.id, parsed)
+	}
+
+	/** Retired only when all three ids carry the same valid retire. Some but not all: partial, not retired. */
+	private refreshFixedRetire(): void {
+		const ids = this.fixedOpIds()
+		const present = ids.map((id) => this.fixedRetireMarkers.get(id)).filter((m): m is FixedRetireMarker => m !== undefined)
+		const complete = present.length === ids.length && present.every((m) => m.retireId === present[0]!.retireId)
+		const first = present[0]
+		this.fixedRetiredIds = complete ? new Set(ids) : new Set<string>()
+		this.fixedRetireMeta = complete && first
+			? { retireId: first.retireId, operator: first.operator, reason: first.reason, retiredAt: first.retiredAt }
+			: undefined
+		this.fixedRetirePartial = !complete && present.length > 0
+	}
+
 	private loadJournal(): void {
 		if (existsSync(`${this.journalPath}.cl-fence-unknown`)) this.clJournalTrusted = false
 		if (!existsSync(this.journalPath)) return
@@ -3430,11 +3721,15 @@ export class TxManager {
 					const currentId = this.byKey.get(scope)
 					if (currentId === undefined || currentId === rec.id || (!previous && rec.status === 'sent')) this.byKey.set(scope, rec.id)
 				}
+				const marker = (row as TxRecord & { fixedOpsRetired?: unknown }).fixedOpsRetired
+				if (marker === undefined) this.fixedRetireMarkers.delete(rec.id)
+				else this.noteFixedRetireRow(rec, previous, marker)
 				continue
 			}
 			if (isClTicketEvent(row)) this.loadClTicketEvent(row)
 			else this.markClJournalUnknown()
 		}
+		this.refreshFixedRetire()
 		for (const rec of this.records.values()) {
 			const clRecord = this.isClCancellationCandidate(rec)
 			if (rec.status === 'sent' || rec.status === 'stuck' || rec.clHandoffComplete === false) {

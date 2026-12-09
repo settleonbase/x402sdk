@@ -44,7 +44,7 @@ import { TxManager, verifiedClWithdrawGasRefusal, type SendRequest, type SendRes
 import { TypedDataReplayLog, resolveTypedDataNonce } from './typedDataReplay'
 import { openVault, readVaultFile } from './vault'
 
-import { openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
+import { assertClaimStopActive, openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
 import { WalletCluster, type ClusterGas, type ClusterLease } from './walletCluster'
@@ -86,6 +86,25 @@ export type SendParams = {
 
 export const VERSION = '0.1.0'
 const CL_OBSERVATION_VERSION = 'claim-p4-observation-v1'
+
+/** pm.fixedOps.retire arguments: exactly { action, operator, reason }. Anything else is INVALID_PARAMS. */
+function parseFixedOpsRetireArgs(args: unknown): { action: 'preview' | 'apply'; operator: string; reason: string } {
+	if (!args || typeof args !== 'object' || Array.isArray(args)) {
+		throw new SignerError(ErrorCode.INVALID_PARAMS, 'pm.fixedOps.retire arguments must be an object')
+	}
+	const a = args as Record<string, unknown>
+	if (Object.keys(a).sort().join(',') !== 'action,operator,reason') {
+		throw new SignerError(ErrorCode.INVALID_PARAMS, 'pm.fixedOps.retire takes action, operator and reason only')
+	}
+	if (a.action !== 'preview' && a.action !== 'apply') throw new SignerError(ErrorCode.INVALID_PARAMS, 'action must be preview or apply')
+	if (typeof a.operator !== 'string' || !/^[A-Za-z0-9_.:@-]{1,64}$/.test(a.operator)) {
+		throw new SignerError(ErrorCode.INVALID_PARAMS, 'operator is invalid')
+	}
+	if (typeof a.reason !== 'string' || a.reason.length < 1 || a.reason.length > 200 || /[\u0000-\u001f\u007f]/.test(a.reason)) {
+		throw new SignerError(ErrorCode.INVALID_PARAMS, 'reason is invalid')
+	}
+	return { action: a.action, operator: a.operator, reason: a.reason }
+}
 
 export class SignerService {
 	private readonly rewardLibInstance = newRewardLibInstance()
@@ -833,6 +852,45 @@ export class SignerService {
 		// A grant the chain now shows as confirmed admits its wallet, as a mined grant does.
 		if (result.status === 'confirmed') this.admitClWallet(result.target)
 		return result
+	}
+
+	/**
+	 * Admin-socket only. pm.fixedOps.retire: preview reads (no journal, no state) and audits; apply writes one durable append
+	 * of three marked copies after every gate passes. Both need conet-cl STOP (read, never set).
+	 */
+	async pmFixedOpsRetire(args: unknown): Promise<Record<string, unknown>> {
+		const cmd = parseFixedOpsRetireArgs(args)
+		const reg = this.requireUnlocked()
+		if (getAddress(reg.pm) !== PM_REWARD_LIB_FROM || this.keyring.info(PM_REWARD_LIB_FROM)?.role !== 'pm') {
+			throw denied('fixed PM account is unavailable')
+		}
+		const stopGate = () => this.assertFixedOpsRetireStop()
+		const operations = (ops: Awaited<ReturnType<TxManager['fixedOpsRetirePreview']>>['operations']) =>
+			ops.map(({ operation, id, nonce, hash, checks }) => ({ operation, id, nonce, hash, checks }))
+		if (cmd.action === 'preview') {
+			const check = await this.txm.fixedOpsRetirePreview(PM_REWARD_LIB_FROM, stopGate)
+			const pmLock = { active: this.txm.fixedPmLockActive(PM_REWARD_LIB_FROM) }
+			this.audit.write({ event: 'pm.fixedOps.retire.preview', operator: cmd.operator, retired: check.retired, partial: check.partial,
+				eligible: check.eligible, stopActive: check.stopActive, pmLockActive: pmLock.active, pmLatestNonce: check.pmLatestNonce ?? null,
+				pmPendingNonce: check.pmPendingNonce ?? null, blockers: check.blockers, operations: operations(check.operations) })
+			return { retired: check.retired, partial: check.partial, eligible: check.eligible, stopActive: check.stopActive, pmLock,
+				pmLatestNonce: check.pmLatestNonce, pmPendingNonce: check.pmPendingNonce, operations: operations(check.operations),
+				blockers: check.blockers, ...(check.meta ? { retiredMeta: check.meta } : {}) }
+		}
+		const applied = await this.txm.fixedOpsRetireApply(PM_REWARD_LIB_FROM, { operator: cmd.operator, reason: cmd.reason, stopGate })
+		const retiredAt = applied.meta?.retiredAt ?? null
+		this.audit.write({ event: 'pm.fixedOps.retire.applied', operator: cmd.operator, reason: cmd.reason, retiredAt,
+			operations: operations(applied.operations), idempotent: applied.idempotent })
+		return { retired: applied.retired, idempotent: applied.idempotent, alreadyRetired: applied.idempotent, retiredAt,
+			operator: cmd.operator, reason: cmd.reason, operations: operations(applied.operations),
+			pmLock: { active: this.txm.fixedPmLockActive(PM_REWARD_LIB_FROM) } }
+	}
+
+	/** The STOP that retire needs: the shared projection must say STOP now, with the challenge socket. Reads only, never sets STOP. */
+	private assertFixedOpsRetireStop(): void {
+		const observation = this.config.claimStopObservation
+		if (this.config.clScopeStop !== true || !observation) throw denied('CL STOP observation is unavailable', { reason: 'stop', clFailureKind: 'STOP' })
+		assertClaimStopActive(observation)
 	}
 
 	private openClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method'> & { data?: string }, forSigning = true): ClaimStopObservationLease {

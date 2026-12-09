@@ -54,6 +54,50 @@ export function assertClaimBackgroundNotStopped(record: ClaimRecordIdentity, obs
 	lease?.close()
 }
 
+/**
+ * pm.fixedOps.retire gate: the shared CL projection must say STOP now, with no fence. Reads only; it never sets STOP.
+ * Uses the same path binding, stat, bounded read and projection parser as the lease, and the challenge socket check.
+ * Any read or binding problem fails closed.
+ */
+export function assertClaimStopActive(observation: ClaimStopObservation): void {
+	if (!observation.projectionFile || !observation.writerLeaseFile || !observation.challengeSocket ||
+		typeof observation.expectedUid !== 'number' || !Number.isSafeInteger(observation.expectedUid) || observation.expectedUid < 0 ||
+		typeof observation.expectedGid !== 'number' || !Number.isSafeInteger(observation.expectedGid) || observation.expectedGid < 0) {
+		throw stopDenied('Claim STOP state binding unknown')
+	}
+	const absolute = resolve(observation.projectionFile)
+	const parent = dirname(absolute)
+	const writerLeaseFile = resolve(observation.writerLeaseFile)
+	const challengeSocket = resolve(observation.challengeSocket)
+	let fd: number | undefined
+	try {
+		if (realpathSync(parent) !== parent || absolute !== observation.projectionFile ||
+			dirname(writerLeaseFile) !== parent || dirname(challengeSocket) !== parent ||
+			writerLeaseFile !== observation.writerLeaseFile || challengeSocket !== observation.challengeSocket) {
+			throw stopDenied('Claim STOP path binding unknown')
+		}
+		assertSharedObservationPaths(observation, absolute, writerLeaseFile, challengeSocket)
+		assertNoStopFence(absolute)
+		const beforePath = lstatSync(absolute)
+		assertProjectionStat(beforePath, observation.expectedUid!, observation.expectedGid!)
+		fd = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+		const beforeFd = fstatSync(fd)
+		if (!sameFile(beforePath, beforeFd)) throw new Error('projection changed before open')
+		const bytes = readBounded(fd, beforeFd.size)
+		const afterFd = fstatSync(fd)
+		const afterPath = lstatSync(absolute)
+		if (!sameStableFile(beforeFd, afterFd) || !sameStableFile(beforeFd, afterPath)) throw new Error('projection changed during read')
+		const parsed = parseProjection(bytes, observation, writerLeaseFile)
+		if (!parsed.stop) throw stopDenied('Claim STOP is not active')
+		assertNoStopFence(absolute)
+	} catch (error) {
+		if (isStopDenied(error)) throw error
+		throw stopDenied('Claim STOP state unavailable')
+	} finally {
+		if (fd !== undefined) closeSync(fd)
+	}
+}
+
 /** Keep the exact projection FD open through the final transport handoff. */
 export function openClaimStopObservation(record: ClaimRecordIdentity, observation?: ClaimStopObservation): ClaimStopObservationLease | undefined {
 	const claimKey = record.idempotencyKey?.startsWith('vdr-settle:') === true

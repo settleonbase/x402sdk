@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import * as ts from 'typescript'
 import { Interface, Transaction, Wallet, getCreateAddress } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
-import { ClScopeStop } from '../src/clScopeStop'
+import { assertClaimStopActive } from '../src/claimStopObservation'
+import { ClScopeStop, type ScopeWork } from '../src/clScopeStop'
 import type { Keyring } from '../src/keyring'
 import { PM_REWARD_LIB_OPERATION, PM_VDR_IMPLEMENTATION_OPERATION, type FixedPmOperation } from '../src/pmRewardLibCreate'
 import { PM_VDR_UPGRADE_OPERATION, VDR_NEXT_IMPLEMENTATION, VDR_PROXY, VDR_UPGRADE_CALLDATA } from '../src/pmVdrUpgrade'
@@ -55,13 +58,21 @@ function fixed(operation: FixedPmOperation, nonce: number, data: string) {
 	return { tx, row, address, hash, nonce, blockNumber, blockHash, codeBytes: 2, codeSha256: runtimeSha }
 }
 
-async function fixture(t: TestContext, setup = true) {
+/** Stands in for the flock-based fence where the test does not need real STOP state (no /usr/bin/flock on every host). */
+const workStop = () => ({
+	withWork: async <T>(_route: unknown, callback: (work?: ScopeWork) => T | Promise<T>) =>
+		callback({ effect: async <R>(_key: string, invoke: () => R | Promise<R>) => invoke() } as unknown as ScopeWork),
+}) as unknown as ClScopeStop
+
+async function fixture(t: TestContext, setup = true, real = true) {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-pool-pm-proven-nonce-'))
 	t.after(() => rmSync(dir, { recursive: true, force: true }))
-	const fence = new ClScopeStop(dir)
-	const held = await fence.request(coverage)
-	assert(held.generation)
-	await fence.release(held.generation, coverage)
+	const fence = real ? new ClScopeStop(dir) : workStop()
+	if (real) {
+		const held = await fence.request(coverage)
+		assert(held.generation)
+		await fence.release(held.generation, coverage)
+	}
 	const journal = join(dir, 'journal')
 	const archives = [join(dir, 'reward.signed'), join(dir, 'implementation.signed'), join(dir, 'upgrade.signed')]
 	const rewardLib = fixed(PM_REWARD_LIB_OPERATION, 10, REWARD_LIB_INITCODE)
@@ -77,11 +88,11 @@ async function fixture(t: TestContext, setup = true) {
 	}
 	const state = { signs: 0, deliveries: 0, chain: chainId, latest: 13, pending: 13, final: 120,
 		fail: false, wrongReceipt: false, wrongCode: false, wrongEvent: false, wrongInput: false,
-		wrongBlock: false, tooExpensive: false, authorizedStop: true, hasPmRole: true, malformedNonce: false,
+		wrongBlock: false, wrongCreationNonce: false, wrongCreationBlock: false, tooExpensive: false, authorizedStop: true, hasPmRole: true, malformedNonce: false,
 		shiftAfterFirstRead: false, pendingReads: 0, lastTransaction: undefined as Transaction | undefined }
 	const knownLater = new Map<string, { tx: Transaction; blockNumber: number; blockHash: string }>()
 	const find = (hash: string) => proofs.find((p) => p.hash === hash) ?? knownLater.get(hash)
-	function start(stop = fence) {
+	function start(stop = fence, Impl: typeof TxManager = TxManager) {
 		const key = {
 			unlocked: true, info: () => ({ role: state.hasPmRole ? 'pm' : 'operator' }),
 			signTransaction: (from: string, tx: Transaction) => {
@@ -91,7 +102,7 @@ async function fixture(t: TestContext, setup = true) {
 				return tx.serialized
 			},
 		}
-		const manager = new TxManager({ [chainId]: { rpcUrls: ['http://127.0.0.1:1'] } }, key as unknown as Keyring,
+		const manager = new Impl({ [chainId]: { rpcUrls: ['http://127.0.0.1:1'] } }, key as unknown as Keyring,
 			{ write: noop } as unknown as AuditLog, { send: noop } as unknown as Alerter, journal, 0, stop,
 			{ archive: archives[0]!, implementationArchive: archives[1]!, upgradeArchive: archives[2]!,
 				testOnlyFrom: pm.address, testOnlyPoolTerminals: { rewardLib, implementation, upgrade } })
@@ -124,8 +135,9 @@ async function fixture(t: TestContext, setup = true) {
 				const found = find(hash)
 				if (!found) return null
 				const { tx, blockHash, blockNumber } = found
-				return { hash, from: tx.from, to: tx.to, type: tx.type, chainId: tx.chainId, nonce: tx.nonce, value: tx.value,
-					data: state.wrongInput ? '0x' : tx.data, blockHash, blockNumber }
+				return { hash, from: tx.from, to: tx.to, type: tx.type, chainId: tx.chainId, nonce: state.wrongCreationNonce && hash !== upgrade.hash ? tx.nonce + 1 : tx.nonce, value: tx.value,
+					data: state.wrongInput ? '0x' : tx.data, blockHash,
+					blockNumber: state.wrongCreationBlock && hash !== upgrade.hash ? blockNumber + 1 : blockNumber }
 			},
 			getTransactionReceipt: async (hash: string) => {
 				if (state.fail) throw new Error('fixture RPC unavailable')
@@ -256,4 +268,230 @@ test('unrelated PM operations and malformed candidate, zero/value, key and gas s
 		await assert.rejects(manager.send({ ...grant(), ...over }))
 	}
 	assert.deepEqual([f.state.signs, f.state.deliveries], [0, 0])
+})
+
+// pm.fixedOps.retire tests. These run on any host: the fence is replaced by workStop(), and STOP is passed as a gate function.
+// The real STOP gate (assertClaimStopActive) is tested here only for its refusals; its accepting path needs the Linux fixture.
+
+const BASE_SHA = 'f9be4ef0a204046323cc8829b15a803a2354f3ae'
+const stopOk = () => undefined
+const stopDown = () => { throw new Error('fixture STOP is not active') }
+const retireArgs = { operator: 'test-operator', reason: 'retire fixed PM ops' }
+const pmOps = [PM_REWARD_LIB_OPERATION, PM_VDR_IMPLEMENTATION_OPERATION, PM_VDR_UPGRADE_OPERATION] as const
+
+function journalRows(path: string): Array<Record<string, unknown>> {
+	return readFileSync(path, 'utf8').split('\n').filter((line) => line.trim()).map((line) => JSON.parse(line) as Record<string, unknown>)
+}
+
+/**
+ * The f9be4ef0 TxManager, compiled for this test only from that commit's src, to read the journal the way it was before this change.
+ * The copy lives in a temp directory; node_modules is linked from the package the test runner already linked.
+ */
+function loadBaseTxManager(t: TestContext): typeof TxManager {
+	const pkgDir = join(__dirname, '..', '..')
+	const root = mkdtempSync(join(tmpdir(), 'cl-base-txm-'))
+	t.after(() => rmSync(root, { recursive: true, force: true }))
+	const srcDir = join(root, 'src')
+	mkdirSync(srcDir)
+	// Run from the repository root: a tree-ish path resolved from the package directory yields an empty archive.
+	const repoRoot = join(pkgDir, '..', '..')
+	const archive = execFileSync('git', ['-C', repoRoot, 'archive', '--format=tar', `${BASE_SHA}:packages/wallet-signer/src`], { maxBuffer: 64 * 1024 * 1024 })
+	const tarPath = join(root, 'base-src.tar')
+	writeFileSync(tarPath, archive)
+	execFileSync('tar', ['-xf', tarPath, '-C', srcDir])
+	symlinkSync(join(pkgDir, 'node_modules'), join(root, 'node_modules'))
+	for (const file of readdirSync(srcDir).filter((name) => name.endsWith('.ts') && !name.endsWith('.d.ts'))) {
+		const out = ts.transpileModule(readFileSync(join(srcDir, file), 'utf8'), {
+			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+		})
+		writeFileSync(join(srcDir, file.replace(/\.ts$/, '.js')), out.outputText)
+	}
+	return (require(join(srcDir, 'txManager.js')) as { TxManager: typeof TxManager }).TxManager
+}
+
+test('retire preview is read-only: eligible, PM lock active, journal and archives unchanged', async (t) => {
+	const f = await fixture(t, true, false)
+	const manager = f.start()
+	const journalBefore = readFileSync(f.journal)
+	const archivesBefore = f.snapshots()
+	const check = await manager.fixedOpsRetirePreview(pm.address, stopOk)
+	assert.equal(check.eligible, true, check.blockers.join('; '))
+	assert.equal(check.retired, false)
+	assert.equal(check.pmLatestNonce, 13)
+	assert.equal(manager.fixedPmLockActive(pm.address), true)
+	assert.deepEqual(readFileSync(f.journal), journalBefore)
+	assert.deepEqual(f.snapshots(), archivesBefore)
+})
+
+test('retire preview refuses while conet-cl STOP is not active, and names the STOP blocker', async (t) => {
+	const f = await fixture(t, true, false)
+	const check = await f.start().fixedOpsRetirePreview(pm.address, stopDown)
+	assert.equal(check.stopActive, false)
+	assert.equal(check.eligible, false)
+	assert.ok(check.blockers.some((b) => /STOP/.test(b)), check.blockers.join('; '))
+})
+
+test('retire apply: one append of three marked copies, lock released in memory, archives untouched, durable across restart', async (t) => {
+	const f = await fixture(t, true, false)
+	const manager = f.start()
+	const archivesBefore = f.snapshots()
+	const before = journalRows(f.journal).length
+	const done = await manager.fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	assert.equal(done.retired, true)
+	assert.equal(done.idempotent, false)
+	const rows = journalRows(f.journal)
+	assert.equal(rows.length, before + 3)
+	const copies = rows.slice(before)
+	assert.equal(new Set(copies.map((c) => c.id)).size, 3)
+	const retireIds = new Set(copies.map((c) => (c.fixedOpsRetired as { retireId: string }).retireId))
+	assert.equal(retireIds.size, 1)
+	const latestBefore = new Map<string, Record<string, unknown>>()
+	for (const row of rows.slice(0, before)) latestBefore.set(String(row.id), row)
+	for (const c of copies) {
+		const { fixedOpsRetired: _marker, ...rest } = c
+		assert.deepEqual(rest, latestBefore.get(String(c.id)))
+	}
+	assert.equal(manager.fixedPmLockActive(pm.address), false)
+	assert.deepEqual(f.snapshots(), archivesBefore)
+	const restarted = f.start()
+	assert.equal(restarted.fixedPmLockActive(pm.address), false)
+	for (const op of pmOps) assert.equal(restarted.rewardLibStatus(op).stage, 'retired')
+	const again = await restarted.fixedOpsRetirePreview(pm.address, stopOk)
+	assert.equal(again.retired, true)
+	assert.equal(again.eligible, true, again.blockers.join('; '))
+	assert.equal((await restarted.clScopeCoverage()).unknown, 0)
+})
+
+test('retire apply is idempotent: a second apply reports idempotent and writes nothing', async (t) => {
+	const f = await fixture(t, true, false)
+	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	const size = readFileSync(f.journal).length
+	const again = await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	assert.equal(again.idempotent, true)
+	assert.equal(readFileSync(f.journal).length, size)
+})
+
+test('retire apply refuses without writing when STOP is not active', async (t) => {
+	const f = await fixture(t, true, false)
+	const size = readFileSync(f.journal).length
+	await assert.rejects(f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopDown }), /STOP/)
+	assert.equal(readFileSync(f.journal).length, size)
+})
+
+test('after retire the fixed grant still signs the next nonces in sequence (13 then 14) across a restart', async (t) => {
+	const f = await fixture(t, true, false)
+	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	const restarted = f.start()
+	const sent = await restarted.send(grant())
+	assert.equal(sent.nonce, 13)
+	f.recordLater(restarted, sent, true)
+	const next = await f.start().send(grant(otherPayee))
+	assert.equal(next.nonce, 14)
+	assert.deepEqual([f.state.signs, f.state.deliveries], [2, 2])
+})
+
+test('after retire a plain pm.grantAdmin request is no longer held by the fixed PM lock (ordinary nonce management)', async (t) => {
+	const f = await fixture(t, true, false)
+	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	const sent = await f.start().send({ ...grant(), method: 'pm.grantAdmin', idempotencyKey: 'pm-grant-admin-after-retire' })
+	assert.equal(sent.nonce, 13)
+	assert.deepEqual([f.state.signs, f.state.deliveries], [1, 1])
+})
+
+test('a crash between copies leaves a partial group: not retired, lock stays; applying again completes it', async (t) => {
+	const f = await fixture(t, true, false)
+	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	const lines = readFileSync(f.journal, 'utf8').split('\n').filter(Boolean)
+	writeFileSync(f.journal, lines.slice(0, -1).join('\n') + '\n')
+	const partial = f.start()
+	const check = await partial.fixedOpsRetirePreview(pm.address, stopOk)
+	assert.equal(check.retired, false)
+	assert.equal(check.partial, true)
+	assert.equal(partial.fixedPmLockActive(pm.address), true)
+	const done = await partial.fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	assert.equal(done.retired, true)
+	assert.equal(f.start().fixedPmLockActive(pm.address), false)
+})
+
+test('a retire copy that differs from its original row fails closed: journal untrusted, nothing retired', async (t) => {
+	const f = await fixture(t, true, false)
+	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	const rows = readFileSync(f.journal, 'utf8').split('\n').filter(Boolean)
+	const last = JSON.parse(rows[rows.length - 1]!) as Record<string, unknown>
+	last.hash = '0x' + '11'.repeat(32)
+	rows[rows.length - 1] = JSON.stringify(last)
+	writeFileSync(f.journal, rows.join('\n') + '\n')
+	const check = await f.start().fixedOpsRetirePreview(pm.address, stopOk)
+	assert.equal(check.retired, false)
+	assert.equal(check.eligible, false)
+	assert.ok(check.blockers.some((b) => /journal is not trusted/.test(b)), check.blockers.join('; '))
+	assert.equal(existsSync(f.journal + '.cl-fence-unknown'), true)
+})
+
+test('a retired fixed PM row is final: a later write is refused before anything is journaled', async (t) => {
+	const f = await fixture(t, true, false)
+	const manager = f.start()
+	await manager.fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	const retiredIds = (manager as unknown as { fixedRetiredIds: Set<string> }).fixedRetiredIds
+	const rec = (manager as unknown as { records: Map<string, TxRecord> }).records.get([...retiredIds][0]!)!
+	assert.ok(rec)
+	const size = readFileSync(f.journal).length
+	assert.throws(() => (manager as unknown as { save(r: TxRecord): void }).save({ ...rec, status: 'mined' }), /immutable/)
+	assert.equal(readFileSync(f.journal).length, size)
+})
+
+// Creation-transaction checks that only retire uses (requireRetireCreationTx). Kept apart from rejectedProofs so the Linux loop is unchanged.
+const retireOnlyPoisons: Record<string, (f: Awaited<ReturnType<typeof fixture>>) => void> = {
+	'creation transaction nonce mismatch': (f) => { f.state.wrongCreationNonce = true },
+	'creation transaction block mismatch': (f) => { f.state.wrongCreationBlock = true },
+}
+// Retire-specific negative controls on macOS: the same poisoned chain states as the Linux-only refusals above, applied to preview and apply.
+// 'canonical STOP' is covered by the stopGate tests; 'fee beyond existing cap' concerns broadcast only, and retire sends nothing.
+// 'nonce movement during checks' is excluded on purpose: retire reads the PM nonce once (the send path re-reads). Open point: retire reads the PM nonce once; the send path re-reads it.
+for (const [name, poison] of [...Object.entries(rejectedProofs).filter(([n]) => !['canonical STOP', 'fee beyond existing cap', 'nonce movement during checks'].includes(n)), ...Object.entries(retireOnlyPoisons)]) {
+	test(`retire refuses ${name}: preview not eligible, apply throws, journal and signing unchanged`, async (t) => {
+		const f = await fixture(t, true, false)
+		poison(f)
+		const journalBefore = readFileSync(f.journal)
+		const check = await f.start().fixedOpsRetirePreview(pm.address, stopOk)
+		assert.equal(check.eligible, false)
+		await assert.rejects(f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk }))
+		assert.deepEqual(readFileSync(f.journal), journalBefore)
+		assert.deepEqual([f.state.signs, f.state.deliveries], [0, 0])
+	})
+}
+
+test('retire copies: the previous reader (f9be4ef0) accepts them as duplicate rows and stays trusted', async (t) => {
+	const f = await fixture(t, true, false)
+	const BaseTxManager = loadBaseTxManager(t)
+	assert.equal(typeof (BaseTxManager.prototype as unknown as Record<string, unknown>).fixedOpsRetirePreview, 'undefined')
+	const statusBefore = pmOps.map((op) => f.start(f.fence, BaseTxManager).rewardLibStatus(op).stage)
+	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	assert.equal(journalRows(f.journal).filter((r) => r.fixedOpsRetired !== undefined).length, 3)
+	const base = f.start(f.fence, BaseTxManager)
+	assert.equal((base as unknown as { clJournalTrusted: boolean }).clJournalTrusted, true)
+	assert.equal(existsSync(f.journal + '.cl-fence-unknown'), false)
+	assert.deepEqual(pmOps.map((op) => base.rewardLibStatus(op).stage), statusBefore)
+})
+
+test('retire rollback: the previous reader (f9be4ef0) on the post-apply journal reports the same coverage as before apply', async (t) => {
+	const f = await fixture(t, true, false)
+	const BaseTxManager = loadBaseTxManager(t)
+	const coverageBefore = await f.start(f.fence, BaseTxManager).clScopeCoverage()
+	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
+	const base = f.start(f.fence, BaseTxManager)
+	assert.equal((base as unknown as { clJournalTrusted: boolean }).clJournalTrusted, true)
+	assert.equal(existsSync(f.journal + '.cl-fence-unknown'), false)
+	assert.deepEqual(await base.clScopeCoverage(), coverageBefore)
+	assert.deepEqual(await f.start().clScopeCoverage(), coverageBefore)
+})
+
+test('the real STOP gate refuses an unbound or absent projection (its accepting path needs the Linux fixture)', (t) => {
+	const dir = mkdtempSync(join(tmpdir(), 'cl-stop-gate-'))
+	t.after(() => rmSync(dir, { recursive: true, force: true }))
+	assert.throws(() => assertClaimStopActive({ client: 'vdr-payout', array: 'beamio_vdr_payout', chainId: 224422,
+		projectionFile: '', writerLeaseFile: '', challengeSocket: '' }), /Claim STOP/)
+	assert.throws(() => assertClaimStopActive({ client: 'vdr-payout', array: 'beamio_vdr_payout', chainId: 224422,
+		projectionFile: join(dir, 'projection.json'), writerLeaseFile: join(dir, 'writer.lease'), challengeSocket: join(dir, 'challenge.sock'),
+		expectedUid: process.getuid?.() ?? 0, expectedGid: process.getgid?.() ?? 0 }), /Claim STOP/)
 })

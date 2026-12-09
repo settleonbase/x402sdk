@@ -387,6 +387,65 @@ test('price cap refusal before broadcast is retryable (aborted), not uncertain',
 	} finally { h.cleanup() }
 })
 
+test('-32011 fix: a deterministic refusal with a trusted journal that has no record for the key aborts (retryable), rethrowing the original', async () => {
+	const { SignerError, ErrorCode } = await import('../src/errors')
+	for (const code of [ErrorCode.POLICY_DENIED, ErrorCode.UNAUTHORIZED, ErrorCode.LOCKED]) {
+		const h = harness()
+		try {
+			let first = true
+			const orig = h.deps.send
+			h.deps.send = async (req) => {
+				if (first) { first = false; throw new SignerError(code, 'PM nonce is held by the dedicated RewardLib operation') }
+				return orig(req)
+			}
+			await assert.rejects(runPmGrantAdmin(h.deps, LAB), (e: unknown) => e instanceof SignerError && e.code === code)
+			assert.equal(st(h)[LAB.toLowerCase()]!.status, 'aborted')
+			assert.ok(h.audit.some((e) => e.event === 'pm.grantAdmin.aborted'))
+			assert.equal(h.calls.send, 0)
+			const r = await runPmGrantAdmin(h.deps, LAB)
+			assert.equal(r.status, 'sent')
+			assert.equal(h.calls.send, 1)
+		} finally { h.cleanup() }
+	}
+})
+
+test('-32011 fix: a deterministic refusal when the journal already holds the key stays uncertain; never re-signed', async () => {
+	const { SignerError, ErrorCode } = await import('../src/errors')
+	const h = harness()
+	try {
+		const orig = h.deps.send
+		h.deps.send = async (req) => {
+			await orig(req) // the transaction reached the journal and the network
+			throw new SignerError(ErrorCode.POLICY_DENIED, 'refused after the record was written')
+		}
+		await assert.rejects(runPmGrantAdmin(h.deps, LAB), (e: unknown) => e instanceof SignerError && e.code === ErrorCode.UPSTREAM)
+		assert.equal(st(h)[LAB.toLowerCase()]!.status, 'uncertain')
+		await assert.rejects(runPmGrantAdmin(h.deps, LAB), /already granted or in flight \(uncertain\)/)
+		assert.equal(h.calls.send, 1)
+	} finally { h.cleanup() }
+})
+
+test('-32011 fix: an untrusted journal (lookup throws) keeps a deterministic refusal uncertain', async () => {
+	const { SignerError, ErrorCode } = await import('../src/errors')
+	const h = harness()
+	try {
+		h.deps.journalLookup = () => { throw new SignerError(ErrorCode.UPSTREAM, 'transaction journal is not trusted') }
+		h.deps.send = async () => { throw new SignerError(ErrorCode.POLICY_DENIED, 'refused') }
+		await assert.rejects(runPmGrantAdmin(h.deps, LAB), (e: unknown) => e instanceof SignerError && e.code === ErrorCode.UPSTREAM)
+		assert.equal(st(h)[LAB.toLowerCase()]!.status, 'uncertain')
+	} finally { h.cleanup() }
+})
+
+test('-32011 fix: a non-deterministic failure with no journal record stays uncertain (no abort)', async () => {
+	const { SignerError, ErrorCode } = await import('../src/errors')
+	const h = harness()
+	try {
+		h.deps.send = async () => { throw new SignerError(ErrorCode.UPSTREAM, 'broadcast failed') }
+		await assert.rejects(runPmGrantAdmin(h.deps, LAB), /outcome unknown/)
+		assert.equal(st(h)[LAB.toLowerCase()]!.status, 'uncertain')
+	} finally { h.cleanup() }
+})
+
 test('gas price cap: default 0.03 Gwei reaches the send request; a config override replaces it', async () => {
 	const seen: bigint[] = []
 	const h = harness()
