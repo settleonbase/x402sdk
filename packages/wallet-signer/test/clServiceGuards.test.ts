@@ -615,7 +615,7 @@ test('real TxManager and FIFO cluster refresh a stale cancelled-wallet plan acro
  * lease and 150,000 from the first refresh inside the send. Each refresh replaces the live limits Map, so the lease that carried the
  * old Map reaches the key-use gate with a stale gasLimit. The only wallet stays the same, so only the gas snapshot changes.
  */
-async function replacedGasRun(t: TestContext, kind: 'child' | 'parent') {
+async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options: { prior?: boolean } = {}) {
 	const { svc } = await service(t, { pool: false })
 	const internal = internalsOf(svc)
 	const [wallet] = internal.activeAddresses(ARRAY)
@@ -644,7 +644,7 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent') {
 		cancel: { hash: cancellation.hash!, raw: cancellationRaw, createdAt: new Date().toISOString(), lastSentAt: Date.now(),
 			gasLimit: '21000', type: 2, maxFeePerGas: '5', maxPriorityFeePerGas: '1' },
 	}
-	;(internal.txm as unknown as { save(record: unknown): void }).save(terminal)
+	if (options.prior !== false) (internal.txm as unknown as { save(record: unknown): void }).save(terminal)
 
 	const pool = {
 		assessWallets: async () => ({ wallets: [wallet], complete: true, version: 0 }),
@@ -712,7 +712,8 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent') {
 	// A rejected send reports its message, so a fixture refusal is never mistaken for the gas judgement.
 	const completed = Promise.race([sending.then(() => true, (error: unknown) => `rejected: ${(error as Error).message}`),
 		new Promise<string | boolean>((resolve) => setTimeout(() => resolve('timed out'), 1_000))])
-	return { completed, signedGas, broadcasts, stopChecks: () => stopChecks, signingIntents: () => signingIntents }
+	const failure = sending.then(() => undefined, (error: unknown) => error)
+	return { completed, failure, signedGas, broadcasts, stopChecks: () => stopChecks, signingIntents: () => signingIntents }
 }
 
 test('R8: a child send that spans a FIFO refresh signs the live leased limit and never reports NO_IDLE_KEY', async (t) => {
@@ -731,6 +732,16 @@ test('R8: a legacy parent send that spans a FIFO refresh signs the live leased l
 	assert.equal(outcome, true, 'R8: the FIFO legacy parent completes once the live leased limit is used')
 	assert.deepEqual(run.signedGas, [150_000n], 'R8: the signed gasLimit is the live leasedLimits value (150,000), not the lease-time plan.limits value (100,000)')
 	assert.equal(run.broadcasts.length, 1)
+})
+
+test('R9: a legacy parent send with no prior terminal record is refused before any signing, with UPSTREAM, and never broadcasts', async (t) => {
+	const run = await replacedGasRun(t, 'parent', { prior: false })
+	const error = await run.failure
+	assert.notEqual(error, undefined, 'R9: the send must be refused, not completed')
+	assert.equal((error as { code?: unknown }).code, ErrorCode.UPSTREAM, 'R9: the refusal uses the existing UPSTREAM code')
+	assert.match(String((error as Error).message), /no prior terminal record/, 'R9: the refusal names the missing prior record')
+	assert.deepEqual(run.signedGas, [], 'R9: no key use happens without the prior record')
+	assert.equal(run.broadcasts.length, 0, 'R9: nothing is broadcast without the prior record')
 })
 
 test('the settlement child rechecks a replaced gas map at key use', async (t) => {

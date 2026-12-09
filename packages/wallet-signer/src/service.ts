@@ -1922,6 +1922,7 @@ export class SignerService {
 
 	private async sendClLegacyParent(reservation: ClReservation, plan: ClSendPlan): Promise<void> {
 		const prior = this.txm.getTrustedTransaction(reservation.client,reservation.paymentKey)
+		if (prior === undefined) throw new SignerError(ErrorCode.UPSTREAM,'legacy parent send refused: no prior terminal record to retry')
 		let currentLimits = new Map(plan.limits)
 		let qualificationVersion = plan.qualificationVersion
 		const refreshPlan = async () => {
