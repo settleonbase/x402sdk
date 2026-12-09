@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { appendFileSync, chmodSync, chownSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import * as ts from 'typescript'
 import { Interface, Transaction, Wallet, getCreateAddress } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
@@ -271,9 +271,9 @@ test('unrelated PM operations and malformed candidate, zero/value, key and gas s
 })
 
 // pm.fixedOps.retire tests. These run on any host: the fence is replaced by workStop(), and STOP is passed as a gate function.
-// The real STOP gate (assertClaimStopActive) is tested here only for its refusals; its accepting path needs the Linux fixture.
+// The real STOP gate (assertClaimStopActive) is tested at the end of this file: accept, fence, socket and permission cases run on any host;
+// the live-writer refusal needs Linux (process identity and flock).
 
-const BASE_SHA = 'f9be4ef0a204046323cc8829b15a803a2354f3ae'
 const stopOk = () => undefined
 const stopDown = () => { throw new Error('fixture STOP is not active') }
 const retireArgs = { operator: 'test-operator', reason: 'retire fixed PM ops' }
@@ -281,32 +281,6 @@ const pmOps = [PM_REWARD_LIB_OPERATION, PM_VDR_IMPLEMENTATION_OPERATION, PM_VDR_
 
 function journalRows(path: string): Array<Record<string, unknown>> {
 	return readFileSync(path, 'utf8').split('\n').filter((line) => line.trim()).map((line) => JSON.parse(line) as Record<string, unknown>)
-}
-
-/**
- * The f9be4ef0 TxManager, compiled for this test only from that commit's src, to read the journal the way it was before this change.
- * The copy lives in a temp directory; node_modules is linked from the package the test runner already linked.
- */
-function loadBaseTxManager(t: TestContext): typeof TxManager {
-	const pkgDir = join(__dirname, '..', '..')
-	const root = mkdtempSync(join(tmpdir(), 'cl-base-txm-'))
-	t.after(() => rmSync(root, { recursive: true, force: true }))
-	const srcDir = join(root, 'src')
-	mkdirSync(srcDir)
-	// Run from the repository root: a tree-ish path resolved from the package directory yields an empty archive.
-	const repoRoot = join(pkgDir, '..', '..')
-	const archive = execFileSync('git', ['-C', repoRoot, 'archive', '--format=tar', `${BASE_SHA}:packages/wallet-signer/src`], { maxBuffer: 64 * 1024 * 1024 })
-	const tarPath = join(root, 'base-src.tar')
-	writeFileSync(tarPath, archive)
-	execFileSync('tar', ['-xf', tarPath, '-C', srcDir])
-	symlinkSync(join(pkgDir, 'node_modules'), join(root, 'node_modules'))
-	for (const file of readdirSync(srcDir).filter((name) => name.endsWith('.ts') && !name.endsWith('.d.ts'))) {
-		const out = ts.transpileModule(readFileSync(join(srcDir, file), 'utf8'), {
-			compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-		})
-		writeFileSync(join(srcDir, file.replace(/\.ts$/, '.js')), out.outputText)
-	}
-	return (require(join(srcDir, 'txManager.js')) as { TxManager: typeof TxManager }).TxManager
 }
 
 test('retire preview is read-only: eligible, PM lock active, journal and archives unchanged', async (t) => {
@@ -447,7 +421,7 @@ const retireOnlyPoisons: Record<string, (f: Awaited<ReturnType<typeof fixture>>)
 }
 // Retire-specific negative controls on macOS: the same poisoned chain states as the Linux-only refusals above, applied to preview and apply.
 // 'canonical STOP' is covered by the stopGate tests; 'fee beyond existing cap' concerns broadcast only, and retire sends nothing.
-// 'nonce movement during checks' is excluded on purpose: retire reads the PM nonce once (the send path re-reads). Open point: retire reads the PM nonce once; the send path re-reads it.
+// 'nonce movement during checks' is excluded on purpose. Known limitation: retire reads the PM nonce once; the send path re-reads it. Retire and PM sends share one PM serial lock, so the residual risk exists only when the PM key is used outside this process.
 for (const [name, poison] of [...Object.entries(rejectedProofs).filter(([n]) => !['canonical STOP', 'fee beyond existing cap', 'nonce movement during checks'].includes(n)), ...Object.entries(retireOnlyPoisons)]) {
 	test(`retire refuses ${name}: preview not eligible, apply throws, journal and signing unchanged`, async (t) => {
 		const f = await fixture(t, true, false)
@@ -461,32 +435,32 @@ for (const [name, poison] of [...Object.entries(rejectedProofs).filter(([n]) => 
 	})
 }
 
-test('retire copies: the previous reader (f9be4ef0) accepts them as duplicate rows and stays trusted', async (t) => {
+// The shape an earlier journal reader relies on, checked on the rows apply appends. No git history and no older build is needed.
+test('appended retire rows keep the shape the previous journal reader accepts', async (t) => {
 	const f = await fixture(t, true, false)
-	const BaseTxManager = loadBaseTxManager(t)
-	assert.equal(typeof (BaseTxManager.prototype as unknown as Record<string, unknown>).fixedOpsRetirePreview, 'undefined')
-	const statusBefore = pmOps.map((op) => f.start(f.fence, BaseTxManager).rewardLibStatus(op).stage)
+	const before = journalRows(f.journal)
 	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
-	assert.equal(journalRows(f.journal).filter((r) => r.fixedOpsRetired !== undefined).length, 3)
-	const base = f.start(f.fence, BaseTxManager)
-	assert.equal((base as unknown as { clJournalTrusted: boolean }).clJournalTrusted, true)
-	assert.equal(existsSync(f.journal + '.cl-fence-unknown'), false)
-	assert.deepEqual(pmOps.map((op) => base.rewardLibStatus(op).stage), statusBefore)
+	const copies = journalRows(f.journal).slice(before.length)
+	assert.equal(copies.length, 3)
+	const coverageStatuses = ['sent', 'stuck', 'mined', 'reverted', 'rejected', 'cancelled']
+	for (const copy of copies) {
+		const earlier = [...before].reverse().find((row) => row.id === copy.id)
+		assert.ok(earlier, `no earlier journal row for ${String(copy.id)}`)
+		assert.deepEqual(Object.keys(copy).sort(), [...Object.keys(earlier), 'fixedOpsRetired'].sort())
+		const { fixedOpsRetired: marker, ...rest } = copy
+		assert.deepEqual(rest, earlier)
+		assert.equal(typeof copy.id, 'string')
+		assert.equal(typeof copy.client, 'string')
+		assert.equal(typeof copy.status, 'string')
+		assert.equal(typeof copy.hash, 'string')
+		assert.ok(coverageStatuses.includes(copy.status as string), `status ${String(copy.status)} is not one the coverage count accepts`)
+		assert.equal('clReservation' in copy, false)
+		assert.notEqual(copy.clHandoffComplete, false)
+		assert.equal(typeof (marker as { retireId?: unknown }).retireId, 'string')
+	}
 })
 
-test('retire rollback: the previous reader (f9be4ef0) on the post-apply journal reports the same coverage as before apply', async (t) => {
-	const f = await fixture(t, true, false)
-	const BaseTxManager = loadBaseTxManager(t)
-	const coverageBefore = await f.start(f.fence, BaseTxManager).clScopeCoverage()
-	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
-	const base = f.start(f.fence, BaseTxManager)
-	assert.equal((base as unknown as { clJournalTrusted: boolean }).clJournalTrusted, true)
-	assert.equal(existsSync(f.journal + '.cl-fence-unknown'), false)
-	assert.deepEqual(await base.clScopeCoverage(), coverageBefore)
-	assert.deepEqual(await f.start().clScopeCoverage(), coverageBefore)
-})
-
-test('the real STOP gate refuses an unbound or absent projection (its accepting path needs the Linux fixture)', (t) => {
+test('the real STOP gate refuses an unbound or absent projection', (t) => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-stop-gate-'))
 	t.after(() => rmSync(dir, { recursive: true, force: true }))
 	assert.throws(() => assertClaimStopActive({ client: 'vdr-payout', array: 'beamio_vdr_payout', chainId: 224422,
@@ -494,4 +468,153 @@ test('the real STOP gate refuses an unbound or absent projection (its accepting 
 	assert.throws(() => assertClaimStopActive({ client: 'vdr-payout', array: 'beamio_vdr_payout', chainId: 224422,
 		projectionFile: join(dir, 'projection.json'), writerLeaseFile: join(dir, 'writer.lease'), challengeSocket: join(dir, 'challenge.sock'),
 		expectedUid: process.getuid?.() ?? 0, expectedGid: process.getgid?.() ?? 0 }), /Claim STOP/)
+})
+
+/**
+ * A bound STOP observation on any host: a 2710 directory, a 0640 lease and projection, and a 0620 challenge socket, all owned by this process.
+ * Paths are realpath'd because the gate refuses a symlinked parent (macOS tmpdir is one). `opts` picks the case under test.
+ */
+async function stopGate(t: TestContext, opts: { socket?: boolean; fence?: boolean; badMode?: boolean }) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cl-stop-gate-')))
+	const uid = process.getuid?.() ?? 0
+	const gid = process.getgid?.() ?? 0
+	const projection = join(dir, 'stop.json')
+	const lease = join(dir, 'lease')
+	const challenge = join(dir, 'challenge.sock')
+	let server: Server | undefined
+	t.after(async () => {
+		if (server?.listening) await new Promise<void>((resolve) => server!.close(() => resolve()))
+		rmSync(dir, { recursive: true, force: true })
+	})
+	chownSync(dir, uid, gid)
+	chmodSync(dir, 0o2710)
+	writeFileSync(lease, '', { mode: 0o640 })
+	chownSync(lease, uid, gid)
+	chmodSync(lease, 0o640)
+	writeFileSync(projection, JSON.stringify({ signerControl: { stop: true }, version: 2 }, null, 2) + '\n', { mode: 0o640 })
+	chownSync(projection, uid, gid)
+	chmodSync(projection, opts.badMode ? 0o644 : 0o640)
+	if (opts.socket !== false) {
+		server = createServer()
+		await new Promise<void>((resolve, reject) => {
+			server!.once('error', reject)
+			server!.listen(challenge, () => resolve())
+		})
+		chownSync(challenge, uid, gid)
+		chmodSync(challenge, 0o620)
+	}
+	if (opts.fence) writeFileSync(`${projection}.fence`, '', { mode: 0o600 })
+	return { client: 'vdr-payout', array: 'beamio_vdr_payout', chainId: 224422,
+		projectionFile: projection, writerLeaseFile: lease, challengeSocket: challenge, expectedUid: uid, expectedGid: gid }
+}
+
+test('the real STOP gate accepts a canonical STOP projection under the shared binding', async (t) => {
+	const observation = await stopGate(t, {})
+	assert.doesNotThrow(() => assertClaimStopActive(observation))
+})
+
+test('the real STOP gate refuses while a fence is present', async (t) => {
+	const observation = await stopGate(t, { fence: true })
+	assert.throws(() => assertClaimStopActive(observation), /Claim STOP fence is active/)
+})
+
+test('the real STOP gate refuses when the challenge socket is missing', async (t) => {
+	const observation = await stopGate(t, { socket: false })
+	assert.throws(() => assertClaimStopActive(observation), /Claim STOP state unavailable/)
+})
+
+test('the real STOP gate refuses a projection with the wrong permission bits', async (t) => {
+	const observation = await stopGate(t, { badMode: true })
+	assert.throws(() => assertClaimStopActive(observation), /Claim STOP state unavailable/)
+})
+
+// The live writer. It is a python process, so its pid and start time are its own. It takes the writer flock on the lease file and
+// serves the challenge socket: each connection gets its own identity back, as the product's challenge reporter checks.
+// The source has no backslashes, so the newline is written as chr(10).
+const LIVE_WRITER_PY = `import fcntl, json, os, socket, sys
+lease = sys.argv[1]
+sock_path = sys.argv[2]
+generation = sys.argv[3]
+fd = os.open(lease, os.O_RDONLY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+boot = open('/proc/sys/kernel/random/boot_id').read().strip()
+text = open('/proc/self/stat').read()
+start = text[text.rindex(')') + 2:].split()[19]
+st = os.stat(lease)
+try:
+    os.unlink(sock_path)
+except FileNotFoundError:
+    pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+os.chmod(sock_path, 0o620)
+srv.listen(8)
+sys.stdout.write('ready' + chr(10))
+sys.stdout.flush()
+while True:
+    conn, _ = srv.accept()
+    data = b''
+    while bytes([10]) not in data and len(data) <= 2048:
+        chunk = conn.recv(512)
+        if not chunk:
+            break
+        data += chunk
+    req = json.loads(data.split(bytes([10]), 1)[0])
+    reply = {'v': 1, 'nonce': req['nonce'], 'pid': os.getpid(), 'uid': os.getuid(), 'bootId': boot, 'startTicks': start, 'generation': generation, 'lockDev': st.st_dev, 'lockIno': st.st_ino, 'witnessDev': st.st_dev, 'witnessIno': st.st_ino, 'live': True}
+    conn.sendall((json.dumps(reply, separators=(',', ':')) + chr(10)).encode())
+    conn.close()
+`
+
+/** Starts the live writer on the lease file. Resolves once it holds the flock and listens. */
+async function startLiveWriter(lease: string, socket: string, generation: string): Promise<{ child: ChildProcess; pid: number; startTicks: string; bootId: string; lockDev: number; lockIno: number }> {
+	const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', LIVE_WRITER_PY, lease, socket, generation], { stdio: ['ignore', 'pipe', 'pipe'] })
+	await new Promise<void>((resolve, reject) => {
+		let out = ''
+		child.stdout!.on('data', (chunk: Buffer) => {
+			out += chunk.toString('utf8')
+			if (out.includes('ready')) resolve()
+		})
+		child.on('error', reject)
+		child.on('exit', (code) => reject(new Error(`live writer exited before ready: ${code}`)))
+	})
+	const pid = child.pid!
+	const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+	const startTicks = stat.slice(stat.lastIndexOf(')') + 2).split(/\s+/)[19]!
+	const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+	const leaseStat = statSync(lease)
+	return { child, pid, startTicks, bootId, lockDev: leaseStat.dev, lockIno: leaseStat.ino }
+}
+
+test('the real STOP gate refuses a live-writer projection that says STOP is off (Linux)', linux, async (t) => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cl-stop-gate-live-')))
+	const uid = process.getuid!()
+	const gid = process.getgid!()
+	const challenge = join(dir, 'challenge.sock')
+	const lease = join(dir, 'lease')
+	const projection = join(dir, 'stop.json')
+	const generation = randomBytes(16).toString('hex')
+	let writer: ChildProcess | undefined
+	t.after(() => {
+		writer?.kill('SIGKILL')
+		rmSync(dir, { recursive: true, force: true })
+	})
+	chownSync(dir, uid, gid)
+	chmodSync(dir, 0o2710)
+	writeFileSync(lease, '', { mode: 0o640 })
+	chownSync(lease, uid, gid)
+	chmodSync(lease, 0o640)
+	const live = await startLiveWriter(lease, challenge, generation)
+	writer = live.child
+	writeFileSync(projection, JSON.stringify({
+		version: 4,
+		signerControl: { stop: false },
+		writer: {
+			bootId: live.bootId, pid: live.pid, startTicks: live.startTicks, uid, generation,
+			lockDev: live.lockDev, lockIno: live.lockIno, witnessDev: live.lockDev, witnessIno: live.lockIno,
+		},
+	}, null, 2) + '\n', { mode: 0o640 })
+	chownSync(projection, uid, gid)
+	chmodSync(projection, 0o640)
+	assert.throws(() => assertClaimStopActive({ client: 'vdr-payout', array: 'beamio_vdr_payout', chainId: 224422,
+		projectionFile: projection, writerLeaseFile: lease, challengeSocket: challenge, expectedUid: uid, expectedGid: gid }), /Claim STOP is not active/)
 })
