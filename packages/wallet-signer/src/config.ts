@@ -1,6 +1,6 @@
 import { normalizeClPaymentTls, type ClPaymentTls } from './clPaymentIngress'
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { getAddress, isAddress } from 'ethers'
 import { CL_POOL_CHAIN_ID, normalizeClSignerPoolConfig, type ClSignerPoolConfig } from './clSignerPool'
@@ -81,15 +81,22 @@ import type { AllocationConfig } from './walletAllocation'
 export type Config = {
 	/** vault.json, registry.json, gas keeper and client state. Put it on the encrypted volume. */
 	dataDir: string
-	/** audit.jsonl and txjournal.jsonl. Defaults to dataDir. */
+	/** txjournal.jsonl (and audit.jsonl when auditDir is unset). Defaults to dataDir. */
 	logDir: string
+	/**
+	 * Directory for audit.jsonl only, checked by assertAuditDir and never created. Absent = audit stays in logDir.
+	 * txjournal.jsonl and typed-data-replay.jsonl always stay in logDir.
+	 */
+	auditDir?: string
+	/** Mount source that auditDir must sit on, such as /dev/sdx9. Fail closed: an unknown source refuses to start. Needs auditDir. */
+	requireAuditMountSource?: string
 	/**
 	 * Mount point of the encrypted volume. If set, the daemon and `wsctl init` refuse to run unless
 	 * it is mounted and dataDir / logDir live under it, so nothing lands on the root disk.
 	 * A directory that merely exists on the parent filesystem does not pass.
 	 */
 	requireMountPoint?: string
-	/** Expected mount source, such as /dev/mapper/securedata. A different device does not pass. */
+	/** Expected mount source, such as /dev/mapper/secure-x. A different device does not pass. */
 	requireMountSource?: string
 	adminSocket: string
 	/** Mode of admin.sock. 0o660 (default, wsadmin group) or 0o600 (owner only, for a dedicated service). */
@@ -135,7 +142,7 @@ export type Config = {
 /** Top-level keys this loader consumes. Any other key is refused at load time. */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
-	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'clWithdrawBatch', 'alerts', 'scryptN', 'keyWaitMs',
+	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'clWithdrawBatch', 'alerts', 'scryptN', 'keyWaitMs', 'auditDir', 'requireAuditMountSource',
 	// @qa-begin
 	'allowUnsafeTestInit',
 	// @qa-end
@@ -152,6 +159,10 @@ export function loadConfig(path: string): Config {
 	if (raw.pmRewardLibCreate !== undefined && typeof raw.pmRewardLibCreate !== 'boolean') throw new Error('config: pmRewardLibCreate must be boolean')
 	if (raw.clScopeStop !== undefined && typeof raw.clScopeStop !== 'boolean') throw new Error('config: clScopeStop must be boolean')
 	if (raw.clWithdrawBatch !== undefined && typeof raw.clWithdrawBatch !== 'boolean') throw new Error('config: clWithdrawBatch must be boolean')
+	if (raw.auditDir !== undefined && typeof raw.auditDir !== 'string') throw new Error('config: auditDir must be a string')
+	if (raw.requireAuditMountSource !== undefined && (typeof raw.requireAuditMountSource !== 'string' || raw.auditDir === undefined)) {
+		throw new Error('config: requireAuditMountSource must be a string and needs auditDir (fail closed)')
+	}
 	if (!raw.dataDir) throw new Error('config: dataDir required')
 	if (!raw.adminSocket) throw new Error('config: adminSocket required')
 	if (!raw.policyFile) throw new Error('config: policyFile required')
@@ -183,6 +194,8 @@ export function loadConfig(path: string): Config {
 	return {
 		dataDir: raw.dataDir,
 		logDir: raw.logDir ?? raw.dataDir,
+		auditDir: typeof raw.auditDir === 'string' ? raw.auditDir : undefined,
+		requireAuditMountSource: typeof raw.requireAuditMountSource === 'string' ? raw.requireAuditMountSource : undefined,
 		requireMountPoint: raw.requireMountPoint || undefined,
 		requireMountSource: raw.requireMountSource || undefined,
 		adminSocket: raw.adminSocket,
@@ -386,22 +399,33 @@ export function assertDataMount(c: Config): void {
 /** Longest matching mount's source device. A plain directory has no source of its own. */
 export function mountSourceOf(target: string): string | undefined {
 	const root = resolve(target)
-	if (existsSync('/proc/self/mountinfo')) return linuxMountSource(root)
+	if (existsSync('/proc/self/mountinfo')) return mountSourceFromMountinfo(readFileSync('/proc/self/mountinfo', 'utf8'), root)
 	return posixMountSource(root)
 }
 
-function linuxMountSource(target: string): string | undefined {
-	const lines = readFileSync('/proc/self/mountinfo', 'utf8').split('\n')
+/**
+ * Source of the longest mount point covering `target`, parsed from mountinfo text (proc(5) layout).
+ * Undefined when no line covers the target, which is both "not mounted" and unparseable text; callers treat it as unknown.
+ * `rootCovers` only matters for the root mount '/': the strict default (used by assertDataMount through mountSourceOf)
+ * matches '/' for '/' alone. The audit-directory check passes true, because the audit directory may sit on the root
+ * filesystem (separate non-encrypted volume), where the root mount is the only mount that covers it.
+ */
+export function mountSourceFromMountinfo(text: string, target: string, rootCovers = false): string | undefined {
+	const want = resolve(target)
 	let best: { len: number; source: string } | undefined
-	for (const line of lines) {
+	for (const line of text.split('\n')) {
 		const parts = line.split(' ')
 		const sep = parts.indexOf('-')
 		if (sep < 5 || !parts[sep + 2]) continue
 		const mnt = unescapeMount(parts[4] ?? '')
-		if (target !== mnt && !(mnt !== '/' && target.startsWith(`${mnt}/`))) continue
+		if (!mountCovers(mnt, want, rootCovers)) continue
 		if (!best || mnt.length >= best.len) best = { len: mnt.length, source: unescapeMount(parts[sep + 2]) }
 	}
 	return best?.source
+}
+
+function mountCovers(mnt: string, target: string, rootCovers: boolean): boolean {
+	return target === mnt || (mnt === '/' ? rootCovers : target.startsWith(`${mnt}/`))
 }
 
 function posixMountSource(target: string): string | undefined {
@@ -412,7 +436,7 @@ function posixMountSource(target: string): string | undefined {
 		if (!match) continue
 		const source = match[1] ?? ''
 		const mnt = match[2] ?? ''
-		if (target !== mnt && !(mnt !== '/' && target.startsWith(`${mnt}/`))) continue
+		if (!mountCovers(mnt, target, false)) continue
 		if (!best || mnt.length >= best.len) best = { len: mnt.length, source }
 	}
 	return best?.source
@@ -422,10 +446,92 @@ function unescapeMount(value: string): string {
 	return value.replace(/\\040/g, ' ').replace(/\\011/g, '\t').replace(/\\012/g, '\n').replace(/\\134/g, '\\')
 }
 
+/** Filesystem calls assertAuditDir makes. Unit tests supply their own versions; the default is the real filesystem. */
+export type AuditDirFs = {
+	lstat(path: string): { isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean; uid: number; mode: number }
+	stat(path: string): { dev: number; uid: number }
+	realpath(path: string): string
+	readMountinfo(): string
+}
+
+const REAL_AUDIT_DIR_FS: AuditDirFs = {
+	lstat: (path) => lstatSync(path),
+	stat: (path) => statSync(path),
+	realpath: (path) => realpathSync(path),
+	readMountinfo: () => readFileSync('/proc/self/mountinfo', 'utf8'),
+}
+
+/** Audit must never live under home (encrypted data volume), root's home, or the cleared and in-memory temp areas. */
+const AUDIT_DIR_FORBIDDEN_ROOTS = ['/home', '/root', '/tmp', '/var/tmp', '/run', '/dev/shm'] as const
+
+function pathUnder(path: string, root: string): boolean {
+	return path === root || path.startsWith(root.endsWith('/') ? root : `${root}/`)
+}
+
+/**
+ * Throws unless `auditDir` is a safe place for audit.jsonl. Does nothing when auditDir is unset.
+ * The directory is never created here: a missing directory refuses to start.
+ * Fail closed throughout: an unknown mount source refuses; so does any filesystem call that cannot answer.
+ */
+export function assertAuditDir(c: Config, fs: AuditDirFs = REAL_AUDIT_DIR_FS): void {
+	const dir = c.auditDir
+	if (dir === undefined) return
+	const refuse = (why: string): Error => new Error(`config: auditDir ${dir} ${why}`)
+	if (!isAbsolute(dir) || resolve(dir) !== dir) throw refuse('must be an absolute path with no trailing slash and no .. segment')
+	let dirStat: ReturnType<AuditDirFs['lstat']>
+	try {
+		dirStat = fs.lstat(dir)
+	} catch {
+		throw refuse('must already exist (the daemon never creates it)')
+	}
+	if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw refuse('must be a real directory, not a file or a symbolic link')
+	if (fs.realpath(dir) !== dir) throw refuse('has a symbolic link in its path')
+	for (const root of AUDIT_DIR_FORBIDDEN_ROOTS) {
+		if (pathUnder(dir, root)) throw refuse(`must not be under ${root}`)
+	}
+	if (c.requireMountPoint && pathUnder(dir, resolve(c.requireMountPoint))) throw refuse('must not be under requireMountPoint (the encrypted volume)')
+	for (const [name, other] of [['dataDir', c.dataDir], ['logDir', c.logDir]] as const) {
+		const o = resolve(other)
+		if (pathUnder(dir, o) || pathUnder(o, dir)) throw refuse(`must not overlap ${name}`)
+	}
+	let dataStat: ReturnType<AuditDirFs['stat']>
+	let auditDirStat: ReturnType<AuditDirFs['stat']>
+	try {
+		dataStat = fs.stat(c.dataDir)
+		auditDirStat = fs.stat(dir)
+	} catch {
+		throw refuse('cannot be compared with dataDir (dataDir must exist)')
+	}
+	if (auditDirStat.dev === dataStat.dev) throw refuse('is on the same device as dataDir, so it is not off the encrypted volume')
+	if (c.requireAuditMountSource !== undefined) {
+		let source: string | undefined
+		try {
+			source = mountSourceFromMountinfo(fs.readMountinfo(), dir, true)
+		} catch (e) {
+			throw refuse(`mount source cannot be read (${(e as Error).message}); refusing (fail closed)`)
+		}
+		if (source === undefined) throw refuse('has no mount source in mountinfo; refusing (fail closed)')
+		if (source !== c.requireAuditMountSource) throw refuse(`is on ${source}, expected ${c.requireAuditMountSource}`)
+		if (c.requireMountSource !== undefined && source === c.requireMountSource) throw refuse('is on the encrypted volume source')
+	}
+	if (dirStat.uid !== dataStat.uid) throw refuse('owner differs from the dataDir owner')
+	if ((dirStat.mode & 0o027) !== 0) throw refuse('mode must have no group write and no access for others (for example 0700 or 0750)')
+	const file = join(dir, 'audit.jsonl')
+	let fileStat: ReturnType<AuditDirFs['lstat']> | undefined
+	try {
+		fileStat = fs.lstat(file)
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw refuse(`audit.jsonl cannot be checked (${(e as Error).message})`)
+	}
+	if (fileStat && (!fileStat.isFile() || fileStat.isSymbolicLink() || fileStat.uid !== dataStat.uid)) {
+		throw refuse('holds an audit.jsonl that is not a regular file of the dataDir owner')
+	}
+}
+
 export const paths = (c: Config) => ({
 	vault: join(c.dataDir, 'vault.json'),
 	registry: join(c.dataDir, 'registry.json'),
-	audit: join(c.logDir, 'audit.jsonl'),
+	audit: join(c.auditDir ?? c.logDir, 'audit.jsonl'),
 	journal: join(c.logDir, 'txjournal.jsonl'),
 	typedDataReplay: join(c.logDir, 'typed-data-replay.jsonl'),
 	gasState: join(c.dataDir, 'gaskeeper-state.json'),
