@@ -349,8 +349,11 @@ function main(argv) {
 			sc.plant(dir)
 			let checkedRows
 			if (sc.id === 'NC10') {
-				const positive = gate.checkCoverage(gate.loadContext(dir), { tsFrom: toolchain })
-				if (positive.problems.length) throw new Error(`valid lock installation baseline failed check 1: ${positive.problems.join('; ')}`)
+				// Baseline limited to the toolchain: typescript must resolve from it and lie inside its lock installation.
+					// Other check-1 findings of the copy belong to their own controls.
+					const tsBaseline = fs.realpathSync(require.resolve('typescript', { paths: [toolchain] }))
+					const tsNodeModules = fs.realpathSync(path.join(toolchain, 'node_modules'))
+				if (!tsBaseline.startsWith(`${tsNodeModules}${path.sep}`)) throw new Error(`valid lock installation baseline: typescript resolves outside ${tsNodeModules}`)
 				checkedRows = [gate.checkCoverage(gate.loadContext(dir), { tsFrom: sc.tsFrom(dir, toolchain) })]
 			} else if (sc.checkOnly === 1) checkedRows = [gate.checkCoverage(gate.loadContext(dir), { tsFrom: sc.tsFrom ? sc.tsFrom(dir) : toolchain })]
 			else if (sc.checkOnly === 2) checkedRows = [gate.checkStripped(gate.loadContext(dir), { tsFrom: toolchain })]

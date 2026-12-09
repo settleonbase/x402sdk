@@ -565,7 +565,7 @@
 		},
 		{
 			"id": "test-only",
-			"regex": "[Tt]est[- ]only|[Tt]est[Oo]nly|[Tt]est builds?\\b"
+			"regex": "(?:(?<![a-z])t|T)est[- ]only|[Tt]est[Oo]nly|[Tt]est builds?\\b"
 		},
 		{
 			"id": "renamed-test-seam",
@@ -608,49 +608,49 @@
 			"file": "frozen-source-check.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 2,
-			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
+			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
 			"reason": "Negative-control plant text only: the NC1 plant line and the NC12 planted src file. Each is written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "unsafe-test-init",
 			"count": 3,
-			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
+			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
 			"reason": "Negative-control text only: the NC6 scenario title, the NC6 deployment-file plant and the NC13 release-script plant. Written into copies of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "@qa-",
 			"count": 1,
-			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
+			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
 			"reason": "NC2 plant text (an unclosed marker line) written into a copy of the package. Not product code."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "r9.9",
 			"count": 1,
-			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
+			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
 			"reason": "Negative-control plant text only: the NC20 planted src comment. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "B9z1",
 			"count": 1,
-			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
+			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
 			"reason": "Negative-control plant text only: the NC21 planted test name. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "G9",
 			"count": 1,
-			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
+			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
 			"reason": "Negative-control plant text only: the NC22 planted document. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "b9z1",
 			"count": 1,
-			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
+			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
 			"reason": "Negative-control plant text only: the NC24 planted test string literal. Written into a copy of the package, never into the product."
 		},
 		{
@@ -720,7 +720,7 @@
 			"file": "frozen-source-check.cjs",
 			"literal": "b9fix2",
 			"count": 1,
-			"sha256": "2b33778998b2495c6ebe9cddbe7fd212ca03940b70b8eebb117bd4a3117d83b4",
+			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
 			"reason": "Negative-control plant text only: the NC26 planted test string literal. Written into a copy of the package, never into the product."
 		},
 		{
