@@ -3,7 +3,7 @@ import './noWebSocket'
 import { createGuardedClIngress, type GuardedClIngress } from './clPaymentIngress'
 import { mkdirSync } from 'node:fs'
 import { startAdminFromConfig } from './adminServer'
-import { assertDataMount, loadConfig, type Config } from './config'
+import { assertAuditDir, assertDataMount, loadConfig, type Config } from './config'
 import { makeListenerSink, startRpcServers } from './rpcServer'
 import { SignerService } from './service'
 
@@ -18,6 +18,8 @@ function main(): void {
 	try {
 		config = loadConfig(configPath)
 		assertDataMount(config)
+		// Checked only, never created: a missing audit directory refuses to start.
+		assertAuditDir(config)
 	} catch (e) {
 		process.stderr.write(`[wallet-signer] refusing to start: ${e instanceof Error ? e.message : String(e)}\n`)
 		process.exit(1)

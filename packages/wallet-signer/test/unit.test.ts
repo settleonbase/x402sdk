@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import { createServer, type ServerResponse } from 'node:http'
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Interface, Transaction, Wallet, getAddress, zeroPadValue } from 'ethers'
-import { AuditLog, verifyAuditFile } from '../src/audit'
+import { AUDIT_SEGMENT_VERSION, AuditLog, verifyAuditFile } from '../src/audit'
+import { canonicalHash } from '../src/canonical'
+import { assertAuditDir, loadConfig, mountSourceFromMountinfo, paths, type AuditDirFs, type Config } from '../src/config'
 import { HdRoot, mnemonicToEntropyBytes, newMnemonic } from '../src/hd'
 import { Keyring } from '../src/keyring'
 import { Policy } from '../src/policy'
@@ -19,7 +22,7 @@ import type { KeyArray } from '../src/registry'
 import { journalReservationWei, requestFingerprint, TxManager, type TxRecord } from '../src/txManager'
 import { appendDurableJournalLine, parseJournal } from '../src/txJournal'
 import { createVaultJson, openVault } from '../src/vault'
-import { SignerService } from '../src/service'
+import { SignerService, VERSION } from '../src/service'
 import { createLabInitialGasReadProvider, decodeLabInitialGasAdminStatus, encodeLabInitialGasAdminCall, labInitialGasReadOnlyRpc, PM_LAB_INITIAL_GAS_ADMIN_SELECTOR, PM_LAB_INITIAL_GAS_CHAIN_ID, PM_LAB_INITIAL_GAS_CLIENT, PM_LAB_INITIAL_GAS_GAS_LIMIT, PM_LAB_INITIAL_GAS_IDEMPOTENCY_KEY, PM_LAB_INITIAL_GAS_MAX_FEE_WEI, PM_LAB_INITIAL_GAS_MAX_TOTAL_WEI, PM_LAB_INITIAL_GAS_RECIPIENT, PM_LAB_INITIAL_GAS_TARGET_WEI, readLabInitialGasPendingNonce, readLabInitialGasSnapshot, runPmLabInitialGas, type LabInitialGasDeps, type LabInitialGasSnapshot } from '../src/pmLabInitialGas'
 import { PM_GRANT_CLIENT, PM_GRANT_VDR } from '../src/pmGrantAdmin'
 
@@ -297,8 +300,9 @@ test('audit log hash chain detects edits', () => {
 	log.write({ event: 'a' })
 	log.write({ event: 'b', n: 1n, hash: '0xabc', seq: 99 })
 	const lines = require('node:fs').readFileSync(path, 'utf8').trim().split('\n').map((l: string) => JSON.parse(l))
-	assert.equal(lines[1].hash, '0xabc')
-	assert.equal(lines[1].seq, 2)
+	assert.equal(lines[0].event, 'audit.segment_start')
+	assert.equal(lines[2].hash, '0xabc')
+	assert.equal(lines[2].seq, 2)
 	assert.equal(verifyAuditFile(path), null)
 	const { readFileSync, writeFileSync } = require('node:fs') as typeof import('node:fs')
 	writeFileSync(path, readFileSync(path, 'utf8').replace('"b"', '"c"'))
@@ -2369,4 +2373,372 @@ test('config: an unknown top-level key is refused by name (no silent empty lists
 		writeFileSync(join(dir, 'ok.json'), JSON.stringify({ ...base, deniedAddressesFile: join(dir, 'd.json') }))
 		assert.equal(loadConfig(join(dir, 'ok.json')).deniedAddressesFile, join(dir, 'd.json'))
 	} finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+// ---- Audit segments, the audit directory and its mount checks ----
+
+const SEGMENT_EVENT = 'audit.segment_start'
+const ROOT_MD4_MOUNTINFO = [
+	'36 35 98:0 / / rw,relatime shared:1 - ext4 /dev/md4 rw',
+	'40 36 9:3 / /srv/secure rw,relatime - ext4 /dev/mapper/securedata rw',
+].join('\n')
+
+function realTempDir(): string {
+	// Resolved, so the symlink-in-path rule cannot fail a fixture by accident (macOS /var is a link).
+	return realpathSync(mkdtempSync(join(tmpdir(), 'ws-auditdir-')))
+}
+
+function auditLines(path: string): Array<Record<string, unknown>> {
+	return readFileSync(path, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>)
+}
+
+type AuditEntry = { kind: 'dir' | 'file' | 'symlink'; dev?: number; uid?: number; mode?: number }
+
+/** In-memory filesystem for assertAuditDir: nothing here touches the real disk or mount table. */
+function auditDirDouble(entries: Record<string, AuditEntry>, over: Partial<AuditDirFs> = {}): AuditDirFs {
+	const entry = (p: string): AuditEntry => {
+		const e = entries[p]
+		if (!e) throw Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' })
+		return e
+	}
+	return {
+		lstat: (p) => {
+			const e = entry(p)
+			return { isDirectory: () => e.kind === 'dir', isFile: () => e.kind === 'file', isSymbolicLink: () => e.kind === 'symlink', uid: e.uid ?? 501, mode: e.mode ?? 0o700 }
+		},
+		stat: (p) => {
+			const e = entry(p)
+			return { dev: e.dev ?? 1, uid: e.uid ?? 501 }
+		},
+		realpath: (p) => p,
+		readMountinfo: () => ROOT_MD4_MOUNTINFO,
+		...over,
+	}
+}
+
+function auditConfig(over: Partial<Config> = {}): Config {
+	return {
+		dataDir: '/srv/secure/wallet-signer',
+		logDir: '/srv/secure/wallet-signer',
+		requireMountPoint: '/srv/secure',
+		requireMountSource: '/dev/mapper/securedata',
+		auditDir: '/var/lib/wallet-signer-audit',
+		requireAuditMountSource: '/dev/md4',
+		adminSocket: '/run/wallet-signer-test.sock',
+		policyFile: '/srv/secure/wallet-signer/policy.json',
+		deniedAddressesFile: '/srv/secure/wallet-signer/denied.json',
+		rpc: {},
+		chains: {},
+		gasKeeper: { enabled: false, intervalMs: 1, chains: {}, refusedOwners: [] },
+		pmLabInitialGas: { enabled: false, dryRun: true, maxSpendWei: '0', dailyCapWei: '0', maxFeePerGasWei: '0', maxPriorityFeePerGasWei: '0' },
+		alerts: {},
+		scryptN: 1,
+		keyWaitMs: 1,
+		...over,
+	} as Config
+}
+
+/** Entries of a correct layout: data on the encrypted volume (dev 1), audit directory on another device (dev 2). */
+function goodEntries(): Record<string, AuditEntry> {
+	return {
+		'/srv/secure/wallet-signer': { kind: 'dir', dev: 1 },
+		'/var/lib/wallet-signer-audit': { kind: 'dir', dev: 2 },
+	}
+}
+
+test('audit: no auditDir keeps audit.jsonl in logDir (default behaviour)', () => {
+	const dir = realTempDir()
+	try {
+		const cfgPath = join(dir, 'c.json')
+		writeFileSync(cfgPath, JSON.stringify({ dataDir: dir, adminSocket: join(dir, 'a.sock'), policyFile: join(dir, 'p.json'), chains: { '1': { rpcUrls: ['http://127.0.0.1:9'] } } }))
+		assert.equal(paths(loadConfig(cfgPath)).audit, join(dir, 'audit.jsonl'))
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('config: auditDir and requireAuditMountSource are optional, typed and validated', () => {
+	const dir = realTempDir()
+	try {
+		const load = (extra: Record<string, unknown>) => {
+			const cfgPath = join(dir, 'c.json')
+			writeFileSync(cfgPath, JSON.stringify({ dataDir: dir, adminSocket: join(dir, 'a.sock'), policyFile: join(dir, 'p.json'), chains: { '1': { rpcUrls: ['http://127.0.0.1:9'] } }, ...extra }))
+			return loadConfig(cfgPath)
+		}
+		const withAudit = load({ auditDir: '/var/lib/wallet-signer-audit' })
+		assert.equal(paths(withAudit).audit, '/var/lib/wallet-signer-audit/audit.jsonl')
+		assert.equal(paths(withAudit).journal, join(dir, 'txjournal.jsonl'))
+		assert.throws(() => load({ requireAuditMountSource: '/dev/md4' }), /needs auditDir/)
+		assert.throws(() => load({ auditDir: 7 }), /auditDir must be a string/)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('audit: cold start reads nothing (torn tail, 600 MB sparse file, write-only file)', () => {
+	const dir = realTempDir()
+	try {
+		const torn = join(dir, 'torn.jsonl')
+		writeFileSync(torn, '{"ts":"2026-12-0')
+		new AuditLog(torn).write({ event: 'after.torn' })
+		assert.equal(verifyAuditFile(torn), null)
+
+		const sparse = join(dir, 'sparse.jsonl')
+		writeFileSync(sparse, '')
+		truncateSync(sparse, 600 * 1024 * 1024)
+		new AuditLog(sparse).write({ event: 'after.sparse' })
+		assert.ok(statSync(sparse).size > 600 * 1024 * 1024)
+
+		const writeOnly = join(dir, 'writeonly.jsonl')
+		writeFileSync(writeOnly, '{"ts":"2026-12-09T0', { mode: 0o200 })
+		chmodSync(writeOnly, 0o200)
+		new AuditLog(writeOnly).write({ event: 'after.writeonly' })
+		chmodSync(writeOnly, 0o600)
+		assert.equal(verifyAuditFile(writeOnly), null)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('audit: each run opens a segment start at its byte offset; chain restarts with prev 0x', () => {
+	const dir = realTempDir()
+	try {
+		const path = join(dir, 'audit.jsonl')
+		new AuditLog(path).write({ event: 'a' })
+		const afterFirst = readFileSync(path)
+		assert.equal(afterFirst[0], 0x0a, 'segment start is preceded by a newline')
+		new AuditLog(path).write({ event: 'b' })
+		const lines = auditLines(path)
+		assert.equal(lines.length, 4, 'two runs, each a segment start followed by one business line')
+		assert.equal(lines[0]!.event, SEGMENT_EVENT)
+		assert.equal(lines[0]!.seq, 0)
+		assert.equal(lines[0]!.prevLineHash, '0x')
+		assert.equal(lines[0]!.offset, 0)
+		assert.equal(lines[0]!.pid, process.pid)
+		assert.equal(lines[0]!.version, AUDIT_SEGMENT_VERSION)
+		assert.equal(typeof lines[0]!.startedAt, 'string')
+		assert.equal(lines[1]!.seq, 1)
+		assert.equal(lines[1]!.prevLineHash, lines[0]!.lineHash)
+		assert.equal(lines[2]!.event, SEGMENT_EVENT)
+		assert.equal(lines[2]!.seq, 0)
+		assert.equal(lines[2]!.prevLineHash, '0x')
+		assert.equal(lines[2]!.offset, afterFirst.length)
+		assert.equal(lines[3]!.seq, 1)
+		assert.equal(lines[3]!.prevLineHash, lines[2]!.lineHash)
+		assert.equal(verifyAuditFile(path), null)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('audit: segment version equals the service version', () => {
+	assert.equal(AUDIT_SEGMENT_VERSION, VERSION)
+})
+
+test('audit: verification is per segment (edits, truncation and inserted segment starts are caught)', () => {
+	const dir = realTempDir()
+	try {
+		const path = join(dir, 'audit.jsonl')
+		new AuditLog(path).write({ event: 'a1' })
+		new AuditLog(path).write({ event: 'b1' })
+		const original = readFileSync(path, 'utf8')
+		assert.equal(verifyAuditFile(path), null)
+
+		writeFileSync(path, original.replace('"b1"', '"b2"'))
+		assert.equal(verifyAuditFile(path), 1)
+		writeFileSync(path, original)
+
+		// Lines are ['', S1, A1, '', S2, B1, '']: dropping A1 moves the second segment off its recorded offset.
+		const parts = original.split('\n')
+		writeFileSync(path, parts.filter((_, i) => i !== 2).join('\n'))
+		assert.equal(verifyAuditFile(path), 0)
+		writeFileSync(path, original)
+
+		// A forged segment start with a correct offset, placed before the second segment, shifts that segment.
+		const cut = auditLines(path)[2]!.offset as number
+		const head: Record<string, unknown> = { ts: '2026-12-09T00:00:00.000Z', seq: 0, prevLineHash: '0x', event: SEGMENT_EVENT, startedAt: '2026-12-09T00:00:00.000Z', pid: 1, version: AUDIT_SEGMENT_VERSION, offset: cut }
+		const forged = `\n${JSON.stringify({ ...head, lineHash: canonicalHash(head) })}\n`
+		writeFileSync(path, original.slice(0, cut) + forged + original.slice(cut))
+		assert.equal(verifyAuditFile(path), 0)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('audit: a single-segment file written before segment starts still verifies', () => {
+	const dir = realTempDir()
+	try {
+		const path = join(dir, 'audit.jsonl')
+		let prev = '0x'
+		let text = ''
+		for (const [seq, event] of [[1, 'a'], [2, 'b']] as const) {
+			const line = { ts: '2026-12-09T00:00:00.000Z', seq, prevLineHash: prev, event }
+			const lineHash = canonicalHash(line)
+			text += `${JSON.stringify({ ...line, lineHash })}\n`
+			prev = lineHash
+		}
+		writeFileSync(path, text)
+		assert.equal(verifyAuditFile(path), null)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('audit: a torn line before a new segment is isolated, tolerated and counted; other breaks still fail', () => {
+	const dir = realTempDir()
+	try {
+		const path = join(dir, 'audit.jsonl')
+		new AuditLog(path).write({ event: 'a' })
+		appendFileSync(path, '{"ts":"2026-12-09T0')
+		new AuditLog(path).write({ event: 'b' })
+		const report = { halfLines: -1 }
+		assert.equal(verifyAuditFile(path, report), null)
+		assert.equal(report.halfLines, 1)
+		appendFileSync(path, 'garbage\n')
+		assert.notEqual(verifyAuditFile(path), null)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('config: mountSourceFromMountinfo: strict default keeps the assertDataMount rule; rootCovers is explicit; unknown text is unknown', () => {
+	// Strict (default, the rule mountSourceOf and assertDataMount use): the root mount matches '/' only.
+	assert.equal(mountSourceFromMountinfo(ROOT_MD4_MOUNTINFO, '/'), '/dev/md4')
+	assert.equal(mountSourceFromMountinfo(ROOT_MD4_MOUNTINFO, '/var/lib/wallet-signer-audit'), undefined)
+	assert.equal(mountSourceFromMountinfo(ROOT_MD4_MOUNTINFO, '/srv/secure/wallet-signer'), '/dev/mapper/securedata')
+	// Audit-directory rule: the root mount covers paths on the root filesystem.
+	assert.equal(mountSourceFromMountinfo(ROOT_MD4_MOUNTINFO, '/var/lib/wallet-signer-audit', true), '/dev/md4')
+	assert.equal(mountSourceFromMountinfo('not a mount table', '/var/lib/wallet-signer-audit', true), undefined)
+	assert.equal(mountSourceFromMountinfo('not a mount table', '/var/lib/wallet-signer-audit'), undefined)
+})
+
+test('audit dir: an empty mount table refuses (fail closed), even though the directory itself is fine', () => {
+	// goodEntries is accepted only because the root mount line is present; with no mount line the check must refuse.
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble(goodEntries(), { readMountinfo: () => '' })), /no mount source.*fail closed/)
+})
+
+test('audit dir: a correct layout is accepted (filesystem doubles only)', () => {
+	assert.doesNotThrow(() => assertAuditDir(auditConfig(), auditDirDouble(goodEntries())))
+	// Without requireAuditMountSource the mount table is not read at all.
+	assert.doesNotThrow(() => assertAuditDir(auditConfig({ requireAuditMountSource: undefined }), auditDirDouble(goodEntries(), { readMountinfo: () => { throw new Error('not read') } })))
+	// No auditDir: nothing is checked.
+	assert.doesNotThrow(() => assertAuditDir(auditConfig({ auditDir: undefined, requireAuditMountSource: undefined }), auditDirDouble({})))
+})
+
+test('audit dir: rejects bad paths, missing or non-directory targets, and link tricks', () => {
+	const refuse = (cfg: Partial<Config>, fs: AuditDirFs, pattern: RegExp) => assert.throws(() => assertAuditDir(auditConfig(cfg), fs), pattern)
+	refuse({ auditDir: 'var/lib/wallet-signer-audit' }, auditDirDouble(goodEntries()), /absolute path/)
+	refuse({ auditDir: '/var/lib/wallet-signer-audit/' }, auditDirDouble(goodEntries()), /absolute path/)
+	refuse({ auditDir: '/var/lib/x/../wallet-signer-audit' }, auditDirDouble(goodEntries()), /absolute path/)
+	refuse({}, auditDirDouble({ '/srv/secure/wallet-signer': { kind: 'dir', dev: 1 } }), /must already exist/)
+	refuse({}, auditDirDouble({ ...goodEntries(), '/var/lib/wallet-signer-audit': { kind: 'file', dev: 2 } }), /real directory/)
+	refuse({}, auditDirDouble({ ...goodEntries(), '/var/lib/wallet-signer-audit': { kind: 'symlink', dev: 2 } }), /real directory/)
+	// The directory itself is not a link, but a link sits above it: its realpath differs.
+	refuse({}, auditDirDouble(goodEntries(), { realpath: (p) => (p === '/var/lib/wallet-signer-audit' ? '/private/var/lib/wallet-signer-audit' : p) }), /symbolic link in its path/)
+})
+
+test('audit dir: real-disk symlink in the parent path is refused (no injection)', () => {
+	const dir = realTempDir()
+	try {
+		const real = join(dir, 'real')
+		mkdirSync(real)
+		const link = join(dir, 'link')
+		symlinkSync(real, link)
+		mkdirSync(join(real, 'a'))
+		assert.throws(() => assertAuditDir(auditConfig({ auditDir: join(link, 'a'), dataDir: join(dir, 'data') })), /symbolic link in its path/)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('audit dir: forbidden roots, mount point, overlaps and device are refused', () => {
+	for (const root of ['/home', '/root', '/tmp', '/var/tmp', '/run', '/dev/shm']) {
+		const auditDir = `${root}/wallet-signer-audit`
+		assert.throws(() => assertAuditDir(auditConfig({ auditDir }), auditDirDouble({ ...goodEntries(), [auditDir]: { kind: 'dir', dev: 2 } })), new RegExp(`must not be under ${root.replace('/', '\\/')}`))
+	}
+	assert.throws(() => assertAuditDir(auditConfig({ auditDir: '/srv/secure/audit' }), auditDirDouble({ ...goodEntries(), '/srv/secure/audit': { kind: 'dir', dev: 2 } })), /requireMountPoint/)
+	// dataDir outside requireMountPoint here, so only the overlap rule can refuse.
+	const overlapCfg = { dataDir: '/var/lib/wallet-data', logDir: '/var/lib/wallet-data', auditDir: '/var/lib/wallet-data/audit' }
+	assert.throws(() => assertAuditDir(auditConfig(overlapCfg), auditDirDouble({ '/var/lib/wallet-data': { kind: 'dir', dev: 1 }, '/var/lib/wallet-data/audit': { kind: 'dir', dev: 2 } })), /overlap dataDir/)
+	assert.throws(() => assertAuditDir(auditConfig({ logDir: '/var/lib/wallet-signer-audit/logs' }), auditDirDouble({ ...goodEntries(), '/var/lib/wallet-signer-audit/logs': { kind: 'dir', dev: 2 } })), /overlap logDir/)
+	// Same device as dataDir: not off the encrypted volume, even with every other check passing.
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble({ ...goodEntries(), '/var/lib/wallet-signer-audit': { kind: 'dir', dev: 1 } })), /same device/)
+})
+
+test('audit dir: mount source must match, fail closed when unknown, and not be the encrypted source', () => {
+	const entries = goodEntries()
+	// Wrong source.
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble(entries, { readMountinfo: () => ROOT_MD4_MOUNTINFO.replace('/dev/md4', '/dev/md3') })), /expected \/dev\/md4/)
+	// Audit directory mounted on the encrypted source: refused.
+	const encrypted = ['36 35 98:0 / / rw - ext4 /dev/md4 rw', '40 36 9:3 / /var/lib/wallet-signer-audit rw - ext4 /dev/mapper/securedata rw'].join('\n')
+	assert.throws(() => assertAuditDir(auditConfig({ requireAuditMountSource: '/dev/mapper/securedata' }), auditDirDouble(entries, { readMountinfo: () => encrypted })), /encrypted volume source/)
+	// Unreadable mount table (for example, not Linux or /proc unavailable): refuse, never skip.
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble(entries, { readMountinfo: () => { throw new Error('EACCES') } })), /cannot be read.*fail closed/)
+	// Readable but unparseable mount table: refuse, never skip.
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble(entries, { readMountinfo: () => 'garbage, not mountinfo' })), /no mount source.*fail closed/)
+})
+
+test('audit dir: owner and mode must match dataDir; audit.jsonl must be a regular file of that owner', () => {
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble({ ...goodEntries(), '/var/lib/wallet-signer-audit': { kind: 'dir', dev: 2, uid: 502 } })), /owner differs/)
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble({ ...goodEntries(), '/var/lib/wallet-signer-audit': { kind: 'dir', dev: 2, mode: 0o770 } })), /mode must/)
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble({ ...goodEntries(), '/var/lib/wallet-signer-audit': { kind: 'dir', dev: 2, mode: 0o755 } })), /mode must/)
+	const file = '/var/lib/wallet-signer-audit/audit.jsonl'
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble({ ...goodEntries(), [file]: { kind: 'symlink', dev: 2 } })), /regular file/)
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble({ ...goodEntries(), [file]: { kind: 'file', dev: 2, uid: 502 } })), /regular file/)
+	assert.doesNotThrow(() => assertAuditDir(auditConfig(), auditDirDouble({ ...goodEntries(), '/var/lib/wallet-signer-audit': { kind: 'dir', dev: 2, mode: 0o750 }, [file]: { kind: 'file', dev: 2 } })))
+})
+
+test('audit dir: a missing auditDir refuses to start and the daemon does not create it', () => {
+	const dir = realTempDir()
+	try {
+		const dataDir = join(dir, 'data')
+		mkdirSync(dataDir)
+		const auditDir = join(dir, 'audit-missing')
+		const cfgPath = join(dir, 'config.json')
+		writeFileSync(cfgPath, JSON.stringify({ dataDir, adminSocket: join(dir, 'admin.sock'), policyFile: join(dir, 'policy.json'), chains: { '1': { rpcUrls: ['http://127.0.0.1:9'] } }, auditDir }))
+		const run = spawnSync(process.execPath, [join(__dirname, '..', 'src', 'main.js'), '--config', cfgPath], { encoding: 'utf8', timeout: 60_000 })
+		assert.equal(run.status, 1, run.stderr)
+		assert.match(run.stderr, /refusing to start: config: auditDir .* must already exist/)
+		assert.equal(existsSync(auditDir), false)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('audit: only the line immediately after a torn line is tolerated; a complete garbage line followed by a blank line breaks', () => {
+	const dir = realTempDir()
+	try {
+		const path = join(dir, 'audit.jsonl')
+		new AuditLog(path).write({ event: 'a' })
+		// A complete (newline-terminated) unparseable line is not a torn line, even when a new segment follows it.
+		appendFileSync(path, 'garbage\n')
+		new AuditLog(path).write({ event: 'b' })
+		const report = { halfLines: -1 }
+		assert.notEqual(verifyAuditFile(path, report), null)
+		assert.equal(report.halfLines, 0)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+test('audit: byte offsets with multi-byte text (Chinese, emoji) across segments and a torn multi-byte line', () => {
+	const dir = realTempDir()
+	try {
+		const path = join(dir, 'audit.jsonl')
+		new AuditLog(path).write({ event: 'zh.a', note: '签字机日志：中文' })
+		const afterFirst = readFileSync(path)
+		assert.ok(afterFirst.length > afterFirst.toString('utf8').length, 'the fixture really holds multi-byte text')
+		new AuditLog(path).write({ event: 'zh.b', note: '第二段，含 emoji 🙂' })
+		const lines = auditLines(path)
+		assert.equal(lines[2]!.offset, afterFirst.length, 'the offset counts bytes, not characters')
+		assert.equal(verifyAuditFile(path), null)
+		// Crash in the middle of a 3-byte character: the torn line is tolerated and counted once.
+		appendFileSync(path, Buffer.from('{"note":"签', 'utf8').subarray(0, 10))
+		new AuditLog(path).write({ event: 'zh.c' })
+		const report = { halfLines: -1 }
+		assert.equal(verifyAuditFile(path, report), null)
+		assert.equal(report.halfLines, 1)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
 })

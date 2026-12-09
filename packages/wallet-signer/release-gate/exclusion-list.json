@@ -504,7 +504,7 @@
 			"file": "config.ts",
 			"spans": 3,
 			"removedLines": 10,
-			"sha256": "5a208a3265370b8e0cce3541b0c40b6cf234d81bcabd21366510b20ad08950f0",
+			"sha256": "0b6574c214d37b7424da34ec0d5a8fad39de0ac8a21b6e2fb26bf3d24ee167f0",
 			"reason": "QA-only configuration key: the interface field, its entry in the known-keys list and its parse. Stripped as pure deletion; the formal build refuses the removed key as an unknown configuration key."
 		},
 		{
