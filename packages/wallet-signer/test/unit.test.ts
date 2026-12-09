@@ -353,7 +353,7 @@ test('config: requireMountPoint refuses an unmounted volume and paths outside it
 	const devSource = mountSourceOf('/dev')
 	assert.ok(devSource)
 	assert.throws(
-		() => assertDataMount({ ...base, requireMountPoint: '/dev', requireMountSource: '/dev/mapper/securedata', dataDir: '/dev/ws/s', logDir: '/dev/ws/l' }),
+		() => assertDataMount({ ...base, requireMountPoint: '/dev', requireMountSource: '/dev/mapper/secure-x', dataDir: '/dev/ws/s', logDir: '/dev/ws/l' }),
 		/source mismatch/,
 	)
 	assertDataMount({ ...base, requireMountPoint: '/dev', requireMountSource: devSource, dataDir: '/dev/ws/s', logDir: '/dev/ws/l' })
@@ -2378,9 +2378,9 @@ test('config: an unknown top-level key is refused by name (no silent empty lists
 // ---- Audit segments, the audit directory and its mount checks ----
 
 const SEGMENT_EVENT = 'audit.segment_start'
-const ROOT_MD4_MOUNTINFO = [
-	'36 35 98:0 / / rw,relatime shared:1 - ext4 /dev/md4 rw',
-	'40 36 9:3 / /srv/secure rw,relatime - ext4 /dev/mapper/securedata rw',
+const ROOT_PLAIN_MOUNTINFO = [
+	'36 35 98:0 / / rw,relatime shared:1 - ext4 /dev/sdx9 rw',
+	'40 36 9:3 / /srv/secure rw,relatime - ext4 /dev/mapper/secure-x rw',
 ].join('\n')
 
 function realTempDir(): string {
@@ -2411,7 +2411,7 @@ function auditDirDouble(entries: Record<string, AuditEntry>, over: Partial<Audit
 			return { dev: e.dev ?? 1, uid: e.uid ?? 501 }
 		},
 		realpath: (p) => p,
-		readMountinfo: () => ROOT_MD4_MOUNTINFO,
+		readMountinfo: () => ROOT_PLAIN_MOUNTINFO,
 		...over,
 	}
 }
@@ -2421,9 +2421,9 @@ function auditConfig(over: Partial<Config> = {}): Config {
 		dataDir: '/srv/secure/wallet-signer',
 		logDir: '/srv/secure/wallet-signer',
 		requireMountPoint: '/srv/secure',
-		requireMountSource: '/dev/mapper/securedata',
+		requireMountSource: '/dev/mapper/secure-x',
 		auditDir: '/var/lib/wallet-signer-audit',
-		requireAuditMountSource: '/dev/md4',
+		requireAuditMountSource: '/dev/sdx9',
 		adminSocket: '/run/wallet-signer-test.sock',
 		policyFile: '/srv/secure/wallet-signer/policy.json',
 		deniedAddressesFile: '/srv/secure/wallet-signer/denied.json',
@@ -2468,7 +2468,7 @@ test('config: auditDir and requireAuditMountSource are optional, typed and valid
 		const withAudit = load({ auditDir: '/var/lib/wallet-signer-audit' })
 		assert.equal(paths(withAudit).audit, '/var/lib/wallet-signer-audit/audit.jsonl')
 		assert.equal(paths(withAudit).journal, join(dir, 'txjournal.jsonl'))
-		assert.throws(() => load({ requireAuditMountSource: '/dev/md4' }), /needs auditDir/)
+		assert.throws(() => load({ requireAuditMountSource: '/dev/sdx9' }), /needs auditDir/)
 		assert.throws(() => load({ auditDir: 7 }), /auditDir must be a string/)
 	} finally {
 		rmSync(dir, { recursive: true, force: true })
@@ -2603,11 +2603,11 @@ test('audit: a torn line before a new segment is isolated, tolerated and counted
 
 test('config: mountSourceFromMountinfo: strict default keeps the assertDataMount rule; rootCovers is explicit; unknown text is unknown', () => {
 	// Strict (default, the rule mountSourceOf and assertDataMount use): the root mount matches '/' only.
-	assert.equal(mountSourceFromMountinfo(ROOT_MD4_MOUNTINFO, '/'), '/dev/md4')
-	assert.equal(mountSourceFromMountinfo(ROOT_MD4_MOUNTINFO, '/var/lib/wallet-signer-audit'), undefined)
-	assert.equal(mountSourceFromMountinfo(ROOT_MD4_MOUNTINFO, '/srv/secure/wallet-signer'), '/dev/mapper/securedata')
+	assert.equal(mountSourceFromMountinfo(ROOT_PLAIN_MOUNTINFO, '/'), '/dev/sdx9')
+	assert.equal(mountSourceFromMountinfo(ROOT_PLAIN_MOUNTINFO, '/var/lib/wallet-signer-audit'), undefined)
+	assert.equal(mountSourceFromMountinfo(ROOT_PLAIN_MOUNTINFO, '/srv/secure/wallet-signer'), '/dev/mapper/secure-x')
 	// Audit-directory rule: the root mount covers paths on the root filesystem.
-	assert.equal(mountSourceFromMountinfo(ROOT_MD4_MOUNTINFO, '/var/lib/wallet-signer-audit', true), '/dev/md4')
+	assert.equal(mountSourceFromMountinfo(ROOT_PLAIN_MOUNTINFO, '/var/lib/wallet-signer-audit', true), '/dev/sdx9')
 	assert.equal(mountSourceFromMountinfo('not a mount table', '/var/lib/wallet-signer-audit', true), undefined)
 	assert.equal(mountSourceFromMountinfo('not a mount table', '/var/lib/wallet-signer-audit'), undefined)
 })
@@ -2668,10 +2668,10 @@ test('audit dir: forbidden roots, mount point, overlaps and device are refused',
 test('audit dir: mount source must match, fail closed when unknown, and not be the encrypted source', () => {
 	const entries = goodEntries()
 	// Wrong source.
-	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble(entries, { readMountinfo: () => ROOT_MD4_MOUNTINFO.replace('/dev/md4', '/dev/md3') })), /expected \/dev\/md4/)
+	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble(entries, { readMountinfo: () => ROOT_PLAIN_MOUNTINFO.replace('/dev/sdx9', '/dev/sdx7') })), /expected \/dev\/sdx9/)
 	// Audit directory mounted on the encrypted source: refused.
-	const encrypted = ['36 35 98:0 / / rw - ext4 /dev/md4 rw', '40 36 9:3 / /var/lib/wallet-signer-audit rw - ext4 /dev/mapper/securedata rw'].join('\n')
-	assert.throws(() => assertAuditDir(auditConfig({ requireAuditMountSource: '/dev/mapper/securedata' }), auditDirDouble(entries, { readMountinfo: () => encrypted })), /encrypted volume source/)
+	const encrypted = ['36 35 98:0 / / rw - ext4 /dev/sdx9 rw', '40 36 9:3 / /var/lib/wallet-signer-audit rw - ext4 /dev/mapper/secure-x rw'].join('\n')
+	assert.throws(() => assertAuditDir(auditConfig({ requireAuditMountSource: '/dev/mapper/secure-x' }), auditDirDouble(entries, { readMountinfo: () => encrypted })), /encrypted volume source/)
 	// Unreadable mount table (for example, not Linux or /proc unavailable): refuse, never skip.
 	assert.throws(() => assertAuditDir(auditConfig(), auditDirDouble(entries, { readMountinfo: () => { throw new Error('EACCES') } })), /cannot be read.*fail closed/)
 	// Readable but unparseable mount table: refuse, never skip.

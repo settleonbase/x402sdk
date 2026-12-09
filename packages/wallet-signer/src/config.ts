@@ -88,7 +88,7 @@ export type Config = {
 	 * txjournal.jsonl and typed-data-replay.jsonl always stay in logDir.
 	 */
 	auditDir?: string
-	/** Mount source that auditDir must sit on, such as /dev/md4. Fail closed: an unknown source refuses to start. Needs auditDir. */
+	/** Mount source that auditDir must sit on, such as /dev/sdx9. Fail closed: an unknown source refuses to start. Needs auditDir. */
 	requireAuditMountSource?: string
 	/**
 	 * Mount point of the encrypted volume. If set, the daemon and `wsctl init` refuse to run unless
@@ -96,7 +96,7 @@ export type Config = {
 	 * A directory that merely exists on the parent filesystem does not pass.
 	 */
 	requireMountPoint?: string
-	/** Expected mount source, such as /dev/mapper/securedata. A different device does not pass. */
+	/** Expected mount source, such as /dev/mapper/secure-x. A different device does not pass. */
 	requireMountSource?: string
 	adminSocket: string
 	/** Mode of admin.sock. 0o660 (default, wsadmin group) or 0o600 (owner only, for a dedicated service). */
@@ -408,7 +408,7 @@ export function mountSourceOf(target: string): string | undefined {
  * Undefined when no line covers the target, which is both "not mounted" and unparseable text; callers treat it as unknown.
  * `rootCovers` only matters for the root mount '/': the strict default (used by assertDataMount through mountSourceOf)
  * matches '/' for '/' alone. The audit-directory check passes true, because the audit directory may sit on the root
- * filesystem (md4), where the root mount is the only mount that covers it.
+ * filesystem (separate non-encrypted volume), where the root mount is the only mount that covers it.
  */
 export function mountSourceFromMountinfo(text: string, target: string, rootCovers = false): string | undefined {
 	const want = resolve(target)
@@ -461,7 +461,7 @@ const REAL_AUDIT_DIR_FS: AuditDirFs = {
 	readMountinfo: () => readFileSync('/proc/self/mountinfo', 'utf8'),
 }
 
-/** Audit must never live under home (LUKS on .77), root's home, or the cleared and in-memory temp areas. */
+/** Audit must never live under home (encrypted data volume), root's home, or the cleared and in-memory temp areas. */
 const AUDIT_DIR_FORBIDDEN_ROOTS = ['/home', '/root', '/tmp', '/var/tmp', '/run', '/dev/shm'] as const
 
 function pathUnder(path: string, root: string): boolean {
