@@ -1,0 +1,110 @@
+import { constants, openSync, fstatSync, closeSync, readFileSync } from 'node:fs'
+import { request } from 'node:https'
+import { checkServerIdentity } from 'node:tls'
+import { createPrivateKey, createPublicKey, randomBytes, sign, X509Certificate } from 'node:crypto'
+import { isAbsolute } from 'node:path'
+
+const PAYMENT_PATH = '/cl/v1/payment'
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const MAX_REPLY = 256 * 1024
+export type ClPaymentHttps = { port: number; serverName: string; serverCertSha256: string; ca: string; cert: string; key: string; requestKey: string }
+
+export function readClPaymentHttps(env: NodeJS.ProcessEnv): ClPaymentHttps | undefined {
+	const prefix = 'CONET_VALIDATOR_CL_PAYMENT_TLS_'
+	const port = Number(env[prefix + 'PORT'])
+	const serverName = env[prefix + 'SERVER_NAME'] ?? ''
+	const serverCertSha256 = env[prefix + 'SERVER_CERT_SHA256'] ?? ''
+	const ca = env[prefix + 'CA'] ?? '', cert = env[prefix + 'CERT'] ?? '', key = env[prefix + 'KEY'] ?? ''
+	const requestKey = env.CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY ?? ''
+	if (!Number.isSafeInteger(port) || port < 1024 || port > 65535 || !/^[a-z0-9.-]{1,253}$/i.test(serverName) ||
+		!/^[0-9a-f]{64}$/.test(serverCertSha256) || ![ca,cert,key,requestKey].every(isAbsolute) || key === requestKey) return undefined
+	return { port,serverName,serverCertSha256,ca,cert,key,requestKey }
+}
+
+function readPrivateKey(file: string): Buffer {
+	const descriptor = openSync(file,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+	try {
+		const info = fstatSync(descriptor)
+		if (!info.isFile() || info.uid !== process.geteuid?.() || info.nlink !== 1 || (info.mode & 0o077) !== 0 ||
+			info.size === 0 || info.size > 65536) throw new Error('CL local identity file permission refused')
+		return readFileSync(descriptor)
+	} finally { closeSync(descriptor) }
+}
+
+function exchange(config: ClPaymentHttps, method: 'GET'|'POST', key: Buffer, body?: Buffer,
+	authHeaders?: Record<string,string>): Promise<string> {
+	return new Promise((resolve,reject) => {
+		const req = request({
+			host: '127.0.0.1', family: 4, port: config.port, path: PAYMENT_PATH, method, agent: false,
+			servername: config.serverName, minVersion: 'TLSv1.3', rejectUnauthorized: true,
+			ca: readFileSync(config.ca), cert: readFileSync(config.cert), key,
+			checkServerIdentity: (hostname,cert) => {
+				const problem = checkServerIdentity(hostname,cert)
+				if (problem) return problem
+				const actual = new X509Certificate(cert.raw)
+				if (actual.checkHost(hostname,{ subject: 'never', wildcards: false })?.toLowerCase() !== hostname.toLowerCase() ||
+					cert.fingerprint256.replaceAll(':','').toLowerCase() !== config.serverCertSha256) {
+					return new Error('CL payment server SAN or certificate pin mismatch')
+				}
+				return undefined
+			},
+			headers: body ? { 'content-type': 'application/json', 'content-length': String(body.length), ...authHeaders } : undefined,
+		}, (res) => {
+			if (res.statusCode !== 200) { res.destroy(); reject(new Error('CL payment TLS response unavailable')); return }
+			const chunks: Buffer[] = []
+			let length = 0
+			res.on('data', (part: Buffer) => {
+				length += part.length
+				if (length > MAX_REPLY) { res.destroy(); reject(new Error('CL payment TLS response exceeds limit')); return }
+				chunks.push(part)
+			})
+			res.on('aborted', () => reject(new Error('CL payment TLS response interrupted')))
+			res.on('error', reject)
+			res.on('end', () => res.complete ? resolve(Buffer.concat(chunks).toString('utf8')) :
+				reject(new Error('CL payment TLS response interrupted')))
+		})
+		const deadline = setTimeout(() => req.destroy(new Error('CL payment TLS request timed out')), 5000)
+		req.once('close', () => clearTimeout(deadline))
+		req.once('error', () => reject(new Error('CL payment TLS request unavailable')))
+		req.end(body)
+	})
+}
+
+/** One request on the CL payment route: the TLS exchange, as exchange() runs it. */
+export type ClPaymentExchange = (method: 'GET'|'POST', key: Buffer, body?: Buffer, authHeaders?: Record<string,string>) => Promise<string>
+
+/**
+ * One complete signed offer over a given exchange: the generation is read, the request is signed under it, and the request is posted. Every
+ * call reads the generation again. The public sendAuthenticatedClPayment passes the real TLS exchange.
+ */
+export async function sendAuthenticatedClPaymentVia(exchangeWith: ClPaymentExchange, config: ClPaymentHttps, body: Buffer, beforePost?: () => void): Promise<string> {
+	const tlsKey = readPrivateKey(config.key)
+	try {
+		const ready = JSON.parse(await exchangeWith('GET',tlsKey)) as Record<string,unknown>
+		if (Object.keys(ready).join(',') !== 'generation' || typeof ready.generation !== 'string' || !UUID.test(ready.generation)) {
+			throw new Error('CL payment scope is stopped or generation is unavailable')
+		}
+		const keyBytes = readPrivateKey(config.requestKey)
+		try {
+			const key = createPrivateKey(keyBytes)
+			if (key.asymmetricKeyType !== 'ed25519' ||
+				Buffer.from(createPublicKey(key).export({format:'der',type:'spki'}))
+					.equals(createPublicKey(tlsKey).export({format:'der',type:'spki'}))) {
+				throw new Error('CL request identity must be separate from the TLS client key and Ed25519')
+			}
+			const time = Date.now().toString()
+			const nonce = randomBytes(24).toString('hex')
+			const prefix = Buffer.from(['conet-cl-request-v1','POST',PAYMENT_PATH,ready.generation,time,nonce,''].join('\n'),'ascii')
+			const signature = sign(null,Buffer.concat([prefix,body]),key).toString('base64url')
+			beforePost?.()
+			return await exchangeWith('POST',tlsKey,body,{
+				'x-conet-cl-generation': ready.generation, 'x-conet-cl-time': time,
+				'x-conet-cl-nonce': nonce, 'x-conet-cl-signature': signature,
+			})
+		} finally { keyBytes.fill(0) }
+	} finally { tlsKey.fill(0) }
+}
+
+export function sendAuthenticatedClPayment(config: ClPaymentHttps, body: Buffer, beforePost?: () => void): Promise<string> {
+	return sendAuthenticatedClPaymentVia((method, key, payload, headers) => exchange(config, method, key, payload, headers), config, body, beforePost)
+}

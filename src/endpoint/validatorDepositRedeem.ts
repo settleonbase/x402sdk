@@ -25,10 +25,10 @@ import {
 	CONET_GENESIS_NODE_REFERRAL_VAULT,
 	CONET_TREASURY,
 	CONET_USDC,
-	GENESIS_NODE_SEAT_TEST_USDC6,
 	GENESIS_NODE_SEAT_USDC_PER_NODE6,
 	USDC_BASE,
 } from '../chainAddresses'
+import { GENESIS_NODE_SEAT_TEST_USDC6 } from './genesisSeatTestChannel'
 import {
 	Settle_ContractPool,
 	ensureSettleContractPoolInitialized,

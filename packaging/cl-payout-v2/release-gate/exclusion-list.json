@@ -1,0 +1,417 @@
+{
+  "markers": {
+    "begin": "// @qa-begin",
+    "end": "// @qa-end"
+  },
+  "closure": [
+    "chainAddresses.ts",
+    "endpoint/clBlockCap.ts",
+    "endpoint/clGuardianDriver.ts",
+    "endpoint/clIntervalModel.ts",
+    "endpoint/clLaneReadiness.ts",
+    "endpoint/clLedgerMigrateV3.ts",
+    "endpoint/clLedgerMigrateV3Cli.ts",
+    "endpoint/clLimits.ts",
+    "endpoint/clPayClassify.ts",
+    "endpoint/clPaymentHttps.ts",
+    "endpoint/clWithdrawBatch.ts",
+    "endpoint/clWithdrawEngine.ts",
+    "endpoint/clWithdrawIntents.ts",
+    "endpoint/clWithdrawSigner.ts",
+    "endpoint/claimStopControl.ts",
+    "endpoint/guardianChainVerify.ts",
+    "endpoint/guardianDb.ts",
+    "endpoint/guardianEvents.ts",
+    "endpoint/guardianSync.ts",
+    "endpoint/ignoredSidecar.ts",
+    "endpoint/batchEvidenceGate.ts",
+    "endpoint/unresolvedSidecar.ts",
+    "endpoint/validatorClRewardPayoutReporter.ts",
+    "endpoint/vdrDualCursor.ts",
+    "endpoint/vdrPayoutSigner.ts",
+    "logger.ts",
+    "onchainTxSerialQueue.ts",
+    "endpoint/clRegroupWiring.ts",
+    "endpoint/clScanGate.ts",
+    "endpoint/clSettlementRecover.ts",
+    "endpoint/clSignerProbe.ts",
+    "endpoint/clSignerReplyMap.ts",
+    "endpoint/clSignerStandby.ts",
+    "endpoint/clSignerStandbyDriver.ts",
+    "endpoint/clSignerStandbyRuntime.ts",
+    "endpoint/clSubmissionPool.ts",
+    "endpoint/clUnsentRegroup.ts",
+    "endpoint/clWithdrawProofStatus.ts"
+  ],
+  "surfaces": {
+    "endpoint/validatorClRewardPayoutReporter.ts": [
+      "startValidatorClRewardPayoutReporter",
+      "stopValidatorClRewardPayoutReporter"
+    ]
+  },
+  "deferredExports": {
+    "endpoint/validatorClRewardPayoutReporter.ts": {
+      "runtime": [
+        "claimRpcFallbackRefusalMessage",
+        "parseClaimRpcFallbackUrls",
+        "resolveClaimRpcEndpointConfig",
+        "formatClaimRpcSourceLabel",
+        "claimRpcSource",
+        "sendJsonRpcWithClaimFallback",
+        "bootstrapClaimRpcEndpoints",
+        "countPayQueue",
+        "createClaimRpcProvider",
+        "resolveBootId",
+        "fdinfoShowsLock",
+        "computeAllowlistPackHash",
+        "FRESH_START_B_VALUE",
+        "deployBlockFloorFrom",
+        "assertLoadableState",
+        "freshStateV3",
+        "currentStateLoadSource",
+        "freshStartPlanFrom",
+        "loadState",
+        "peekLatestState",
+        "mutateState",
+        "peekUnresolvedRows",
+        "unresolvedMetricsStatus",
+        "flushWatchdogStatus",
+        "registerSignerFaultStandbySource",
+        "guardianFollowPausedBy",
+        "guardianStartStatus",
+        "assessGuardianStoreForStart",
+        "guardianStoreNotReadyAlert",
+        "handleClaimRpcBootstrapFailure",
+        "scheduleClaimRpcBootstrapAfterChallenge",
+        "startupStopState"
+      ],
+      "types": [
+        "ClaimRpcEndpointTag",
+        "ClaimRpcEndpoint",
+        "ClaimRpcTrackedEndpoint",
+        "ClaimRpcProbeOutcome",
+        "ClaimRpcFallbackRefusalCategory",
+        "ScanDiscardReason",
+        "GuardianStartAssessment"
+      ]
+    }
+  },
+  "excludedTokens": [
+    "__engHarness",
+    "__setFlushTestHooks",
+    "peekValidatorClRewardPayoutState",
+    "flushTestHooks",
+    "signerSend",
+    "signerStatus",
+    "test stand-in",
+    "CLAIM_TEST_",
+    "ENG_ABORT_AFTER_SUCCESSFUL_SETTLES",
+    "onScanCommit",
+    "onSpanSkip",
+    "beforeSignerDispatch",
+    "batchEvidenceProvider",
+    "workerTimeoutMs",
+    "flushJobWatchdogMs",
+    "resetGuardianLibraryDriverForTest",
+    "guardianLibraryStepWithKeysForTest",
+    "preaggregateBuildGateForTest",
+    "invalidatePreaggregatedProjection",
+    "reporter_preaggregated_synthetic_snapshot",
+    "engProjectionExpiredLateCallbacks",
+    "standInEntries",
+    "applyInjectedBatchEvidence",
+    "postSignerClRequest",
+    "payoutTick",
+    "refuseInResident",
+    "testResidentSession",
+    "sameLedgerPath",
+    "signer_sendClPayout",
+    "labMiningPoolPayoutSigner",
+    "validatorLabMiningPoolClPayoutReporter",
+    "withSettleWallet",
+    "new ethers.Wallet",
+    "@send-stand-in",
+    "MemGuardianStore",
+    "setFailure",
+    "@qa-",
+    "ALLOW_FRESH_STATE",
+    "allow_fresh_state",
+    "recheckSeam",
+    "gasReadSeam",
+    "failIntentWrites",
+    "failWithdrawAlerts",
+    "resetCreateCardChainOrderForTests",
+    "resetStripeCardFulfillmentAdminPoolForTests"
+  ],
+  "productionAnchors": [
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "if (completeProof && committed?.status === 'confirmed') {\n\t\tawait reportSignerFact(parentCommittedEvent({ lane: 'settlement', key: intent.idempotencyKey }))\n\t\treturn 'settled'\n\t}"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "if (cursorAfter !== cursorBefore) {"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "return kind === 'historical' ? { ...s, historicalCursor: plan.historicalCursor } : { ...s, realtimeCursor: plan.realtimeCursor }"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "return resolveClaimRpcHttpTimeoutMs()"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "function pendingMapFromState("
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "CLAIM_DISPATCH_ONLY_FROM_RELEASED_RESIDENT"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "export function startValidatorClRewardPayoutReporter(): void {"
+    },
+    {
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "text": "export async function stopValidatorClRewardPayoutReporter(): Promise<void> {"
+    }
+  ],
+  "extraScanFiles": [
+    "../resident-entry.mjs"
+  ],
+  "genericPatterns": [
+    {
+      "id": "mem-store",
+      "regex": "\\bMem[A-Z][A-Za-z]*Store\\b"
+    },
+    {
+      "id": "for-test",
+      "regex": "ForTest(s|ing)?\\b"
+    },
+    {
+      "id": "test-hook",
+      "regex": "[Tt]est hooks?\\b"
+    },
+    {
+      "id": "set-failure",
+      "regex": "\\bsetFailure\\b"
+    },
+    {
+      "id": "inject",
+      "regex": "\\b[Ii]nject"
+    },
+    {
+      "id": "stub",
+      "regex": "\\b[Ss]tub"
+    },
+    {
+      "id": "fake",
+      "regex": "\\b[Ff]ake"
+    },
+    {
+      "id": "mock",
+      "regex": "\\b[Mm]ock"
+    },
+    {
+      "id": "harness",
+      "regex": "[Hh]arness"
+    },
+    {
+      "id": "stand-in",
+      "regex": "[Ss]tand-in"
+    },
+    {
+      "id": "test-only",
+      "regex": "[Tt]est[- _]?[Oo]nly|[Tt]est builds?\\b"
+    }
+  ],
+  "waivers": [
+    {
+      "kind": "hit",
+      "file": "endpoint/validatorClRewardPayoutReporter.ts",
+      "id": "harness",
+      "line": "One-off harness writers reload under the cross-process lock",
+      "reason": "Comment on the transient branch of commitStateMutation, taken when no resident lease is held. The code is production and not marked. In the formal package this branch is reached only in the window after shutdown has released the resident lease; the formal package exports only start and stop. Writes in that window are not covered by this waiver."
+    },
+    {
+      "kind": "hit",
+      "file": "endpoint/vdrDualCursor.ts",
+      "id": "harness",
+      "line": "harness mid-restart",
+      "reason": "Historical scenario name (restart with ACK lost before the boundary is fixed). The code it describes is the production dual-cursor load path and contains no QA branch."
+    },
+    {
+      "kind": "hit",
+      "file": "endpoint/vdrDualCursor.ts",
+      "id": "harness",
+      "line": "legacy harness path",
+      "reason": "Historical term for the legacy intent path (intents without block numbers). The code is production and kept on purpose."
+    },
+    {
+      "kind": "token",
+      "file": "../resident-entry.mjs",
+      "token": "RESIDENT_RUN_MS",
+      "reason": "Operational switch: when set to a positive value, stops the resident process after that many milliseconds. When unset (default 0), no timer is armed and the process runs until signalled."
+    }
+  ],
+  "qaSwitches": {
+    "substrings": [
+      "ALLOW_FRESH_STATE",
+      "CLAIM_TEST",
+      "CL_TEST_"
+    ],
+    "note": "Environment names that only QA runs set. An assignment NAME=value in STARTUP.txt, or any mention in build.sh and the unit template, containing one of these substrings is a hit."
+  },
+  "switchRegistryPattern": "TEST|FRESH|ALLOW|FAKE|MOCK|STUB|HARNESS",
+  "internalLabelPatterns": [
+    { "id": "review-round", "regex": "\\br[0-9]+\\.[0-9]+\\b" },
+    { "id": "ruling", "regex": "\\bR-[A-Z][A-Za-z0-9]*[0-9]" },
+    { "id": "task-number", "regex": "\\bJ[0-9]{3,}\\b" },
+    { "id": "batch", "regex": "(^|[^A-Za-z0-9])[Bb][0-9]+[a-zA-Z][0-9a-zA-Z]*" },
+    { "id": "review-rv", "regex": "\\bRV[0-9]+\\b" },
+    { "id": "finding", "regex": "\\bS[0-9]+-[0-9]+\\b" },
+    { "id": "sig-dsp", "regex": "\\b(SIG|DSP)[0-9]+\\b" },
+    { "id": "gate-batch", "regex": "\\bG[0-9]+\\b" },
+    { "id": "decision", "regex": "\\bD[0-9]\\b" },
+    { "id": "matrix-label", "regex": "(^|[^A-Za-z0-9_])T[0-9]+[ :)]" },
+    { "id": "milestone-ref", "regex": "\\(M[0-9]+[,:)]" },
+    { "id": "ticket", "regex": "\\bCL-?[0-9]+[A-Za-z]*\\b" },
+    { "id": "session", "regex": "\\blocal_[0-9a-f]{8}\\b" },
+    { "id": "brief", "regex": "\\b(IMPL|BRIEF)-[A-Za-z0-9]" },
+    { "id": "k-label", "regex": "\\bK-[0-9]+\\b" },
+    { "id": "review-milestone", "regex": "\\breview M[0-9]+\\b" }
+  ],
+  "internalLabelExemptions": [
+    {
+      "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
+      "id": "review-round",
+      "literal": "planted review-round label",
+      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "count": 1,
+      "reason": "Negative-control sample of check 5 (NC5a and NC5d). It is a string inside the checker, not a label in any shipped file."
+    },
+    {
+      "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
+      "id": "finding",
+      "literal": "planted finding label",
+      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "count": 1,
+      "reason": "Negative-control sample of check 5 (NC5b). It is a string inside the checker, not a label in any shipped file."
+    },
+    {
+      "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
+      "id": "ticket",
+      "literal": "ticket: 'planted ticket ",
+      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "count": 1,
+      "reason": "Negative-control sample of check 5 (NC5c). It is a string inside the checker, not a label in any shipped file."
+    },
+    {
+      "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
+      "id": "ticket",
+      "literal": "ticketNoHyphen: 'planted ticket ",
+      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "count": 1,
+      "reason": "Negative-control sample of check 5 (NC5l). It is a string inside the checker, not a label in any shipped file."
+    },
+    {
+      "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
+      "id": "k-label",
+      "literal": "kLabel: 'planted k-label ",
+      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "count": 1,
+      "reason": "Negative-control sample of check 5 (NC5m). It is a string inside the checker, not a label in any shipped file."
+    },
+    {
+      "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
+      "id": "review-milestone",
+      "literal": "milestone: 'planted review ",
+      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "count": 1,
+      "reason": "Negative-control sample of check 5 (NC5n). It is a string inside the checker, not a label in any shipped file."
+    },
+    {
+      "file": "src/endpoint/clLedgerMigrateV3.test.ts",
+      "id": "decision",
+      "literal": "const HASH = `0x${",
+      "sha256": "82435ca5a09ece5341771529d42ef02a8177b4ba7cdcb8d09ebae06f2d45caa4",
+      "count": 1,
+      "reason": "False positive. The test builds a hexadecimal fixture from a two-character token, which the decision pattern reads as a label. The line is test data, not a label. Bound to this file's sha256 and count."
+    },
+    {
+      "file": "src/endpoint/clLedgerMigrateV3Cli.test.ts",
+      "id": "decision",
+      "literal": "const HASH = `0x${",
+      "sha256": "091d85da726697cbb36017bf63def8902d246d2c5f75a3da51f4fdbe04c56e1d",
+      "count": 1,
+      "reason": "False positive. The test builds a hexadecimal fixture from a two-character token, which the decision pattern reads as a label. The line is test data, not a label. Bound to this file's sha256 and count."
+    },
+    {
+      "file": "src/endpoint/labClPayoutInFlightBlob.test.ts",
+      "id": "matrix-label",
+      "literal": "= process.hrtime.bigint()",
+      "sha256": "7ea4c956f10f999d7d9f55a744ca7a531964a2ba3da7682608873d7fdfe2946b",
+      "count": 2,
+      "reason": "False positive. A short local name for a high-resolution timestamp is read as a matrix label. The lines are timing code in a test, not labels. Bound to this file's sha256 and count."
+    },
+    {
+      "file": "src/endpoint/labClPayoutInFlightBlob.test.ts",
+      "id": "matrix-label",
+      "literal": "Number(process.hrtime.bigint() - ",
+      "sha256": "7ea4c956f10f999d7d9f55a744ca7a531964a2ba3da7682608873d7fdfe2946b",
+      "count": 2,
+      "reason": "False positive. A short local name for a high-resolution timestamp is read as a matrix label. The lines are timing code in a test, not labels. Bound to this file's sha256 and count."
+    },
+    {
+      "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
+      "id": "finding",
+      "literal": "planted lowercase finding label",
+      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "count": 1,
+      "reason": "Negative-control sample of check 5 (NC5o). It is a string inside the checker, not a label in any shipped file."
+    },
+    {
+      "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
+      "id": "ticket",
+      "literal": "ticketLower: 'planted ticket ",
+      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "count": 1,
+      "reason": "Negative-control sample of check 5 (NC5p). It is a string inside the checker, not a label in any shipped file."
+    },
+    {
+      "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
+      "id": "k-label",
+      "literal": "kLabelLower: 'planted k-label ",
+      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "count": 1,
+      "reason": "Negative-control sample of check 5 (NC5q). It is a string inside the checker, not a label in any shipped file."
+    },
+    {
+      "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
+      "id": "batch",
+      "literal": "hexAdjacent: '",
+      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "count": 1,
+      "reason": "Negative-control sample of check 5 (NC5s): a label set off from a long hex run. It is a string inside the checker, not a label in any shipped file."
+    }
+  ],
+  "internalLabelScopeFloor": 133,
+  "qaMarkerLineBaseline": 0,
+  "knownRetainedStrings": {
+    "note": "Persisted keys, wire strings and ops keys kept on purpose by a recorded decision. Changing them would break stored state, the signer contract or the ops interface, so they are known retained items for the release gate, not defects.",
+    "items": [
+      "p4Closure",
+      "p4_reconciled:",
+      "claim-p4-observation-v1",
+      "p4_same_batch_first_submit_key_retained",
+      "p4SignerObservation"
+    ]
+  },
+  "formalSwitchExceptions": [
+    {
+      "name": "CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B",
+      "reason": "One-shot production switch that creates an empty ledger once (STARTUP section six). Not a QA switch. The daemon refuses it when a state or sidecar file exists. The formal build does not read the retired ALLOW_FRESH_STATE variable; the operator removes this switch after the start."
+    }
+  ]
+}

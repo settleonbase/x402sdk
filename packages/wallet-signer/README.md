@@ -37,10 +37,17 @@ integration. Host names, IPs and SSH details live in the private ops notes, not 
 | `m/44'/60'/0'/0/0` | PM key: gas source, the user sends CNET here. Never usable by clients. |
 | `m/44'/60'/1'/0/0` | registry attestor; never holds funds |
 | `m/44'/60'/2..9'` | reserved |
-| `m/44'/60'/{10+}'/0/{i}` | one hardened account per key array, in creation order; indexes only grow |
+| `m/44'/60'/{10+}'/0/{i}` | one hardened account per key array. Existing V1 coordinates are retained. New wallets use the next shared child index across all arrays. |
 
-`wsctl array rotate <name>` gives a name a fresh account and retires the old one (kept loaded so
-balances can be swept back).
+`wsctl array rotate <name> --request-id <id>` gives a name a fresh account and retires the old one. Retired keys remain associated with their original line for in-flight recovery. Ordinary new signatures use that line's active addresses. On the allocation-enabled signer, the final key call and durable transaction record use a shared lock on the current anchored generation. Rotation takes the exclusive lock. RPC and broadcast stay outside these critical sections.
+
+New array mutations and CL enrollment require the same signed registry and a separately maintained generation anchor. They are disabled by default. An existing V1 registry without allocation configuration keeps its original signing and Oracle policies. After V2 is present, omitting the anchor configuration cannot re-enable unanchored new signing. Original same-line transactions remain available for readback and recovery.
+
+For the authorized Linux allocation writer, set `registryAllocation.anchorFile` to the canonical absolute pathname of the generation anchor. Keep its directory owner-only and separate from the registry restore domain. Provision it as an owner-only file from the verified V1 registry and the known maximum legacy child, including retired arrays and prior exposed reservations. Its initial shape is `{"v":1,"legacyHighWater":17,"head":{"generation":0,"digest":"<canonicalHash of the exact signed V1 registry>"}}`. The number in this example is illustrative only. It contains no wallet assignments. An operator must independently establish the actual initial digest and high water. Do not initialize from a missing registry, use a stale backup, or run an old writer with write access.
+
+The writer holds a real Linux file lock, binds a durable same-request assignment, and advances the anchor and signed registry through a recoverable prepared state. A V1 file replayed against the retained current anchor stops new issuance. Restoring both files to the same older state cannot be detected from those files alone. Maintain the anchor under a separate recovery authority, and keep old writers or independent hosts from writing the registry. This configuration does not provide multi-host coordination.
+
+Use a unique `--request-id` for each new operation and reuse it with the same parameters after an uncertain reply. A confirmed CL wallet requires its original on-chain role, balance, and stop-scope checks before activation. A reservation itself does not give any signing authority.
 
 The vault file is standard Web3 Secret Storage v3 with the ethers mnemonic extension, so a
 recovery drill on any machine is `ethers.Wallet.fromEncryptedJson(json, password)` → it yields
@@ -126,9 +133,9 @@ in `p0Plan` (`--settle-new`).
 ```
 wsctl init                       # 24 words shown once on the TTY, 3-word check, password twice
 wsctl status | unlock | lock
-wsctl array add settle_contractAdmin --count 4 --chains 224422
-wsctl array add epochManagre --count 1 --chains 224422
-wsctl array add gbDepinAirdropAdmin --count 1 --chains 224422
+wsctl array add settle_contractAdmin --count 4 --chains 224422 --request-id enroll-settle-001
+wsctl array add epochManagre --count 1 --chains 224422 --request-id enroll-epoch-001
+wsctl array add gbDepinAirdropAdmin --count 1 --chains 224422 --request-id enroll-airdrop-001
 wsctl gas status | gas run | tx list | denied
 wsctl policy reload              # after editing /etc/wallet-signer/policy.json
 wsctl client disable <cn>        # cut one daemon off immediately

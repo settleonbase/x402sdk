@@ -1,1 +1,12 @@
-{"name":"cl-payout-v2-pkg","private":true}
+{
+  "name": "cl-payout-v2-pkg",
+  "private": true,
+  "dependencies": {
+    "colors": "1.4.0",
+    "ethers": "6.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.8.3"
+  }
+}

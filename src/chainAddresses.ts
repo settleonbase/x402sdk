@@ -181,19 +181,6 @@ export const CONET_AGENT_REFERRER_REGISTRY_DEPLOY_BLOCK = 1705690
 export const GENESIS_NODE_SEAT_USDC_PER_NODE6 = NODE_SALE_NODE_PRICE_USDC6 + NODE_SALE_SERVER_FEE_USDC6
 /** Discover Genesis 商家卡（SilentPassUI /discover 明细） */
 export const GENESIS_NODE_SEAT_CARD_ADDRESS = '0xafE482D2612327a0D723544B9fB713C514a793a2'
-/**
- * E2E test gate for `/usdc-topup?...&workflow=genesisNodeSeat&test=…`.
- * When body `test` matches, Cluster settles **4.00 USDC** (1/1000 seat) then runs
- * `genesisNodeSeatFulfill` with vault `testMode=true` (micro split).
- *
- * **Third-party**: code-only (`test=332266`); no buyer allowlist on API.
- * **PWA**: client attaches `test` only for buyers on SilentPassUI
- * `GENESIS_NODE_SEAT_PWA_TEST_BUYER_WHITELIST`. Disabled forever after on-chain
- * `disableSaleTestMode`.
- */
-export const GENESIS_NODE_SEAT_TEST_CODE = '332266'
-/** Test-mode settle amount per seat (4.00 USDC = 3.88 + 0.12, 6 decimals) */
-export const GENESIS_NODE_SEAT_TEST_USDC6 = 4_000_000n
 
 /** CoNET BUint ERC20（balanceOfAll）；与 deployments/conet-addresses.json `BUint` 同步 */
 export const CONET_BUINT = '0x54ac4672cE75EC5ACebaeF1a7aFC6F49E77Ae9Ae'

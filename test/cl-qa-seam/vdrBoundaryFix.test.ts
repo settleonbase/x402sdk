@@ -12,8 +12,8 @@ import {
 	planScanRanges,
 	skipHistoricalOverSpans,
 	type DualCursorState,
-} from './vdrDualCursor.js'
-import { assertLoadableState } from './validatorClRewardPayoutReporter.js'
+} from '../../src/endpoint/vdrDualCursor.js'
+import { assertLoadableState } from '../../src/endpoint/validatorClRewardPayoutReporter.js'
 
 const hashOf = (n: number): string => ethers.id(`block:${n}`).toLowerCase()
 
@@ -113,20 +113,21 @@ test('applyReorgRollback: spans above the cut are trimmed so history scans them 
 	assert.equal(r.metrics.retiredBoundaries?.at(-1)?.blockNumber, 108, 'the replaced H is retired')
 })
 
-test('assertLoadableState accepts valid spans and refuses overlapping, unsorted, or above-H spans', () => {
-	const base = (spans: unknown, H: number | null = 108) => ({
-		version: 2,
-		boundaryH: H === null ? null : { blockNumber: H, blockHash: hashOf(H) },
-		historicalCursor: 40,
-		realtimeCursor: H ?? 40,
-		pending: [],
+test('assertLoadableState (v3) accepts canonical follow ranges and refuses overlapping or unsorted ones', () => {
+	// v3 disk image: the paid prefix B and the follow ranges above it. A range that touches B is part of B, so the first range starts at B+2.
+	const base = (ranges: unknown) => ({
+		version: 3,
+		catchupPaidThrough: { block: 40 },
+		followPaidRanges: ranges,
 		settleIntents: [],
-		metrics: { realtimeSpans: spans },
+		exceptions: [],
+		signerControl: { stop: false },
+		firstBatchSettledWei: '0',
+		metrics: {},
+		updatedAt: new Date().toISOString(),
 	})
-	assert.doesNotThrow(() => assertLoadableState(base([{ from: 99, to: 100 }, { from: 101, to: 108 }])))
-	assert.throws(() => assertLoadableState(base([{ from: 99, to: 105 }, { from: 103, to: 108 }])), /STATE_SPAN_INVALID/)
-	assert.throws(() => assertLoadableState(base([{ from: 101, to: 105 }, { from: 99, to: 100 }])), /STATE_SPAN_INVALID/)
-	assert.throws(() => assertLoadableState(base([{ from: 99, to: 109 }])), /STATE_SPAN_INVALID/)
-	assert.throws(() => assertLoadableState(base([{ from: 99, to: 100 }], null)), /STATE_SPAN_INVALID/)
-	assert.throws(() => assertLoadableState(base([{ from: 99, to: 100, extra: 1 }])), /STATE_SPAN_INVALID/)
+	assert.doesNotThrow(() => assertLoadableState(base([{ from: 42, to: 100 }, { from: 103, to: 108 }]), 0))
+	assert.throws(() => assertLoadableState(base([{ from: 42, to: 105 }, { from: 104, to: 108 }]), 0), /CL_INTERVALS_NOT_CANONICAL|CL_FOLLOW/)
+	assert.throws(() => assertLoadableState(base([{ from: 50, to: 105 }, { from: 42, to: 44 }]), 0), /CL_INTERVALS_NOT_CANONICAL|CL_FOLLOW/)
+	assert.throws(() => assertLoadableState(base([{ from: 42, to: 100 }, { from: 101, to: 108 }]), 0), /CL_INTERVALS_NOT_CANONICAL/)
 })

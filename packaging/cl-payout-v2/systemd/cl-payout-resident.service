@@ -1,0 +1,26 @@
+# CL reward payout resident service: unit template.
+# Every value in angle brackets is a placeholder filled per host by the deployment step.
+# No host-private value (address, host name, account, key location) belongs in this file.
+[Unit]
+Description=CONET CL reward payout resident service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<SERVICE_USER>
+Group=<SERVICE_GROUP>
+UMask=0077
+WorkingDirectory=<PACKAGE_DIR>
+EnvironmentFile=<ENV_FILE>
+# Required RPC: CONET_VALIDATOR_DEPOSIT_RPC_URL (http(s) local preferred).
+# Optional ordered public HTTPS fallbacks: CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS
+#   (comma-separated; only https://rpc1.conet.network and https://publicrpc.conet.network).
+# The only pre-start step: check the unpacked package against the release manifest.
+ExecStartPre=/usr/bin/sha256sum -c <RELEASE_MANIFEST>
+# flock holds the state writer lease for the life of the process. The node process inherits the lock
+# (the start-up lease check reads /proc/self/fdinfo), so flock must not fork: --no-fork.
+ExecStart=/usr/bin/flock --no-fork -n <LEASE_FILE> <NODE_BIN> -r ./signer/dist/src/noWebSocket.js ./resident-entry.mjs
+Restart=no
+SendSIGKILL=no
+TimeoutStopSec=300

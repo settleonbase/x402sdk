@@ -2,10 +2,8 @@ import Colors from 'colors/safe'
 import { logger } from '../logger'
 import { startValidatorDepositRedeemListener, stopValidatorDepositRedeemListener, waitForListenerSerialQueue, waitForRunCommandChildren } from './validatorDepositRedeem'
 import { startValidatorRewardHourlyReporter, stopValidatorRewardHourlyReporter } from './validatorRewardHourlyReporter'
-import {
-	startValidatorClRewardPayoutReporter,
-	stopValidatorClRewardPayoutReporter,
-} from './validatorClRewardPayoutReporter'
+import { stopValidatorClRewardPayoutReporter } from './validatorClRewardPayoutReporter'
+import { startEmbeddedClRewardReporter } from './validatorClRewardEmbeddedStart'
 import {
 	CONET_VALIDATOR_CL_PAYOUT_ONCHAIN_LANE,
 	waitForOnchainTxQueue,
@@ -19,7 +17,7 @@ import {
 logger(Colors.cyan('[validatorDepositRedeemListenerDaemon] starting'))
 startValidatorDepositRedeemListener()
 startValidatorRewardHourlyReporter()
-startValidatorClRewardPayoutReporter()
+startEmbeddedClRewardReporter()
 
 let shuttingDown = false
 

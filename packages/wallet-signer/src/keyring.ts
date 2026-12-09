@@ -1,6 +1,6 @@
 import { SigningKey, Transaction, TypedDataEncoder, hashMessage, type Signature, type TypedDataDomain, type TypedDataField } from 'ethers'
 import { ATTESTOR_ACCOUNT, HdRoot, PM_ACCOUNT } from './hd'
-import type { RegistryBody } from './registry'
+import { childAt, type RegistryBody } from './registry'
 
 export type KeyRole = 'pm' | 'attestor' | 'array'
 
@@ -33,26 +33,16 @@ export class Keyring {
 		this.attestorAddress = att.address
 		for (const arr of registry?.arrays ?? []) {
 			for (let i = 0; i < arr.count; i++) {
-				const k = hd.derive(arr.account, i)
+				const k = hd.derive(arr.account, childAt(arr,i))
 				this.put({ role: 'array', array: arr.name, ...k })
 			}
 		}
 	}
 
-	addArrayKeys(hd: HdRoot, name: string, account: number, from: number, to: number): string[] {
-		const out: string[] = []
-		for (let i = from; i < to; i++) {
-			const k = hd.derive(account, i)
-			this.put({ role: 'array', array: name, ...k })
-			out.push(k.address)
-		}
-		return out
-	}
-
 	private put(e: Entry): void {
 		const key = e.address.toLowerCase()
 		const prev = this.entries.get(key)
-		if (prev) prev.priv.fill(0)
+		if (prev) { e.priv.fill(0); throw new Error('keyring address has multiple owners') }
 		this.entries.set(key, { role: e.role, array: e.array, account: e.account, index: e.index, address: e.address, priv: e.priv })
 	}
 

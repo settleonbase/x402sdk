@@ -474,7 +474,7 @@ test('C1: ENOENT is still absent, for a missing dir, a missing legacy file, and 
 	})
 })
 
-test('C2 (M1): a manifest whose key-set hash does not match its key files is rejected for pending, consumed and exited', () => {
+test('a manifest whose key-set hash does not match its key files is rejected for pending, consumed and exited', () => {
 	withRoot((root) => {
 		const dir = path.join(root, 'state.v2')
 		writeSegmentedState(dir, makeState({ pending: 5, consumed: 10, exited: 2 }), { segmentSize: 2 })
@@ -496,7 +496,7 @@ test('C2 (M1): a manifest whose key-set hash does not match its key files is rej
 	})
 })
 
-test('C2 (M2): commit is atomic. A failure after staging leaves the previous manifest visible and intact', () => {
+test('commit is atomic. A failure after staging leaves the previous manifest visible and intact', () => {
 	withRoot((root) => {
 		const dir = path.join(root, 'state.v2')
 		const stateA = makeState({ pending: 5, consumed: 6, exited: 2 })

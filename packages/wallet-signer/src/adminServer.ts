@@ -51,8 +51,19 @@ async function run(svc: SignerService, line: string): Promise<unknown> {
 	}
 	const a = req.args ?? {}
 	try {
+		const upgradeCommand = req.cmd === 'pm.vdrUpgrade.status' || req.cmd === 'pm.vdrUpgrade.sign'
+		if ((upgradeCommand || req.cmd === 'pm.rewardLib.status' || req.cmd === 'pm.rewardLib.sign' ||
+			req.cmd === 'pm.vdrImplementation.status' || req.cmd === 'pm.vdrImplementation.sign') && req.args !== undefined &&
+			(req.args === null || typeof req.args !== 'object' || Array.isArray(req.args) || Object.keys(req.args).length !== 0)) {
+			throw new SignerError(ErrorCode.INVALID_PARAMS, upgradeCommand
+				? 'Fixed VDR upgrade commands take no arguments' : 'Fixed PM CREATE commands take no arguments')
+		}
+		if (req.cmd?.startsWith('cl.stop.') && req.args !== undefined &&
+			(!req.args || typeof req.args !== 'object' || Array.isArray(req.args))) {
+			throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL stop arguments must be an object')
+		}
 		const result = await exec(svc, req.cmd ?? '', a)
-		if (req.cmd !== 'unlock' && req.cmd !== 'status') svc.audit.write({ event: 'admin', cmd: req.cmd })
+		if (req.cmd !== 'unlock' && req.cmd !== 'status' && req.cmd !== 'cl.stop.status') svc.audit.write({ event: 'admin', cmd: req.cmd })
 		return { ok: true, result }
 	} catch (e) {
 		const code = e instanceof SignerError ? e.code : ErrorCode.INTERNAL
@@ -60,8 +71,27 @@ async function run(svc: SignerService, line: string): Promise<unknown> {
 	}
 }
 
+function arrayRequestId(value: unknown): string {
+	if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{8,96}$/.test(value)) {
+		throw new SignerError(ErrorCode.INVALID_PARAMS,'wallet allocation needs a stable string requestId')
+	}
+	return value
+}
+
 async function exec(svc: SignerService, cmd: string, a: Record<string, unknown>): Promise<unknown> {
 	switch (cmd) {
+		case 'pm.rewardLib.status':
+			return svc.pmRewardLibStatus()
+		case 'pm.rewardLib.sign':
+			return svc.pmRewardLibSign()
+		case 'pm.vdrImplementation.status':
+			return svc.pmVdrImplementationStatus()
+		case 'pm.vdrImplementation.sign':
+			return svc.pmVdrImplementationSign()
+		case 'pm.vdrUpgrade.status':
+			return svc.pmVdrUpgradeStatus()
+		case 'pm.vdrUpgrade.sign':
+			return svc.pmVdrUpgradeSign()
 		case 'pm.grantAdmin':
 			return svc.pmGrantAdmin(a.target)
 		case 'pm.labInitialGas':
@@ -83,13 +113,22 @@ async function exec(svc: SignerService, cmd: string, a: Record<string, unknown>)
 		case 'array.list':
 			return svc.listArrays()
 		case 'array.add':
-			return svc.arrayAdd(String(a.name), Number(a.count), (a.chains as number[]).map(Number))
+			return svc.arrayAdd(String(a.name), Number(a.count), (a.chains as number[]).map(Number),arrayRequestId(a.requestId))
 		case 'array.grow':
-			return svc.arrayGrow(String(a.name), Number(a.count))
+			return svc.arrayGrow(String(a.name),Number(a.count),arrayRequestId(a.requestId))
 		case 'array.rotate':
-			return svc.arrayRotate(String(a.name))
+			return svc.arrayRotate(String(a.name),arrayRequestId(a.requestId))
 		case 'policy.reload':
 			return svc.reloadPolicy()
+		case 'cl.stop.status':
+			if (Object.keys(a).length !== 0) throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL stop status takes no arguments')
+			return svc.clScopeStopStatus()
+		case 'cl.stop.request':
+			if (Object.keys(a).length !== 0) throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL stop request takes no arguments')
+			return svc.requestClScopeStop()
+		case 'cl.stop.release':
+			if (Object.keys(a).length !== 1 || typeof a.generation !== 'string') throw new SignerError(ErrorCode.INVALID_PARAMS, 'exact CL stop generation required')
+			return svc.releaseClScopeStop(a.generation)
 		case 'client.disable':
 			return svc.setClientDisabled(String(a.name), true)
 		case 'client.enable':

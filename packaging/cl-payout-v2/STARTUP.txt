@@ -1,9 +1,74 @@
 
-六、v2 账本语义校验（v2c 新增，迁移前执行，失败即拒启）
-  - version 必须为 2（旧版单游标仅接受无 version 且字段明确识别的结构）。
+六、v3 账本语义校验与全新启动（失败即拒启）
+  - version 必须为 3。v2 或无 version 的账本拒启，须先离线迁移为 v3 后再启动。
   - historicalCursor / realtimeCursor 为不低于底线（部署块 − 1）的安全整数。
   - boundaryH 为 null 或 {blockNumber 非负整数, blockHash 0x+64 hex}；历史游标 ≤ H ≤ 实时游标；H 为 null 时历史游标 = 实时游标。
   - pending 与 settleIntents 逐项校验结构与格式（eventKey、txHash、guardianId、amount、data 选择器、数组长度等），
     不合法项直接拒启（不丢弃、不回退到空状态）。
   - 未知顶层字段一律拒启。
-  - 生产不得设置 CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE。
+  - 生产不得设置 CONET_VALIDATOR_CL_REWARD_PAYOUT_ALLOW_FRESH_STATE。正式构建已不读取该废弃变量（主线源码不含 QA 标记，构建不改写源码）：状态文件缺失时一律以 STATE_MISSING 拒启，全新启动只能经 FRESH_START_B 进行。
+  - 部署底线必须显式设置：CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK（或共享变量 CONET_VALIDATOR_DEPOSIT_REDEEM_DEPLOY_BLOCK），取值为十进制非负整数。缺失或非法即拒启，不回落到默认块号。DEPLOY_BLOCK=2009200 长期保留。
+  - 运行 CL 付款守护进程的主机上，监听守护进程（validatorDepositRedeemListenerDaemon）必须设 CONET_VALIDATOR_CL_REWARD_PAYOUT=0；或者该主机不运行监听守护进程。运维须在部署前自行核对这一项，部署流程不包含自动预检。
+    功能说明：监听守护进程启用嵌入 CL 上报时，若启动遇到 loadState 类未标记错误（例如状态文件缺失，STATE_MISSING，且未设置 FRESH_START_B），该错误未标记为拒启，不会出现嵌入停用行，监听进程随之退出。运维须按上条设置 CONET_VALIDATOR_CL_REWARD_PAYOUT=0，不得依赖该失败路径。
+    停付信号：以下任一日志表示嵌入 CL 支付未运行。第一类，监听继续运行，嵌入启动返回 false，本版不设告警，须运维人工处理：[validatorClRewardPayout] disabled（CONET_VALIDATOR_CL_REWARD_PAYOUT=0，或未设置且监听开关关闭）；带拒启标记的配置拒启，出现 [validatorDepositRedeemListenerDaemon] embedded CL reward reporter disabled, configuration refused 行（try 块之前的标记拒启只出现此行；其中 CONET_VALIDATOR_DEPOSIT_RPC_URL 缺失或非法时，先出现 [validatorClRewardPayout] refusing to start 行，原因码为 DEPOSIT_RPC_URL_MISSING 或 DEPOSIT_RPC_URL_INVALID；可选 CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS（逗号分隔 https，仅 rpc1.conet.network 与 publicrpc.conet.network）非法时原因码为 DEPOSIT_RPC_FALLBACK_URL_INVALID；try 块之内的标记拒启如 FRESH_START_STATE_EXISTS，还先出现 refusing 行）。第二类，监听进程随之退出：未标记错误，助手原样重抛，不出现 embedded 行，按第 12 行处置。抛出位置与原因码如下。甲、启动 try 块之前抛出，只有未捕获异常堆栈，没有 refusing to start 行：启动函数顶部 STATE_WRITER_STOP_DRAIN_IN_PROGRESS、STATE_WRITER_LEASE_RETAINED、CLAIM_STOP_PROJECTION_REQUIRED；resolveStateFile 内 STATE_PATH_UNREADABLE、STATE_PATH_NOT_REGULAR_OR_UNIQUE；resolveClaimStopProjection 内 CLAIM_STOP_PROJECTION_DIRECTORY_BINDING_INVALID、CLAIM_STOP_PROJECTION_PARENT_UNTRUSTED、CLAIM_WRITER_FLOCK_FILE_UNTRUSTED；assertNoProjectionFence 内 CLAIM_STOP_FENCE_INVALID、CLAIM_STOP_FENCE_CHANGED_BEFORE_READ、CLAIM_STOP_FENCE_ACTIVE；currentUid 与 assertKernelFlockHeld 内 CLAIM_UID_UNAVAILABLE、CLAIM_WRITER_FLOCK_UNAVAILABLE、CLAIM_WRITER_FLOCK_PATH_UNTRUSTED、CLAIM_WRITER_FLOCK_FD_REBOUND、CLAIM_WRITER_FLOCK_NOT_HELD_BY_PROCESS；linuxProcessStartTicks 内 CLAIM_WRITER_IDENTITY_UNSUPPORTED、CLAIM_WRITER_PROC_STAT_INVALID、CLAIM_WRITER_START_TICKS_INVALID、CLAIM_WRITER_PROC_UID_INVALID；resolveOpsSocketPath 内 CLAIM_OPS_SOCKET_PATH_MUST_BE_ABSOLUTE、CLAIM_OPS_SOCKET_DIRECTORY_UNTRUSTED；acquireStateWriterLease 内 STATE_PATH_NOT_REGULAR_OR_UNIQUE、STATE_WRITER_LOCKED、STATE_WRITER_LOCK_MODE_OR_IDENTITY_INVALID、STATE_WRITER_LOCK_SETUP_UNCERTAIN、STATE_WRITER_LOCK_IDENTITY_UNAVAILABLE、STATE_WRITER_PARENT_REBOUND、STATE_WRITER_OWNERSHIP_UNKNOWN、STATE_WRITER_LEDGER_IDENTITY_CHANGED，以及系统错误原样重抛。乙、启动 try 块之内抛出，先出现 refusing to start 行：loadState 直接抛出 STATE_MISSING、STATE_READ_FAILED、STATE_PARSE_FAILED；assertLoadableState 校验错误包装为 STATE_ROOT_NOT_OBJECT、STATE_VERSION_UNSUPPORTED、STATE_UNRESOLVED_IN_LEDGER、STATE_SCHEMA_INVALID（内层码在消息正文）；loadState 调用的 pathAbsentOrRefuse、stateSidecarsPresent 内 STATE_PATH_UNREADABLE，resolveStateFile 内 STATE_PATH_UNREADABLE、STATE_PATH_NOT_REGULAR_OR_UNIQUE，assertStateWriterLeaseCurrent 内 STATE_WRITER_OWNERSHIP_UNKNOWN、STATE_WRITER_LEDGER_IDENTITY_CHANGED；try 块内 lease.updateLedgerIdentity 抛出 STATE_WRITER_LEDGER_NOT_REGULAR_OR_UNIQUE；writeStopProjection 对内部错误统一包装为 CLAIM_STOP_PROJECTION_WRITE_UNCERTAIN（内层原因保留）。丙、启动 try 块之后、挑战 socket 同步启动时抛出，由末尾 catch 标记为 uncertain 后重抛，无 refusing 行：CLAIM_CHALLENGE_ALREADY_RUNNING、CLAIM_CHALLENGE_SOCKET_ALREADY_EXISTS。同一原因码若在两处都可抛出，两处均列出。
+    已知限制（闭包范围）：本包的冻结源码检查范围为正式包的闭包文件，加上两个入口的静态扫描（闭包文件清单见 release-gate/exclusion-list.json）。闭包源码本身已不含 QA 标记，构建时不改写源码。从本仓库源码直接运行或构建的监听进程不经过本包的冻结门禁，其正式件须另行建立自己的去 QA 门禁；本包不是监听进程的正式件。运行 CL 付款守护进程的主机上，监听进程必须把 CL 支付开关设为 0，或者不运行监听进程。
+  - 新守护进程必须指向与旧账本相同的 ValidatorDepositRedeem 代理地址：取环境变量 CONET_VALIDATOR_DEPOSIT_REDEEM（若设置），否则取 src/chainAddresses.ts 中的 CONET_VALIDATOR_DEPOSIT_REDEEM 常量。运维须在切换前只读核对该地址与旧账本一致，部署流程不包含自动预检。
+  - 全新启动（仅用于首次建空账本，且只做一次）：
+      1) 先停止旧守护进程，并核对没有在途交易；确认状态文件及全部伴生文件（<账本>.stop-audit.jsonl、<账本>.unresolved.jsonl 等）均不存在，且 <投影>.fence 与 <状态目录>/.<账本名>.claim-writer-lock 目录均不存在（任一存在即停止并报告，不得手工删除）；
+      2) 在服务环境中设置 CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B=2009199，同时 DEPLOY_BLOCK=2009200，启动一次；
+      3) 首启后核对：状态文件已落盘为 v3，catchupPaidThrough.block=2009199，启动回执 stateSource=fresh_start_b、catchupB=2009199，无付款交易哈希；首次启动（成功或拒启）后复核 <投影>.fence 已不存在。残留则停止并报告，不得手工删除；写入失败留下的围栏（uncertain 状态）同样不得由启动自动清除，也不得手工删除；须保留现场（围栏、投影、账本、审计文件），停止守护进程，核对账本、投影与链上交易状态一致后，按项目批准的人工处置流程处理。
+      4) 撤除 FRESH_START_B（删除 drop-in 中的该行），daemon-reload 并读回确认已撤除，不自动重启。
+  - 全新启动的拒启条件：状态文件或任一伴生文件已存在（FRESH_START_STATE_EXISTS / FRESH_START_SIDECAR_EXISTS）；DEPLOY_BLOCK 缺失或不等于 2009200（FRESH_START_DEPLOY_BLOCK_REQUIRED / FRESH_START_DEPLOY_BLOCK_MISMATCH）。撤除后若该开关仍存在，因状态文件已存在而拒启。
+  - 上述读取与判定类拒启（状态文件、伴生文件、部署底线、全新启动开关）发生在安装 STOP 围栏之前，不留下围栏；下次启动不会因此以 CLAIM_STOP_FENCE_ACTIVE 拒启。
+  - 状态目录须预先存在；状态目录本身不创建；获取写锁时会在状态目录内临时创建 <状态目录>/.<账本名>.claim-writer-lock 目录，释放时删除，缺失即以 STATE_DIR_MISSING 拒启，且不写入任何文件。
+
+七、业务 STOP 与运维入口
+  - 常驻启动一律落 STOP，并写入显式扣留清单（账本 metrics.explicitHolds）；首次启动冻结全部开放意图与
+    note 以 signer_failed: 开头的失败意图。扣留项在切配额窗口之前排除，不会自动移除。
+  - 意图记录文件（`<状态文件>.withdraw-intents.jsonl`）的恢复：
+    - 压缩改名完成后的目录落盘失败（日志 withdraw_intent_compact_failed，之后待付行或车道行存在时，withdraw_intent_sidecar_stop 的 reason 带 compact_after_rename 前缀；文件已是压缩后的新文件，内存中的未完结集合与其一致，车道停止）：重启即可，无需改动文件。改名之前失败时文件未变，无需操作，约 3 个 flush 后自动重试。
+    - 加载期损坏（日志 critical withdraw_intent_sidecar_unusable，水位线折叠整体停止、不前进）：先修复该文件，再重启；不得删除该文件后直接重启，账本已绑定其标识，缺失时会拒绝绑定。
+    - 未绑定或不可用期间，有待付行或车道行即每 20 个 flush 发一条 critical withdraw_intent_sidecar_stop 告警，车道与结算签字停止（被拒结算意图的重试除外），直到修复并重启。绑定写入失败（日志 withdraw_intent_binding_failed）会在下一轮自动重试，不必先重启；其他未绑定原因（日志 withdraw_intent_sidecar_unbound）须先修复记录文件或核对账本标识，再重启。
+  - 启动时删除遗留的 available 许可（旧客户端许可门的残留）。本版不使用客户端许可。
+  - 解除 STOP 只能经常驻进程的运维入口：设 CONET_VALIDATOR_CL_REWARD_PAYOUT_OPS_SOCKET=<专用目录>/ops.sock，
+    该目录属服务用户、权限 0700；套接字 0600。未配置则无法解除。
+      node stop-control.mjs --socket <ops.sock> status
+      node stop-control.mjs --socket <ops.sock> release --operator <名> --reason <事由>
+      node stop-control.mjs --socket <ops.sock> stop --operator <名> --reason <事由>
+  - 审计行写入 <账本>.stop-audit.jsonl（fsync）：启动成功（挑战 socket 绑定并就绪，beginWorkers 执行）时写一行 startup.stop；解除先写 release.requested（写不进则不解除），成功后再写 release.applied；停付写一行 stop.engaged；拒启、挑战 socket 启动或绑定失败及 uncertain 围栏路径不写审计行。解除不跨重启。
+  - 启动命令不得带任何额外的 -r/--require/--import 预加载（仅 noWebSocket 守卫），也不得设 NODE_OPTIONS。
+  - 单元带 ProcSubset=pid 时须加 Environment=CONET_CLAIM_BOOT_ID=%b（/proc/sys 不可见时的本次开机标识；能读到内核文件而两者不一致则拒启）。写者锁由本进程 /proc/self/fdinfo 证明。加固项不需要放松。
+  - 本地统一 CL 经 127.0.0.1 的专用 mTLS 路径 /cl/v1/payment 提交已签名 cl-job-v1 业务意图。Unix 仅用于原键只读检查。核实同一代理地址的现行实现支持 settleNodeRewardsGuarded(uint256[],uint256[],bytes32[],address[])（0xe806e977）；专用 signer policy 的 VDR 付款条目只允许该选择器，维持正数 maxGas，并核对四列 ABI 数组。
+  - signer_getClPayment 在专用策略准许时返回 settlementSelector=0xe806e977；新业务只能凭此能力确认落账并提交一次。clSourceRows 与 calldata 绑定来源块、withdrawal index、event key 及 daemon 已验受益人；Gas 由签字机按专线策略计算，旧客户端 gasLimit 字段对该协议不生效。
+  - 受理回执只证明父意图、事件和额度已持久化。签字机随本机服务自动选钱包、估算、必要时内部分片及广播，用真实终局回执与逐笔受益人、金额相符的付款事件核销。服务重启仍查原父子任务和已持久原交易。
+  - signer_getClPayment 可在锁定时查精确原键。PENDING 和 UNKNOWN 保留原归属；仅 PAID 配合对应终局付款事件才计入 reporter 已付。SKIPPED 表示原交易中代理发出精确匹配的受益人不符事件，原事件和额度继续占用。
+  - 旧选择器已经持久签名的交易仅查原哈希，禁止首播、重播或重签；未签的旧子任务只有可校验原完整意图和历史状态时，才能转成受保护的子 calldata。
+  - signer 的 claimStopObservation 须指向该 writer 的投影、锁与挑战 socket。范围连同 client、array、224422、writer UID/GID 固定；缺失时 CL 拒办。已授权恢复后由 signer 自行处理已受理任务。
+  - Claim/Lab 跨钱包共用每源块 4 CNET 持久额度。合法新请求不要求配置全域 checkpoint 或 firstSourceBlock；已知 `blocked_sources`、同事件重放及每块额度仍原子扣留。旧 v1 库由身份中的 `first_block`/导入边界保留未覆盖前缀 UNKNOWN，不能仅因新库允许早块而放开旧库此前缀。
+  - 新账本只能经 signer 停止时的显式离线 `wsctl --config <受保护配置> cl-init --confirm-no-prior-cl-obligations --confirm-signer-stopped` 初始化。该命令用 O_EXCL 原子建库并生成一次性 `ledgerInstanceId`；把回显 ID 写入受保护配置 `clAdmission.ledgerInstanceId`，重读配置后执行 `wsctl --config <受保护配置> cl-verify-instance`，匹配后才可启动。两个确认参数是操作者声明，不证明旧义务不存在；既有配置若带 `firstSourceBlock`、`checkpointSha256` 或 `ledgerInstanceId`，`cl-init` 必须拒绝。仅用于不存在既有 CL 账本的线路。普通服务启动不会自动创建、覆盖或补齐缺失数据库；公共 instance ID 只用于库与配置的错配检测，不证明同一实例未被历史快照回滚。生产 init 须以存量账本证据为依据，不可空建或重制旧账本。
+  - 已存在 v1 连续账本只可在 signer 停止时执行 `wsctl --config <旧受保护配置> cl-bind-instance --confirm-signer-stopped`。命令先比对原 `ledgerId`、旧 `firstSourceBlock`/checkpoint pin 与已知账表，再事务性绑定新 instance ID；有 checkpoint 却缺少旧扣留表、非空无 checkpoint、或身份不符即拒绝。将回显 ID 写入受保护配置并用 `cl-verify-instance`读回。事务中断可同 ID 重试；服务启动不自动绑定或迁移。
+  - 需要导入已核定的一次性旧账快照时，使用 `wsctl --config <旧受保护配置> cl-import-checkpoint --checkpoint <绝对路径> --confirm-signer-stopped`。配置内旧 `checkpointSha256` 必须与原始文件字节一致；新数据库先以 `pending-import` 创建，事务同时导入 paid/held/blocked 与 legacy floor、写 marker 并转 `ready-imported`。中断保持 pending，可用同文件、同 SHA 继续；不能启动 pending 库，不能覆盖既有新账本。完成后按上项用输出的完整 `clAdmission:{ledgerId,ledgerInstanceId}` 替换旧配置并读回验证。
+
+八、认证传输
+  - 配置 CONET_VALIDATOR_CL_PAYMENT_TLS_PORT、SERVER_NAME、SERVER_CERT_SHA256、CA、CERT、KEY（共同前缀 CONET_VALIDATOR_CL_PAYMENT_TLS_）及独立的 CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY。路径均为本机绝对路径，两把私钥必须为服务用户私有文件，不写日志。
+  - 只连接 IPv4 回环。验证服务端 CA、指定 SAN 和钉定证书，客户端使用登记证书。GET 返回当前 OPEN generation。STOP 或没有可验证的 generation 时不发付款。POST 使用单次 nonce、短时效和原始正文的 Ed25519 签名；没有 TLS 配置时不会回退到 Unix 发款。
+
+九、守护库与项目清单
+  - CONET_CL_GUARDIAN_DB_FILE=<专用目录>/guardian.jsonl：守护库文件，服务用户私有（0600）。未设置时守护库步骤不运行，
+    启动输出 ALERT guardian_store_not_ready reason=guardian_db_not_configured，所有行保持未解析、不付款。
+  - CONET_CL_PROJECT_PUBKEYS_FILE：可选，项目清单路径。缺省为包内 deployments/conet-lab-mining-pool-pubkeys.json。
+    清单的 SHA256 与条数由代码固定校验，环境变量只选择路径，不能关闭校验。
+  - 守护库以本地节点的 finalized 块为尾（getBlock('finalized')）；finalized 不可用时不推进、ALERT、不付款，不退回到 head。
+  - 以下为建议值，待 V 与 CoNET L1 finality 滞后核实后复审：每窗口 2000 块，每 20 个窗口巡检一次，
+    游标落后 5000 块告警 guardian_unsynced；validUnbound 阈值 50000 行或 16 MiB。
+
+十、正式发布顺序
+  1) 冻结源码检查：对已推送提交的 git archive 导出物运行 packaging/cl-payout-v2/release-gate/frozen-source-check.cjs，须输出 RESULT PASS（退出码 0）。该检查在构建之前执行，结果随提交号登记。
+  2) 推送：通过检查的完整提交推送到 GitHub 已登记远端。
+  3) 目标主机构建：目标服务器从 GitHub 拉取同一完整提交，按锁定依赖与工具链运行 build.sh。build.sh 内的 gate 为第二道防线。
+  4) 源码验证：核对 MANIFEST.expected.sha256 全部条目；两次独立构建的产物与包树哈希一致（输出 REPRODUCED 行）。
+  说明：构建内的闭包校验（verify-production-closure.cjs）与回归检查（regression-checks.cjs）属于源码验证与回归，不属于 QA 代码去除；QA 代码去除以第 1 步的冻结源码检查为准。
+  - 运行期依赖：产物带 package.json 与 package-lock.json。
+  - 服务器在包目录内用 npm ci --omit=dev --ignore-scripts 安装运行期依赖。
+  - BUILD-INFO 为 deps=nm 的构建不可发布（仅供本地复现）；可发布的构建须为 deps=npm-ci。
+  - 依赖中的 ws 由 ethers 间接安装，守护进程不调用；运行时由预加载的 noWebSocket 守卫拦截。

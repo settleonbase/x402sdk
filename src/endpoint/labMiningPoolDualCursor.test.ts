@@ -61,7 +61,7 @@ function testSeedFromLegacy(): void {
 		lastBackfillProcessedBlock: 450,
 		scanFloor: 100,
 	})
-	// Round-10 D3: the history line resumes at lastBackfillProcessedBlock+1, not at lastListeningEndBlock+1.
+	// The history line resumes at lastBackfillProcessedBlock+1, not at lastListeningEndBlock+1.
 	assert.equal(seeded.historyCursor, 450)
 	assert.equal(seeded.realtimeCursor, 500)
 	// Production shape (corrected): seed = last paid reward source block 2009199 -> first history window starts at 2009200.

@@ -28,10 +28,6 @@ function nextOrder(): number {
   return chainOrder
 }
 
-export function resetCreateCardChainOrderForTests(): void {
-  chainOrder = 0
-}
-
 /**
  * @param step Stable id, e.g. cluster.createCard.precheckPass
  * @param detail JSON-serializable fields only (no secrets / private keys)
