@@ -11,7 +11,7 @@ import { ethers } from 'ethers'
 import Colors from 'colors/safe'
 import { logger } from '../logger'
 import { masterSetup } from '../util'
-import { CONET_RPC_URL } from '../chainAddresses'
+import { CONET_MAINNET_CHAIN_ID, CONET_RPC_URL } from '../chainAddresses'
 import type { Request, Response } from 'express'
 
 const DB_URL = 'postgres://postgres:your_password@127.0.0.1:5432/postgres'
@@ -25,6 +25,7 @@ const ALLOWED_BUNDLE_IDS = new Set([
 	'com.beamio.pos',
 ])
 const SIGN_MAX_SKEW_MS = 10 * 60 * 1000
+const VOICE_CALL_PUSH_SIGNER_CHECK_TIMEOUT_MS = 5_000
 /** Burst dedup for multi-entry fan-out (same msg → many saveLocal). Keep short so a second
  * real offline message within a minute still gets APNs (55s previously blocked force-quit retests). */
 const NOTIFY_DEDUP_MS = 2_500
@@ -165,6 +166,28 @@ async function isRegisteredGuardianNodeWallet(wallet: string): Promise<boolean> 
 		logger(Colors.yellow(`[notifyOfflineChat] guardian check failed: ${e?.message ?? e}`))
 		return false
 	}
+}
+
+async function lookupVoiceCallGuardianNodeWallet(wallet: string): Promise<boolean> {
+	const rpc = (process.env.CONET_RPC_URL || CONET_RPC_URL || 'https://rpc1.conet.network').trim()
+	const connection = new ethers.FetchRequest(rpc)
+	connection.timeout = VOICE_CALL_PUSH_SIGNER_CHECK_TIMEOUT_MS
+	connection.setThrottleParams({ maxAttempts: 1 })
+	const provider = new ethers.JsonRpcProvider(connection, CONET_MAINNET_CHAIN_ID, { staticNetwork: true })
+	try {
+		const sc = new ethers.Contract(ADDRESS_PGP, ADDRESS_PGP_NODE_ABI, provider)
+		const hash: string = await sc.nodeWallet2KeyHash(ethers.getAddress(wallet))
+		return !!hash && hash !== ethers.ZeroHash
+	} finally {
+		provider.destroy()
+	}
+}
+
+function isVoiceCallSignerCheckTimeout(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return false
+	const details = error as { code?: unknown; shortMessage?: unknown; message?: unknown }
+	if (details.code === 'TIMEOUT') return true
+	return [details.shortMessage, details.message].some((value) => typeof value === 'string' && /timeout|timed out/i.test(value))
 }
 
 function b64url(input: Buffer | string): string {
@@ -1010,18 +1033,33 @@ export async function voiceCallPushPreCheck(body: any): Promise<{ ok: true; payl
 		return { ok: false, error: 'Invalid relay signature', status: 403 }
 	}
 	const signer = ethers.getAddress(nodeWallet)
-	let signerCheckResult: 'registered' | 'unregistered' | 'error' = 'error'
-	try {
-		signerCheckResult = await lookupRegisteredGuardianNodeWallet(signer) ? 'registered' : 'unregistered'
-	} catch {
-		signerCheckResult = 'error'
-	}
-	if (signerCheckResult !== 'registered') {
+	const logSignerCheckResult = (result: 'unregistered' | 'error' | 'timeout') => {
 		const abbreviatedSigner = `${signer.slice(0, 6)}…${signer.slice(-4)}`
-		logger(Colors.yellow(`[voiceCallPush] signer_check signer=${abbreviatedSigner} result=${signerCheckResult}`))
-		if (process.env.VOICE_CALL_PUSH_SIGNER_CHECK === 'enforce') {
+		try {
+			logger(Colors.yellow(`[voiceCallPush] signer_check signer=${abbreviatedSigner} result=${result}`))
+		} catch {
+			// Logging failures must not change the push path.
+		}
+	}
+	if (process.env.VOICE_CALL_PUSH_SIGNER_CHECK === 'enforce') {
+		try {
+			const isRegistered = await lookupVoiceCallGuardianNodeWallet(signer)
+			if (!isRegistered) {
+				logSignerCheckResult('unregistered')
+				return { ok: false, error: 'Signer is not a registered Guardian node', status: 403 }
+			}
+		} catch (error) {
+			logSignerCheckResult(isVoiceCallSignerCheckTimeout(error) ? 'timeout' : 'error')
 			return { ok: false, error: 'Signer is not a registered Guardian node', status: 403 }
 		}
+	} else {
+		void lookupVoiceCallGuardianNodeWallet(signer)
+			.then((isRegistered) => {
+				if (!isRegistered) logSignerCheckResult('unregistered')
+			})
+			.catch((error: unknown) => {
+				logSignerCheckResult(isVoiceCallSignerCheckTimeout(error) ? 'timeout' : 'error')
+			})
 	}
 	return {
 		ok: true,
