@@ -11494,7 +11494,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 
 	/** Signed voice-call wake-up push. Push payload contains identity metadata only. */
 	router.post('/voiceCallPush', async (req, res) => {
-		const checked = voiceCallPushPreCheck(req.body)
+		const checked = await voiceCallPushPreCheck(req.body)
 		if (!checked.ok) {
 			return res.status(checked.status).json({ success: false, error: checked.error }).end()
 		}

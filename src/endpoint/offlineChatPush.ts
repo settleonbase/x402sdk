@@ -943,7 +943,7 @@ async function sendFcmVoiceCall(cfg: FcmConfig, deviceToken: string, payload: Vo
 	return { ok: res.ok, status: res.status }
 }
 
-export function voiceCallPushPreCheck(body: any): { ok: true; payload: VoiceCallPushPayload } | { ok: false; error: string; status: number } {
+export async function voiceCallPushPreCheck(body: any): Promise<{ ok: true; payload: VoiceCallPushPayload } | { ok: false; error: string; status: number }> {
 	const callId = String(body?.callId || '').trim()
 	const sessionId = String(body?.sessionId || '').trim()
 	const calleeEoa = String(body?.calleeEoa || '').trim()
@@ -972,6 +972,12 @@ export function voiceCallPushPreCheck(body: any): { ok: true; payload: VoiceCall
 	const message = messageLines.join('\n')
 	if (!verifyPersonalSign(message, signature, ethers.getAddress(nodeWallet))) {
 		return { ok: false, error: 'Invalid relay signature', status: 403 }
+	}
+	const signer = ethers.getAddress(nodeWallet)
+	const okNode = await isRegisteredGuardianNodeWallet(signer)
+	if (!okNode) {
+		logger(Colors.yellow(`[voiceCallPush] unregistered signer ${signer.slice(0, 6)}…${signer.slice(-4)}`))
+		return { ok: false, error: 'Signer is not a registered Guardian node', status: 403 }
 	}
 	return {
 		ok: true,
