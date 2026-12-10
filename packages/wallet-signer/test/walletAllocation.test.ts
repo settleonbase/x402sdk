@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -259,4 +259,18 @@ test('registry-only staged rename crash rolls forward without reallocating', (t)
 		'stage-crash-002',{operation:'grow',name:ORACLE,count:2},f.hd,f.keyring,
 	)
 	assert.equal(next.result.members[0]?.child,2)
+})
+
+test('missing Linux flock fails closed instead of reading or writing the registry', (t) => {
+	const f = fixture(t)
+	assert.equal(existsSync('/usr/bin/flock'), false, 'the local test host has no Linux flock utility')
+	const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')
+	assert.ok(descriptor?.configurable, 'test runtime allows restoring its platform descriptor')
+	try {
+		Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' })
+		const noFlock = new WalletAllocator(f.registry)
+		assert.throws(() => noFlock.withCurrentRegistry(() => 'unsafe'), /wallet allocation lock is unavailable/)
+	} finally {
+		Object.defineProperty(process, 'platform', descriptor!)
+	}
 })

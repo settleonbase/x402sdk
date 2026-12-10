@@ -183,7 +183,7 @@ export class ClReplenisher {
 		}
 
 		const min = this.deps.pool.config.minWallets
-		if (this.deps.pool.usableCount() >= min) {
+		if (!this.deps.pool.factsPending() && this.deps.pool.usableCount() >= min) {
 			this.enterReady()
 			return
 		}
@@ -195,7 +195,7 @@ export class ClReplenisher {
 			return
 		}
 
-		if (this.deps.pool.usableCount() >= min) {
+		if (!this.deps.pool.factsPending() && this.deps.pool.usableCount() >= min) {
 			this.enterReady()
 			return
 		}
@@ -248,7 +248,7 @@ export class ClReplenisher {
 			return
 		}
 
-		if (this.deps.pool.usableCount() >= min) this.enterReady()
+		if (!this.deps.pool.factsPending() && this.deps.pool.usableCount() >= min) this.enterReady()
 		else this.setState('replenishing', null)
 	}
 

@@ -159,6 +159,16 @@ test('advance to minWallets then enter ready', async () => {
 	h.replenisher.stop()
 })
 
+test('pending wallet facts keep listeners closed even when the last known usable count reaches minWallets', async () => {
+	const pool = fakePool(2, 2, { kind: 'wait', reason: 'facts-pending' })
+	pool.factsPending = () => true
+	const h = harness({ pool, intervalMs: 10 })
+	h.replenisher.start()
+	await waitUntil(() => h.replenisher.status().waitReason === 'facts-pending')
+	assert.equal(h.opened(), 0)
+	h.replenisher.stop()
+})
+
 test('fund-pending invokes the gas keeper retry hook', async () => {
 	const h = harness({ pool: fakePool(2, 0), intervalMs: 10 })
 	h.replenisher.start()
