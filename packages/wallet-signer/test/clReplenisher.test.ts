@@ -43,6 +43,7 @@ function harness(overrides: Partial<{
 	pmLock: boolean
 	reconcile: () => Promise<void>
 	intervalMs: number
+	now: () => number
 }> = {}) {
 	const pool = overrides.pool ?? fakePool(2, 0)
 	const audits: string[] = []
@@ -62,6 +63,7 @@ function harness(overrides: Partial<{
 		reconcilePending: overrides.reconcile ?? (async () => undefined),
 		audit: (event) => { audits.push(String(event.event)) },
 		alert: (level, code) => { alerts.push({ level, code }) },
+		now: overrides.now,
 		intervalMs: overrides.intervalMs ?? 5,
 	}
 	const replenisher = new ClReplenisher(deps)
@@ -137,6 +139,29 @@ test('fund-pending invokes the gas keeper retry hook', async () => {
 	h.replenisher.start()
 	await waitUntil(() => h.retryCalls() > 0)
 	assert.equal(h.replenisher.status().waitReason, 'fund-pending')
+	h.replenisher.stop()
+})
+
+test('fee cap blocks without advancing and stale replenishment raises its periodic warning', async () => {
+	let now = 1_000
+	const h = harness({ pool: fakePool(2, 0), now: () => now })
+	// Replace the pool's next step with a fee-cap refusal after the first STOP-free pass.
+	const cappedPool = h.pool
+	cappedPool.advance = new SignerError(ErrorCode.GAS_PRICE_TOO_HIGH, 'fee cap')
+	h.replenisher.start()
+	await waitUntil(() => h.replenisher.status().waitReason === 'fee-cap')
+	now += 10 * 60_000
+	h.replenisher.kick()
+	await waitUntil(() => h.alerts.some((alert) => alert.code === 'cl-replenish-stale'))
+	assert.equal(h.opened(), 0)
+	h.replenisher.stop()
+})
+
+test('an unavailable pending-grant reconciliation waits without reserving another wallet', async () => {
+	const h = harness({ pool: fakePool(2, 0), reconcile: async () => { throw new SignerError(ErrorCode.UPSTREAM, 'uncertain grant') } })
+	h.replenisher.start()
+	await waitUntil(() => h.replenisher.status().waitReason?.startsWith('reconcile:') === true)
+	assert.equal(h.pool.usableCount(), 0)
 	h.replenisher.stop()
 })
 
