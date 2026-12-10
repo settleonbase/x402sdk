@@ -38,8 +38,8 @@ import {
 	type NfcTopupMembershipFeeStage,
 } from '../MemberCard'
 import { resolveUserCardChain } from '../beamioUserCardChain'
-import { claimPaymentLedger, insertMemberTopupEvent, markPaymentLedgerBroadcasted, releasePaymentLedgerLeaseForRetry, reservePaymentLedgerLockMintRetry, updatePaymentLedger } from '../db'
-import { automaticLockMintRetryEnabled, checkLockMintRetryRpcIndependence, deriveLockMintNonce, lockMintOperationIdMatchesPersisted, paymentLedgerClaimHttpStatus, reconcileBroadcastedLockMint, sendAndPersistLockMintBeforeWait } from './lockMintIdempotency'
+import { claimPaymentLedger, insertMemberTopupEvent, markPaymentLedgerBroadcasted, releasePaymentLedgerLeaseForRetry, reservePaymentLedgerLockMintRetry, startPaymentLedgerLeaseHeartbeat, stopPaymentLedgerLeaseHeartbeat, updatePaymentLedger } from '../db'
+import { automaticLockMintRetryEnabled, deriveLockMintNonce, lockMintOperationIdMatchesPersisted, lockMintPersistFailureAudit, paymentLedgerClaimHttpStatus, reconcileBroadcastedLockMint, reserveLockMintRetryAfterOperationIdCheck, sanitizeLockMintAuditText, sendAndPersistLockMintBeforeWait, type LockMintRetryAudit } from './lockMintIdempotency'
 import { BEAMIO_BASE_PUBLIC_TIP_RPC, resolveBeamioBaseHttpRpcUrl } from '../util'
 
 ensureSettleContractPoolInitialized()
@@ -206,6 +206,7 @@ export const treasuryBridgeFulfillProcess = async () => {
 
 	const usdcTx = String(obj.USDC_tx ?? '').trim()
 	let paymentRef: string | undefined
+	let ledgerLeaseToken: string | undefined
 	let lockMintBroadcasted = false
 	try {
 		if (!/^0x[0-9a-fA-F]{64}$/.test(usdcTx)) throw new Error('Invalid USDC_tx')
@@ -250,9 +251,12 @@ export const treasuryBridgeFulfillProcess = async () => {
 			}
 			return
 		}
+		ledgerLeaseToken = ledgerClaim.leaseToken
+		if (ledgerLeaseToken) startPaymentLedgerLeaseHeartbeat(paymentRef, ledgerLeaseToken)
 
 		const existing = lookupFulfill(usdcTx)
 		if (existing?.mintTxHash) {
+			await updatePaymentLedger(paymentRef, { status: 'succeeded', sourceTxHash: existing.lockMintTxHash, fulfillmentTxHash: existing.mintTxHash, leaseToken: ledgerLeaseToken })
 			logger(
 				Colors.cyan(
 					`[treasuryBridgeFulfill] idempotent hit USDC_tx=${usdcTx.slice(0, 12)}… mint=${existing.mintTxHash.slice(0, 12)}…`,
@@ -281,18 +285,23 @@ export const treasuryBridgeFulfillProcess = async () => {
 			const nonce = deriveLockMintNonce({ workflow: 'treasuryBridgeFulfill', sourceTxHash, beneficiary: cardOwner, amount: lockAmount })
 			const bridgeResult = await withGenesisBridgeInitiatorBase(async (sc) => {
 				const baseProvider = sc.walletBase.provider!
-				let retryAudit: Record<string, unknown> | undefined
+				let retryAudit: LockMintRetryAudit | undefined
 				if (ledgerClaim.prevStatus === 'broadcasted') {
-					const rpcIndependence = checkLockMintRetryRpcIndependence({ broadcasted: true, primaryRpc: resolveBeamioBaseHttpRpcUrl(), secondaryRpc: BEAMIO_BASE_PUBLIC_TIP_RPC })
-					if (rpcIndependence.action === 'manual') throw new Error(`LOCKMINT_MANUAL_RECONCILIATION: ${rpcIndependence.reason}`)
-					const secondaryProvider = new ethers.JsonRpcProvider(BEAMIO_BASE_PUBLIC_TIP_RPC, 8453, { staticNetwork: true })
+					let secondaryProvider: ethers.JsonRpcProvider | undefined
 					if (!ledgerClaim.broadcastTxHash || !ledgerClaim.operationId || ledgerClaim.broadcastTxNonce == null) {
 						throw new Error('LOCKMINT_MANUAL_RECONCILIATION: broadcast ledger fields are incomplete')
 					}
 					const decision = await reconcileBroadcastedLockMint({
 						enabled: automaticLockMintRetryEnabled(),
 						primaryProvider: baseProvider,
-						secondaryProvider,
+						primaryRpc: resolveBeamioBaseHttpRpcUrl(),
+						secondaryRpc: BEAMIO_BASE_PUBLIC_TIP_RPC,
+						createSecondaryProvider: () => {
+							const request = new ethers.FetchRequest(BEAMIO_BASE_PUBLIC_TIP_RPC)
+							request.timeout = 15_000
+							secondaryProvider = new ethers.JsonRpcProvider(request, 8453, { staticNetwork: true })
+							return secondaryProvider
+						},
 						transactionHash: ledgerClaim.broadcastTxHash,
 						transactionNonce: ledgerClaim.broadcastTxNonce,
 						priorRetryCount: ledgerClaim.lockMintRetryCount ?? 0,
@@ -302,7 +311,7 @@ export const treasuryBridgeFulfillProcess = async () => {
 							return Boolean(await contractRead.operationInitiated!(ledgerClaim.operationId!, { blockTag }))
 						},
 						secondaryOperationInitiatedAt: async (blockTag) => {
-							const contractRead = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, secondaryProvider)
+							const contractRead = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, secondaryProvider!)
 							return Boolean(await contractRead.operationInitiated!(ledgerClaim.operationId!, { blockTag }))
 						},
 					})
@@ -311,7 +320,6 @@ export const treasuryBridgeFulfillProcess = async () => {
 					}
 					if (decision.action !== 'retry') throw new Error(`LOCKMINT_MANUAL_RECONCILIATION: ${decision.reason}`)
 					retryAudit = decision.audit
-					await reservePaymentLedgerLockMintRetry(paymentRef!, decision.audit)
 				}
 				const treasuryRead = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, baseProvider)
 				const feeBps = (await treasuryRead.destinationFeeBps!(CONET_MAINNET_CHAIN_ID)) as bigint
@@ -347,6 +355,7 @@ export const treasuryBridgeFulfillProcess = async () => {
 					await approveTx.wait()
 				}
 				const treasuryWrite = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, sc.walletBase)
+				await reserveLockMintRetryAfterOperationIdCheck({ previousOperationId: ledgerClaim.operationId, candidateOperationId: opId, audit: retryAudit ?? null, reserve: audit => reservePaymentLedgerLockMintRetry(paymentRef!, audit, ledgerLeaseToken) })
 				const { transaction: mintTx, receipt: mintReceipt } = await sendAndPersistLockMintBeforeWait({
 					send: () => treasuryWrite.initiateLockMint!(
 						CONET_MAINNET_CHAIN_ID,
@@ -366,9 +375,11 @@ export const treasuryBridgeFulfillProcess = async () => {
 							broadcastTxHash: tx.hash,
 							broadcastTxNonce: Number(tx.nonce),
 							stageMeta: retryAudit ? { lockMintRetry: { ...retryAudit, newTxHash: tx.hash } } : undefined,
+							leaseToken: ledgerLeaseToken,
 						})
 						if (retryAudit) console.info('LOCKMINT_AUTOMATIC_RETRY_BROADCAST', { paymentRef, operationId: opId, originalTxHash: (retryAudit as any).originalTxHash, newTxHash: tx.hash, finalizedBlock: (retryAudit as any).finalizedBlock })
 					},
+						onPersistFailure: (tx, error) => console.error('LOCKMINT_BROADCAST_PERSIST_FAILED', lockMintPersistFailureAudit({ paymentRef: paymentRef!, operationId: opId, txHash: tx.hash, txNonce: tx.nonce, error })),
 				})
 				if (mintReceipt?.status !== 1) throw new Error('initiateLockMint reverted')
 				return { operationId: opId, lockMintTxHash: mintTx.hash as string }
@@ -519,6 +530,7 @@ export const treasuryBridgeFulfillProcess = async () => {
 			status: 'succeeded',
 			sourceTxHash: lockMintTxHash,
 			fulfillmentTxHash: mintTxHash,
+			leaseToken: ledgerLeaseToken,
 		})
 		if (obj.res && !obj.res.headersSent) {
 			obj.res
@@ -539,26 +551,29 @@ export const treasuryBridgeFulfillProcess = async () => {
 	} catch (e: any) {
 		const msg = e?.shortMessage ?? e?.message ?? String(e)
 		if (String(msg).includes('LOCKMINT_MANUAL_RECONCILIATION')) {
-			logger(Colors.yellow('[treasuryBridgeFulfill] manual LockMint reconciliation required'))
+			const safeReason = sanitizeLockMintAuditText(msg)
+			logger(Colors.yellow('[treasuryBridgeFulfill] manual LockMint reconciliation required'), { paymentRef, reason: safeReason })
+			if (paymentRef) await updatePaymentLedger(paymentRef, { status: lockMintBroadcasted ? 'broadcasted' : 'failed', lastError: safeReason, leaseToken: ledgerLeaseToken }).catch(() => {})
 			if (obj.res && !obj.res.headersSent) obj.res.status(409).json({ success: false, error: 'LockMint result requires manual reconciliation' }).end()
 			return
 		}
 		if (String(msg).includes('GENESIS_BRIDGE_INITIATOR_BASE_BUSY')) {
 			treasuryBridgeFulfillPool.unshift(obj)
-			if (paymentRef) await releasePaymentLedgerLeaseForRetry(paymentRef).catch(() => {})
+			if (paymentRef) await releasePaymentLedgerLeaseForRetry(paymentRef, ledgerLeaseToken).catch(() => {})
 			return
 		}
 		logger(Colors.red('[treasuryBridgeFulfillProcess] failed:'), msg)
 		if (paymentRef) {
 			await updatePaymentLedger(paymentRef, {
 				status: lockMintBroadcasted ? 'broadcasted' : 'failed',
-				lastError: msg,
+				lastError: sanitizeLockMintAuditText(msg), leaseToken: ledgerLeaseToken,
 			}).catch(() => {})
 		}
 		if (obj.res && !obj.res.headersSent) {
 			obj.res.status(400).json({ success: false, error: msg }).end()
 		}
 	} finally {
+		if (paymentRef && ledgerLeaseToken) stopPaymentLedgerLeaseHeartbeat(paymentRef, ledgerLeaseToken)
 		scheduleTreasuryBridgeFulfillPoolPress()
 	}
 }

@@ -1,5 +1,7 @@
 import { ethers } from "ethers"
 import { Client } from "pg"
+import { randomBytes } from 'node:crypto'
+import { shouldReclaimPaymentLedgerEntry } from './endpoint/lockMintIdempotency'
 import AccountRegistryAbi from "./ABI/beamio-AccountRegistry.json"
 import { logger } from "./logger"
 import { inspect } from "util"
@@ -1638,6 +1640,40 @@ const BEAMIO_PAYMENT_LEDGER_PROVIDER_IDX =
 const BEAMIO_PAYMENT_LEDGER_SOURCE_TX_IDX =
 	'CREATE UNIQUE INDEX IF NOT EXISTS idx_beamio_payment_ledger_source_tx ON beamio_payment_ledger(source_tx_hash) WHERE source_tx_hash IS NOT NULL'
 
+let paymentLedgerSchemaReady = false
+let paymentLedgerSchemaPending: Promise<void> | undefined
+const paymentLedgerLeaseHeartbeats = new Map<string, NodeJS.Timeout>()
+
+function ledgerHeartbeatKey(paymentRef: string, leaseToken: string): string { return `${paymentRef}:${leaseToken}` }
+
+export function stopPaymentLedgerLeaseHeartbeat(paymentRef: string, leaseToken?: string): void {
+	for (const [key, timer] of paymentLedgerLeaseHeartbeats) {
+		if (leaseToken ? key === ledgerHeartbeatKey(paymentRef, leaseToken) : key.startsWith(`${paymentRef}:`)) {
+			clearInterval(timer)
+			paymentLedgerLeaseHeartbeats.delete(key)
+		}
+	}
+}
+
+export function startPaymentLedgerLeaseHeartbeat(paymentRef: string, leaseToken: string): void {
+	const key = ledgerHeartbeatKey(paymentRef, leaseToken)
+	if (paymentLedgerLeaseHeartbeats.has(key)) return
+	const timer = setInterval(() => {
+		void (async () => {
+			const db = new Client({ connectionString: DB_URL })
+			try {
+				await db.connect()
+				const result = await db.query(`UPDATE beamio_payment_ledger SET lease_until=NOW() + INTERVAL '15 minutes', updated_at=NOW() WHERE payment_ref=$1 AND lease_token=$2 AND status IN ('processing','broadcasted')`, [paymentRef, leaseToken])
+				if (result.rowCount !== 1) stopPaymentLedgerLeaseHeartbeat(paymentRef, leaseToken)
+			} catch (error) {
+				console.error('PAYMENT_LEDGER_LEASE_HEARTBEAT_FAILED', { paymentRef, error: String(error).slice(0, 200) })
+			} finally { await db.end().catch(() => {}) }
+		})()
+	}, 60_000)
+	timer.unref()
+	paymentLedgerLeaseHeartbeats.set(key, timer)
+}
+
 export type PaymentLedgerClaim = {
 	paymentRef: string
 	providerRef?: string | null
@@ -1666,24 +1702,37 @@ export type PaymentLedgerClaimResult = {
 	broadcastTxNonce?: number | null
 	lockMintRetryCount?: number | null
 	stageMeta?: Record<string, unknown> | null
+	leaseToken?: string
 }
 
 async function ensurePaymentLedgerSchema(db: Client): Promise<void> {
-	await db.query(BEAMIO_PAYMENT_LEDGER_TABLE)
-	await db.query("SELECT pg_advisory_lock(hashtext('beamio_payment_ledger_schema_v2'))")
-	try {
-		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS operation_id TEXT')
-		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS broadcast_tx_hash TEXT')
-		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS broadcast_tx_nonce BIGINT')
-		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS lockmint_retry_count INTEGER')
-		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS stage_meta JSONB')
-		await db.query('ALTER TABLE beamio_payment_ledger DROP CONSTRAINT IF EXISTS beamio_payment_ledger_status_check')
-		await db.query("ALTER TABLE beamio_payment_ledger ADD CONSTRAINT beamio_payment_ledger_status_check CHECK (status IN ('claimed', 'processing', 'broadcasted', 'succeeded', 'failed'))")
-	} finally {
-		await db.query("SELECT pg_advisory_unlock(hashtext('beamio_payment_ledger_schema_v2'))")
-	}
-	await db.query(BEAMIO_PAYMENT_LEDGER_PROVIDER_IDX)
-	await db.query(BEAMIO_PAYMENT_LEDGER_SOURCE_TX_IDX)
+	if (paymentLedgerSchemaReady) return
+	if (!paymentLedgerSchemaPending) paymentLedgerSchemaPending = (async () => {
+		await db.query(BEAMIO_PAYMENT_LEDGER_TABLE)
+		await db.query("SELECT pg_advisory_lock(hashtext('beamio_payment_ledger_schema_v2'))")
+		try {
+			const columns = await db.query("SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='beamio_payment_ledger'")
+			const present = new Set(columns.rows.map((row: { column_name: string }) => row.column_name))
+			for (const [column, sql] of [
+				['operation_id', 'ALTER TABLE beamio_payment_ledger ADD COLUMN operation_id TEXT'],
+				['broadcast_tx_hash', 'ALTER TABLE beamio_payment_ledger ADD COLUMN broadcast_tx_hash TEXT'],
+				['broadcast_tx_nonce', 'ALTER TABLE beamio_payment_ledger ADD COLUMN broadcast_tx_nonce BIGINT'],
+				['lockmint_retry_count', 'ALTER TABLE beamio_payment_ledger ADD COLUMN lockmint_retry_count INTEGER'],
+				['stage_meta', 'ALTER TABLE beamio_payment_ledger ADD COLUMN stage_meta JSONB'],
+				['lease_token', 'ALTER TABLE beamio_payment_ledger ADD COLUMN lease_token TEXT'],
+			] as const) if (!present.has(column)) await db.query(sql)
+			const constraint = await db.query("SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid=to_regclass('beamio_payment_ledger') AND conname='beamio_payment_ledger_status_check'")
+			const definition = String(constraint.rows[0]?.definition ?? '')
+			if (!['claimed', 'processing', 'broadcasted', 'succeeded', 'failed'].every(status => definition.includes(`'${status}'`))) {
+				await db.query('ALTER TABLE beamio_payment_ledger DROP CONSTRAINT IF EXISTS beamio_payment_ledger_status_check')
+				await db.query("ALTER TABLE beamio_payment_ledger ADD CONSTRAINT beamio_payment_ledger_status_check CHECK (status IN ('claimed', 'processing', 'broadcasted', 'succeeded', 'failed'))")
+			}
+		} finally { await db.query("SELECT pg_advisory_unlock(hashtext('beamio_payment_ledger_schema_v2'))") }
+		await db.query(BEAMIO_PAYMENT_LEDGER_PROVIDER_IDX)
+		await db.query(BEAMIO_PAYMENT_LEDGER_SOURCE_TX_IDX)
+	})()
+	try { await paymentLedgerSchemaPending; paymentLedgerSchemaReady = true }
+	catch (error) { paymentLedgerSchemaPending = undefined; throw error }
 }
 
 /**
@@ -1693,6 +1742,7 @@ async function ensurePaymentLedgerSchema(db: Client): Promise<void> {
 export async function claimPaymentLedger(input: PaymentLedgerClaim): Promise<PaymentLedgerClaimResult> {
 	const db = new Client({ connectionString: DB_URL })
 	const leaseSeconds = Math.max(60, Math.min(3600, input.leaseSeconds ?? 900))
+	const leaseToken = randomBytes(24).toString('hex')
 	try {
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
@@ -1700,8 +1750,8 @@ export async function claimPaymentLedger(input: PaymentLedgerClaim): Promise<Pay
 		const inserted = await db.query(
 			`INSERT INTO beamio_payment_ledger (
 				payment_ref, provider_ref, request_hash, chain, token_address, payer,
-				recipient, amount6, authorization_nonce, signature_hash, status, lease_until
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'processing',NOW() + ($11 * INTERVAL '1 second'))
+				recipient, amount6, authorization_nonce, signature_hash, status, lease_until, lease_token
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'processing',NOW() + ($11 * INTERVAL '1 second'),$12)
 			ON CONFLICT (payment_ref) DO NOTHING
 			RETURNING status, source_tx_hash, fulfillment_tx_hash, last_error`,
 			[
@@ -1716,11 +1766,12 @@ export async function claimPaymentLedger(input: PaymentLedgerClaim): Promise<Pay
 				input.authorizationNonce ?? null,
 				input.signatureHash ?? null,
 				leaseSeconds,
+				leaseToken,
 			],
 		)
 		if (inserted.rows.length) {
 			await db.query('COMMIT')
-			return { claimed: true, ...mapPaymentLedgerResult(inserted.rows[0]) }
+			return { claimed: true, leaseToken, ...mapPaymentLedgerResult(inserted.rows[0]) }
 		}
 		const existing = await db.query(
 			`SELECT status, source_tx_hash, fulfillment_tx_hash, last_error, lease_until,
@@ -1730,25 +1781,20 @@ export async function claimPaymentLedger(input: PaymentLedgerClaim): Promise<Pay
 		)
 		if (!existing.rows.length) throw new Error(`Payment ledger claim disappeared: ${input.paymentRef}`)
 		const row = existing.rows[0]
-		const reclaimable =
-			(input.allowReconcileBroadcasted === true && row.status === 'broadcasted' &&
-				(!row.lease_until || new Date(row.lease_until).getTime() < Date.now())) ||
-			(row.status === 'failed' && input.manualReconcileFailed !== true) ||
-			row.status === 'claimed' ||
-			(row.status === 'processing' && row.lease_until && new Date(row.lease_until).getTime() < Date.now())
+		const reclaimable = shouldReclaimPaymentLedgerEntry({ status: row.status, leaseUntil: row.lease_until, allowReconcileBroadcasted: input.allowReconcileBroadcasted === true, manualReconcileFailed: input.manualReconcileFailed === true })
 		if (reclaimable) {
 			const updated = await db.query(
 				`UPDATE beamio_payment_ledger
 				 SET status=CASE WHEN status='broadcasted' THEN 'broadcasted' ELSE 'processing' END,
 				     lease_until=NOW() + ($2 * INTERVAL '1 second'),
-				     last_error=NULL, updated_at=NOW()
+			     lease_token=$3, last_error=NULL, updated_at=NOW()
 				 WHERE payment_ref=$1
 				 RETURNING status, source_tx_hash, fulfillment_tx_hash, last_error,
 				 operation_id, broadcast_tx_hash, broadcast_tx_nonce, lockmint_retry_count, stage_meta`,
-				[input.paymentRef, leaseSeconds],
+			[input.paymentRef, leaseSeconds, leaseToken],
 			)
 			await db.query('COMMIT')
-			return { claimed: true, prevStatus: row.status, ...mapPaymentLedgerResult(updated.rows[0]) }
+		return { claimed: true, prevStatus: row.status, leaseToken, ...mapPaymentLedgerResult(updated.rows[0]) }
 		}
 		await db.query('COMMIT')
 		return { claimed: false, ...mapPaymentLedgerResult(row) }
@@ -1776,27 +1822,28 @@ function mapPaymentLedgerResult(row: any): Omit<PaymentLedgerClaimResult, 'claim
 
 export async function markPaymentLedgerBroadcasted(
 	paymentRef: string,
-	input: { operationId: string; broadcastTxHash: string; broadcastTxNonce: number; stageMeta?: Record<string, unknown> },
+	input: { operationId: string; broadcastTxHash: string; broadcastTxNonce: number; stageMeta?: Record<string, unknown>; leaseToken?: string },
 ): Promise<void> {
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
-		await db.query(
+		const result = await db.query(
 			`UPDATE beamio_payment_ledger SET status='broadcasted', operation_id=$2,
 			 broadcast_tx_hash=$3, broadcast_tx_nonce=$4,
 			 stage_meta=COALESCE(stage_meta, '{}'::jsonb) || $5::jsonb,
-			 source_tx_hash=$3, lease_until=NULL, last_error=NULL, updated_at=NOW()
-			 WHERE payment_ref=$1`,
-			[paymentRef, input.operationId, input.broadcastTxHash, input.broadcastTxNonce, JSON.stringify(input.stageMeta ?? {})],
+			 source_tx_hash=$3, last_error=NULL, updated_at=NOW()
+			 WHERE payment_ref=$1 AND ($6::text IS NULL OR lease_token=$6)`,
+			[paymentRef, input.operationId, input.broadcastTxHash, input.broadcastTxNonce, JSON.stringify(input.stageMeta ?? {}), input.leaseToken ?? null],
 		)
+		if (input.leaseToken && result.rowCount !== 1) throw new Error('Payment ledger lease lost before broadcast persistence')
 	} finally {
 		await db.end().catch(() => {})
 	}
 }
 
 /** Reserve the single permitted replay before sending; a crash cannot reset this budget. */
-export async function reservePaymentLedgerLockMintRetry(paymentRef: string, audit: Record<string, unknown>): Promise<void> {
+export async function reservePaymentLedgerLockMintRetry(paymentRef: string, audit: Record<string, unknown>, leaseToken?: string): Promise<void> {
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
@@ -1804,8 +1851,8 @@ export async function reservePaymentLedgerLockMintRetry(paymentRef: string, audi
 		const result = await db.query(
 			`UPDATE beamio_payment_ledger SET lockmint_retry_count=1,
 			 stage_meta=COALESCE(stage_meta, '{}'::jsonb) || jsonb_build_object('lockMintRetry', $2::jsonb),
-			 updated_at=NOW() WHERE payment_ref=$1 AND COALESCE(lockmint_retry_count, 0)=0 AND status='broadcasted' RETURNING payment_ref`,
-			[paymentRef, JSON.stringify(audit)],
+			 updated_at=NOW() WHERE payment_ref=$1 AND COALESCE(lockmint_retry_count, 0)=0 AND status='broadcasted' AND ($3::text IS NULL OR lease_token=$3) RETURNING payment_ref`,
+			[paymentRef, JSON.stringify(audit), leaseToken ?? null],
 		)
 		if (result.rowCount !== 1) throw new Error('LOCKMINT_MANUAL_RECONCILIATION: retry budget reservation failed')
 		console.info('LOCKMINT_AUTOMATIC_RETRY_RESERVED', { paymentRef, audit })
@@ -1814,31 +1861,33 @@ export async function reservePaymentLedgerLockMintRetry(paymentRef: string, audi
 	}
 }
 
-export async function updatePaymentLedgerStage(paymentRef: string, stageMeta: Record<string, unknown>): Promise<void> {
+export async function updatePaymentLedgerStage(paymentRef: string, stageMeta: Record<string, unknown>, leaseToken?: string): Promise<void> {
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
-		await db.query(
+		const result = await db.query(
 			`UPDATE beamio_payment_ledger SET stage_meta=COALESCE(stage_meta, '{}'::jsonb) || $2::jsonb,
-			 updated_at=NOW() WHERE payment_ref=$1`,
-			[paymentRef, JSON.stringify(stageMeta)],
+			 updated_at=NOW() WHERE payment_ref=$1 AND ($3::text IS NULL OR lease_token=$3)`,
+			[paymentRef, JSON.stringify(stageMeta), leaseToken ?? null],
 		)
+		if (leaseToken && result.rowCount !== 1) throw new Error('Payment ledger lease lost before stage persistence')
 	} finally {
 		await db.end().catch(() => {})
 	}
 }
 
-export async function releasePaymentLedgerLeaseForRetry(paymentRef: string): Promise<void> {
+export async function releasePaymentLedgerLeaseForRetry(paymentRef: string, leaseToken?: string): Promise<void> {
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
-		await db.query(
-			`UPDATE beamio_payment_ledger SET status='claimed', lease_until=NULL, updated_at=NOW()
-			 WHERE payment_ref=$1 AND status='processing' AND broadcast_tx_hash IS NULL`,
-			[paymentRef],
+		const result = await db.query(
+			`UPDATE beamio_payment_ledger SET status='claimed', lease_until=NULL, lease_token=NULL, updated_at=NOW()
+			 WHERE payment_ref=$1 AND status='processing' AND broadcast_tx_hash IS NULL AND ($2::text IS NULL OR lease_token=$2)`,
+			[paymentRef, leaseToken ?? null],
 		)
+		if (leaseToken && result.rowCount === 1) stopPaymentLedgerLeaseHeartbeat(paymentRef, leaseToken)
 	} finally {
 		await db.end().catch(() => {})
 	}
@@ -1851,19 +1900,24 @@ export async function updatePaymentLedger(
 		sourceTxHash?: string | null
 		fulfillmentTxHash?: string | null
 		lastError?: string | null
+		leaseToken?: string
 	},
 ): Promise<void> {
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
-		await db.query(
+		const result = await db.query(
 			`UPDATE beamio_payment_ledger SET status=CASE WHEN status='broadcasted' AND $2='failed' THEN status ELSE $2 END,
 			 source_tx_hash=COALESCE($3, source_tx_hash),
 			 fulfillment_tx_hash=COALESCE($4, fulfillment_tx_hash), last_error=$5,
-			 lease_until=NULL, updated_at=NOW() WHERE payment_ref=$1`,
-			[paymentRef, update.status, update.sourceTxHash ?? null, update.fulfillmentTxHash ?? null, update.lastError ?? null],
+			 lease_until=NULL, lease_token=NULL, updated_at=NOW() WHERE payment_ref=$1 AND ($6::text IS NULL OR lease_token=$6)`,
+			[paymentRef, update.status, update.sourceTxHash ?? null, update.fulfillmentTxHash ?? null, update.lastError ?? null, update.leaseToken ?? null],
 		)
+		if (update.leaseToken) {
+			if (result.rowCount !== 1) throw new Error('Payment ledger lease lost before completion')
+			stopPaymentLedgerLeaseHeartbeat(paymentRef, update.leaseToken)
+		}
 	} finally {
 		await db.end().catch(() => {})
 	}
