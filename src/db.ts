@@ -1622,7 +1622,11 @@ const BEAMIO_PAYMENT_LEDGER_TABLE = `CREATE TABLE IF NOT EXISTS beamio_payment_l
 	source_tx_hash TEXT,
 	fulfillment_tx_hash TEXT,
 	status TEXT NOT NULL DEFAULT 'claimed'
-		CHECK (status IN ('claimed', 'processing', 'succeeded', 'failed')),
+		CHECK (status IN ('claimed', 'processing', 'broadcasted', 'succeeded', 'failed')),
+	operation_id TEXT,
+	broadcast_tx_hash TEXT,
+	broadcast_tx_nonce BIGINT,
+	stage_meta JSONB,
 	lease_until TIMESTAMPTZ,
 	last_error TEXT,
 	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -1645,18 +1649,36 @@ export type PaymentLedgerClaim = {
 	authorizationNonce?: string | null
 	signatureHash?: string | null
 	leaseSeconds?: number
+	allowReconcileBroadcasted?: boolean
+	manualReconcileFailed?: boolean
 }
 
 export type PaymentLedgerClaimResult = {
 	claimed: boolean
-	status: 'claimed' | 'processing' | 'succeeded' | 'failed'
+	status: 'claimed' | 'processing' | 'broadcasted' | 'succeeded' | 'failed'
+	prevStatus?: 'claimed' | 'processing' | 'broadcasted' | 'succeeded' | 'failed'
 	sourceTxHash: string | null
 	fulfillmentTxHash: string | null
 	lastError: string | null
+	operationId?: string | null
+	broadcastTxHash?: string | null
+	broadcastTxNonce?: number | null
+	stageMeta?: Record<string, unknown> | null
 }
 
 async function ensurePaymentLedgerSchema(db: Client): Promise<void> {
 	await db.query(BEAMIO_PAYMENT_LEDGER_TABLE)
+	await db.query("SELECT pg_advisory_lock(hashtext('beamio_payment_ledger_schema_v2'))")
+	try {
+		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS operation_id TEXT')
+		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS broadcast_tx_hash TEXT')
+		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS broadcast_tx_nonce BIGINT')
+		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS stage_meta JSONB')
+		await db.query('ALTER TABLE beamio_payment_ledger DROP CONSTRAINT IF EXISTS beamio_payment_ledger_status_check')
+		await db.query("ALTER TABLE beamio_payment_ledger ADD CONSTRAINT beamio_payment_ledger_status_check CHECK (status IN ('claimed', 'processing', 'broadcasted', 'succeeded', 'failed'))")
+	} finally {
+		await db.query("SELECT pg_advisory_unlock(hashtext('beamio_payment_ledger_schema_v2'))")
+	}
 	await db.query(BEAMIO_PAYMENT_LEDGER_PROVIDER_IDX)
 	await db.query(BEAMIO_PAYMENT_LEDGER_SOURCE_TX_IDX)
 }
@@ -1698,26 +1720,32 @@ export async function claimPaymentLedger(input: PaymentLedgerClaim): Promise<Pay
 			return { claimed: true, ...mapPaymentLedgerResult(inserted.rows[0]) }
 		}
 		const existing = await db.query(
-			`SELECT status, source_tx_hash, fulfillment_tx_hash, last_error, lease_until
+			`SELECT status, source_tx_hash, fulfillment_tx_hash, last_error, lease_until,
+				 operation_id, broadcast_tx_hash, broadcast_tx_nonce, stage_meta
 			 FROM beamio_payment_ledger WHERE payment_ref = $1 FOR UPDATE`,
 			[input.paymentRef],
 		)
 		if (!existing.rows.length) throw new Error(`Payment ledger claim disappeared: ${input.paymentRef}`)
 		const row = existing.rows[0]
 		const reclaimable =
-			(row.status === 'failed' || row.status === 'claimed') ||
+			(input.allowReconcileBroadcasted === true && row.status === 'broadcasted' &&
+				(!row.lease_until || new Date(row.lease_until).getTime() < Date.now())) ||
+			(row.status === 'failed' && input.manualReconcileFailed !== true) ||
+			row.status === 'claimed' ||
 			(row.status === 'processing' && row.lease_until && new Date(row.lease_until).getTime() < Date.now())
 		if (reclaimable) {
 			const updated = await db.query(
 				`UPDATE beamio_payment_ledger
-				 SET status='processing', lease_until=NOW() + ($2 * INTERVAL '1 second'),
+				 SET status=CASE WHEN status='broadcasted' THEN 'broadcasted' ELSE 'processing' END,
+				     lease_until=NOW() + ($2 * INTERVAL '1 second'),
 				     last_error=NULL, updated_at=NOW()
 				 WHERE payment_ref=$1
-				 RETURNING status, source_tx_hash, fulfillment_tx_hash, last_error`,
+				 RETURNING status, source_tx_hash, fulfillment_tx_hash, last_error,
+				 operation_id, broadcast_tx_hash, broadcast_tx_nonce, stage_meta`,
 				[input.paymentRef, leaseSeconds],
 			)
 			await db.query('COMMIT')
-			return { claimed: true, ...mapPaymentLedgerResult(updated.rows[0]) }
+			return { claimed: true, prevStatus: row.status, ...mapPaymentLedgerResult(updated.rows[0]) }
 		}
 		await db.query('COMMIT')
 		return { claimed: false, ...mapPaymentLedgerResult(row) }
@@ -1735,13 +1763,68 @@ function mapPaymentLedgerResult(row: any): Omit<PaymentLedgerClaimResult, 'claim
 		sourceTxHash: row.source_tx_hash ?? null,
 		fulfillmentTxHash: row.fulfillment_tx_hash ?? null,
 		lastError: row.last_error ?? null,
+		operationId: row.operation_id ?? null,
+		broadcastTxHash: row.broadcast_tx_hash ?? null,
+		broadcastTxNonce: row.broadcast_tx_nonce == null ? null : Number(row.broadcast_tx_nonce),
+		stageMeta: row.stage_meta ?? null,
+	}
+}
+
+export async function markPaymentLedgerBroadcasted(
+	paymentRef: string,
+	input: { operationId: string; broadcastTxHash: string; broadcastTxNonce: number; stageMeta?: Record<string, unknown> },
+): Promise<void> {
+	const db = new Client({ connectionString: DB_URL })
+	try {
+		await db.connect()
+		await ensurePaymentLedgerSchema(db)
+		await db.query(
+			`UPDATE beamio_payment_ledger SET status='broadcasted', operation_id=$2,
+			 broadcast_tx_hash=$3, broadcast_tx_nonce=$4,
+			 stage_meta=COALESCE(stage_meta, '{}'::jsonb) || $5::jsonb,
+			 source_tx_hash=$3, lease_until=NULL, last_error=NULL, updated_at=NOW()
+			 WHERE payment_ref=$1`,
+			[paymentRef, input.operationId, input.broadcastTxHash, input.broadcastTxNonce, JSON.stringify(input.stageMeta ?? {})],
+		)
+	} finally {
+		await db.end().catch(() => {})
+	}
+}
+
+export async function updatePaymentLedgerStage(paymentRef: string, stageMeta: Record<string, unknown>): Promise<void> {
+	const db = new Client({ connectionString: DB_URL })
+	try {
+		await db.connect()
+		await ensurePaymentLedgerSchema(db)
+		await db.query(
+			`UPDATE beamio_payment_ledger SET stage_meta=COALESCE(stage_meta, '{}'::jsonb) || $2::jsonb,
+			 updated_at=NOW() WHERE payment_ref=$1`,
+			[paymentRef, JSON.stringify(stageMeta)],
+		)
+	} finally {
+		await db.end().catch(() => {})
+	}
+}
+
+export async function releasePaymentLedgerLeaseForRetry(paymentRef: string): Promise<void> {
+	const db = new Client({ connectionString: DB_URL })
+	try {
+		await db.connect()
+		await ensurePaymentLedgerSchema(db)
+		await db.query(
+			`UPDATE beamio_payment_ledger SET status='claimed', lease_until=NULL, updated_at=NOW()
+			 WHERE payment_ref=$1 AND status='processing' AND broadcast_tx_hash IS NULL`,
+			[paymentRef],
+		)
+	} finally {
+		await db.end().catch(() => {})
 	}
 }
 
 export async function updatePaymentLedger(
 	paymentRef: string,
 	update: {
-		status: 'claimed' | 'processing' | 'succeeded' | 'failed'
+		status: 'claimed' | 'processing' | 'broadcasted' | 'succeeded' | 'failed'
 		sourceTxHash?: string | null
 		fulfillmentTxHash?: string | null
 		lastError?: string | null
@@ -1752,7 +1835,8 @@ export async function updatePaymentLedger(
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
 		await db.query(
-			`UPDATE beamio_payment_ledger SET status=$2, source_tx_hash=COALESCE($3, source_tx_hash),
+			`UPDATE beamio_payment_ledger SET status=CASE WHEN status='broadcasted' AND $2='failed' THEN status ELSE $2 END,
+			 source_tx_hash=COALESCE($3, source_tx_hash),
 			 fulfillment_tx_hash=COALESCE($4, fulfillment_tx_hash), last_error=$5,
 			 lease_until=NULL, updated_at=NOW() WHERE payment_ref=$1`,
 			[paymentRef, update.status, update.sourceTxHash ?? null, update.fulfillmentTxHash ?? null, update.lastError ?? null],

@@ -7,7 +7,8 @@ import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import Colors from 'colors/safe'
 import { logger } from '../logger'
-import { claimPaymentLedger, updatePaymentLedger } from '../db'
+import { claimPaymentLedger, markPaymentLedgerBroadcasted, releasePaymentLedgerLeaseForRetry, updatePaymentLedger, updatePaymentLedgerStage } from '../db'
+import { automaticLockMintRetryEnabled, deriveLockMintNonce, genesisStageRecoveryAction, paymentLedgerClaimHttpStatus, reconcileBroadcastedLockMint, sendAndPersistLockMintBeforeWait } from './lockMintIdempotency'
 import { masterSetup, resolveBeamioConetHttpRpcUrl, resolveBeamioBaseHttpRpcUrl } from '../util'
 import {
 	CONET_DEPOSIT_CONTRACT,
@@ -3612,6 +3613,7 @@ const GENESIS_VAULT_BIND_ABI = [
 const TREASURY_LOCK_MINT_ABI = [
 	'function initiateLockMint(uint256 destinationChainId,address sourceAsset,address destinationAsset,address[] beneficiaries,uint256[] amounts,bytes32 sourceTxHash,uint256 nonce,address callbackTarget) returns (bytes32)',
 	'function destinationFeeBps(uint256 destinationChainId) view returns (uint256)',
+	'function operationInitiated(bytes32 operationId) view returns (bool)',
 ] as const
 
 const ERC20_APPROVE_ABI = [
@@ -3775,6 +3777,8 @@ export const genesisNodeSeatFulfillProcess = async () => {
 	}
 
 	const usdcTx = String(obj.USDC_tx ?? '').trim()
+	let paymentRef: string | undefined
+	let lockMintBroadcasted = false
 	try {
 		if (!/^0x[0-9a-fA-F]{64}$/.test(usdcTx)) {
 			throw new Error('Invalid USDC_tx')
@@ -3852,10 +3856,64 @@ export const genesisNodeSeatFulfillProcess = async () => {
 			? BigInt(obj.qty) * GENESIS_NODE_SEAT_TEST_USDC6
 			: obj.qty * GENESIS_NODE_SEAT_USDC_PER_NODE6
 		const sourceTxHash = usdcTx as `0x${string}`
-		const nonce = BigInt(ethers.hexlify(ethers.randomBytes(16)))
+		paymentRef = ethers.keccak256(ethers.toUtf8Bytes(`beamio-genesis-seat:v1|${usdcTx.toLowerCase()}`))
+		const ledgerClaim = await claimPaymentLedger({
+			paymentRef,
+			providerRef: usdcTx.toLowerCase(),
+			chain: 'base',
+			tokenAddress: USDC_BASE,
+			payer: ethers.isAddress(obj.payer) ? obj.payer : null,
+			recipient: vault,
+			amount6: lockAmount,
+			allowReconcileBroadcasted: true,
+			manualReconcileFailed: true,
+		})
+		if (!ledgerClaim.claimed) {
+			if (obj.res && !obj.res.headersSent) {
+				obj.res.status(paymentLedgerClaimHttpStatus(ledgerClaim.status)).json({
+					success: ledgerClaim.status === 'succeeded',
+					idempotent: ledgerClaim.status === 'succeeded',
+					paymentRef,
+					status: ledgerClaim.status,
+				}).end()
+			}
+			return
+		}
+		const nonce = ledgerClaim.prevStatus === 'broadcasted' && ledgerClaim.broadcastTxNonce != null
+			? BigInt(ledgerClaim.broadcastTxNonce)
+			: deriveLockMintNonce({
+					workflow: 'genesisNodeSeat',
+					sourceTxHash,
+					beneficiary: vault,
+					amount: lockAmount,
+					extraTag: `${obj.qty}:${testMode ? 1 : 0}`,
+				})
 
 		const bridgeResult = await withGenesisBridgeInitiatorBoth(async (sc) => {
 			const baseProvider = sc.walletBase.provider!
+			if (ledgerClaim.prevStatus === 'broadcasted') {
+				if (!ledgerClaim.broadcastTxHash || !ledgerClaim.operationId || ledgerClaim.broadcastTxNonce == null) {
+					throw new Error('LOCKMINT_MANUAL_RECONCILIATION: broadcast ledger fields are incomplete')
+				}
+			const decision = await reconcileBroadcastedLockMint({
+				enabled: automaticLockMintRetryEnabled(),
+				provider: baseProvider,
+				transactionHash: ledgerClaim.broadcastTxHash,
+				transactionNonce: ledgerClaim.broadcastTxNonce,
+				initiator: sc.walletBase.address,
+				operationInitiatedAt: async (blockTag) => {
+					const contractRead = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, baseProvider)
+					return Boolean(await contractRead.operationInitiated!(ledgerClaim.operationId!, { blockTag }))
+				},
+			})
+			if (decision.action === 'confirmed') {
+				const bindTxHash = String((ledgerClaim.stageMeta as any)?.bindTxHash ?? '')
+				return { operationId: ledgerClaim.operationId, bindTxHash, lockMintTxHash: ledgerClaim.broadcastTxHash }
+			}
+			if (decision.action !== 'retry') {
+				throw new Error(`LOCKMINT_MANUAL_RECONCILIATION: ${decision.reason}`)
+			}
+			}
 			const treasuryRead = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, baseProvider)
 			const feeBps = (await treasuryRead.destinationFeeBps!(CONET_MAINNET_CHAIN_ID)) as bigint
 			const feeAmount = (lockAmount * feeBps) / 10_000n
@@ -3875,12 +3933,26 @@ export const genesisNodeSeatFulfillProcess = async () => {
 				nonce,
 				callbackTarget: vault,
 			})
+			const priorOperationId = String((ledgerClaim.stageMeta as any)?.operationId ?? ledgerClaim.operationId ?? '')
+			let bindTxHash = String((ledgerClaim.stageMeta as any)?.bindTxHash ?? '')
+			if (bindTxHash && priorOperationId && priorOperationId !== operationId) {
+				throw new Error('LOCKMINT_MANUAL_RECONCILIATION: Genesis operation parameters changed during recovery')
+			}
 
-			const vaultConet = new ethers.Contract(vault, GENESIS_VAULT_BIND_ABI, sc.walletConet)
-			const bindTx = await vaultConet.bindSale!(operationId, saleReferrer, beneficiary, obj.qty, testMode, {
-				gasLimit: 300_000,
-			})
-			await bindTx.wait()
+			if (!bindTxHash) {
+				const vaultConet = new ethers.Contract(vault, GENESIS_VAULT_BIND_ABI, sc.walletConet)
+				const bindTx = await vaultConet.bindSale!(operationId, saleReferrer, beneficiary, obj.qty, testMode, {
+					gasLimit: 300_000,
+				})
+				bindTxHash = bindTx.hash as string
+				await updatePaymentLedgerStage(paymentRef!, { operationId, bindTxHash })
+				await bindTx.wait()
+			} else {
+				const bindReceipt = await conetProvider().getTransactionReceipt(bindTxHash)
+				if (bindReceipt?.status !== 1) {
+					throw new Error('LOCKMINT_MANUAL_RECONCILIATION: persisted Genesis bind is not confirmed')
+				}
+			}
 
 			const usdc = new ethers.Contract(USDC_BASE, ERC20_APPROVE_ABI, sc.walletBase)
 			const needApprove = lockAmount + feeAmount
@@ -3897,34 +3969,54 @@ export const genesisNodeSeatFulfillProcess = async () => {
 			}
 
 			const treasuryWrite = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, sc.walletBase)
-			const mintTx = await treasuryWrite.initiateLockMint!(
-				CONET_MAINNET_CHAIN_ID,
-				ethers.getAddress(USDC_BASE),
-				ethers.getAddress(CONET_USDC),
-				beneficiaries,
-				amounts,
-				sourceTxHash,
-				nonce,
-				vault,
-				{ gasLimit: 500_000 },
-			)
-			const mintReceipt = await mintTx.wait()
+			const { transaction: mintTx, receipt: mintReceipt } = await sendAndPersistLockMintBeforeWait({
+				send: () => treasuryWrite.initiateLockMint!(
+					CONET_MAINNET_CHAIN_ID,
+					ethers.getAddress(USDC_BASE),
+					ethers.getAddress(CONET_USDC),
+					beneficiaries,
+					amounts,
+					sourceTxHash,
+					nonce,
+					vault,
+					{ gasLimit: 500_000 },
+				),
+				onBroadcast: () => { lockMintBroadcasted = true },
+				persist: (tx) => markPaymentLedgerBroadcasted(paymentRef!, {
+					operationId,
+					broadcastTxHash: tx.hash,
+					broadcastTxNonce: Number(tx.nonce),
+					stageMeta: { bindTxHash },
+				}),
+			})
 			if (mintReceipt?.status !== 1) throw new Error('initiateLockMint reverted')
 
 			return {
 				operationId,
-				bindTxHash: bindTx.hash as string,
+				bindTxHash,
 				lockMintTxHash: mintTx.hash as string,
 			}
 		})
 
+		let createTxHash = String((ledgerClaim.stageMeta as any)?.createTxHash ?? '')
+		let claimTxHash = String((ledgerClaim.stageMeta as any)?.claimTxHash ?? '')
+		const validatorCount = obj.qty
+		const priorClaimReceipt = claimTxHash ? await conetProvider().getTransactionReceipt(claimTxHash) : null
+		const stageAction = genesisStageRecoveryAction({
+			createTxHash,
+			claimTxHash,
+			claimReceiptStatus: priorClaimReceipt?.status,
+		})
+		if (stageAction === 'manual') {
+			throw new Error('LOCKMINT_MANUAL_RECONCILIATION: Genesis redeem stage requires manual reconciliation')
+		}
+		if (stageAction === 'start') {
 		const adminWallet = loadRedeemAdminWallet()
 		const admin = ethers.getAddress(adminWallet.address)
 		const code = generateEphemeralRedeemCode()
 		const codeHash = codeHashOf(code)
 		const allowedClaimer = ethers.ZeroAddress
 		const referrer = ethers.ZeroAddress
-		const validatorCount = obj.qty
 		const gbMiningNodeCount = 0n
 		const airdrop = false
 		const validAfter = 0n
@@ -3956,7 +4048,7 @@ export const genesisNodeSeatFulfillProcess = async () => {
 			createMessage,
 		)
 
-		const createTxHash = await withSettleWallet('genesisNodeSeatCreate', async (sc) => {
+		const createdHash = await withSettleWallet('genesisNodeSeatCreate', async (sc) => {
 			const c = new ethers.Contract(contract, VALIDATOR_DEPOSIT_REDEEM_ABI, sc.walletConet)
 			const tx = await c.createRedeemFor!(
 				admin,
@@ -3974,10 +4066,12 @@ export const genesisNodeSeatFulfillProcess = async () => {
 				createSignature,
 				{ gasLimit: 1_800_000 },
 			)
+			await updatePaymentLedgerStage(paymentRef!, { createTxHash: tx.hash })
 			await tx.wait()
 			return tx.hash as string
 		})
-		if (!createTxHash) throw new Error('createRedeemFor failed (no settle wallet)')
+		if (!createdHash) throw new Error('createRedeemFor failed (no settle wallet)')
+		createTxHash = createdHash
 
 		const claimMessage = {
 			claimer: admin,
@@ -4005,16 +4099,20 @@ export const genesisNodeSeatFulfillProcess = async () => {
 			validatorCount,
 		)
 
-		const claimTxHash = await withSettleWallet('genesisNodeSeatClaim', async (sc) => {
+		const claimedHash = await withSettleWallet('genesisNodeSeatClaim', async (sc) => {
 			const c = new ethers.Contract(contract, VALIDATOR_DEPOSIT_REDEEM_ABI, sc.walletConet)
 			const tx = await c.claimRedeemFor!(admin, beneficiary, code, claimDeadline, claimSignature, { gasLimit })
+			await updatePaymentLedgerStage(paymentRef!, { claimTxHash: tx.hash })
 			const receipt = await tx.wait()
 			if (receipt?.status !== 1) {
 				throw new Error(`claimRedeemFor reverted (gasLimit=${gasLimit}, gasUsed=${receipt?.gasUsed?.toString() ?? '?'})`)
 			}
 			return tx.hash as string
 		})
-		if (!claimTxHash) throw new Error('claimRedeemFor failed (no settle wallet)')
+		if (!claimedHash) throw new Error('claimRedeemFor failed (no settle wallet)')
+		claimTxHash = claimedHash
+		}
+		if (!createTxHash || !claimTxHash) throw new Error('Genesis fulfillment stage hashes missing')
 
 		const record: GenesisNodeSeatFulfillRecord = {
 			beneficiary,
@@ -4032,6 +4130,7 @@ export const genesisNodeSeatFulfillProcess = async () => {
 			fulfilledAt: new Date().toISOString(),
 		}
 		writeGenesisNodeSeatFulfillRecord(record)
+		await updatePaymentLedger(paymentRef!, { status: 'succeeded', sourceTxHash: record.lockMintTxHash })
 		recordGenesisNodeReferralPurchaseIncomeInBackground({
 			usdcTxHash: record.USDC_tx,
 			operationId: record.operationId,
@@ -4068,11 +4167,22 @@ export const genesisNodeSeatFulfillProcess = async () => {
 		}
 	} catch (e: any) {
 		const msg = e?.shortMessage ?? e?.message ?? String(e)
+		if (String(msg).includes('LOCKMINT_MANUAL_RECONCILIATION')) {
+			logger(Colors.yellow('[genesisNodeSeatFulfill] manual LockMint reconciliation required'))
+			if (obj.res && !obj.res.headersSent) obj.res.status(409).json({ success: false, error: 'LockMint result requires manual reconciliation' }).end()
+			return
+		}
 		if (String(msg).includes('GENESIS_BRIDGE_INITIATOR_BOTH_BUSY')) {
 			genesisNodeSeatFulfillPool.unshift(obj)
+			if (paymentRef) await releasePaymentLedgerLeaseForRetry(paymentRef).catch(() => {})
 			return
 		}
 		logger(Colors.red('[genesisNodeSeatFulfillProcess] failed:'), msg)
+		if (paymentRef && !lockMintBroadcasted) {
+			await updatePaymentLedger(paymentRef, { status: 'failed', lastError: msg }).catch(() => {})
+		} else if (paymentRef) {
+			await updatePaymentLedger(paymentRef, { status: 'broadcasted', lastError: msg }).catch(() => {})
+		}
 		if (obj.res && !obj.res.headersSent) {
 			obj.res.status(400).json({ success: false, error: msg }).end()
 		}
@@ -4162,6 +4272,7 @@ export const walletDepositFulfillProcess = async () => {
 
 	const usdcTx = String(obj.USDC_tx ?? '').trim()
 	let paymentRef: string | undefined
+	let lockMintBroadcasted = false
 	try {
 		if (!/^0x[0-9a-fA-F]{64}$/.test(usdcTx)) {
 			throw new Error('Invalid USDC_tx')
@@ -4208,25 +4319,50 @@ export const walletDepositFulfillProcess = async () => {
 			payer: ethers.isAddress(obj.payer) ? obj.payer : null,
 			recipient: beneficiary,
 			amount6: lockAmount,
+			allowReconcileBroadcasted: true,
+			manualReconcileFailed: true,
 		})
 		if (!ledgerClaim.claimed) {
-			if (ledgerClaim.status === 'succeeded' && obj.res && !obj.res.headersSent) {
-				obj.res.status(200).json({
-					success: true,
-					idempotent: true,
+			if (obj.res && !obj.res.headersSent) {
+				obj.res.status(paymentLedgerClaimHttpStatus(ledgerClaim.status)).json({
+					success: ledgerClaim.status === 'succeeded',
+					idempotent: ledgerClaim.status === 'succeeded',
 					paymentRef,
 					beneficiary,
 					USDC_tx: usdcTx,
 					lockMintTxHash: ledgerClaim.sourceTxHash,
+					status: ledgerClaim.status,
 				}).end()
 			}
 			return
 		}
 		const sourceTxHash = usdcTx as `0x${string}`
-		const nonce = BigInt(ethers.hexlify(ethers.randomBytes(16)))
+		const nonce = ledgerClaim.prevStatus === 'broadcasted' && ledgerClaim.broadcastTxNonce != null
+			? BigInt(ledgerClaim.broadcastTxNonce)
+			: deriveLockMintNonce({ workflow: 'walletDeposit', sourceTxHash, beneficiary, amount: lockAmount })
 
 		const bridgeResult = await withGenesisBridgeInitiatorBase(async (sc) => {
 			const baseProvider = sc.walletBase.provider!
+			if (ledgerClaim.prevStatus === 'broadcasted') {
+				if (!ledgerClaim.broadcastTxHash || !ledgerClaim.operationId || ledgerClaim.broadcastTxNonce == null) {
+					throw new Error('LOCKMINT_MANUAL_RECONCILIATION: broadcast ledger fields are incomplete')
+				}
+			const decision = await reconcileBroadcastedLockMint({
+				enabled: automaticLockMintRetryEnabled(),
+				provider: baseProvider,
+				transactionHash: ledgerClaim.broadcastTxHash,
+				transactionNonce: ledgerClaim.broadcastTxNonce,
+				initiator: sc.walletBase.address,
+				operationInitiatedAt: async (blockTag) => {
+					const contractRead = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, baseProvider)
+					return Boolean(await contractRead.operationInitiated!(ledgerClaim.operationId!, { blockTag }))
+				},
+			})
+			if (decision.action === 'confirmed') {
+				return { operationId: ledgerClaim.operationId, lockMintTxHash: ledgerClaim.broadcastTxHash }
+			}
+			if (decision.action !== 'retry') throw new Error(`LOCKMINT_MANUAL_RECONCILIATION: ${decision.reason}`)
+			}
 			const treasuryRead = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, baseProvider)
 			const feeBps = (await treasuryRead.destinationFeeBps!(CONET_MAINNET_CHAIN_ID)) as bigint
 			const feeAmount = (lockAmount * feeBps) / 10_000n
@@ -4262,18 +4398,25 @@ export const walletDepositFulfillProcess = async () => {
 			}
 
 			const treasuryWrite = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, sc.walletBase)
-			const mintTx = await treasuryWrite.initiateLockMint!(
-				CONET_MAINNET_CHAIN_ID,
-				ethers.getAddress(USDC_BASE),
-				ethers.getAddress(CONET_USDC),
-				beneficiaries,
-				amounts,
-				sourceTxHash,
-				nonce,
-				ethers.ZeroAddress,
-				{ gasLimit: 500_000 },
-			)
-			const mintReceipt = await mintTx.wait()
+			const { transaction: mintTx, receipt: mintReceipt } = await sendAndPersistLockMintBeforeWait({
+				send: () => treasuryWrite.initiateLockMint!(
+					CONET_MAINNET_CHAIN_ID,
+					ethers.getAddress(USDC_BASE),
+					ethers.getAddress(CONET_USDC),
+					beneficiaries,
+					amounts,
+					sourceTxHash,
+					nonce,
+					ethers.ZeroAddress,
+					{ gasLimit: 500_000 },
+				),
+				onBroadcast: () => { lockMintBroadcasted = true },
+				persist: (tx) => markPaymentLedgerBroadcasted(paymentRef!, {
+					operationId,
+					broadcastTxHash: tx.hash,
+					broadcastTxNonce: Number(tx.nonce),
+				}),
+			})
 			if (mintReceipt?.status !== 1) throw new Error('initiateLockMint reverted')
 
 			return {
@@ -4317,14 +4460,20 @@ export const walletDepositFulfillProcess = async () => {
 		}
 	} catch (e: any) {
 		const msg = e?.shortMessage ?? e?.message ?? String(e)
+		if (String(msg).includes('LOCKMINT_MANUAL_RECONCILIATION')) {
+			logger(Colors.yellow('[walletDepositFulfill] manual LockMint reconciliation required'))
+			if (obj.res && !obj.res.headersSent) obj.res.status(409).json({ success: false, error: 'LockMint result requires manual reconciliation' }).end()
+			return
+		}
 		if (String(msg).includes('GENESIS_BRIDGE_INITIATOR_BASE_BUSY')) {
 			walletDepositFulfillPool.unshift(obj)
+			if (paymentRef) await releasePaymentLedgerLeaseForRetry(paymentRef).catch(() => {})
 			return
 		}
 		logger(Colors.red('[walletDepositFulfillProcess] failed:'), msg)
 		if (paymentRef) {
 			await updatePaymentLedger(paymentRef, {
-				status: 'failed',
+				status: lockMintBroadcasted ? 'broadcasted' : 'failed',
 				lastError: msg,
 			}).catch(() => {})
 		}
