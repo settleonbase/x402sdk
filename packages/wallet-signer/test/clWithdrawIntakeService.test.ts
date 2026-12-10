@@ -551,6 +551,40 @@ test('an intake whose STOP recheck reports STOP is refused, so the recheck is co
 	assert.equal(raws.length, 0)
 })
 
+test('safe child probing skips every candidate occupied by txjournal or any CL pool journal stage', async (t) => {
+	const { svc, internals } = await fixture(t)
+	const service = internals as unknown as {
+		registry: { arrays: Array<{ name: string; account: number }> }
+		mutable(): { hd: HdRoot }
+		findSafeChildren(account: number, hd: HdRoot): Promise<number[]>
+		walletAllocator: { nextChildWindow(hd: HdRoot, size: number): number[] }
+		clPool: { stages(): Array<{ index: number; address: string; stage: string }> }
+		txm: {
+			journalSenderAddresses(): ReadonlySet<string>
+			provider(chainId: number): { send(method: string, params: unknown[]): Promise<unknown> }
+		}
+	}
+	const hd = service.mutable().hd
+	const account = service.registry.arrays.find((array) => array.name === ARRAY)!.account
+	const txOccupied = hd.address(account, 1).toLowerCase()
+	const poolOccupied = hd.address(account, 2).toLowerCase()
+	const safeAddress = hd.address(account, 3).toLowerCase()
+	service.walletAllocator.nextChildWindow = () => [1, 2, 3]
+	service.txm.journalSenderAddresses = () => new Set([txOccupied])
+	service.clPool.stages = () => [{ index: 99, address: poolOccupied, stage: 'planned' }]
+	const queried: Array<{ method: string; address: string }> = []
+	service.txm.provider = () => ({ send: async (method, params) => {
+		queried.push({ method, address: String(params[0]).toLowerCase() })
+		if (method === 'eth_getTransactionCount') return '0x0'
+		if (method === 'eth_getCode') return '0x'
+		return '0x0'
+	} })
+	assert.deepEqual(await service.findSafeChildren(account, hd), [3])
+	assert.deepEqual(new Set(queried.map(({ address }) => address)), new Set([safeAddress]), 'RPC occupation reads run only for the unjournaled child')
+	assert.equal(queried.length, 3)
+	void svc
+})
+
 test('clWithdrawBatch is off by default, so every batch is refused before any signature', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t, { withdrawBatch: false })
 	openStopForTest(internals)
