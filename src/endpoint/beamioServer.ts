@@ -1,6 +1,7 @@
 import express, { Request, Response, Router} from 'express'
 import { getClientIp, oracleBackoud, checkSign, BeamioTransfer, settleBeamioX402ToCardOwner, setOracleSnapshot, isOracleFresh, submitUsdcChargeSettleIndexer, resolveBeamioConetHttpRpcUrl, TX_CATEGORY_TERMINAL_RESET } from '../util'
-import { OPENAI_LIGHT_MODEL, onboardingOpenAiClient, beamioActionResult, beamioActionInvalidUserTextResult, beamioActionMissingKeyResult, beamioActionUpstreamErrorResult } from './openAiClient'
+import { onboardingOpenAiClient } from './openAiClient'
+import { registerBeamioActionRoute } from './beamioActionRoute'
 import { checkSmartAccount } from '../MemberCard'
 import { linkMembershipKycPreCheck } from '../membershipKycLink'
 import { resolveAaUserOpRelayChainFromRequest } from '../aaTransferRelayChain'
@@ -8224,20 +8225,10 @@ const routing = ( router: Router ) => {
 	})
 
 	/** POST /api/ai/beamioAction - Cluster 通过 OpenAI 轻量模型，根据用户意图返回 BeamioAction（读操作，无需 Master） */
-	router.post('/ai/beamioAction', async (req, res) => {
-		if (!onboardingOpenAiClient.hasApiKey()) {
-			logger(Colors.yellow('[ai/beamioAction] OPENAI_API_KEY not configured'))
-			const result = beamioActionMissingKeyResult()
-			return res.status(result.status).json(result.body)
-		}
-		const { messages, userText } = req.body as {
-			messages?: Array<{ role: 'user' | 'assistant'; content: string }>
-			userText?: string
-		}
-		if (!userText || typeof userText !== 'string' || !userText.trim()) {
-			const result = beamioActionInvalidUserTextResult()
-			return res.status(result.status).json(result.body)
-		}
+	registerBeamioActionRoute(router, {
+		client: onboardingOpenAiClient,
+		log: (message) => logger(Colors.yellow(`[ai/beamioAction] ${message}`)),
+		buildPrompt: async ({ messages, userText }) => {
 		const feedbackItems = await getAiLearningFeedback()
 		let feedbackPrompt = ''
 		if (feedbackItems.length > 0) {
@@ -8324,37 +8315,15 @@ ${GENERATE_AVATAR_PROMPT}
 ${BEAMIO_SERVICE_CATALOG}
 ${UI_CATALOG_PROMPT}
 IMPORTANT: Reply in the SAME language as the user. If user asks in English, use English for text content. If user asks in 中文, use 中文. Match the user's language for all text responses.${feedbackPrompt}`
-		try {
-			const history = Array.isArray(messages) ? messages : []
-			const prompt = [
-				systemPrompt,
-				'Conversation history:',
-				...history.slice(-10).map((m) => `${m.role}: ${m.content}`),
-				`user: ${userText.trim()}`,
-			].join('\n\n')
-			const response = await onboardingOpenAiClient.generateText({
-				model: OPENAI_LIGHT_MODEL,
-				prompt,
-				timeoutMs: 20_000,
-			})
-			if (response.status === 'no_key') {
-				logger(Colors.yellow('[ai/beamioAction] OPENAI_API_KEY not configured'))
-				const result = beamioActionMissingKeyResult()
-				return res.status(result.status).json(result.body)
-			}
-			if (response.status === 'failed') {
-				const result = beamioActionUpstreamErrorResult(response.error)
-				return res.status(result.status).json(result.body)
-			}
-			const result = beamioActionResult(response.text)
-			return res.status(result.status).json(result.body)
-		} catch (err: any) {
-			logger(Colors.red('[ai/beamioAction] OpenAI request failed'))
-			const result = beamioActionUpstreamErrorResult(typeof err?.message === 'string' ? err.message : 'AI request failed')
-			return res.status(result.status).json(result.body)
-		}
+		const history = messages.slice(-10)
+		return [
+			systemPrompt,
+			'Conversation history:',
+			...history.map((m) => `${m.role}: ${m.content}`),
+			`user: ${userText}`,
+		].join('\n\n')
+		},
 	})
-
 	/** GET /api/getNFTMetadata?card=0x&tokenId=...&nftSpecialMetadata=... - 返回指定 #NFT 的 metadata。30 秒缓存 */
 	router.get('/getNFTMetadata', async (req, res) => {
 		const { card, tokenId, nftSpecialMetadata } = req.query as { card?: string; tokenId?: string; nftSpecialMetadata?: string }

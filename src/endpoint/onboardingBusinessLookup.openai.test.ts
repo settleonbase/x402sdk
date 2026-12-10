@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict'
+import express, { Router } from 'express'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
 import { describe, it } from 'node:test'
+import { onboardingBusinessLookupHandler, onboardingBusinessCardSetupHandler } from './onboardingBusinessLookup.js'
+import { registerBeamioActionRoute } from './beamioActionRoute.js'
 import {
 	buildOpenAiAttachmentParts,
 	createFixedWindowRateLimiter,
@@ -18,8 +23,107 @@ import {
 	OPENAI_SEARCH_MODEL,
 	parseOpenAiCandidatesText,
 	withOpenAiBudget,
+	withOpenAiClient,
 	type OpenAiRequest,
 } from './openAiClient.js'
+
+type RouteRegistrar = (router: Router, client: ReturnType<typeof createOpenAiClient>) => void
+
+async function createRouteTestServer(register: RouteRegistrar) {
+	const app = express()
+	app.use(express.json({ limit: '2mb' }))
+	const router = express.Router()
+	let apiKey: string | undefined = 'sk-test-REDACTME'
+	let respond: (request: OpenAiRequest) => Promise<string> = async () => '{"candidates":[]}'
+	const requests: OpenAiRequest[] = []
+	const client = createOpenAiClient({
+		getApiKey: () => apiKey,
+		createResponse: async (request) => {
+			requests.push(request)
+			return { output_text: await respond(request) }
+		},
+	})
+	register(router, client)
+	app.use('/api', router)
+	const server = app.listen(0, '127.0.0.1')
+	await once(server, 'listening')
+	const address = server.address() as AddressInfo
+	return {
+		requests,
+		setKey(value: string | undefined) { apiKey = value },
+		setResponse(value: (request: OpenAiRequest) => Promise<string>) { respond = value },
+		async post(path: string, body: unknown, ip = `route-test-${Math.random()}`) {
+			const response = await fetch(`http://127.0.0.1:${address.port}/api${path}`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json', 'x-real-ip': ip },
+				body: JSON.stringify(body),
+			})
+			return { status: response.status, body: await response.json() as Record<string, unknown> }
+		},
+		async close() {
+			server.close()
+			await once(server, 'close')
+		},
+	}
+}
+
+function storedZipEntry(filename: string, content: string): Buffer {
+	const name = Buffer.from(filename)
+	const data = Buffer.from(content)
+	const local = Buffer.alloc(30)
+	local.writeUInt32LE(0x04034b50, 0)
+	local.writeUInt16LE(20, 4)
+	local.writeUInt16LE(0, 6)
+	local.writeUInt16LE(0, 8)
+	local.writeUInt32LE(data.length, 18)
+	local.writeUInt32LE(data.length, 22)
+	local.writeUInt16LE(name.length, 26)
+	const localRecord = Buffer.concat([local, name, data])
+	const central = Buffer.alloc(46)
+	central.writeUInt32LE(0x02014b50, 0)
+	central.writeUInt16LE(20, 4)
+	central.writeUInt16LE(20, 6)
+	central.writeUInt16LE(0, 8)
+	central.writeUInt16LE(0, 10)
+	central.writeUInt32LE(data.length, 20)
+	central.writeUInt32LE(data.length, 24)
+	central.writeUInt16LE(name.length, 28)
+	const centralRecord = Buffer.concat([central, name])
+	const eocd = Buffer.alloc(22)
+	eocd.writeUInt32LE(0x06054b50, 0)
+	eocd.writeUInt16LE(1, 8)
+	eocd.writeUInt16LE(1, 10)
+	eocd.writeUInt32LE(centralRecord.length, 12)
+	eocd.writeUInt32LE(localRecord.length, 16)
+	return Buffer.concat([localRecord, centralRecord, eocd])
+}
+
+function pdfUpload() {
+	return [{ filename: 'menu.pdf', dataBase64: Buffer.from('%PDF-1.7 synthetic').toString('base64') }]
+}
+
+function beamioRouteRegistrar(router: Router, client: ReturnType<typeof createOpenAiClient>) {
+	registerBeamioActionRoute(router, { client, buildPrompt: ({ userText }) => `synthetic prompt: ${userText}` })
+}
+
+function onboardingRouteRegistrar(router: Router, client: ReturnType<typeof createOpenAiClient>) {
+	router.post('/onboardingBusinessLookup', (req, res) => {
+		void withOpenAiClient(client, () => onboardingBusinessLookupHandler(req, res))
+	})
+	router.post('/onboardingBusinessCardSetup', (req, res) => {
+		void withOpenAiClient(client, () => onboardingBusinessCardSetupHandler(req, res))
+	})
+}
+
+function jsonSchemaFrom(request: OpenAiRequest | undefined) {
+	const format = request?.text?.format
+	if (!format || format.type !== 'json_schema') throw new Error('Expected strict JSON schema format')
+	return format
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return Boolean(value && typeof value === 'object' && !Array.isArray(value))
+}
 
 describe('OpenAI client request construction', () => {
 	it('uses standard model with web search and no schema for Discover Pass 1', async () => {
@@ -58,9 +162,10 @@ describe('OpenAI client request construction', () => {
 		const result = await client.generateJson({ prompt: 'extract', schemaName: 'businesses', schema, timeoutMs: 15_000 })
 		assert.equal(result.status, 'ok')
 		assert.equal(request?.model, OPENAI_LIGHT_MODEL)
-		assert.equal(request?.text?.format.strict, true)
-		assert.deepEqual(request?.text?.format.schema.required, ['candidates'])
-		assert.equal(request?.text?.format.schema.additionalProperties, false)
+		const format = jsonSchemaFrom(request)
+		assert.equal(format.strict, true)
+		assert.deepEqual(format.schema.required, ['candidates'])
+		assert.equal(format.schema.additionalProperties, false)
 	})
 
 	it('does not read configuration or call the client for missing or blank keys', async () => {
@@ -132,8 +237,8 @@ describe('attachment and business output safeguards', () => {
 			{ filename: 'card.png', kind: 'png', mimeType: 'image/png', base64: 'aW1hZ2U=', byteLength: 5 },
 		])
 		assert.ok(parts.some((part) => part.type === 'input_text' && part.text.includes('synthetic menu text')))
-		assert.ok(parts.some((part) => part.type === 'input_file' && part.filename === 'menu.pdf' && part.file_data === 'JVBERiQ='))
-		assert.ok(parts.some((part) => part.type === 'input_image' && part.image_url.startsWith('data:image/png;base64,')))
+		assert.ok(parts.some((part) => part.type === 'input_file' && part.filename === 'menu.pdf' && part.file_data === 'data:application/pdf;base64,JVBERiQ='))
+		assert.ok(parts.some((part) => part.type === 'input_image' && typeof part.image_url === 'string' && part.image_url.startsWith('data:image/png;base64,')))
 		assert.equal(parts.filter((part) => part.type === 'input_file').length, 1)
 	})
 
@@ -144,7 +249,7 @@ describe('attachment and business output safeguards', () => {
 		])
 		const image = parts.find((part) => part.type === 'input_image')
 		assert.equal(image?.type, 'input_image')
-		if (image?.type === 'input_image') assert.match(image.image_url, /^data:image\/png;base64,/)
+		if (image?.type === 'input_image' && typeof image.image_url === 'string') assert.match(image.image_url, /^data:image\/png;base64,/)
 	})
 
 	it('preserves all 15 candidate fields and rejects non-allowlisted Card Setup URLs', () => {
@@ -185,5 +290,175 @@ describe('beamioAction response contract', () => {
 		assert.deepEqual(beamioActionMissingKeyResult(), { status: 503, body: { error: 'AI service unavailable: OPENAI_API_KEY not configured' } })
 		assert.deepEqual(beamioActionUpstreamErrorResult('temporary failure'), { status: 502, body: { error: 'temporary failure' } })
 		assert.deepEqual(beamioActionUpstreamErrorResult('failed sk-test-REDACTME'), { status: 502, body: { error: 'failed [redacted]' } })
+	})
+})
+
+describe('injected production HTTP routes', () => {
+	it('runs lookup attachments through the registered route, uses its strict schema, and returns existing degraded status on failures', async () => {
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		try {
+			const success = await server.post('/onboardingBusinessLookup', { files: pdfUpload() })
+			assert.equal(success.status, 200)
+			assert.deepEqual(success.body, { ok: true, candidates: [] })
+			const lookupRequest = server.requests.at(-1)
+			assert.equal(lookupRequest?.model, OPENAI_LIGHT_MODEL)
+			const lookupFormat = jsonSchemaFrom(lookupRequest)
+			assert.equal(lookupFormat.strict, true)
+			assert.equal(lookupFormat.schema.additionalProperties, false)
+			assert.ok(Array.isArray(lookupFormat.schema.required) && lookupFormat.schema.required.includes('candidates'))
+			const lookupMessage = Array.isArray(lookupRequest?.input)
+				? lookupRequest.input.find((item) => 'content' in item && 'role' in item && item.role === 'user')
+				: undefined
+			const lookupContent = lookupMessage && 'content' in lookupMessage ? lookupMessage.content : undefined
+			assert.ok(Array.isArray(lookupContent))
+			assert.ok(lookupContent.some((part) => 'type' in part && part.type === 'input_file' && part.file_data === `data:application/pdf;base64,${pdfUpload()[0].dataBase64}`))
+
+			server.setKey(undefined)
+			assert.deepEqual(await server.post('/onboardingBusinessLookup', { files: pdfUpload() }), {
+				status: 200, body: { ok: false, error: 'ai_unavailable' },
+			})
+			server.setKey('sk-test-REDACTME')
+			server.setResponse(async () => { const error = new Error('upstream timed out'); error.name = 'AbortError'; throw error })
+			assert.deepEqual(await server.post('/onboardingBusinessLookup', { files: pdfUpload() }), {
+				status: 200, body: { ok: false, error: 'ai_unavailable' },
+			})
+			server.setResponse(async () => { const error = new Error('bad gateway'); Object.assign(error, { status: 502, code: 'upstream_error' }); throw error })
+			assert.deepEqual(await server.post('/onboardingBusinessLookup', { files: pdfUpload() }), {
+				status: 200, body: { ok: false, error: 'ai_unavailable' },
+			})
+
+			server.setResponse(async () => '{"candidates":[]}')
+			for (let index = 0; index < 10; index++) {
+				const limited = await server.post('/onboardingBusinessLookup', { files: pdfUpload() }, 'lookup-route-limit-ip')
+				assert.equal(limited.status, 200)
+			}
+			assert.deepEqual(await server.post('/onboardingBusinessLookup', { files: pdfUpload() }, 'lookup-route-limit-ip'), {
+				status: 429, body: { ok: false, error: 'rate_limited' },
+			})
+		} finally {
+			await server.close()
+		}
+	})
+
+	it('routes DOCX text, rejects empty DOCX without treating it as an image, and sends image detail explicitly', async () => {
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		try {
+			const docx = storedZipEntry('word/document.xml', '<w:document><w:body><w:p><w:r><w:t>Synthetic menu</w:t></w:r></w:p></w:body></w:document>')
+			const textResult = await server.post('/onboardingBusinessLookup', {
+				files: [{ filename: 'menu.docx', dataBase64: docx.toString('base64') }],
+			})
+			assert.equal(textResult.status, 200)
+			const docxRequest = server.requests.at(-1)
+			const docxMessage = Array.isArray(docxRequest?.input)
+				? docxRequest.input.find((item) => 'content' in item && 'role' in item && item.role === 'user')
+				: undefined
+			const docxContent = docxMessage && 'content' in docxMessage ? docxMessage.content : undefined
+			assert.ok(Array.isArray(docxContent))
+			assert.ok(docxContent.some((part) => 'type' in part && part.type === 'input_text' && 'text' in part && part.text.includes('Synthetic menu')))
+			assert.equal(docxContent.some((part) => 'type' in part && part.type === 'input_image'), false)
+
+			const emptyDocx = storedZipEntry('word/document.xml', '<w:document></w:document>')
+			const beforeEmpty = server.requests.length
+			assert.deepEqual(await server.post('/onboardingBusinessLookup', {
+				files: [{ filename: 'empty.docx', dataBase64: emptyDocx.toString('base64') }],
+			}), { status: 400, body: { ok: false, error: 'file_invalid' } })
+			assert.equal(server.requests.length, beforeEmpty)
+
+			const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/WuoAAAAASUVORK5CYII='
+			const imageResult = await server.post('/onboardingBusinessLookup', {
+				files: [{ filename: 'card.png', dataBase64: png }],
+			})
+			assert.equal(imageResult.status, 200)
+			const imageRequest = server.requests.at(-1)
+			const imageMessage = Array.isArray(imageRequest?.input)
+				? imageRequest.input.find((item) => 'content' in item && 'role' in item && item.role === 'user')
+				: undefined
+			const imageContent = imageMessage && 'content' in imageMessage ? imageMessage.content : undefined
+			assert.ok(Array.isArray(imageContent))
+			assert.ok(imageContent.some((part) => 'type' in part && part.type === 'input_image' && part.detail === 'auto'))
+		} finally {
+			await server.close()
+		}
+	})
+
+	it('runs Card Setup through its route for success, no key, timeout, upstream error, schema, and local rate limit', async () => {
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		try {
+			server.setResponse(async () => '{"logoUrl":"","backgroundUrl":"","brandColor":"#112233","discoverCopy":"Synthetic copy"}')
+			const body = { name: 'Synthetic Cafe' }
+			const success = await server.post('/onboardingBusinessCardSetup', body)
+			assert.equal(success.status, 200)
+			assert.deepEqual(success.body, { ok: true, logoUrl: '', backgroundUrl: '', brandColor: '#112233', discoverCopy: 'Synthetic copy' })
+			const setupRequest = server.requests.at(-1)
+			assert.equal(setupRequest?.model, OPENAI_LIGHT_MODEL)
+			const setupFormat = jsonSchemaFrom(setupRequest)
+			assert.equal(setupFormat.strict, true)
+			assert.equal(setupFormat.schema.additionalProperties, false)
+
+			server.setKey(undefined)
+			assert.deepEqual(await server.post('/onboardingBusinessCardSetup', body), {
+				status: 200, body: { ok: false, error: 'ai_unavailable' },
+			})
+			server.setKey('sk-test-REDACTME')
+			server.setResponse(async () => { const error = new Error('upstream timed out'); error.name = 'AbortError'; throw error })
+			assert.deepEqual(await server.post('/onboardingBusinessCardSetup', body), {
+				status: 200, body: { ok: false, error: 'ai_unavailable' },
+			})
+			server.setResponse(async () => { const error = new Error('quota failed'); Object.assign(error, { status: 429, code: 'rate_limit_exceeded' }); throw error })
+			assert.deepEqual(await server.post('/onboardingBusinessCardSetup', body), {
+				status: 200, body: { ok: false, error: 'ai_unavailable' },
+			})
+
+			server.setResponse(async () => '{"logoUrl":"","backgroundUrl":"","brandColor":"","discoverCopy":""}')
+			for (let index = 0; index < 5; index++) {
+				assert.equal((await server.post('/onboardingBusinessCardSetup', body, 'card-route-limit-ip')).status, 200)
+			}
+			assert.deepEqual(await server.post('/onboardingBusinessCardSetup', body, 'card-route-limit-ip'), {
+				status: 429, body: { ok: false, error: 'rate_limited' },
+			})
+		} finally {
+			await server.close()
+		}
+	})
+
+	it('runs the wallet assistant HTTP route with strict schema, preserves params:null, and covers 503, timeout, 429, and safe errors', async () => {
+		const server = await createRouteTestServer(beamioRouteRegistrar)
+		try {
+			server.setResponse(async () => '{"type":"custom-ui","params":null}')
+			const success = await server.post('/ai/beamioAction', { userText: 'show balance' })
+			assert.deepEqual(success, { status: 200, body: { action: { type: 'custom-ui', params: null } } })
+			const actionRequest = server.requests.at(-1)
+			assert.equal(actionRequest?.model, OPENAI_LIGHT_MODEL)
+			const actionFormat = jsonSchemaFrom(actionRequest)
+			assert.equal(actionFormat.strict, true)
+			assert.deepEqual(actionFormat.schema.required, ['type', 'params'])
+			assert.ok(isRecord(actionFormat.schema.properties))
+			const actionParams = actionFormat.schema.properties.params
+			assert.ok(isRecord(actionParams))
+			assert.ok(Array.isArray(actionParams.anyOf) && actionParams.anyOf.some((entry) => isRecord(entry) && entry.type === 'null'))
+			const actionType = actionFormat.schema.properties.type
+			assert.ok(isRecord(actionType))
+			assert.ok(Array.isArray(actionType.enum) && actionType.enum.includes('custom-ui'))
+
+			server.setKey(undefined)
+			assert.deepEqual(await server.post('/ai/beamioAction', { userText: 'show balance' }), {
+				status: 503, body: { error: 'AI service unavailable: OPENAI_API_KEY not configured' },
+			})
+			server.setKey('sk-test-REDACTME')
+			server.setResponse(async () => { const error = new Error('upstream timed out'); error.name = 'AbortError'; throw error })
+			assert.deepEqual(await server.post('/ai/beamioAction', { userText: 'show balance' }), {
+				status: 502, body: { error: 'upstream timed out' },
+			})
+			server.setResponse(async () => { const error = new Error(`upstream failed sk-test-REDACTME ${'x'.repeat(400)}`); Object.assign(error, { status: 429, code: 'rate_limit_exceeded' }); throw error })
+			const upstreamError = await server.post('/ai/beamioAction', { userText: 'show balance' })
+			assert.equal(upstreamError.status, 502)
+			assert.equal((upstreamError.body.error as string).length <= 280, true)
+			assert.doesNotMatch(upstreamError.body.error as string, /sk-test-REDACTME/)
+			assert.deepEqual(await server.post('/ai/beamioAction', { userText: ' ' }), {
+				status: 400, body: { error: 'Missing or invalid userText' },
+			})
+		} finally {
+			await server.close()
+		}
 	})
 })

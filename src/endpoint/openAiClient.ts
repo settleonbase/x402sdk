@@ -13,25 +13,8 @@ export type OpenAiSchema = {
 	[key: string]: unknown
 }
 
-export type OpenAiContentPart =
-	| { type: 'input_text'; text: string }
-	| { type: 'input_image'; image_url: string; detail?: 'auto' | 'low' | 'high' }
-	| { type: 'input_file'; filename: string; file_data: string; detail?: 'auto' | 'low' | 'high' }
-
-export type OpenAiRequest = {
-	model: string
-	input: string | Array<{ role: 'user' | 'assistant' | 'system'; content: string | OpenAiContentPart[] }>
-	store: false
-	tools?: Array<{ type: 'web_search'; search_context_size: 'low' | 'medium' | 'high' }>
-	text?: {
-		format: {
-			type: 'json_schema'
-			name: string
-			strict: true
-			schema: OpenAiSchema
-		}
-	}
-}
+export type OpenAiContentPart = OpenAI.Responses.ResponseInputContent
+export type OpenAiRequest = OpenAI.Responses.ResponseCreateParamsNonStreaming
 
 export type OpenAiResponse = { output_text?: string | null }
 export type OpenAiCreateResponse = (
@@ -92,7 +75,7 @@ function isTerminalCredentialError(details: { statusCode?: number; code?: string
 function defaultCreateResponse(apiKey: string): OpenAiCreateResponse {
 	const client = new OpenAI({ apiKey, baseURL: OPENAI_API_BASE_URL, maxRetries: 0 })
 	return async (request, options) => {
-		const response = await client.responses.create(request as OpenAI.Responses.ResponseCreateParamsNonStreaming, {
+		const response = await client.responses.create(request, {
 			timeout: options.timeout,
 			maxRetries: options.maxRetries,
 		})
@@ -183,7 +166,109 @@ export function createOpenAiClient(options: OpenAiClientOptions = {}) {
 	}
 }
 
-export const onboardingOpenAiClient = createOpenAiClient()
+export type OpenAiClient = ReturnType<typeof createOpenAiClient>
+
+const defaultOpenAiClient = createOpenAiClient()
+const openAiClientContext = new AsyncLocalStorage<OpenAiClient>()
+
+export function withOpenAiClient<T>(client: OpenAiClient, run: () => Promise<T>): Promise<T> {
+	return openAiClientContext.run(client, run)
+}
+
+export const onboardingOpenAiClient: OpenAiClient = {
+	hasApiKey: () => (openAiClientContext.getStore() ?? defaultOpenAiClient).hasApiKey(),
+	generateText: (input) => (openAiClientContext.getStore() ?? defaultOpenAiClient).generateText(input),
+	generateJson: (input) => (openAiClientContext.getStore() ?? defaultOpenAiClient).generateJson(input),
+}
+
+const BEAMIO_ACTION_TYPES = [
+	'pay', 'request', 'cashcode', 'fuel', 'balance', 'history', 'contact', 'add-usdc', 'card-topup', 'text',
+	'custom-ui', 'edit-profile', 'send-chat', 'generate-avatar-image',
+] as const
+
+const nullable = (schema: Record<string, unknown>) => ({ anyOf: [schema, { type: 'null' }] })
+const nullableString = nullable({ type: 'string' })
+const nullableNumber = nullable({ type: 'number' })
+const uiPropNames = ['title', 'subtitle', 'content', 'size', 'label', 'action', 'href', 'actionType', 'gap', 'height', 'actionParams']
+const uiPropsSchema = {
+	type: 'object',
+	properties: {
+		title: nullableString,
+		subtitle: nullableString,
+		content: nullableString,
+		size: nullableString,
+		label: nullableString,
+		action: nullableString,
+		href: nullableString,
+		actionType: nullableString,
+		gap: nullableNumber,
+		height: nullableNumber,
+		actionParams: nullable({
+			type: 'object',
+			properties: {
+				to: nullableString, amount: nullableNumber, currency: nullableString, note: nullableString,
+				content: nullableString, text: nullableString, query: nullableString, limit: nullableNumber, prompt: nullableString,
+			},
+			required: ['to', 'amount', 'currency', 'note', 'content', 'text', 'query', 'limit', 'prompt'],
+			additionalProperties: false,
+		}),
+	},
+	required: uiPropNames,
+	additionalProperties: false,
+}
+const uiNodeSchema = {
+	type: 'object',
+	properties: {
+		type: { type: 'string' },
+		props: nullable(uiPropsSchema),
+		children: nullable({ type: 'array', items: { $ref: '#/$defs/uiNode' } }),
+	},
+	required: ['type', 'props', 'children'],
+	additionalProperties: false,
+}
+
+export const BEAMIO_ACTION_SCHEMA: OpenAiSchema = {
+	type: 'object',
+	$defs: { uiNode: uiNodeSchema },
+	properties: {
+		type: { type: 'string', enum: [...BEAMIO_ACTION_TYPES] },
+		params: {
+			anyOf: [
+				{ type: 'null' },
+				{
+					type: 'object',
+					properties: {
+						to: nullableString,
+						amount: nullableNumber,
+						currency: nullable({ type: 'string', enum: ['USD', 'USDC', 'CAD', 'JPY', 'CNY', 'HKD', 'EUR', 'SGD', 'TWD'] }),
+						note: nullableString,
+						content: nullableString,
+						text: nullableString,
+						firstName: nullableString,
+						lastName: nullableString,
+						avatarSeed: nullableString,
+						mode: nullable({ type: 'string', enum: ['create', 'redeem'] }),
+						query: nullableString,
+						action: nullable({ type: 'string', enum: ['view', 'pay', 'chat'] }),
+						cardId: nullableString,
+						limit: nullableNumber,
+						prompt: nullableString,
+						ui: nullable({
+							type: 'object',
+							properties: { schema: { type: 'string' }, root: nullable({ $ref: '#/$defs/uiNode' }) },
+							required: ['schema', 'root'],
+							additionalProperties: false,
+						}),
+					},
+					required: ['to', 'amount', 'currency', 'note', 'content', 'text', 'firstName', 'lastName', 'avatarSeed', 'mode', 'query', 'action', 'cardId', 'limit', 'prompt', 'ui'],
+					additionalProperties: false,
+				},
+			],
+		},
+	},
+	required: ['type', 'params'],
+	additionalProperties: false,
+}
 
 export function beamioActionResult(text: string):
 	| { status: 200; body: { action: Record<string, unknown> } }
@@ -195,10 +280,15 @@ export function beamioActionResult(text: string):
 	} catch {
 		return { status: 502, body: { error: 'Invalid JSON from AI' } }
 	}
-	if (!action || typeof action.type !== 'string' || typeof action.params !== 'object') {
+	if (
+		!action ||
+		typeof action.type !== 'string' ||
+		!(BEAMIO_ACTION_TYPES as readonly string[]).includes(action.type) ||
+		!(action.params === null || (typeof action.params === 'object' && !Array.isArray(action.params)))
+	) {
 		return { status: 502, body: { error: 'Invalid action structure from AI' } }
 	}
-	if (action.type === 'custom-ui') {
+	if (action.type === 'custom-ui' && action.params) {
 		const params = action.params as Record<string, unknown>
 		const ui = params.ui as Record<string, unknown> | undefined
 		const root = ui?.root
@@ -229,5 +319,6 @@ export function beamioActionUpstreamErrorResult(error: string): { status: 502; b
 	const safeError = (error || 'AI request failed')
 		.replace(/sk-[A-Za-z0-9_-]{6,}/g, '[redacted]')
 		.replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+		.slice(0, 280)
 	return { status: 502, body: { error: safeError } }
 }

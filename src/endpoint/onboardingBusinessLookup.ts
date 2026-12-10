@@ -12,7 +12,7 @@ import {
 } from './onboardingLookupFiles'
 import { isStealthChallengeHtml, STEALTH_BROWSER_UA } from './stealthBrowserChallenge'
 import { fetchHtmlViaStealthBrowser } from './stealthBrowserClient'
-import { OPENAI_LIGHT_MODEL, OPENAI_SEARCH_MODEL, onboardingOpenAiClient, parseOpenAiCandidatesText, withOpenAiBudget, type OpenAiContentPart, type OpenAiResult } from './openAiClient'
+import { OPENAI_LIGHT_MODEL, OPENAI_SEARCH_MODEL, onboardingOpenAiClient, parseOpenAiCandidatesText, withOpenAiBudget, withOpenAiClient, type OpenAiContentPart, type OpenAiResult } from './openAiClient'
 
 const CHANNELS = ['physical', 'digital', 'app'] as const
 const PHYSICAL_CATS = [
@@ -2591,17 +2591,17 @@ Rules:
 export async function buildOpenAiAttachmentParts(files: ParsedOnboardingLookupFile[]): Promise<OpenAiContentPart[]> {
 	const parts: OpenAiContentPart[] = []
 	for (const file of files) {
-		if (file.kind === 'docx' && file.text) {
-			parts.push({ type: 'input_text', text: `Attached Word file ${file.filename}:\n${file.text}` })
+		if (file.kind === 'docx') {
+			if (file.text?.trim()) parts.push({ type: 'input_text', text: `Attached Word file ${file.filename}:\n${file.text}` })
 		} else if (file.kind === 'pdf') {
-			parts.push({ type: 'input_file', filename: file.filename, file_data: file.base64 })
+			parts.push({ type: 'input_file', filename: file.filename, file_data: `data:application/pdf;base64,${file.base64}` })
 			parts.push({ type: 'input_text', text: `Attached PDF file: ${file.filename}` })
 		} else if (file.kind === 'gif') {
 			const png = await sharp(Buffer.from(file.base64, 'base64'), { animated: false }).png().toBuffer()
-			parts.push({ type: 'input_image', image_url: `data:image/png;base64,${png.toString('base64')}` })
+			parts.push({ type: 'input_image', detail: 'auto', image_url: `data:image/png;base64,${png.toString('base64')}` })
 			parts.push({ type: 'input_text', text: `Attached image file: ${file.filename} (converted to PNG)` })
 		} else {
-			parts.push({ type: 'input_image', image_url: `data:${file.mimeType};base64,${file.base64}` })
+			parts.push({ type: 'input_image', detail: 'auto', image_url: `data:${file.mimeType};base64,${file.base64}` })
 			parts.push({ type: 'input_text', text: `Attached image file: ${file.filename}` })
 		}
 	}
