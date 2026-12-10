@@ -14,7 +14,7 @@ import {
 	signRegistry, validChild, verifyRegistry, type KeyArray, type RegistryBody, type RegistryFile, type WalletAllocation,
 } from './registry'
 
-/** Optional external generation anchor. When omitted (production `.77`), the signed registry.json is the sole authority (C4 P8). */
+/** Optional external generation anchor. When omitted, the signed registry.json is the sole authority. */
 export type AllocationConfig = {
 	anchorFile?: string
 	/** Override the Linux flock for unit tests / macOS. Production leaves this unset. */

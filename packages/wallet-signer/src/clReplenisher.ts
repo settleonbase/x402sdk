@@ -12,7 +12,7 @@ export type ClReplenisherDeps = {
 	pool: ClSignerPool
 	/** Throws POLICY_DENIED with reason stop when Claim STOP is active. */
 	checkEnrollment(): Promise<void>
-	/** True while C2 fixed PM lock is held (retire in progress). */
+	/** True while the fixed PM lock is held (retirement in progress). */
 	pmLockActive(): boolean
 	/** Retry held cluster gas funding when an enrollment is waiting for its first top-up. */
 	retryFundPending(): void

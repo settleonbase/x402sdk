@@ -127,7 +127,7 @@ export class SignerService {
 	private readonly clAdmission?: ClAdmission
 	private readonly clPool?: ClSignerPool
 	private clReplenisher?: ClReplenisher
-	/** Opens deferred CL payment listeners once usableCount ≥ minWallets (P1). */
+	/** Opens deferred CL payment listeners once usableCount ≥ minWallets. */
 	private clListenerOpener?: () => void
 	private clListenersOpened = false
 	private clWorker?: ReturnType<typeof setInterval>
@@ -273,7 +273,7 @@ export class SignerService {
 				onActive: (address) => this.admitClWallet(address),
 				checkEnrollment,
 				canManage: () => {
-					// isListening is intentionally not required: cold-start defers CL listeners until minWallets (P1).
+					// isListening is intentionally not required: cold-start defers CL listeners until minWallets.
 					// Payment dispatch still gates on isListening separately.
 					if (!this.guardedClIngress || !this.clAdmission || this.state !== 'unlocked' || this.config.claimStopObservation?.client !== pool.client ||
 						this.config.claimStopObservation.array !== pool.keyArray || this.config.claimStopObservation.chainId !== CL_CHAIN_ID) return false
@@ -761,7 +761,7 @@ export class SignerService {
 	private withActiveArrayWallet<T>(array: string, address: string, sign: () => T): T {
 		if (!this.walletBelongsToLine(array,address,false)) throw denied('address is not an active wallet of this signing line')
 		if (array === 'PM') return sign()
-		// V1 and V2 both verify through the shared registry lock. No external anchorFile is required (C4 P8).
+		// Both registry formats verify through the shared registry lock. No external anchorFile is required.
 		return this.walletAllocator.withCurrentRegistry((file) => {
 			const actual = file.arrays.find((entry) => entry.name === array && entry.status === 'active')
 			if (!actual?.addresses.includes(getAddress(address))) throw denied('address is no longer active in the current signing line')
@@ -1826,7 +1826,7 @@ export class SignerService {
 		this.clListenerOpener = opener
 	}
 
-	/** Opens deferred CL payment listeners once (P1). Safe to call repeatedly. */
+	/** Opens deferred CL payment listeners once. Safe to call repeatedly. */
 	openClListeners(): void {
 		if (this.clListenersOpened) return
 		this.clListenersOpened = true
