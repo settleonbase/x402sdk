@@ -14,6 +14,8 @@ export type ClReplenisherDeps = {
 	checkEnrollment(): Promise<void>
 	/** True while C2 fixed PM lock is held (retire in progress). */
 	pmLockActive(): boolean
+	/** Retry held cluster gas funding when an enrollment is waiting for its first top-up. */
+	retryFundPending(): void
 	/** Open deferred CL payment listeners once (idempotent). */
 	openClListeners(): void
 	/** Reconcile uncertain/sent/pending PM grants for pool members; never signs. */
@@ -56,12 +58,15 @@ export class ClReplenisher {
 	start(): void {
 		if (this.running) return
 		this.running = true
-		this.readyLocked = false
+		if (this.readyLocked) {
+			this.setState('ready', null)
+			return
+		}
 		this.state = 'checking'
 		this.waitReason = null
 		this.startedAt = this.now()
 		this.lastStaleAlertAt = 0
-		// Always tick once so STOP / PM-lock gate enterReady (P2). Do not open listeners from usableCount alone.
+		// Recheck readiness before applying gates that matter only while replenishment is needed.
 		this.schedule(0)
 	}
 
@@ -147,6 +152,20 @@ export class ClReplenisher {
 	}
 
 	private async stepOnce(): Promise<void> {
+		try { this.deps.pool.verifyRegistryHistory() }
+		catch {
+			this.setState('blocked', 'registry-rollback-detected')
+			return
+		}
+		if (!this.deps.pool.grantScopeValid()) {
+			this.setState('blocked', 'authorization-scope')
+			return
+		}
+		if (!this.deps.pool.factsPending() && this.deps.pool.usableCount() >= this.deps.pool.config.minWallets) {
+			this.enterReady()
+			return
+		}
+
 		if (this.deps.pmLockActive()) {
 			this.setState('waiting', 'pm-lock')
 			return
@@ -214,7 +233,10 @@ export class ClReplenisher {
 			return
 		}
 		if (next.kind === 'wait') {
-			if (next.reason === 'fund-pending') this.setState('waiting', 'fund-pending')
+			if (next.reason === 'fund-pending') {
+				this.deps.retryFundPending()
+				this.setState('waiting', 'fund-pending')
+			}
 			else if (next.reason === 'pm-short') this.setState('blocked', 'pm-short')
 			else if (next.reason === 'at-max-wallets') this.setState('blocked', 'at-max-wallets')
 			else if (next.reason === 'at-min-wallets') this.enterReady()

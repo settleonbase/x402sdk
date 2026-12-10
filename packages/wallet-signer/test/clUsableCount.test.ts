@@ -110,3 +110,17 @@ test('advanceReplenish returns at-min-wallets wait when already usable enough', 
 		f.cleanup()
 	}
 })
+
+test('pending balance fact waits before reserve even below maxWallets', async () => {
+	const roles = { [A.toLowerCase()]: { admin: true, redeem: true, balance: FUNDED } }
+	const f = pool([A], roles, 2)
+	try {
+		await f.pool.isRedeemAdmin(A)
+		await f.pool.readAdmin(A)
+		assert.equal(f.pool.factsPending(), true)
+		assert.deepEqual(await f.pool.advanceReplenish(), { kind: 'wait', reason: 'admin-read' })
+		assert.equal(f.pool.usableCount(), 0)
+	} finally {
+		f.cleanup()
+	}
+})

@@ -44,7 +44,7 @@ import { TxManager, verifiedClWithdrawGasRefusal, type SendRequest, type SendRes
 import { TypedDataReplayLog, resolveTypedDataNonce } from './typedDataReplay'
 import { openVault, readVaultFile } from './vault'
 
-import { assertClaimBackgroundNotStopped, assertClaimStopActive, openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
+import { assertClaimStopActive, openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { ClReplenisher } from './clReplenisher'
 import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
@@ -204,28 +204,31 @@ export class SignerService {
 				if (!arr || !arr.chains.includes(CL_CHAIN_ID)) throw denied('CL signing wallet array is not available')
 				return arr
 			}
-			// Pool/replenish STOP gate: read the shared projection only. Do not open a withdraw transport lease
-			// (openClStop), so withdraw-path fixtures cannot clear enrollment STOP or steal observation slots.
+			// Pool and manual enrollment steps require the full live Claim STOP observation.
 			const checkEnrollment = async () => {
-				const observation = this.config.claimStopObservation
-				if (this.config.clScopeStop !== true || !observation) {
-					throw denied('CL STOP observation is unavailable', { reason: 'stop', clFailureKind: 'STOP' })
-				}
-				assertClaimBackgroundNotStopped(
-					{ client: pool.client, array: pool.keyArray, chainId: CL_CHAIN_ID, idempotencyKey: 'vdr-settle:cl-pool-stop-check' },
-					observation,
-				)
+				const lease = this.openClStop({
+					client: 'cl-pool-redeem-admin', array: 'PM', chainId: CL_CHAIN_ID, to: pool.contract,
+					idempotencyKey: 'cl-redeem-admin:' + CL_CHAIN_ID + ':' + pool.contract.toLowerCase() + ':stop-check',
+					method: 'clPool.addRedeemAdmin',
+				})
+				try { await lease.recheck() }
+				finally { lease.close() }
 			}
 
 			this.clPool = new ClSignerPool(pool, join(config.dataDir, 'cl-wallet-pool.jsonl'), {
 				registry: activeArray,
+				registryEvidence: () => {
+					if (!this.registry) throw denied('CL registry evidence is unavailable')
+					return this.registry
+				},
 				derive: (account, child) => this.mutable().hd.address(account,child),
 				reserve: (account,position,legacyAddress) => this.clStop.withWork(CL_SCOPE, async (work) => {
 					if (!work) throw denied('CL wallet occupation requires the live stop scope')
 					await checkEnrollment()
 					const { hd } = this.mutable()
 					const requestId = 'cl:'+account+':'+position
-					const issued = this.walletAllocator.reserve(requestId,{operation:'cl',name:pool.keyArray,account,position,...(legacyAddress === undefined ? {} : { legacyAddress })},hd,this.keyring)
+					const safeChildren = legacyAddress === undefined ? await this.findSafeChildren(account,hd) : undefined
+					const issued = this.walletAllocator.reserve(requestId,{operation:'cl',name:pool.keyArray,account,position,...(legacyAddress === undefined ? {} : { legacyAddress })},hd,this.keyring,safeChildren)
 					this.applyRegistry(issued.file,'cl.pool.reserve',pool.keyArray)
 					return { requestId,...issued.result.members[0]! }
 				}),
@@ -287,6 +290,7 @@ export class SignerService {
 				pool: this.clPool,
 				checkEnrollment,
 				pmLockActive: () => this.txm.fixedPmLockActive(PM_REWARD_LIB_FROM),
+				retryFundPending: () => this.gasKeeper.retryClusterHoldsNow(),
 				openClListeners: () => this.openClListeners(),
 				reconcilePending: () => this.reconcileClPendingGrants(),
 				audit: (event) => this.audit.write(event as never),
@@ -409,6 +413,9 @@ export class SignerService {
 			saveRegistry(this.p.registry, reg)
 			this.registry = reg
 		}
+		reg = this.walletAllocator.initialize(hd)
+		this.keyring.load(hd,reg)
+		this.registry = reg
 		this.hd = hd
 		this.pmAddress = getAddress(reg.pm)
 		this.state = 'unlocked'
@@ -420,8 +427,12 @@ export class SignerService {
 		if (this.config.gasKeeper.enabled) this.gasKeeper.start()
 		// Unlock is a one-time event for the cluster: each member is read once and held top-ups get one attempt.
 		this.syncClWallets()
-		if (this.clReplenisher) this.clReplenisher.start()
-		else this.audit.write({ event: 'line.minWallets:not-configured' })
+		const activeSigningLines = reg.arrays.filter((array) => array.status === 'active' && array.name !== 'PM')
+		for (const array of activeSigningLines) {
+			if (this.clPool?.managesArray(array.name)) continue
+			this.audit.write({ event: 'line.minWallets:not-configured', array: array.name })
+		}
+		this.clReplenisher?.start()
 		return this.fingerprint()
 	}
 
@@ -715,6 +726,26 @@ export class SignerService {
 
 	private registrySet(): Set<string> {
 		return new Set((this.registry?.arrays ?? []).filter((a) => a.status === 'active').flatMap((a) => a.addresses.map((x) => x.toLowerCase())))
+	}
+
+	private async findSafeChildren(account: number, hd: HdRoot): Promise<number[]> {
+		const candidates = this.walletAllocator.nextChildWindow(hd,16)
+		const provider = this.txm.provider(CL_CHAIN_ID)
+		for (const child of candidates) {
+			const address = hd.address(account,child)
+			const [nonce, code, balance] = await Promise.all([
+				provider.send('eth_getTransactionCount',[address,'latest']),
+				provider.send('eth_getCode',[address,'latest']),
+				provider.send('eth_getBalance',[address,'latest']),
+			])
+			if (typeof nonce !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(nonce) ||
+				typeof code !== 'string' || !/^0x(?:[0-9a-f]{2})*$/i.test(code) ||
+				typeof balance !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(balance)) {
+				throw denied('CL child occupation probe returned an invalid response')
+			}
+			if (BigInt(nonce) === 0n && code === '0x' && BigInt(balance) === 0n) return [child]
+		}
+		throw denied('CL safe child probe window is exhausted or unavailable')
 	}
 
 	private walletBelongsToLine(array: string, address: string, recovery: boolean): boolean {

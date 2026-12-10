@@ -7,6 +7,9 @@ import type { ClReplenishAdvance, ClSignerPool } from '../src/clSignerPool'
 type FakePool = {
 	config: { minWallets: number }
 	usable: number
+	factsPending(): boolean
+	grantScopeValid(): boolean
+	verifyRegistryHistory(): void
 	advance: ClReplenishAdvance | (() => Promise<ClReplenishAdvance>) | Error
 	usableCount(): number
 	advanceReplenish(): Promise<ClReplenishAdvance>
@@ -16,6 +19,9 @@ function fakePool(minWallets: number, usable: number, advance: FakePool['advance
 	const pool: FakePool = {
 		config: { minWallets },
 		usable,
+		factsPending: () => false,
+		grantScopeValid: () => true,
+		verifyRegistryHistory: () => undefined,
 		advance,
 		usableCount() { return this.usable },
 		async advanceReplenish() {
@@ -43,6 +49,7 @@ function harness(overrides: Partial<{
 	const alerts: Array<{ level: string; code: string }> = []
 	let opened = 0
 	let checkCalls = 0
+	let retryCalls = 0
 	const deps: ClReplenisherDeps = {
 		pool: pool as unknown as ClSignerPool,
 		checkEnrollment: async () => {
@@ -50,6 +57,7 @@ function harness(overrides: Partial<{
 			if (overrides.stop) throw stopDenied()
 		},
 		pmLockActive: () => overrides.pmLock === true,
+		retryFundPending: () => { retryCalls += 1 },
 		openClListeners: () => { opened += 1 },
 		reconcilePending: overrides.reconcile ?? (async () => undefined),
 		audit: (event) => { audits.push(String(event.event)) },
@@ -57,7 +65,7 @@ function harness(overrides: Partial<{
 		intervalMs: overrides.intervalMs ?? 5,
 	}
 	const replenisher = new ClReplenisher(deps)
-	return { replenisher, pool, audits, alerts, opened: () => opened, checkCalls: () => checkCalls }
+	return { replenisher, pool, audits, alerts, opened: () => opened, checkCalls: () => checkCalls, retryCalls: () => retryCalls }
 }
 
 function waitUntil(check: () => boolean, ms = 2_000): Promise<void> {
@@ -72,8 +80,8 @@ function waitUntil(check: () => boolean, ms = 2_000): Promise<void> {
 	})
 }
 
-test('ClReplenisher: already at minWallets opens listeners once and locks ready', async () => {
-	const h = harness({ pool: fakePool(2, 2) })
+test('ready pool opens listeners once even while STOP and PM lock are active', async () => {
+	const h = harness({ pool: fakePool(2, 2), stop: true, pmLock: true })
 	h.replenisher.start()
 	await waitUntil(() => h.replenisher.status().readyLocked)
 	assert.equal(h.opened(), 1)
@@ -84,7 +92,7 @@ test('ClReplenisher: already at minWallets opens listeners once and locks ready'
 	h.replenisher.stop()
 })
 
-test('ClReplenisher: STOP waits without advancing the pool', async () => {
+test('STOP waits without advancing an underfilled pool', async () => {
 	const advanceCalls: number[] = []
 	const pool = fakePool(2, 0, async () => {
 		advanceCalls.push(1)
@@ -100,7 +108,7 @@ test('ClReplenisher: STOP waits without advancing the pool', async () => {
 	h.replenisher.stop()
 })
 
-test('ClReplenisher: PM lock waits without calling enrollment', async () => {
+test('PM lock waits without calling enrollment for an underfilled pool', async () => {
 	const h = harness({ pool: fakePool(2, 0), pmLock: true, intervalMs: 20 })
 	h.replenisher.start()
 	await waitUntil(() => h.replenisher.status().state === 'waiting')
@@ -110,7 +118,7 @@ test('ClReplenisher: PM lock waits without calling enrollment', async () => {
 	h.replenisher.stop()
 })
 
-test('ClReplenisher: advance to minWallets then enter ready', async () => {
+test('advance to minWallets then enter ready', async () => {
 	const pool = fakePool(2, 1, async () => {
 		pool.usable = 2
 		return { kind: 'advanced' as const }
@@ -124,7 +132,27 @@ test('ClReplenisher: advance to minWallets then enter ready', async () => {
 	h.replenisher.stop()
 })
 
-test('ClReplenisher: blocked when advance returns at-max-wallets', async () => {
+test('fund-pending invokes the gas keeper retry hook', async () => {
+	const h = harness({ pool: fakePool(2, 0), intervalMs: 10 })
+	h.replenisher.start()
+	await waitUntil(() => h.retryCalls() > 0)
+	assert.equal(h.replenisher.status().waitReason, 'fund-pending')
+	h.replenisher.stop()
+})
+
+test('out-of-scope grant configuration blocks replenish with a critical alert', async () => {
+	const pool = fakePool(2, 0)
+	pool.grantScopeValid = () => false
+	const h = harness({ pool })
+	h.replenisher.start()
+	await waitUntil(() => h.replenisher.status().state === 'blocked')
+	assert.equal(h.replenisher.status().waitReason, 'authorization-scope')
+	assert.equal(h.checkCalls(), 0)
+	assert.ok(h.alerts.some((a) => a.level === 'critical' && a.code.includes('authorization-scope')))
+	h.replenisher.stop()
+})
+
+test('blocked when advance returns at-max-wallets', async () => {
 	const h = harness({
 		pool: fakePool(2, 0, { kind: 'blocked', reason: 'at-max-wallets' }),
 		intervalMs: 15,
@@ -137,7 +165,7 @@ test('ClReplenisher: blocked when advance returns at-max-wallets', async () => {
 	h.replenisher.stop()
 })
 
-test('ClReplenisher: stop clears timer while not ready', async () => {
+test('stop clears timer while not ready', async () => {
 	const h = harness({ pool: fakePool(2, 0), stop: true, intervalMs: 50 })
 	h.replenisher.start()
 	await waitUntil(() => h.replenisher.status().state === 'waiting')

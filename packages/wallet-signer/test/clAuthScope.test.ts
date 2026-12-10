@@ -32,22 +32,24 @@ function baseGrant(overrides: Partial<SendRequest> = {}): SendRequest {
 	}
 }
 
-test('P3 auth scope: fixed CL pool grant accepts gasLimit within 150000 and rejects above', () => {
+test('fixed CL pool grant accepts gasLimit within 150000 and rejects above', () => {
 	assert.equal(isFixedClPoolGrant(baseGrant({ gasLimit: 150_000n }), PM, CONTRACT), true)
 	assert.equal(isFixedClPoolGrant(baseGrant({ gasLimit: 150_001n }), PM, CONTRACT), false)
 	assert.equal(isFixedClPoolGrant(baseGrant({ maxGas: 150_001n }), PM, CONTRACT), false)
 })
 
-test('P3 auth scope: wrong selector, wrong contract, or non-pool HD target shape is refused', () => {
+test('wrong selector, contract, or non-pool HD target shape is refused', () => {
 	const other = Wallet.createRandom().address
 	assert.equal(isFixedClPoolGrant(baseGrant({ to: other }), PM, CONTRACT), false)
 	assert.equal(isFixedClPoolGrant(baseGrant({ data: '0xdeadbeef' }), PM, CONTRACT), false)
 	assert.equal(isFixedClPoolGrant(baseGrant({ value: 1n }), PM, CONTRACT), false)
 	assert.equal(isFixedClPoolGrant(baseGrant({ clPoolGrantCandidate: PM }), PM, CONTRACT), false)
+	assert.equal(isFixedClPoolGrant(baseGrant(), PM, other), false)
 })
 
-test('P3 auth scope: gas price must be present and positive for a fixed grant', () => {
+test('gas price must be present, positive, and within the configured cap', () => {
 	assert.equal(isFixedClPoolGrant(baseGrant({ maxGasPriceWei: undefined }), PM, CONTRACT), false)
 	assert.equal(isFixedClPoolGrant(baseGrant({ maxGasPriceWei: 0n }), PM, CONTRACT), false)
 	assert.equal(isFixedClPoolGrant(baseGrant({ maxGasPriceWei: 30_000_000n }), PM, CONTRACT), true)
+	assert.equal(isFixedClPoolGrant(baseGrant({ maxGasPriceWei: 30_000_001n }), PM, CONTRACT), false)
 })

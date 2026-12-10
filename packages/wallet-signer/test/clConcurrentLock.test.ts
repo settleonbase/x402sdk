@@ -1,42 +1,30 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { HdRoot } from '../src/hd'
+import { Keyring } from '../src/keyring'
+import { addArray, emptyRegistry, signRegistry } from '../src/registry'
+import { WalletAllocator, createProcessLocalLock } from '../src/walletAllocation'
 
-/**
- * Concurrent CL replenish vs oracle allocate must serialize on the same PM lock.
- * Measures that a second waiter observes lock wait time > 0 when the first holder
- * keeps the lock for a short exclusive section.
- */
-
-test('shared PM lock serializes CL replenish ahead of oracle allocate waiters', async () => {
-	let held = false
-	let waitMsObserved = 0
-	const lock = {
-		async withExclusive<T>(label: string, work: () => Promise<T> | T): Promise<T> {
-			const started = Date.now()
-			while (held) {
-				await new Promise((r) => setTimeout(r, 5))
-			}
-			waitMsObserved = Math.max(waitMsObserved, Date.now() - started)
-			held = true
-			try {
-				return await work()
-			} finally {
-				held = false
-			}
-		},
-	}
-
-	const clReplenish = lock.withExclusive('cl-replenish', async () => {
-		await new Promise((r) => setTimeout(r, 40))
-		return 'cl-done'
-	})
-	const oracleAllocate = (async () => {
-		await new Promise((r) => setTimeout(r, 5))
-		return lock.withExclusive('oracle-allocate', async () => 'oracle-done')
-	})()
-
-	const [cl, oracle] = await Promise.all([clReplenish, oracleAllocate])
-	assert.equal(cl, 'cl-done')
-	assert.equal(oracle, 'oracle-done')
-	assert.ok(waitMsObserved >= 20, `expected oracle waiter to observe lock wait, got ${waitMsObserved}ms`)
+test('CL allocator reservation and Oracle registry read use the same real registry lock', (t) => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cl-concurrent-lock-')))
+	mkdirSync(join(dir, 'store'), { mode: 0o700 })
+	const hd = HdRoot.fromEntropy(new Uint8Array(32).fill(91))
+	const keyring = new Keyring()
+	keyring.load(hd, null)
+	let body = emptyRegistry(keyring.pmAddress, keyring.attestorAddress)
+	body = addArray(body, hd, 'cl_signing', 1, [224422])
+	body = addArray(body, hd, 'oracle_signing', 1, [224422])
+	const path = join(dir, 'store', 'registry.json')
+	writeFileSync(path, JSON.stringify(signRegistry(keyring, body)), { mode: 0o640 })
+	const lock = createProcessLocalLock()
+	const allocator = new WalletAllocator(path, { acquireLock: lock })
+	t.after(() => { keyring.wipe(); hd.wipe(); rmSync(dir, { recursive: true, force: true }) })
+	const cl = allocator.reserve('cl-lock-test-0001', { operation: 'grow', name: 'cl_signing', count: 2 }, hd, keyring)
+	assert.equal(cl.result.members.length, 1)
+	const oracleRead = allocator.withCurrentRegistry((file) => file.arrays.find((array) => array.name === 'oracle_signing')?.addresses[0])
+	assert.equal(typeof oracleRead, 'string')
+	assert.equal(allocator.withCurrentRegistry((file) => file.allocation?.generation), cl.file.allocation?.generation)
 })

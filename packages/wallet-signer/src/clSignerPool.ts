@@ -3,9 +3,10 @@ import { validChild } from './registry'
 import { AbiCoder, getAddress, Interface, isAddress, keccak256, type JsonRpcProvider } from 'ethers'
 import { ErrorCode, SignerError, denied } from './errors'
 import { ARRAY_NAME_RE } from './registry'
+import type { RegistryFile } from './registry'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
-import type { DerivedEnrollmentFact } from './pmGrantAdmin'
+import { PM_GRANT_VDR, type DerivedEnrollmentFact } from './pmGrantAdmin'
 import { CL_CLUSTER_GAS_TOPUP_WEI, clusterTopUpAmountWei, clusterTopUpNeeded } from './gasKeeper'
 import type { SendRequest, TxRecord } from './txManager'
 
@@ -29,6 +30,7 @@ const PM_ADD_ADMIN = new Interface(['function addAdmin(address account)'])
 export function isFixedClPoolGrant(request: SendRequest, pm: string, contract: string): boolean {
 	const candidate = request.clPoolGrantCandidate
 	return candidate !== undefined && isAddress(candidate) && candidate !== pm &&
+		contract.toLowerCase() === PM_GRANT_VDR.toLowerCase() && request.to.toLowerCase() === PM_GRANT_VDR.toLowerCase() &&
 		request.client === GRANT_CLIENT && request.method === GRANT_METHOD && request.array === 'PM' &&
 		request.chainId === CL_POOL_CHAIN_ID && request.to === contract && request.value === 0n &&
 		request.from === pm && request.candidates.length === 1 && request.candidates[0] === pm &&
@@ -36,7 +38,7 @@ export function isFixedClPoolGrant(request: SendRequest, pm: string, contract: s
 		request.idempotencyKey === `cl-redeem-admin:${CL_POOL_CHAIN_ID}:${contract.toLowerCase()}:${candidate.toLowerCase()}` &&
 		request.gasLimit !== undefined && request.gasLimit > 0n && request.gasLimit <= GRANT_GAS_CAP &&
 		request.maxGas === GRANT_GAS_CAP && request.maxInflightPerKey === 1 &&
-		request.maxGasPriceWei !== undefined && request.maxGasPriceWei > 0n && request.maxGasPriceWei < 2n ** 256n &&
+		request.maxGasPriceWei !== undefined && request.maxGasPriceWei > 0n && request.maxGasPriceWei <= 30_000_000n &&
 		!request.skipSimulation && request.fixedEip1559Fees === undefined && request.expectedNonce === undefined
 }
 
@@ -170,6 +172,7 @@ type PoolProvider = Pick<JsonRpcProvider, 'send' | 'estimateGas' | 'getTransacti
 export type ClSignerPoolDeps = {
 	/** `children` is the HD child of each member (same order as `addresses`); it lets an existing member be re-derived. */
 	registry(): { account: number; addresses: string[]; children?: number[] }
+	registryEvidence?(): RegistryFile
 	derive(account: number, child: number): string
 	reserve(account: number, position: number, legacyAddress?: string): Promise<{ child: number; address: string; requestId: string }>
 	confirm(wallet: ClPoolWallet): void
@@ -616,6 +619,48 @@ export class ClSignerPool {
 		return count
 	}
 
+	factsPending(): boolean {
+		if (!this.journalAvailable) return true
+		return this.activeAddresses().some((address) => {
+			const known = this.known.get(address.toLowerCase())
+			return known?.admin === undefined || known?.redeemAdmin === undefined || known?.balance === undefined
+		})
+	}
+
+	grantScopeValid(): boolean {
+		return this.config.contract.toLowerCase() === PM_GRANT_VDR.toLowerCase() &&
+			BigInt(this.config.maxGrantGasPriceWei) > 0n && BigInt(this.config.maxGrantGasPriceWei) <= 30_000_000n
+	}
+
+	verifyRegistryHistory(): void {
+		const file = this.deps.registryEvidence?.()
+		if (!file) return
+		const array = file.arrays.find((entry) => entry.name === this.config.keyArray && entry.status === 'active')
+		if (!array) this.registryRollback()
+		for (const row of this.enrollments.values()) {
+			if (row.requestId) {
+				const issued = file.allocation?.requests.find((request) => request.requestId === row.requestId)
+				const member = issued?.members[0]
+				if (!member || member.child !== row.child || member.address.toLowerCase() !== row.address.toLowerCase() ||
+					issued?.account !== row.account || issued.position !== row.index || issued.name !== this.config.keyArray) this.registryRollback()
+			}
+			if (row.stage !== 'planned' && array.addresses[row.index]?.toLowerCase() !== row.address.toLowerCase()) this.registryRollback()
+			if (row.proof) {
+				const record = this.deps.getGrant(GRANT_CLIENT,this.grantKey(row.address))
+				if (!record || record.hash.toLowerCase() !== row.proof.transactionHash.toLowerCase()) this.registryRollback()
+			}
+			if (row.adminTx) {
+				const record = this.deps.getGrant(PM_GRANT_CLIENT,this.adminKey(row.address))
+				if (!record || record.hash.toLowerCase() !== row.adminTx.toLowerCase()) this.registryRollback()
+			}
+		}
+	}
+
+	private registryRollback(): never {
+		this.deps.audit({ event: 'registry-rollback-detected', line: this.config.keyArray })
+		throw denied('registry-rollback-detected')
+	}
+
 	/**
 	 * Queue event: Q_sign moved. Only timestamps and local counts; no chain read happens here. A sustained crossing above queueAbove
 	 * is what starts growth in auto mode.
@@ -792,17 +837,13 @@ export class ClSignerPool {
 		if (!this.journalAvailable) return { kind: 'blocked', reason: 'journal-unavailable' }
 		const pending = this.pendingRow()
 		if (pending !== undefined) return this.nextStep(pending)
+		if (opts.replenish && this.factsPending()) return { kind: 'wait', reason: 'admin-read' }
 		const ensure = await this.ensureStep()
 		if (ensure !== undefined) return ensure
 		if (opts.replenish) {
 			if (this.usableCount() >= this.config.minWallets) return { kind: 'wait', reason: 'at-min-wallets' }
+			if (this.factsPending()) return { kind: 'wait', reason: 'admin-read' }
 			if (this.registry().addresses.length >= this.config.maxWallets) {
-				// Cold-start unlock races fact hydration: soft-wait while admin/redeem/balance are unknown.
-				const factsPending = this.activeAddresses().some((address) => {
-					const known = this.known.get(address.toLowerCase())
-					return known?.admin === undefined || known?.redeemAdmin === undefined || known?.balance === undefined
-				})
-				if (factsPending) return { kind: 'wait', reason: 'admin-read' }
 				return { kind: 'blocked', reason: 'at-max-wallets' }
 			}
 			// Bypass cooldown only; in-flight is already covered by pendingRow above.
@@ -872,8 +913,7 @@ export class ClSignerPool {
 		const pm = getAddress(this.deps.pm())
 		if (row === undefined) {
 			const index = registry.addresses.length
-			// Do not pre-derive by array position: the shared registry highWater (global child) may skip
-			// and differs from addresses.length. Address comes from WalletAllocator.reserve (C4-0).
+			// Do not pre-derive by array position: the shared registry highWater may skip and differs from addresses.length.
 			const required = CL_CLUSTER_GAS_TOPUP_WEI + 3n * GRANT_GAS_CAP * BigInt(this.config.maxGrantGasPriceWei)
 			if (await this.balance(pm) < required) return { kind: 'wait', reason: 'pm-short' }
 			return {

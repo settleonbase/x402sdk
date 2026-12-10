@@ -4,7 +4,7 @@ import {
 	closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync,
 	renameSync, writeFileSync,
 } from 'node:fs'
-import { dirname, isAbsolute } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { canonicalHash } from './canonical'
 import { ErrorCode, SignerError } from './errors'
 import type { HdRoot } from './hd'
@@ -178,7 +178,11 @@ export function createProcessLocalLock(): RegistryLockFn {
 }
 
 function defaultAcquireLock(): RegistryLockFn {
-	return existsSync('/usr/bin/flock') ? linuxFlock : createProcessLocalLock()
+	if (process.platform === 'linux') {
+		if (!existsSync('/usr/bin/flock')) return () => refused('wallet allocation lock is unavailable')
+		return linuxFlock
+	}
+	return createProcessLocalLock()
 }
 
 export class WalletAllocator {
@@ -190,10 +194,32 @@ export class WalletAllocator {
 	private seenHighWater = 0
 	private seenDigest = ''
 
-	constructor(private readonly registry: string, private readonly config?: AllocationConfig) {
-		this.staged = registry + '.allocation-next'
-		this.lock = registry + '.allocation-lock'
+	private readonly registry: string
+	constructor(registry: string, private readonly config?: AllocationConfig) {
+		this.registry = join(realpathSync(dirname(registry)),basename(registry))
+		this.staged = this.registry + '.allocation-next'
+		this.lock = this.registry + '.allocation-lock'
 		this.acquireLock = config?.acquireLock ?? defaultAcquireLock()
+	}
+
+	initialize(hd: HdRoot): RegistryFile {
+		try {
+			return this.withRegistryLock(true,(mode,anchorFile) => {
+				const file = mode === 'anchored' ? this.recoverAnchored(anchorFile!,hd).file : this.recoverRegistryOnly(hd).file
+				this.noteSeen(file)
+				return file
+			})
+		} catch (error) {
+			if (error instanceof SignerError) throw error
+			refused('wallet allocation registry could not be initialized')
+		}
+	}
+
+	nextChildWindow(hd: HdRoot, size = 16): number[] {
+		if (!Number.isInteger(size) || size < 1 || size > 16) refused('wallet allocation probe window is invalid')
+		const file = this.withCurrentRegistry((current) => current)
+		const floor = file.allocation?.highWater ?? registryFloor(file)
+		return Array.from({ length: size }, (_unused,index) => floor + index + 1).filter((child) => child <= MAX_HD_CHILD)
 	}
 
 	private withRegistryLock<T>(exclusive: boolean, invoke: (mode: LockMode, anchorFile?: string) => T): T {
@@ -386,7 +412,7 @@ export class WalletAllocator {
 		writeAnchor(anchorFile,{ v:1,legacyHighWater:anchor.legacyHighWater,head })
 	}
 
-	reserve(requestId: string, command: Command, hd: HdRoot, keyring: Keyring) {
+	reserve(requestId: string, command: Command, hd: HdRoot, keyring: Keyring, safeChildren?: number[]) {
 		const internal = command.operation === 'cl'
 		if (!(internal ? requestId === 'cl:'+command.account+':'+command.position : VALID_ID.test(requestId))) refused('a stable wallet allocation requestId is required')
 		if (!ARRAY_NAME_RE.test(command.name)) refused('wallet array name is invalid')
@@ -422,7 +448,7 @@ export class WalletAllocator {
 			}
 			const legacyAddress = command.operation === 'cl' ? command.legacyAddress : undefined
 			if (!array || !validChild(array.account) || count < 1 || array.count+count > 64 ||
-				(legacyAddress === undefined && ledger.highWater+count > MAX_HD_CHILD)) {
+				(legacyAddress === undefined && (safeChildren === undefined ? ledger.highWater+count > MAX_HD_CHILD : safeChildren.length < count))) {
 				refused('wallet allocation exceeds the array or HD child limit')
 			}
 			const position = array.count
@@ -433,8 +459,11 @@ export class WalletAllocator {
 				}
 				members.push({ child:position,address:legacyAddress })
 			} else {
+				const candidates = safeChildren?.filter((child) => validChild(child) && child > ledger.highWater) ?? []
+				if (safeChildren !== undefined && candidates.length < count) refused('safe wallet allocation probe became stale')
 				for (let offset = 0; offset < count; offset++) {
-					const child = ++ledger.highWater
+					const child = safeChildren === undefined ? ledger.highWater + 1 : candidates[offset]!
+					ledger.highWater = child
 					const address = hd.address(array.account,child)
 					members.push({ child,address })
 				}
