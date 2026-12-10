@@ -1626,6 +1626,7 @@ const BEAMIO_PAYMENT_LEDGER_TABLE = `CREATE TABLE IF NOT EXISTS beamio_payment_l
 	operation_id TEXT,
 	broadcast_tx_hash TEXT,
 	broadcast_tx_nonce BIGINT,
+	lockmint_retry_count INTEGER,
 	stage_meta JSONB,
 	lease_until TIMESTAMPTZ,
 	last_error TEXT,
@@ -1663,6 +1664,7 @@ export type PaymentLedgerClaimResult = {
 	operationId?: string | null
 	broadcastTxHash?: string | null
 	broadcastTxNonce?: number | null
+	lockMintRetryCount?: number | null
 	stageMeta?: Record<string, unknown> | null
 }
 
@@ -1673,6 +1675,7 @@ async function ensurePaymentLedgerSchema(db: Client): Promise<void> {
 		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS operation_id TEXT')
 		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS broadcast_tx_hash TEXT')
 		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS broadcast_tx_nonce BIGINT')
+		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS lockmint_retry_count INTEGER')
 		await db.query('ALTER TABLE beamio_payment_ledger ADD COLUMN IF NOT EXISTS stage_meta JSONB')
 		await db.query('ALTER TABLE beamio_payment_ledger DROP CONSTRAINT IF EXISTS beamio_payment_ledger_status_check')
 		await db.query("ALTER TABLE beamio_payment_ledger ADD CONSTRAINT beamio_payment_ledger_status_check CHECK (status IN ('claimed', 'processing', 'broadcasted', 'succeeded', 'failed'))")
@@ -1721,7 +1724,7 @@ export async function claimPaymentLedger(input: PaymentLedgerClaim): Promise<Pay
 		}
 		const existing = await db.query(
 			`SELECT status, source_tx_hash, fulfillment_tx_hash, last_error, lease_until,
-				 operation_id, broadcast_tx_hash, broadcast_tx_nonce, stage_meta
+				 operation_id, broadcast_tx_hash, broadcast_tx_nonce, lockmint_retry_count, stage_meta
 			 FROM beamio_payment_ledger WHERE payment_ref = $1 FOR UPDATE`,
 			[input.paymentRef],
 		)
@@ -1741,7 +1744,7 @@ export async function claimPaymentLedger(input: PaymentLedgerClaim): Promise<Pay
 				     last_error=NULL, updated_at=NOW()
 				 WHERE payment_ref=$1
 				 RETURNING status, source_tx_hash, fulfillment_tx_hash, last_error,
-				 operation_id, broadcast_tx_hash, broadcast_tx_nonce, stage_meta`,
+				 operation_id, broadcast_tx_hash, broadcast_tx_nonce, lockmint_retry_count, stage_meta`,
 				[input.paymentRef, leaseSeconds],
 			)
 			await db.query('COMMIT')
@@ -1766,6 +1769,7 @@ function mapPaymentLedgerResult(row: any): Omit<PaymentLedgerClaimResult, 'claim
 		operationId: row.operation_id ?? null,
 		broadcastTxHash: row.broadcast_tx_hash ?? null,
 		broadcastTxNonce: row.broadcast_tx_nonce == null ? null : Number(row.broadcast_tx_nonce),
+		lockMintRetryCount: row.lockmint_retry_count == null ? 0 : Number(row.lockmint_retry_count),
 		stageMeta: row.stage_meta ?? null,
 	}
 }
@@ -1786,6 +1790,25 @@ export async function markPaymentLedgerBroadcasted(
 			 WHERE payment_ref=$1`,
 			[paymentRef, input.operationId, input.broadcastTxHash, input.broadcastTxNonce, JSON.stringify(input.stageMeta ?? {})],
 		)
+	} finally {
+		await db.end().catch(() => {})
+	}
+}
+
+/** Reserve the single permitted replay before sending; a crash cannot reset this budget. */
+export async function reservePaymentLedgerLockMintRetry(paymentRef: string, audit: Record<string, unknown>): Promise<void> {
+	const db = new Client({ connectionString: DB_URL })
+	try {
+		await db.connect()
+		await ensurePaymentLedgerSchema(db)
+		const result = await db.query(
+			`UPDATE beamio_payment_ledger SET lockmint_retry_count=1,
+			 stage_meta=COALESCE(stage_meta, '{}'::jsonb) || jsonb_build_object('lockMintRetry', $2::jsonb),
+			 updated_at=NOW() WHERE payment_ref=$1 AND COALESCE(lockmint_retry_count, 0)=0 AND status='broadcasted' RETURNING payment_ref`,
+			[paymentRef, JSON.stringify(audit)],
+		)
+		if (result.rowCount !== 1) throw new Error('LOCKMINT_MANUAL_RECONCILIATION: retry budget reservation failed')
+		console.info('LOCKMINT_AUTOMATIC_RETRY_RESERVED', { paymentRef, audit })
 	} finally {
 		await db.end().catch(() => {})
 	}
