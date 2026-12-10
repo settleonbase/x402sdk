@@ -160,8 +160,8 @@ function activate(array: KeyArray, allocation: WalletAllocation): void {
 	allocation.state = 'active'
 }
 
-function linuxFlock(fd: number, exclusive: boolean): void {
-	const obtained = spawnSync('/usr/bin/flock',['-w','2','-E','73',exclusive ? '-x' : '-s','3'],{
+function linuxFlock(fd: number, exclusive: boolean, flockPath: string): void {
+	const obtained = spawnSync(flockPath,['-w','2','-E','73',exclusive ? '-x' : '-s','3'],{
 		stdio:['ignore','ignore','ignore',fd],env:{PATH:'/usr/bin:/bin',LC_ALL:'C'},timeout:3000,
 	})
 	if (obtained.status !== 0) refused('wallet allocation lock is unavailable')
@@ -177,10 +177,10 @@ export function createProcessLocalLock(): RegistryLockFn {
 	}
 }
 
-function defaultAcquireLock(): RegistryLockFn {
+function defaultAcquireLock(flockPath: string): RegistryLockFn {
 	if (process.platform === 'linux') {
-		if (!existsSync('/usr/bin/flock')) return () => refused('wallet allocation lock is unavailable')
-		return linuxFlock
+		if (!existsSync(flockPath)) return () => refused('wallet allocation lock is unavailable')
+		return (fd,exclusive) => linuxFlock(fd,exclusive,flockPath)
 	}
 	return createProcessLocalLock()
 }
@@ -195,11 +195,13 @@ export class WalletAllocator {
 	private seenDigest = ''
 
 	private readonly registry: string
-	constructor(registry: string, private readonly config?: AllocationConfig) {
+	private readonly flockPath: string
+	constructor(registry: string, private readonly config?: AllocationConfig, options: { flockPath?: string } = {}) {
 		this.registry = join(realpathSync(dirname(registry)),basename(registry))
 		this.staged = this.registry + '.allocation-next'
 		this.lock = this.registry + '.allocation-lock'
-		this.acquireLock = config?.acquireLock ?? defaultAcquireLock()
+		this.flockPath = options.flockPath ?? '/usr/bin/flock'
+		this.acquireLock = config?.acquireLock ?? defaultAcquireLock(this.flockPath)
 	}
 
 	initialize(hd: HdRoot): RegistryFile {

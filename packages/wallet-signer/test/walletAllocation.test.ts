@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { Interface, Transaction, verifyMessage } from 'ethers'
 import { canonicalHash } from '../src/canonical'
@@ -261,15 +261,29 @@ test('registry-only staged rename crash rolls forward without reallocating', (t)
 	assert.equal(next.result.members[0]?.child,2)
 })
 
-test('missing Linux flock fails closed instead of reading or writing the registry', (t) => {
+test('missing injected Linux flock fails closed instead of reading or writing the registry', (t) => {
 	const f = fixture(t)
-	assert.equal(existsSync('/usr/bin/flock'), false, 'the local test host has no Linux flock utility')
+	const missingFlock = join(dirname(f.registry),'missing-flock')
 	const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')
 	assert.ok(descriptor?.configurable, 'test runtime allows restoring its platform descriptor')
 	try {
 		Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' })
-		const noFlock = new WalletAllocator(f.registry)
+		const noFlock = new WalletAllocator(f.registry,undefined,{flockPath:missingFlock})
 		assert.throws(() => noFlock.withCurrentRegistry(() => 'unsafe'), /wallet allocation lock is unavailable/)
+	} finally {
+		Object.defineProperty(process, 'platform', descriptor!)
+	}
+})
+
+test('existing injected Linux flock path does not take the missing-flock rejection branch', (t) => {
+	const f = fixture(t)
+	const placeholder = join(dirname(f.registry),'flock-placeholder')
+	writeFileSync(placeholder,'placeholder',{mode:0o600})
+	const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')
+	assert.ok(descriptor?.configurable, 'test runtime allows restoring its platform descriptor')
+	try {
+		Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' })
+		assert.doesNotThrow(() => new WalletAllocator(f.registry,undefined,{flockPath:placeholder}))
 	} finally {
 		Object.defineProperty(process, 'platform', descriptor!)
 	}
