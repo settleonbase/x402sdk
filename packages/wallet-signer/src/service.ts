@@ -205,7 +205,7 @@ export class SignerService {
 				return arr
 			}
 			// Pool/replenish STOP gate: read the shared projection only. Do not open a withdraw transport lease
-			// (openClStop), so withdraw-path test stubs cannot clear enrollment STOP or steal observation slots.
+			// (openClStop), so withdraw-path fixtures cannot clear enrollment STOP or steal observation slots.
 			const checkEnrollment = async () => {
 				const observation = this.config.claimStopObservation
 				if (this.config.clScopeStop !== true || !observation) {

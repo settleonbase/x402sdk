@@ -433,6 +433,7 @@
 		"clGasStandby.ts",
 		"clLineGate.ts",
 		"clPaymentIngress.ts",
+		"clReplenisher.ts",
 		"clScopeStop.ts",
 		"clSignerPool.ts",
 		"clWithdrawAdmission.ts",
