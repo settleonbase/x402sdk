@@ -57,7 +57,3 @@ export function releaseStripeCardFulfillmentSigner(signer: StripeCardFulfillment
 	const slot = loadSlots().find((candidate) => candidate.address.toLowerCase() === signer.address.toLowerCase())
 	if (slot) slot.busy = false
 }
-
-export function resetStripeCardFulfillmentAdminPoolForTests(): void {
-	slots = null
-}
