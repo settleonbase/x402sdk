@@ -61,7 +61,102 @@ function sourceCandidates(srcRoot, stem, extensions) {
 	return rows
 }
 
-const IMPORT_RE = /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s*)?['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)|\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g
+const STATEMENT_START = new Set(['const', 'let', 'var', 'function', 'class', 'return', 'throw', 'if', 'else', 'for', 'while', 'switch', 'try', 'catch', 'finally', 'export', 'import', 'await'])
+
+function tokenizeSource(text) {
+	const tokens = []
+	let i = 0
+	let line = 1
+	let previous = ''
+	const push = (type, value, startLine) => { tokens.push({ type, value, line: startLine }); if (type === 'identifier') previous = value; else if (type !== 'comment') previous = value }
+	while (i < text.length) {
+		const ch = text[i]
+		if (/\s/.test(ch)) { if (ch === '\n') line += 1; i += 1; continue }
+		if (ch === '/' && text[i + 1] === '/') { while (i < text.length && text[i] !== '\n') i += 1; continue }
+		if (ch === '/' && text[i + 1] === '*') {
+			i += 2
+			while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) { if (text[i] === '\n') line += 1; i += 1 }
+			i = Math.min(text.length, i + 2)
+			continue
+		}
+		const startLine = line
+		if (ch === '"' || ch === "'") {
+			const quote = ch
+			let raw = ''
+			i += 1
+			while (i < text.length && text[i] !== quote) {
+				if (text[i] === '\\' && i + 1 < text.length) { raw += text.slice(i, i + 2); i += 2; continue }
+				if (text[i] === '\n') line += 1
+				raw += text[i++]
+			}
+			if (i < text.length) i += 1
+			push('string', raw, startLine)
+			continue
+		}
+		if (ch === '`') {
+			let raw = ''
+			let interpolation = false
+			i += 1
+			while (i < text.length && text[i] !== '`') {
+				if (text[i] === '\\' && i + 1 < text.length) { raw += text.slice(i, i + 2); i += 2; continue }
+				if (text[i] === '$' && text[i + 1] === '{') interpolation = true
+				if (text[i] === '\n') line += 1
+				raw += text[i++]
+			}
+			if (i < text.length) i += 1
+			push(interpolation ? 'template-expression' : 'template', raw, startLine)
+			continue
+		}
+		if (/[A-Za-z_$]/.test(ch)) {
+			const start = i++
+			while (i < text.length && /[A-Za-z0-9_$]/.test(text[i])) i += 1
+			push('identifier', text.slice(start, i), startLine)
+			continue
+		}
+		if (ch === '/' && /^(?:[=(,:!?{};]|return|throw|case|delete|typeof|void|yield|await)$/.test(previous)) {
+			let inClass = false
+			i += 1
+			while (i < text.length) {
+				if (text[i] === '\\') { i += 2; continue }
+				if (text[i] === '[') inClass = true
+				else if (text[i] === ']') inClass = false
+				else if (text[i] === '/' && !inClass) { i += 1; while (/[A-Za-z]/.test(text[i] || '')) i += 1; break }
+				if (text[i] === '\n') break
+				i += 1
+			}
+			push('regex', '', startLine)
+			continue
+		}
+		push('punctuation', ch, startLine)
+		i += 1
+	}
+	return tokens
+}
+
+function importReferences(text) {
+	const tokens = tokenizeSource(text)
+	const refs = []
+	const add = (token, line) => { if (token && (token.type === 'string' || token.type === 'template')) refs.push({ specifier: token.value, line }) }
+	for (let i = 0; i < tokens.length; i += 1) {
+		const token = tokens[i]
+		if (token.type === 'identifier' && token.value === 'require' && tokens[i + 1]?.value === '(') {
+			add(tokens[i + 2], token.line)
+			continue
+		}
+		if (token.type !== 'identifier' || (token.value !== 'import' && token.value !== 'export')) continue
+		const next = tokens[i + 1]
+		if (token.value === 'import' && next?.value === '.') continue
+		if (token.value === 'import' && next?.value === '(') { add(tokens[i + 2], token.line); continue }
+		if (token.value === 'import' && (next?.type === 'string' || next?.type === 'template')) { add(next, token.line); continue }
+		for (let j = i + 1; j < tokens.length; j += 1) {
+			const current = tokens[j]
+			if (current.value === ';') break
+			if (j > i + 1 && current.line > tokens[j - 1].line && current.type === 'identifier' && STATEMENT_START.has(current.value)) break
+			if (current.type === 'identifier' && current.value === 'from') { add(tokens[j + 1], token.line); break }
+		}
+	}
+	return refs
+}
 
 function discoverInputs(root, list) {
 	const packagePath = path.join(root, 'package.json')
@@ -73,6 +168,7 @@ function discoverInputs(root, list) {
 		pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8'))
 		tsconfig = JSON.parse(fs.readFileSync(tsconfigPath, 'utf8'))
 	} catch (error) { throw new InputError(`invalid package.json or tsconfig.json: ${error.message}`) }
+	for (const key of ['files', 'extends', 'references']) if (Object.hasOwn(tsconfig, key)) throw new InputError(`tsconfig.${key} is not part of the registered build contract`)
 	const expected = list.buildInputRules
 	const sorted = (rows) => [...rows].sort()
 	const drift = []
@@ -93,25 +189,21 @@ function discoverInputs(root, list) {
 	for (const file of all) if (!excluded(file.rel) && include.some((re) => re.test(file.rel)) && !exclude.some((re) => re.test(file.rel))) selected.set(file.rel, file)
 	const queue = [...selected.values()]
 	const refs = []
+	const srcRoot = path.join(root, 'src')
 	const pathGate = list.gates.find((gate) => gate.kind === 'path')
 	const pathRe = pathGate ? new RegExp(pathGate.pattern, pathGate.flags || '') : null
 	const isTestPath = (value) => Boolean(pathRe && pathRe.test(value.replace(/\\/g, '/')))
 	while (queue.length) {
 		const file = queue.shift()
 		const text = fs.readFileSync(file.abs, 'utf8')
-		IMPORT_RE.lastIndex = 0
-		for (const match of text.matchAll(IMPORT_RE)) {
-			const specifier = match[1] || match[2] || match[3]
+		for (const { specifier, line } of importReferences(text)) {
 			if (!specifier || !specifier.startsWith('.')) continue
-			const line = text.slice(0, match.index).split(/\r?\n/).length
 			if (isTestPath(specifier)) refs.push({ id: pathGate?.id || 'test-source-path', path: file.rel, line, text: `relative import of ${specifier}` })
 			const stem = path.resolve(path.dirname(file.abs), specifier)
-			if (!under(path.join(root, 'src'), stem) && !under(path.join(root, 'src'), `${stem}.ts`)) continue
-			const srcRoot = path.join(root, 'src')
+			if (!under(srcRoot, stem)) throw new InputError(`relative source import escapes src/: ${file.rel}:${line} -> ${specifier}`)
 			const relStem = path.relative(srcRoot, stem)
 			for (const candidate of sourceCandidates(srcRoot, relStem, expected.compilerExtensions || DEFAULT_EXTENSIONS)) {
-				if (!excluded(candidate.rel) && !selected.has(candidate.rel)) { selected.set(candidate.rel, candidate); queue.push(candidate) }
-				else if (excluded(candidate.rel) && !selected.has(candidate.rel)) { selected.set(candidate.rel, candidate); queue.push(candidate) }
+				if (!selected.has(candidate.rel)) { selected.set(candidate.rel, candidate); queue.push(candidate) }
 			}
 		}
 	}
@@ -119,4 +211,4 @@ function discoverInputs(root, list) {
 	return { files: [...selected.values()].sort((a, b) => a.rel.localeCompare(b.rel)), testImportFindings: refs }
 }
 
-module.exports = { InputError, discoverInputs, walkSource }
+module.exports = { InputError, discoverInputs, importReferences, walkSource }

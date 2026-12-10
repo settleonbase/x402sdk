@@ -36,6 +36,13 @@ function splitCodeComment(line, state) {
 			if (ch === '*' && next === '/') { comment += next; i += 1; state.blockComment = false }
 			continue
 		}
+		if (state.template) {
+			code += ch
+			if (state.templateEscape) state.templateEscape = false
+			else if (ch === '\\') state.templateEscape = true
+			else if (ch === '`') state.template = false
+			continue
+		}
 		if (quote) {
 			code += ch
 			if (escaped) escaped = false
@@ -45,7 +52,8 @@ function splitCodeComment(line, state) {
 		}
 		if ((ch === '/' && next === '/') ) { comment += line.slice(i); break }
 		if (ch === '/' && next === '*') { comment += '/*'; i += 1; state.blockComment = true; continue }
-		if (ch === '"' || ch === "'" || ch === '`') quote = ch
+		if (ch === '`') { state.template = true; code += ch; continue }
+		if (ch === '"' || ch === "'") quote = ch
 		code += ch
 	}
 	return { code, comment }
@@ -55,24 +63,25 @@ function scanText(text, rel) {
 	const hits = []
 	const lines = text.split(/\r?\n/)
 	if (lines.at(-1) === '') lines.pop()
-	const state = { blockComment: false }
+	const state = { blockComment: false, template: false, templateEscape: false }
 	for (let i = 0; i < lines.length; i += 1) {
 		const { code, comment } = splitCodeComment(lines[i], state)
-		const excludedSpans = []
-		for (const match of lines[i].matchAll(/\/var\/www\/([A-Za-z0-9-]+\.beamio\.app)\//gi)) excludedSpans.push([match.index + '/var/www/'.length, match.index + '/var/www/'.length + match[1].length])
-		for (const match of lines[i].matchAll(/\bcom\.(beamio\.app)\b/gi)) excludedSpans.push([match.index + 'com.'.length, match.index + 'com.'.length + match[1].length])
 		for (const rule of LIST.domainRules.hostPatterns) {
-			for (const part of [{ kind: 'domain-code', value: code }, { kind: 'domain-comment', value: comment }]) {
+			for (const part of [{ kind: 'domain-code', value: maskExclusions(code) }, { kind: 'domain-comment', value: maskExclusions(comment) }]) {
 				const re = new RegExp(rule.regex, rule.flags || 'gi')
 				for (const match of part.value.matchAll(re)) {
-					const start = match.index
-					if (excludedSpans.some(([from, to]) => start < to && start + match[0].length > from)) continue
 					hits.push({ id: part.kind, path: rel, line: i + 1, text: lines[i] })
 				}
 			}
 		}
 	}
 	return hits
+}
+
+function maskExclusions(value) {
+	return value
+		.replace(/\/var\/www\/(?:[A-Za-z0-9-]+\.)?beamio\.app\//gi, (match) => ' '.repeat(match.length))
+		.replace(/\bcom\.beamio\.app\b/gi, (match) => ' '.repeat(match.length))
 }
 
 function scanTree(root) {
@@ -99,17 +108,34 @@ function multisetDifference(candidate, baseline) {
 function controls() {
 	const rules = LIST.domainRules
 	const cases = [
-		['domain-code', rules.controls.codePositive, true],
-		['domain-comment', rules.controls.commentPositive, true],
-		['bare-domain', rules.controls.barePositive, true],
-		['excluded-path-and-app-id', rules.controls.negative, false]
+		['domain-code', rules.controls.codePositive, 'domain-code'],
+		['domain-comment', rules.controls.commentPositive, 'domain-comment'],
+		['bare-domain', rules.controls.barePositive, 'domain-code'],
+		['protocol-relative', 'const api = "//beamio.app/api"', 'domain-code'],
+		['wss-protocol', 'const api = "wss://beamio.app/ws"', 'domain-code'],
+		['ws-protocol', 'const api = "ws://beamio.app/ws"', 'domain-code'],
+		['dot-suffix', 'host.endsWith(".beamio.app")', 'domain-code'],
+		['same-line-path-and-url', 'const d = "/var/www/biz.beamio.app/" // https://beamio.app', 'domain-comment'],
+		['app-id-in-comment', '// appId com.beamio.app', ''],
+		['app-id-after-padding', 'const pad = 1234567890 // appId com.beamio.app', ''],
+		['path-no-subdomain', 'const path = "/var/www/beamio.app/"', ''],
+		['path-subdomain', 'const path = "/var/www/biz.beamio.app/"', ''],
+		['path-in-comment', '// /var/www/beamio.app/ and /var/www/biz.beamio.app/', ''],
+		['multiline-template', 'const message = `hello\n// https://beamio.app\n`;\n// clean comment', 'domain-code'],
+		['ordinary-host', 'const api = "https://example.com"', ''],
+		['domain-as-prefix', 'const value = "notbeamio.app"', ''],
+		['domain-as-longer-suffix', 'const value = "beamio.app.example.com"', '']
 	]
 	const failures = []
 	for (const [name, sample, expected] of cases) {
-		const got = scanText(sample, 'src/control.ts').length > 0
-		if (got !== expected) failures.push(`${name} expected ${expected ? 'hit' : 'no hit'}`)
+		const got = scanText(sample, 'src/control.ts')
+		if (expected && !got.some((hit) => hit.id === expected)) failures.push(`${name} expected ${expected}`)
+		if (!expected && got.length) failures.push(`${name} expected no hit, found ${got.map((hit) => hit.id).join(',')}`)
 	}
-	return { cases: cases.length, failures }
+	const duplicate = { id: 'domain-code', path: 'src/a.ts', line: 1, text: 'beamio.app' }
+	if (multisetDifference([duplicate, duplicate], [duplicate]).length !== 1) failures.push('domain baseline multiset control failed')
+	if (multisetDifference([duplicate], [duplicate]).length !== 0) failures.push('domain baseline unchanged negative control failed')
+	return { cases: cases.length + 2, failures }
 }
 
 function parseArgs() {
@@ -140,6 +166,7 @@ function metadata(mode, count, controlResult) {
 	out(`listVersion=${LIST.listVersion}`)
 	out(`qaIdentifierListSha256=${sha(LIST_RAW)}`)
 	out(`domainCheckerSha256=${sha(fs.readFileSync(__filename))}`)
+	out(`sourceInputsSha256=${sha(fs.readFileSync(path.join(__dirname, 'source-inputs.cjs')))}`)
 	out(`scanMode=${mode}`)
 	out(`scannedFiles=${count}`)
 	out(`negativeControls=${controlResult.failures.length ? 'FAIL' : 'PASS'} count=${controlResult.cases}`)

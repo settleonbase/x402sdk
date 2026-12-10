@@ -5,7 +5,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
-const { InputError, discoverInputs } = require('./source-inputs.cjs')
+const { InputError, discoverInputs, importReferences } = require('./source-inputs.cjs')
 
 const GATE_DIR = __dirname
 const LIST_PATH = path.join(GATE_DIR, 'qa-identifier-list.json')
@@ -13,6 +13,10 @@ const argv = process.argv.slice(2)
 const report = (s) => process.stdout.write(`${s}\n`)
 const digest = (value) => crypto.createHash('sha256').update(value).digest('hex')
 const sourceLineDigest = (value) => digest(Buffer.from(value, 'utf8'))
+
+function validWaiver(waiver) {
+	return Boolean(waiver.id && waiver.file && waiver.reason?.trim() && (waiver.lineSha256 || (typeof waiver.snippet === 'string' && waiver.snippet.replace(/\s/g, '').length >= 12)))
+}
 
 function readList() {
 	const raw = fs.readFileSync(LIST_PATH)
@@ -27,7 +31,7 @@ function readList() {
 		else if (gate.kind !== 'markers' && gate.kind !== 'path') throw new Error(`unsupported gate kind: ${gate.kind}`)
 	}
 	for (const waiver of list.waivers) {
-		if (!waiver.id || !waiver.file || !waiver.reason || !waiver.reason.trim() || (!waiver.lineSha256 && !(typeof waiver.snippet === 'string' && waiver.snippet.length))) {
+		if (!validWaiver(waiver)) {
 			throw new Error(`invalid waiver schema: ${JSON.stringify(waiver)}`)
 		}
 	}
@@ -56,7 +60,7 @@ function markerFindings(text, rel) {
 	const markers = LIST.markers
 	const escapedBegin = markers.begin.replace(/[|\\{}()[\]^$+?.]/g, '\\$&')
 	const escapedEnd = markers.end.replace(/[|\\{}()[\]^$+?.]/g, '\\$&')
-	const markerRe = new RegExp(`${escapedBegin}|${escapedEnd}`, 'g')
+	const markerRe = new RegExp(`${escapedBegin}|${escapedEnd}`, 'gi')
 	const lines = text.split(/\r?\n/)
 	if (lines.at(-1) === '') lines.pop()
 	const hits = []
@@ -65,13 +69,13 @@ function markerFindings(text, rel) {
 		const line = lines[i]
 		markerRe.lastIndex = 0
 		const tokens = [...line.matchAll(markerRe)].map((m) => ({ token: m[0], index: m.index })).sort((a, b) => a.index - b.index)
-		const forbidden = LIST.markers.forbiddenTokens.some((token) => line.includes(token))
+		const forbidden = LIST.markers.forbiddenTokens.some((token) => line.toLowerCase().includes(token.toLowerCase()))
 		if (forbidden) hits.push({ id: 'qa-marker', path: rel, line: i + 1, text: line })
 		for (const token of tokens) {
-			if (token.token === markers.begin) {
+			if (token.token.toLowerCase() === markers.begin.toLowerCase()) {
 				if (open) hits.push({ id: 'qa-marker', path: rel, line: i + 1, text: `nested ${token.token}` })
 				else open = true
-			} else if (token.token === markers.end) {
+			} else if (token.token.toLowerCase() === markers.end.toLowerCase()) {
 				if (!open) hits.push({ id: 'qa-marker', path: rel, line: i + 1, text: 'isolated @qa-end' })
 				else open = false
 			}
@@ -163,15 +167,26 @@ function detectorControls() {
 	const stale = applyWaivers([], [{ id: 'qa-env-switch', file: 'src/a.ts', snippet: 'absent', reason: 'control' }])
 	if (stale.errors.length !== 1) failures.push('stale waiver control failed')
 	count += 1
+	if (validWaiver({ id: 'qa-env-switch', file: 'src/a.ts', reason: 'exact line', lineSha256: sourceLineDigest('WRITE_TEST'), snippet: 'weak' }) !== true) failures.push('lineSha256 waiver precedence control failed')
+	if (validWaiver({ id: 'qa-env-switch', file: 'src/a.ts', reason: 'weak snippet', snippet: 'short' }) !== false) failures.push('minimum snippet length control failed')
+	const priority = applyWaivers([{ id: 'qa-env-switch', path: 'src/a.ts', line: 1, text: 'WRITE_TEST is present' }], [{ id: 'qa-env-switch', file: 'src/a.ts', reason: 'hash must win', lineSha256: sourceLineDigest('different line'), snippet: 'WRITE_TEST is present' }])
+	if (priority.hits.length !== 1 || priority.errors.length !== 1) failures.push('lineSha256 must take precedence over snippet control failed')
+	count += 3
 	const markerCases = [
 		['nested-span', '// @qa-begin\n// @qa-begin\n// @qa-end\n'],
 		['isolated-end', '// @qa-end\n'],
 		['unclosed-span', '// @qa-begin\nnormal source\n'],
 		['malformed-marker', '/* @qa-probe */\n'],
-		['stand-in-marker', '// @send-stand-in\n']
+		['stand-in-marker', '// @send-stand-in\n'],
+		['uppercase-marker', '// @QA-BEGIN\nprobe\n// @QA-END\n']
 	]
 	for (const [name, sample] of markerCases) {
 		if (markerFindings(sample, 'src/probe.ts').length === 0) failures.push(`${name} marker control failed`)
+		count += 1
+	}
+	for (const [id, sample] of [['test-hook', 'TestHookProbe'], ['test-only', 'TESTONLY_ROUTE'], ['inject-fault', 'INJECTFAULT_ONCE']]) {
+		const gate = LIST.gates.find((item) => item.id === id)
+		if (!regexMatches(gate, sample)) failures.push(`${id} case-insensitive control failed`)
 		count += 1
 	}
 	return { failures, count }
@@ -182,6 +197,7 @@ function printMetadata(mode, fileCount, controls) {
 	report(`listVersion=${LIST.listVersion}`)
 	report(`qaIdentifierListSha256=${digest(LIST_RAW)}`)
 	report(`frozenSourceCheckerSha256=${digest(checkerBytes)}`)
+	report(`sourceInputsSha256=${digest(fs.readFileSync(path.join(GATE_DIR, 'source-inputs.cjs')))}`)
 	report(`scanMode=${mode}`)
 	report(`scannedFiles=${fileCount}`)
 	report(`negativeControls=${controls.failures.length ? 'FAIL' : 'PASS'} count=${controls.count}`)
@@ -228,13 +244,49 @@ function selftest(work) {
 		fs.mkdirSync(path.join(tree, 'src'), { recursive: true })
 		fs.writeFileSync(path.join(tree, 'package.json'), JSON.stringify({ scripts: LIST.buildInputRules.packageScripts }))
 		fs.writeFileSync(path.join(tree, 'tsconfig.json'), JSON.stringify({ include: LIST.buildInputRules.include, exclude: LIST.buildInputRules.exclude, compilerOptions: { allowJs: LIST.buildInputRules.allowJs, rootDir: LIST.buildInputRules.rootDir, moduleResolution: LIST.buildInputRules.moduleResolution } }))
-		fs.writeFileSync(path.join(tree, 'src', 'entry.ts'), "import './helper.mjs'\nexport const publicValue = 1\n")
+		const entrySource = [
+			"export const TAG = 'ok'",
+			"import './relative-one.mjs'",
+			"const q = require('./relative-two.cjs')",
+			"import express from 'express'",
+			"import{a}from'./no-space.mjs'",
+			"const loaded = import(`./template.mjs`)",
+			`const text = "import('./not-real.mjs')" // require('./not-real.cjs')`
+		].join('\n')
+		fs.writeFileSync(path.join(tree, 'src', 'entry.ts'), entrySource)
 		fs.writeFileSync(path.join(tree, 'src', 'helper.mjs'), 'export const normalValue = 1\n')
+		fs.writeFileSync(path.join(tree, 'src', 'relative-one.mjs'), 'export const graphProbe = 1\n')
+		fs.writeFileSync(path.join(tree, 'src', 'relative-two.cjs'), 'module.exports = 1\n')
+		fs.writeFileSync(path.join(tree, 'src', 'no-space.mjs'), 'export const a = 1\n')
+		fs.writeFileSync(path.join(tree, 'src', 'template.mjs'), 'export const b = 1\n')
 		let fixtureFindings = []
 		try { fixtureFindings = scanTree(tree).hits } catch (error) { controls.failures.push(`clean compiler-input fixture failed: ${error.message}`) }
-		if (fixtureFindings.length) controls.failures.push('clean compiler-input fixture was not a positive control')
-		const jsClosure = discoverInputs(tree, LIST).files.some((file) => file.rel === 'src/helper.mjs')
-		if (!jsClosure) controls.failures.push('allowJs relative import closure did not include .mjs')
+		const fixtureFiles = discoverInputs(tree, LIST).files.map((file) => file.rel)
+		const requiredClosure = ['src/relative-one.mjs', 'src/relative-two.cjs', 'src/no-space.mjs', 'src/template.mjs']
+		const jsClosure = requiredClosure.every((rel) => fixtureFiles.includes(rel))
+		if (fixtureFindings.length) controls.failures.push('clean compiler-input fixture misclassified its negative import strings/comments')
+		if (!jsClosure) controls.failures.push(`compiler-input fixture missed import closure: ${requiredClosure.filter((rel) => !fixtureFiles.includes(rel)).join(', ')}`)
+		const swallowed = importReferences("export const TAG = 'ok'\nimport './qaLeak.mjs'\nconst q = require('./qaLeak2.cjs')\nimport express from 'express'")
+		if (!swallowed.some((ref) => ref.specifier === './qaLeak.mjs') || !swallowed.some((ref) => ref.specifier === './qaLeak2.cjs') || !swallowed.some((ref) => ref.specifier === 'express')) controls.failures.push('PoC1 import/require statement-boundary control failed')
+		if (!importReferences("import{a}from'./no-space.mjs'").some((ref) => ref.specifier === './no-space.mjs')) controls.failures.push('no-whitespace from import control failed')
+		if (!importReferences('import(`./template.mjs`)').some((ref) => ref.specifier === './template.mjs')) controls.failures.push('template-literal dynamic import control failed')
+		const outsideFile = path.join(tree, 'outside.cjs')
+		fs.writeFileSync(outsideFile, 'module.exports = 1\n')
+		fs.appendFileSync(path.join(tree, 'src', 'entry.ts'), "\nrequire('../outside.cjs')\n")
+		let escapeRejected = false
+		try { discoverInputs(tree, LIST) } catch (error) { escapeRejected = error instanceof InputError && /escapes src/.test(error.message) }
+		if (!escapeRejected) controls.failures.push('out-of-src relative require control failed')
+		fs.writeFileSync(path.join(tree, 'src', 'entry.ts'), "import './relative-one.mjs'\n")
+		const originalConfig = JSON.parse(fs.readFileSync(path.join(tree, 'tsconfig.json'), 'utf8'))
+		let configKeysOk = true
+		for (const key of ['files', 'extends', 'references']) {
+			const altered = { ...originalConfig, [key]: key === 'files' ? ['src/qaLeak.mjs'] : key === 'extends' ? './base.json' : [] }
+			fs.writeFileSync(path.join(tree, 'tsconfig.json'), JSON.stringify(altered))
+			let rejected = false
+			try { discoverInputs(tree, LIST) } catch (error) { rejected = error instanceof InputError && error.message.includes(`tsconfig.${key}`) }
+			if (!rejected) { controls.failures.push(`tsconfig.${key} contract control failed`); configKeysOk = false }
+		}
+		fs.writeFileSync(path.join(tree, 'tsconfig.json'), JSON.stringify(originalConfig))
 		const empty = path.join(root, 'empty')
 		fs.mkdirSync(empty)
 		let emptyRejected = false
@@ -246,12 +298,15 @@ function selftest(work) {
 		let driftRejected = false
 		try { discoverInputs(tree, LIST) } catch (error) { driftRejected = error instanceof InputError }
 		if (!driftRejected) controls.failures.push('build-contract drift control failed')
-		report(`SELFTEST compiler-input-js-closure: ${jsClosure ? 'PASS' : 'FAIL'}`)
+		report(`SELFTEST import-references-PoC1/no-space/template: ${jsClosure ? 'PASS' : 'FAIL'}`)
+		report(`SELFTEST out-of-src-require: ${escapeRejected ? 'PASS' : 'FAIL'}`)
+		report(`SELFTEST tsconfig-files-extends-references: ${configKeysOk ? 'PASS' : 'FAIL'}`)
 		report(`SELFTEST empty-source-tree: ${emptyRejected ? 'PASS' : 'FAIL'}`)
 		report(`SELFTEST build-contract-drift: ${driftRejected ? 'PASS' : 'FAIL'}`)
 		report(`SELFTEST baseline-multiset: ${controls.failures.includes('baseline multiset duplicate control failed') ? 'FAIL' : 'PASS'}`)
 		report(`SELFTEST waiver-expiry: ${controls.failures.includes('stale waiver control failed') ? 'FAIL' : 'PASS'}`)
-		report(`SELFTEST result=${controls.failures.length ? 'FAIL' : 'PASS'} cases=${controls.count + 3}`)
+		for (const failure of controls.failures) report(`SELFTEST FAIL ${failure}`)
+		report(`SELFTEST result=${controls.failures.length ? 'FAIL' : 'PASS'} cases=${controls.count + 11}`)
 		return controls.failures.length ? 3 : 0
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true })
@@ -275,8 +330,8 @@ async function main() {
 	const outputHits = args.baseline ? multisetDifference(candidate.hits, baseline.hits) : candidate.hits
 	const rows = [...outputHits, ...candidate.waiverErrors]
 	printMetadata(args.baseline ? 'baseline' : 'absolute', candidate.files.length, controls)
-	emitFindings(rows)
-	if (candidate.waiverErrors.length) for (const error of candidate.waiverErrors) report(`waiverError=${error.id}\t${error.path}:${error.line}\t${error.text}`)
+	emitFindings(outputHits)
+	for (const error of candidate.waiverErrors) report(`waiverError=${error.id}\t${error.path}:${error.line}\t${error.text}`)
 	if (rows.length) { report(`RESULT: FAIL hits=${rows.length}`); return 1 }
 	report('RESULT: PASS')
 	return 0
