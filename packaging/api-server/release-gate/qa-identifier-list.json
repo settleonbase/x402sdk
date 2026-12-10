@@ -1,0 +1,24 @@
+{
+  "listVersion": "x402sdk-api-server-qa-identifiers-v1",
+  "buildInputRules": {
+    "include": ["src/**/*.ts", "src/localServer/num.js", "src/localServer/workers/sw.ts.old"],
+    "exclude": ["src/**/*.test.ts"],
+    "description": "Mirror tsconfig.json include/exclude for the production tsc build; scan all included source inputs, not only the API runtime closure."
+  },
+  "excludedPaths": [
+    { "path": "packaging/api-server/release-gate/", "reason": "Checker and list contain detector patterns and self-test fixtures; outside the TypeScript build input set." },
+    { "path": "packaging/cl-payout-v2/release-gate/", "reason": "Independent CL release gate; outside the TypeScript build input set and checked by its own gate." }
+  ],
+  "gates": [
+    { "id": "qa-marker", "pattern": "// @qa-begin / // @qa-end marker spans", "what": "Any marker occurrence or line inside a marked QA span is forbidden in the production build input." },
+    { "id": "qa-prefix", "pattern": "\\bqa[A-Z_$][A-Za-z0-9_$]*\\b", "what": "QA-prefixed identifiers." },
+    { "id": "qa-constant", "pattern": "\\bQA_[A-Z0-9_$]+\\b", "what": "QA_* constants and identifiers." },
+    { "id": "qa-camel", "pattern": "\\b[A-Za-z_$][A-Za-z0-9_$]*Qa[A-Z][A-Za-z0-9_$]*\\b", "what": "Identifiers with an internal Qa camel-case segment." },
+    { "id": "qa-global-hook", "pattern": "__(?:qa|beamioQa)[A-Za-z0-9_$]*\\b", "what": "__qa and __beamioQa* global hooks." },
+    { "id": "for-tests-export", "pattern": "export declaration containing *ForTests", "what": "Exported test-only symbols ending in ForTests." },
+    { "id": "qa-env-switch", "pattern": "QA_* / BEAMIO_QA / WRITE_TEST / *_TEST_MODE environment switch", "what": "Test-only environment switches read by production build inputs; WRITE_TEST is an existing repository-specific example." },
+    { "id": "legacy-domain-host", "pattern": "http(s) URL host beamio.app", "what": "The retired beamio.app domain when used as an HTTP(S) URL host; filesystem paths and application IDs are excluded." },
+    { "id": "test-source-path", "pattern": "*.test.ts / __tests__/ / fixtures/ within selected build inputs", "what": "Test-only source paths that unexpectedly enter the formal build input set." }
+  ],
+  "waivers": []
+}
