@@ -91,8 +91,20 @@ export function initSettleContractPool(): void {
 		return
 	}
 
-	const providerBase = new ethers.JsonRpcProvider(resolveBeamioBaseHttpRpcUrl(), undefined, JSONRPC_NO_BATCH)
-	const providerConet = new ethers.JsonRpcProvider(resolveBeamioConetHttpRpcUrl(), undefined, JSONRPC_NO_BATCH)
+	const httpTimeoutMs = Math.max(
+		5_000,
+		Math.min(300_000, Number(process.env.CONET_RPC_HTTP_TIMEOUT_MS || 60_000) || 60_000)
+	)
+	const baseReq = new ethers.FetchRequest(resolveBeamioBaseHttpRpcUrl())
+	baseReq.timeout = httpTimeoutMs
+	const conetReq = new ethers.FetchRequest(
+		process.env.CONET_VALIDATOR_DEPOSIT_RPC_URL?.trim() ||
+			process.env.CONET_RPC_URL?.trim() ||
+			resolveBeamioConetHttpRpcUrl()
+	)
+	conetReq.timeout = httpTimeoutMs
+	const providerBase = new ethers.JsonRpcProvider(baseReq, undefined, JSONRPC_NO_BATCH)
+	const providerConet = new ethers.JsonRpcProvider(conetReq, undefined, JSONRPC_NO_BATCH)
 
 	for (const pk of admins) {
 		const walletBase = new ethers.Wallet(pk, providerBase)
