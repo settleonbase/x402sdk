@@ -41,6 +41,7 @@ const AUTH = {} as VerifiedClRequest
 type Cluster = { addWallet(address: string): boolean; pendingRequests(): number }
 type Internals = {
 	clPool: { readiness: () => unknown; noteBalance(address: string, balanceWei: bigint): void }
+	clReplenisher?: { stop(): void }
 	clCluster?: Cluster
 	clWorker?: unknown
 	clWithdrawPending: number
@@ -244,6 +245,9 @@ async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: bo
 	const ingress = { isListening: () => true } as unknown as GuardedClIngress
 	svc = new SignerService(loadConfig(join(dir, 'config.json')), undefined, ingress)
 	await svc.unlock(PASSWORD)
+	// These tests install their own deterministic cluster worker. Stop the automatic replenish tick so its live STOP probe does not consume
+	// the per-test observation sequence that is reserved for the payment path.
+	;(svc as unknown as Internals).clReplenisher?.stop()
 	// The cluster leases only while the CL fence is open. darwin cannot take the flock, so the open phase is written in the product's durable format
 	// (a 0600 temp file, then rename), as the intake fixture does.
 	const generation = randomUUID()
