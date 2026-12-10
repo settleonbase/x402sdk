@@ -731,8 +731,11 @@ export class SignerService {
 	private async findSafeChildren(account: number, hd: HdRoot): Promise<number[]> {
 		const candidates = this.walletAllocator.nextChildWindow(hd,16)
 		const provider = this.txm.provider(CL_CHAIN_ID)
+		const occupied = new Set(this.txm.journalSenderAddresses())
+		for (const row of this.clPool?.stages() ?? []) occupied.add(row.address.toLowerCase())
 		for (const child of candidates) {
 			const address = hd.address(account,child)
+			if (occupied.has(address.toLowerCase())) continue
 			const [nonce, code, balance] = await Promise.all([
 				provider.send('eth_getTransactionCount',[address,'latest']),
 				provider.send('eth_getCode',[address,'latest']),

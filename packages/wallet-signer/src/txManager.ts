@@ -801,6 +801,12 @@ export class TxManager {
 		return [...this.records.values()].filter((r) => !r.rewardLib).sort((a, b) => b.lastSentAt - a.lastSentAt).slice(0, limit)
 	}
 
+	/** Addresses that have signed a journaled transaction; an untrusted journal cannot certify a candidate child unused. */
+	journalSenderAddresses(): ReadonlySet<string> {
+		if (!this.clJournalTrusted) throw new SignerError(ErrorCode.POLICY_DENIED, 'transaction journal is not trusted')
+		return new Set([...this.records.values()].filter((record) => !record.rewardLib).map((record) => record.from.toLowerCase()))
+	}
+
 	async estimateClGas(request: SendRequest, candidates: readonly string[]): Promise<{
 		limits: ReadonlyMap<string, bigint>; allOverCap: boolean; complete: boolean; allEstimateFailed?: boolean; failureReason?: string; failedCandidates?: number
 	}> {
