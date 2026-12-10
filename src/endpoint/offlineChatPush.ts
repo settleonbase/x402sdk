@@ -233,6 +233,23 @@ export async function upsertPushDevice(params: {
 				params.capabilities?.callKit === true,
 			],
 		)
+		// One live token per (eoa, platform). Stale production tokens left after a
+		// Debug reinstall caused false APNs 200 "delivered" while PushKit never
+		// woke the current install.
+		const pruned = await db.query(
+			`DELETE FROM beamio_push_devices
+			  WHERE LOWER(eoa) = $1
+			    AND LOWER(platform) = LOWER($2)
+			    AND device_token <> $3
+			  RETURNING LEFT(device_token, 8) AS tok`,
+			[eoa, params.platform, params.deviceToken],
+		)
+		if (pruned.rowCount && pruned.rowCount > 0) {
+			const toks = (pruned.rows as Array<{ tok: string }>).map((r) => r.tok).join(',')
+			logger(Colors.gray(
+				`[push] pruned ${pruned.rowCount} stale ${params.platform} token(s) for eoa=${eoa.slice(0, 10)}… kept=${params.deviceToken.slice(0, 8)}… dropped=${toks}`,
+			))
+		}
 	} finally {
 		await db.end().catch(() => {})
 	}
@@ -364,7 +381,10 @@ async function listDevicesForEoa(
 		await db.connect()
 		await ensurePushSchema(db)
 		const r = await db.query<{ device_token: string; bundle_id: string; platform: string }>(
-			`SELECT device_token, bundle_id, platform FROM beamio_push_devices WHERE LOWER(eoa) = $1`,
+			`SELECT device_token, bundle_id, platform
+			   FROM beamio_push_devices
+			  WHERE LOWER(eoa) = $1
+			  ORDER BY updated_at DESC NULLS LAST`,
 			[eoa],
 		)
 		return r.rows.map((row) => ({
@@ -632,6 +652,8 @@ type VoiceCallPushPayload = {
 	sessionId: string
 	calleeEoa: string
 	expiresAt: number
+	/** `ring` (default) starts CallKit; `end` clears CallKit after caller cancel. */
+	action?: 'ring' | 'end'
 }
 
 /** PushKit VoIP topic is always `{bundleId}.voip` (never the bare app bundle id). */
@@ -682,14 +704,16 @@ function sendApnsVoiceCallOnce(
 		req.on('data', (chunk: Buffer) => { body += chunk.toString('utf8') })
 		req.on('end', () => finish(status >= 200 && status < 300, status))
 		req.on('error', () => finish(false, status))
-		req.end(JSON.stringify({
+		const voipBody: Record<string, unknown> = {
 			aps: { 'content-available': 1 },
 			type: 'voiceCall',
 			callId: payload.callId,
 			sessionId: payload.sessionId,
 			calleeEoa: payload.calleeEoa,
 			expiresAt: payload.expiresAt,
-		}))
+		}
+		if (payload.action === 'end') voipBody.action = 'end'
+		req.end(JSON.stringify(voipBody))
 	})
 }
 
@@ -700,16 +724,34 @@ function shouldRetryApnsAlternateHost(status?: number, reason?: string): boolean
 }
 
 /**
- * Only Unregistered (410) on **both** hosts is safe to DELETE.
- * BadEnvironmentKeyInToken + BadDeviceToken is the classic install-over
- * sandbox/production mismatch — deleting empties the DB and blocks CallKit
- * until the user re-binds; keep the rows and let a clean install refresh.
+ * DELETE only when APNs says the token is gone on both hosts (410).
+ *
+ * Do NOT delete on BadEnvironmentKeyInToken + BadDeviceToken. That pair is the
+ * classic Debug (sandbox) token vs production-only AuthKey mismatch. Deleting
+ * the live Debug `ios_voip` row used to leave a stale production token as
+ * "newest"; APNs then returned 200 to the stale token → false
+ * `[voiceCallPush] delivered` while the Debug install never got PushKit
+ * (lock-screen / background silent). Keep the Debug row so fanout stays on
+ * the current install; wake fails honestly until a production-matching
+ * AuthKey or a Release/AdHoc token is registered. Sibling stale tokens are
+ * pruned in `upsertPushDevice`.
  */
 function isPermanentApnsDualHostReject(
 	primary: { status?: number; reason?: string },
 	alt: { status?: number; reason?: string },
 ): boolean {
-	return primary.status === 410 && alt.status === 410
+	if (primary.status === 410 && alt.status === 410) return true
+	return false
+}
+
+function isApnsSandboxVsProductionAuthKeyMismatch(
+	primary: { status?: number; reason?: string },
+	alt: { status?: number; reason?: string },
+): boolean {
+	const reasons = [primary.reason || '', alt.reason || '']
+	const hasEnv = reasons.some((r) => /BadEnvironmentKeyInToken/i.test(r))
+	const hasBadToken = reasons.some((r) => /BadDeviceToken/i.test(r))
+	return hasEnv && hasBadToken
 }
 
 async function sendApnsVoiceCall(
@@ -737,6 +779,10 @@ async function sendApnsVoiceCall(
 				`[APNs] voiceCall dual-host permanent reject — DELETE token=${deviceToken.slice(0, 8)}… primary=${primary.reason || primary.status} alt=${alt.reason || alt.status}`,
 			))
 			void deleteDeviceToken(deviceToken)
+		} else if (isApnsSandboxVsProductionAuthKeyMismatch(primary, alt)) {
+			logger(Colors.yellow(
+				`[APNs] voiceCall sandbox/Debug token vs AuthKey mismatch — KEEP token=${deviceToken.slice(0, 8)}… primary=${primary.reason || primary.status} alt=${alt.reason || alt.status} (no false-deliver via stale production sibling)`,
+			))
 		}
 		logger(Colors.yellow(
 			`[APNs] voiceCall fail status=${alt.status} host=${alt.host} topic=${topic} token=${deviceToken.slice(0, 8)}… ${alt.reason || ''}`,
@@ -794,24 +840,32 @@ function sendApnsVoiceCallAlertOnce(
 		req.on('data', (chunk: Buffer) => { body += chunk.toString('utf8') })
 		req.on('end', () => finish(status >= 200 && status < 300, status))
 		req.on('error', () => finish(false, status))
-		req.end(JSON.stringify({
-			aps: {
-				alert: {
-					title: 'Incoming call',
-					body: 'Beamio voice call',
-				},
-				sound: 'default',
-				badge: 1,
-				'content-available': 1,
-				'interruption-level': 'time-sensitive',
-			},
+		const isEnd = payload.action === 'end'
+		const alertBody: Record<string, unknown> = {
+			aps: isEnd
+				? {
+						// Quiet background wake — never show "Incoming call" for end.
+						'content-available': 1,
+					}
+				: {
+						alert: {
+							title: 'Incoming call',
+							body: 'Beamio voice call',
+						},
+						sound: 'default',
+						badge: 1,
+						'content-available': 1,
+						'interruption-level': 'time-sensitive',
+					},
 			type: 'voiceCall',
 			callId: payload.callId,
 			sessionId: payload.sessionId,
 			calleeEoa: payload.calleeEoa,
 			expiresAt: payload.expiresAt,
-			displayName: 'Beamio call',
-		}))
+			displayName: isEnd ? 'Call ended' : 'Beamio call',
+		}
+		if (isEnd) alertBody.action = 'end'
+		req.end(JSON.stringify(alertBody))
 	})
 }
 
@@ -841,6 +895,10 @@ async function sendApnsVoiceCallAlert(
 				`[APNs] voiceCallAlert dual-host permanent reject — DELETE token=${deviceToken.slice(0, 8)}… primary=${primary.reason || primary.status} alt=${alt.reason || alt.status}`,
 			))
 			void deleteDeviceToken(deviceToken)
+		} else if (isApnsSandboxVsProductionAuthKeyMismatch(primary, alt)) {
+			logger(Colors.yellow(
+				`[APNs] voiceCallAlert sandbox/Debug token vs AuthKey mismatch — KEEP token=${deviceToken.slice(0, 8)}… primary=${primary.reason || primary.status} alt=${alt.reason || alt.status}`,
+			))
 		}
 		logger(Colors.yellow(
 			`[APNs] voiceCallAlert fail status=${alt.status} host=${alt.host} topic=${topic} token=${deviceToken.slice(0, 8)}… ${alt.reason || ''}`,
@@ -872,6 +930,7 @@ async function sendFcmVoiceCall(cfg: FcmConfig, deviceToken: string, payload: Vo
 					sessionId: payload.sessionId,
 					calleeEoa: payload.calleeEoa,
 					expiresAt: String(payload.expiresAt),
+					...(payload.action === 'end' ? { action: 'end' } : {}),
 				},
 				android: { priority: 'HIGH' },
 			},
@@ -889,6 +948,8 @@ export function voiceCallPushPreCheck(body: any): { ok: true; payload: VoiceCall
 	const sessionId = String(body?.sessionId || '').trim()
 	const calleeEoa = String(body?.calleeEoa || '').trim()
 	const nodeWallet = String(body?.nodeWallet || '').trim()
+	const rawAction = String(body?.action || 'ring').trim().toLowerCase()
+	const action: 'ring' | 'end' = rawAction === 'end' ? 'end' : 'ring'
 	const expiresAt = Number(body?.expiresAt)
 	const rawTimestamp = Number(body?.timestamp)
 	const timestamp = parseTimestamp(body?.timestamp)
@@ -898,7 +959,7 @@ export function voiceCallPushPreCheck(body: any): { ok: true; payload: VoiceCall
 	if (!ethers.isAddress(nodeWallet)) return { ok: false, error: 'Invalid relay node', status: 400 }
 	if (!Number.isFinite(expiresAt) || expiresAt <= Date.now() || expiresAt > Date.now() + 10 * 60_000) return { ok: false, error: 'Invalid expiresAt', status: 400 }
 	if (!signature || timestamp == null || Math.abs(Date.now() - timestamp) > SIGN_MAX_SKEW_MS) return { ok: false, error: 'Missing or expired relay signature', status: 400 }
-	const message = [
+	const messageLines = [
 		'CoNET voiceCallPush relay',
 		`callId:${callId}`,
 		`sessionId:${sessionId}`,
@@ -906,7 +967,9 @@ export function voiceCallPushPreCheck(body: any): { ok: true; payload: VoiceCall
 		`expiresAt:${expiresAt}`,
 		`timestamp:${rawTimestamp}`,
 		`nodeWallet:${ethers.getAddress(nodeWallet).toLowerCase()}`,
-	].join('\n')
+	]
+	if (action === 'end') messageLines.push('action:end')
+	const message = messageLines.join('\n')
 	if (!verifyPersonalSign(message, signature, ethers.getAddress(nodeWallet))) {
 		return { ok: false, error: 'Invalid relay signature', status: 403 }
 	}
@@ -917,6 +980,7 @@ export function voiceCallPushPreCheck(body: any): { ok: true; payload: VoiceCall
 			sessionId,
 			calleeEoa: ethers.getAddress(calleeEoa),
 			expiresAt,
+			action,
 		},
 	}
 }
@@ -926,14 +990,24 @@ export async function voiceCallPushProcess(payload: VoiceCallPushPayload): Promi
 	const apnsCfg = readApnsConfig()
 	const fcmCfg = readFcmConfig()
 	let delivered = 0
+	const isEnd = payload.action === 'end'
 	// Prefer PushKit ios_voip + Android FCM. Also fan out regular `ios` alert
 	// (never push-type voip) so Dev installs whose VoIP tokens get
 	// BadEnvironmentKeyInToken still wake CallKit via AppDelegate.
-	const voipOrAndroid = devices.filter((d) => d.platform === 'android' || d.platform === 'ios_voip')
-	const iosAlert = devices.filter((d) => d.platform === 'ios')
+	// Only the newest ios_voip / ios alert (listDevicesForEoa is updated_at DESC)
+	// — stale Debug tokens often get APNs 200 on the wrong host without waking SE.
+	const newestVoip = devices.find((d) => d.platform === 'ios_voip')
+	const androidDevices = devices.filter((d) => d.platform === 'android')
+	const voipOrAndroid = [
+		...(newestVoip ? [newestVoip] : []),
+		...androidDevices,
+	]
+	const newestIosAlert = devices.find((d) => d.platform === 'ios')
+	// End: skip loud alert fan-out — VoIP alone clears CallKit; quiet alert optional.
+	const iosAlert = !isEnd && newestIosAlert ? [newestIosAlert] : []
 	if (!voipOrAndroid.length && !iosAlert.length) {
 		logger(Colors.yellow(
-			`[voiceCallPush] no wakeable devices for ${payload.calleeEoa.slice(0, 10)}… (need ios_voip, ios, or android)`,
+			`[voiceCallPush] no wakeable devices for ${payload.calleeEoa.slice(0, 10)}… action=${payload.action} (need ios_voip, ios, or android)`,
 		))
 		return { success: true, delivered: 0 }
 	}
@@ -947,7 +1021,7 @@ export async function voiceCallPushProcess(payload: VoiceCallPushPayload): Promi
 			if (result.ok) {
 				delivered += 1
 				logger(Colors.green(
-					`[voiceCallPush] delivered platform=${device.platform} token=${device.deviceToken.slice(0, 8)}… callId=${payload.callId.slice(0, 12)}`,
+					`[voiceCallPush] delivered action=${payload.action} platform=${device.platform} token=${device.deviceToken.slice(0, 8)}… callId=${payload.callId.slice(0, 12)}`,
 				))
 			}
 		}),
@@ -962,7 +1036,7 @@ export async function voiceCallPushProcess(payload: VoiceCallPushPayload): Promi
 			if (result.ok) {
 				delivered += 1
 				logger(Colors.green(
-					`[voiceCallPush] delivered platform=ios(alert) token=${device.deviceToken.slice(0, 8)}… callId=${payload.callId.slice(0, 12)}`,
+					`[voiceCallPush] delivered action=${payload.action} platform=ios(alert) token=${device.deviceToken.slice(0, 8)}… callId=${payload.callId.slice(0, 12)}`,
 				))
 			}
 		}),
@@ -1424,11 +1498,13 @@ export async function handleNotifyOfflineChatMaster(req: Request, res: Response)
 export async function handleVoiceCallPushMaster(req: Request, res: Response): Promise<void> {
 	try {
 		const body = req.body || {}
+		const rawAction = String(body.action || 'ring').trim().toLowerCase()
 		const out = await voiceCallPushProcess({
 			callId: String(body.callId),
 			sessionId: String(body.sessionId),
 			calleeEoa: String(body.calleeEoa),
 			expiresAt: Number(body.expiresAt),
+			action: rawAction === 'end' ? 'end' : 'ring',
 		})
 		res.status(200).json(out).end()
 	} catch (e: any) {
