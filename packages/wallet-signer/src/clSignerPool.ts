@@ -252,6 +252,11 @@ type Action = {
 type Wait = { kind: 'wait' | 'blocked'; reason: string }
 type NextStep = Action | Wait
 
+/** Public wait/blocked result from {@link ClSignerPool.advanceReplenish}. */
+export type ClPoolWait = Wait
+/** Result of one replenish advance: wait/blocked, or one action already executed. */
+export type ClReplenishAdvance = Wait | { kind: 'advanced' }
+
 function isWait(step: NextStep): step is Wait {
 	return step.kind === 'wait' || step.kind === 'blocked'
 }
@@ -597,6 +602,21 @@ export class ClSignerPool {
 	}
 
 	/**
+	 * Count of ACTIVE wallets that already hold admin + redeemAdmin with balance ≥ minGasBalanceWei.
+	 * Event-maintained only (fail closed when a fact is missing). Used by cold-start replenish.
+	 */
+	usableCount(): number {
+		if (!this.journalAvailable) return 0
+		const minimum = BigInt(this.config.minGasBalanceWei)
+		let count = 0
+		for (const address of this.activeAddresses()) {
+			const known = this.known.get(address.toLowerCase())
+			if (known?.admin === true && known?.redeemAdmin === true && (known.balance ?? 0n) >= minimum) count += 1
+		}
+		return count
+	}
+
+	/**
 	 * Queue event: Q_sign moved. Only timestamps and local counts; no chain read happens here. A sustained crossing above queueAbove
 	 * is what starts growth in auto mode.
 	 */
@@ -761,13 +781,47 @@ export class ClSignerPool {
 
 	/** Operator's next step: an in-flight enrollment first, then ensure roles for existing members, then growth. */
 	private async operatorStep(): Promise<NextStep> {
+		return this.selectStepInternal({})
+	}
+
+	/**
+	 * Select the next pool step. When `replenish` is true, growth bypasses cooldown while usableCount &lt; minWallets
+	 * and registry length &lt; maxWallets (cold-start). expansion.mode stays unchanged for operator UI.
+	 */
+	private async selectStepInternal(opts: { replenish?: boolean }): Promise<NextStep> {
+		if (!this.journalAvailable) return { kind: 'blocked', reason: 'journal-unavailable' }
 		const pending = this.pendingRow()
 		if (pending !== undefined) return this.nextStep(pending)
 		const ensure = await this.ensureStep()
 		if (ensure !== undefined) return ensure
+		if (opts.replenish) {
+			if (this.usableCount() >= this.config.minWallets) return { kind: 'wait', reason: 'at-min-wallets' }
+			if (this.registry().addresses.length >= this.config.maxWallets) return { kind: 'blocked', reason: 'at-max-wallets' }
+			// Bypass cooldown only; in-flight is already covered by pendingRow above.
+			return this.nextStep(undefined)
+		}
 		const block = this.growthBlock(this.now())
 		if (block !== undefined) return { kind: 'wait', reason: block }
 		return this.nextStep(undefined)
+	}
+
+	/**
+	 * One cold-start replenish advance under the managing mutex: select (replenish) then execute if Action.
+	 * Returns wait/blocked without signing, or `{ kind: 'advanced' }` after a successful Action.
+	 */
+	async advanceReplenish(): Promise<ClReplenishAdvance> {
+		this.assertIdle()
+		if (!this.deps.canManage()) throw denied('CL wallet pool is not available for signing')
+		this.managing = true
+		try {
+			const step = await this.selectStepInternal({ replenish: true })
+			if (isWait(step)) return step
+			await this.execute(step)
+			return { kind: 'advanced' }
+		} finally {
+			this.managing = false
+			this.requestKick()
+		}
 	}
 
 	/** Existing members that lack the admin role: only addAdmin, through the same registered-target path. */
