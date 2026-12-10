@@ -5,152 +5,286 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
+const { InputError, discoverInputs } = require('./source-inputs.cjs')
 
 const GATE_DIR = __dirname
 const LIST_PATH = path.join(GATE_DIR, 'qa-identifier-list.json')
-const LIST = JSON.parse(fs.readFileSync(LIST_PATH, 'utf8'))
-const BEGIN = '// @qa-begin'
-const END = '// @qa-end'
 const argv = process.argv.slice(2)
 const report = (s) => process.stdout.write(`${s}\n`)
-const sha = (s) => crypto.createHash('sha256').update(s, 'utf8').digest('hex')
+const digest = (value) => crypto.createHash('sha256').update(value).digest('hex')
+const sourceLineDigest = (value) => digest(Buffer.from(value, 'utf8'))
 
-function usage(message) {
-	process.stderr.write(`frozen-source-check: ${message}\n`)
-	process.exit(2)
-}
-
-function walk(dir, rel = '') {
-	const rows = []
-	for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-		const childRel = rel ? `${rel}/${ent.name}` : ent.name
-		const abs = path.join(dir, ent.name)
-		if (ent.isDirectory()) rows.push(...walk(abs, childRel))
-		else if (ent.isFile()) rows.push({ abs, rel: childRel })
+function readList() {
+	const raw = fs.readFileSync(LIST_PATH)
+	const list = JSON.parse(raw.toString('utf8'))
+	if (typeof list.listVersion !== 'string' || !list.listVersion.trim()) throw new Error('listVersion is required')
+	if (!Array.isArray(list.gates) || list.gates.length === 0) throw new Error('gates must be a non-empty array')
+	if (!list.buildInputRules || !Array.isArray(list.buildInputRules.include) || !Array.isArray(list.buildInputRules.exclude)) throw new Error('buildInputRules include/exclude are required')
+	if (!Array.isArray(list.excludedPaths) || !Array.isArray(list.waivers)) throw new Error('excludedPaths and waivers must be arrays')
+	for (const gate of list.gates) {
+		if (!gate.id || !gate.pattern || !gate.what || !gate.controls?.positive || !gate.controls?.negative) throw new Error(`invalid gate entry: ${JSON.stringify(gate)}`)
+		if (gate.kind === 'regex') new RegExp(gate.pattern, gate.flags || '')
+		else if (gate.kind !== 'markers' && gate.kind !== 'path') throw new Error(`unsupported gate kind: ${gate.kind}`)
 	}
-	return rows
-}
-
-function selectedFiles(root) {
-	const exact = new Set(['src/localServer/num.js', 'src/localServer/workers/sw.ts.old'])
-	return walk(root).filter(({ rel }) => {
-		if (!rel.startsWith('src/')) return false
-		if (rel.endsWith('.test.ts')) return false
-		return (/^src\/.+\.ts$/.test(rel) && !rel.endsWith('.ts.old')) || exact.has(rel)
-	})
-}
-
-const rules = [
-	{ id: 'qa-prefix', re: /\bqa[A-Z_$][A-Za-z0-9_$]*\b/ },
-	{ id: 'qa-constant', re: /\bQA_[A-Z0-9_$]+\b/ },
-	{ id: 'qa-camel', re: /\b[A-Za-z_$][A-Za-z0-9_$]*Qa[A-Z][A-Za-z0-9_$]*\b/ },
-	{ id: 'qa-global-hook', re: /__(?:qa|beamioQa)[A-Za-z0-9_$]*\b/ },
-	{ id: 'for-tests-export', re: /\bexport\b[^\n]*\b[A-Za-z_$][A-Za-z0-9_$]*ForTests\b/ },
-	{ id: 'qa-env-switch', re: /(?:process\.env\.(?:QA_[A-Z0-9_]+|BEAMIO_QA|WRITE_TEST|[A-Z0-9_]*_TEST_MODE)\b|process\.env\[['"](?:QA_[A-Z0-9_]+|BEAMIO_QA|WRITE_TEST|[A-Z0-9_]*_TEST_MODE)['"]\])/ },
-	{ id: 'legacy-domain-host', re: /https?:\/\/(?:[A-Za-z0-9-]+\.)*beamio\.app(?::\d+)?(?:[/?#'"`,;)}\s]|$)/i },
-	{ id: 'test-source-path', re: /(?:^|\/)(?:[^/]+\.test\.ts|__tests__|fixtures)(?:\/|$)/ }
-]
-
-function findingsFor(root) {
-	const hits = []
-	for (const file of selectedFiles(root)) {
-		const text = fs.readFileSync(file.abs, 'utf8')
-		const lines = text.split('\n')
-		let inSpan = false
-		for (let i = 0; i < lines.length; i += 1) {
-			const line = lines[i]
-			const trimmed = line.trim()
-			const marker = trimmed.includes(BEGIN) || trimmed.includes(END)
-			if (trimmed.includes(BEGIN)) inSpan = true
-			if (inSpan || marker) hits.push({ id: 'qa-marker', path: file.rel, line: i + 1, text: line })
-			for (const rule of rules) {
-				if (rule.id === 'test-source-path' ? rule.re.test(file.rel) : rule.re.test(line)) {
-					hits.push({ id: rule.id, path: file.rel, line: i + 1, text: line })
-				}
-			}
-			if (trimmed.includes(END)) inSpan = false
+	for (const waiver of list.waivers) {
+		if (!waiver.id || !waiver.file || !waiver.reason || !waiver.reason.trim() || (!waiver.lineSha256 && !(typeof waiver.snippet === 'string' && waiver.snippet.length))) {
+			throw new Error(`invalid waiver schema: ${JSON.stringify(waiver)}`)
 		}
 	}
-	return applyWaivers(hits)
+	return { list, raw }
 }
 
-function applyWaivers(hits) {
+let LIST
+let LIST_RAW
+try {
+	({ list: LIST, raw: LIST_RAW } = readList())
+} catch (error) {
+	process.stderr.write(`frozen-source-check: invalid rule list: ${error.message}\n`)
+	process.exit(4)
+}
+
+const PATH_GATE = LIST.gates.find((gate) => gate.kind === 'path')
+const PATH_PATTERN = PATH_GATE ? new RegExp(PATH_GATE.pattern, PATH_GATE.flags || '') : null
+const isTestPath = (value) => Boolean(PATH_PATTERN && PATH_PATTERN.test(value.replace(/\\/g, '/')))
+
+function regexMatches(gate, value) {
+	const re = new RegExp(gate.pattern, (gate.flags || '').replace(/g/g, ''))
+	return re.test(value)
+}
+
+function markerFindings(text, rel) {
+	const markers = LIST.markers
+	const escapedBegin = markers.begin.replace(/[|\\{}()[\]^$+?.]/g, '\\$&')
+	const escapedEnd = markers.end.replace(/[|\\{}()[\]^$+?.]/g, '\\$&')
+	const markerRe = new RegExp(`${escapedBegin}|${escapedEnd}`, 'g')
+	const lines = text.split(/\r?\n/)
+	if (lines.at(-1) === '') lines.pop()
+	const hits = []
+	let open = false
+	for (let i = 0; i < lines.length; i += 1) {
+		const line = lines[i]
+		markerRe.lastIndex = 0
+		const tokens = [...line.matchAll(markerRe)].map((m) => ({ token: m[0], index: m.index })).sort((a, b) => a.index - b.index)
+		const forbidden = LIST.markers.forbiddenTokens.some((token) => line.includes(token))
+		if (forbidden) hits.push({ id: 'qa-marker', path: rel, line: i + 1, text: line })
+		for (const token of tokens) {
+			if (token.token === markers.begin) {
+				if (open) hits.push({ id: 'qa-marker', path: rel, line: i + 1, text: `nested ${token.token}` })
+				else open = true
+			} else if (token.token === markers.end) {
+				if (!open) hits.push({ id: 'qa-marker', path: rel, line: i + 1, text: 'isolated @qa-end' })
+				else open = false
+			}
+		}
+		if (open && !forbidden) hits.push({ id: 'qa-marker', path: rel, line: i + 1, text: line })
+	}
+	if (open) hits.push({ id: 'qa-marker', path: rel, line: lines.length || 1, text: 'unclosed @qa-begin span' })
+	return hits
+}
+
+function lineHits(text, rel) {
+	const hits = []
+	const lines = text.split(/\r?\n/)
+	if (lines.at(-1) === '') lines.pop()
+	for (let i = 0; i < lines.length; i += 1) {
+		const line = lines[i]
+		for (const gate of LIST.gates) {
+			if (gate.kind !== 'regex') continue
+			if (regexMatches(gate, line)) hits.push({ id: gate.id, path: rel, line: i + 1, text: line })
+		}
+	}
+	return hits
+}
+
+function applyWaivers(hits, waivers = LIST.waivers) {
 	const used = new Set()
 	const kept = []
+	const errors = []
 	for (const hit of hits) {
-		const idx = LIST.waivers.findIndex((w, i) => {
-			if (used.has(i) || w.id !== hit.id || w.file !== hit.path || !w.reason?.trim()) return false
-			if (w.lineSha256) return w.lineSha256 === sha(hit.text)
-			if (typeof w.snippet === 'string' && w.snippet.length > 0) return hit.text.includes(w.snippet)
-			return false
+		const idx = waivers.findIndex((waiver, i) => {
+			if (used.has(i) || waiver.id !== hit.id || waiver.file !== hit.path) return false
+			if (waiver.lineSha256) return waiver.lineSha256 === sourceLineDigest(hit.text)
+			return typeof waiver.snippet === 'string' && waiver.snippet.length > 0 && hit.text.includes(waiver.snippet)
 		})
 		if (idx >= 0) used.add(idx)
 		else kept.push(hit)
 	}
-	for (let i = 0; i < LIST.waivers.length; i += 1) {
-		if (!used.has(i)) kept.push({ id: LIST.waivers[i].id || 'invalid-waiver', path: LIST.waivers[i].file || '<waiver>', line: 0, text: 'stale or invalid waiver' })
-	}
-	return kept
+	for (let i = 0; i < waivers.length; i += 1) if (!used.has(i)) errors.push({ id: waivers[i].id || 'invalid-waiver', path: waivers[i].file || '<waiver>', line: 0, text: waivers[i].reason?.trim() ? 'stale waiver did not match any exact hit' : 'waiver without reason' })
+	return { hits: kept, errors }
 }
 
-function normalized(hits) {
-	return new Set(hits.map((h) => `${h.id}\0${h.path}\0${h.text}`))
+function scanTree(root) {
+	const { files, testImportFindings } = discoverInputs(root, LIST)
+	const hits = [...testImportFindings]
+	for (const file of files) {
+		if (PATH_GATE && isTestPath(file.rel)) hits.push({ id: PATH_GATE.id, path: file.rel, line: 0, text: 'test-only source path is in the compiler input graph' })
+		const text = fs.readFileSync(file.abs, 'utf8')
+		hits.push(...markerFindings(text, file.rel), ...lineHits(text, file.rel))
+	}
+	const waived = applyWaivers(hits)
+	return { files, hits: waived.hits, waiverErrors: waived.errors }
 }
 
-function scan(root, baseline) {
-	if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) usage(`source tree not found: ${root}`)
-	const hits = findingsFor(root)
-	let output = hits
-	if (baseline) {
-		if (!fs.existsSync(baseline) || !fs.statSync(baseline).isDirectory()) usage(`baseline tree not found: ${baseline}`)
-		const baseKeys = normalized(findingsFor(baseline))
-		output = hits.filter((h) => !baseKeys.has(`${h.id}\0${h.path}\0${h.text}`))
+function multisetDifference(candidate, baseline) {
+	const keyOf = (hit) => `${hit.id}\0${hit.path}\0${hit.text}`
+	const counts = new Map()
+	for (const hit of baseline) counts.set(keyOf(hit), (counts.get(keyOf(hit)) || 0) + 1)
+	const extra = []
+	for (const hit of candidate) {
+		const key = keyOf(hit)
+		const remaining = counts.get(key) || 0
+		if (remaining > 0) counts.set(key, remaining - 1)
+		else extra.push(hit)
 	}
-	for (const h of output) report(`${h.id}\t${h.path}:${h.line}\t${h.text.trim().slice(0, 80)}`)
-	report(output.length ? `RESULT: FAIL hits=${output.length}` : 'RESULT: PASS')
-	return output.length ? 1 : 0
+	return extra
+}
+
+function detectorControls() {
+	const failures = []
+	let count = 0
+	for (const gate of LIST.gates) {
+		count += 2
+		if (gate.kind === 'markers') {
+			const positive = markerFindings(gate.controls.positive, 'src/probe.ts').length > 0
+			const negative = markerFindings(gate.controls.negative, 'src/normal.ts').length === 0
+			if (!positive) failures.push(`${gate.id} positive control was missed`)
+			if (!negative) failures.push(`${gate.id} negative control was misclassified`)
+		} else if (gate.kind === 'path') {
+			if (!isTestPath(gate.controls.positive)) failures.push(`${gate.id} positive control was missed`)
+			if (isTestPath(gate.controls.negative)) failures.push(`${gate.id} negative control was misclassified`)
+		} else {
+			if (!regexMatches(gate, gate.controls.positive)) failures.push(`${gate.id} positive control was missed`)
+			if (regexMatches(gate, gate.controls.negative)) failures.push(`${gate.id} negative control was misclassified`)
+		}
+	}
+	const duplicate = { id: 'qa-env-switch', path: 'src/a.ts', line: 1, text: 'WRITE_TEST' }
+	if (multisetDifference([duplicate, duplicate], [duplicate]).length !== 1) failures.push('baseline multiset duplicate control failed')
+	count += 1
+	const stale = applyWaivers([], [{ id: 'qa-env-switch', file: 'src/a.ts', snippet: 'absent', reason: 'control' }])
+	if (stale.errors.length !== 1) failures.push('stale waiver control failed')
+	count += 1
+	const markerCases = [
+		['nested-span', '// @qa-begin\n// @qa-begin\n// @qa-end\n'],
+		['isolated-end', '// @qa-end\n'],
+		['unclosed-span', '// @qa-begin\nnormal source\n'],
+		['malformed-marker', '/* @qa-probe */\n'],
+		['stand-in-marker', '// @send-stand-in\n']
+	]
+	for (const [name, sample] of markerCases) {
+		if (markerFindings(sample, 'src/probe.ts').length === 0) failures.push(`${name} marker control failed`)
+		count += 1
+	}
+	return { failures, count }
+}
+
+function printMetadata(mode, fileCount, controls) {
+	const checkerBytes = fs.readFileSync(__filename)
+	report(`listVersion=${LIST.listVersion}`)
+	report(`qaIdentifierListSha256=${digest(LIST_RAW)}`)
+	report(`frozenSourceCheckerSha256=${digest(checkerBytes)}`)
+	report(`scanMode=${mode}`)
+	report(`scannedFiles=${fileCount}`)
+	report(`negativeControls=${controls.failures.length ? 'FAIL' : 'PASS'} count=${controls.count}`)
+	for (const item of LIST.excludedPaths) report(`excludedPath=${item.path} | ${item.reason}`)
+}
+
+function emitFindings(rows, label = '') {
+	for (const row of rows) report(`${label}${row.id}\t${row.path}:${row.line}\t${row.text.trim().slice(0, 80)}`)
+}
+
+function parseArgs() {
+	const args = { selftest: false, root: '', baseline: '', work: '' }
+	const positional = []
+	for (let i = 0; i < argv.length; i += 1) {
+		const arg = argv[i]
+		if (arg === '--selftest') { if (args.selftest) throw new InputError('duplicate --selftest'); args.selftest = true }
+		else if (arg === '--baseline' || arg === '--work') {
+			if (!argv[i + 1] || argv[i + 1].startsWith('--')) throw new InputError(`${arg} requires a path`)
+			if (arg === '--baseline') { if (args.baseline) throw new InputError('duplicate --baseline'); args.baseline = path.resolve(argv[++i]) }
+			else { if (args.work) throw new InputError('duplicate --work'); args.work = path.resolve(argv[++i]) }
+		} else if (arg.startsWith('-')) throw new InputError(`unknown option: ${arg}`)
+		else positional.push(arg)
+	}
+	if (args.selftest) {
+		if (positional.length || args.baseline) throw new InputError('--selftest cannot be combined with a source tree or --baseline')
+		if (!args.work) args.work = os.tmpdir()
+		return args
+	}
+	if (args.work) throw new InputError('--work is only valid with --selftest')
+	if (positional.length !== 1) throw new InputError('usage: frozen-source-check.cjs <source-tree> [--baseline <baseline-tree>] | --selftest [--work <dir>]')
+	args.root = path.resolve(positional[0])
+	return args
 }
 
 function selftest(work) {
-	const root = fs.mkdtempSync(path.join(work || os.tmpdir(), 'x402sdk-api-gate-'))
-	const sample = path.join(root, 'clean')
-	fs.mkdirSync(path.join(sample, 'src', '__tests__'), { recursive: true })
-	fs.mkdirSync(path.join(sample, 'src', 'localServer', 'workers'), { recursive: true })
-	fs.writeFileSync(path.join(sample, 'src', 'normal.ts'), 'export const normalValue = 1\n')
-	const positives = findingsFor(sample)
-	if (positives.length !== 0) { report('SELFTEST positive control FAIL'); return 2 }
-	report('SELFTEST positive control PASS')
-	const cases = [
-		['qa-marker', 'const markerProbe = 1 // @qa-begin\n'],
-		['qa-prefix', 'const qaProbeFlag = 1\n'],
-		['qa-constant', 'const QA_PROBE = 1\n'],
-		['qa-camel', 'const releaseQaProbe = 1\n'],
-		['qa-global-hook', 'globalThis.__beamioQaProbe = 1\n'],
-		['for-tests-export', 'export const helperForTests = 1\n'],
-		['qa-env-switch', 'const enabled = process.env.WRITE_TEST === "1"\n'],
-		['legacy-domain-host', "const endpoint = 'https://beamio.app/api'\n"],
-		['test-source-path', 'export const fixture = 1\n']
-	]
-	let fail = false
-	for (const [id, source] of cases) {
-		const testTree = path.join(root, `case-${id}`)
-		const rel = id === 'test-source-path' ? 'src/__tests__/fixture.ts' : 'src/probe.ts'
-		fs.mkdirSync(path.dirname(path.join(testTree, rel)), { recursive: true })
-		fs.writeFileSync(path.join(testTree, rel), source)
-		const got = findingsFor(testTree)
-		const caught = got.some((h) => h.id === id)
-		report(`SELFTEST ${id}: ${caught ? 'negative control hit' : 'FAIL not detected'}`)
-		if (!caught) fail = true
+	fs.mkdirSync(work, { recursive: true })
+	const root = fs.mkdtempSync(path.join(work, 'x402sdk-api-gate-'))
+	try {
+		const controls = detectorControls()
+		printMetadata('selftest', 0, controls)
+		for (const failure of controls.failures) report(`SELFTEST FAIL ${failure}`)
+		for (const gate of LIST.gates) report(`SELFTEST ${gate.id}: ${controls.failures.some((failure) => failure.startsWith(`${gate.id} `)) ? 'FAIL' : 'positive and negative controls PASS'}`)
+		const tree = path.join(root, 'tree')
+		fs.mkdirSync(path.join(tree, 'src'), { recursive: true })
+		fs.writeFileSync(path.join(tree, 'package.json'), JSON.stringify({ scripts: LIST.buildInputRules.packageScripts }))
+		fs.writeFileSync(path.join(tree, 'tsconfig.json'), JSON.stringify({ include: LIST.buildInputRules.include, exclude: LIST.buildInputRules.exclude, compilerOptions: { allowJs: LIST.buildInputRules.allowJs, rootDir: LIST.buildInputRules.rootDir, moduleResolution: LIST.buildInputRules.moduleResolution } }))
+		fs.writeFileSync(path.join(tree, 'src', 'entry.ts'), "import './helper.mjs'\nexport const publicValue = 1\n")
+		fs.writeFileSync(path.join(tree, 'src', 'helper.mjs'), 'export const normalValue = 1\n')
+		let fixtureFindings = []
+		try { fixtureFindings = scanTree(tree).hits } catch (error) { controls.failures.push(`clean compiler-input fixture failed: ${error.message}`) }
+		if (fixtureFindings.length) controls.failures.push('clean compiler-input fixture was not a positive control')
+		const jsClosure = discoverInputs(tree, LIST).files.some((file) => file.rel === 'src/helper.mjs')
+		if (!jsClosure) controls.failures.push('allowJs relative import closure did not include .mjs')
+		const empty = path.join(root, 'empty')
+		fs.mkdirSync(empty)
+		let emptyRejected = false
+		try { discoverInputs(empty, LIST) } catch (error) { emptyRejected = error instanceof InputError }
+		if (!emptyRejected) controls.failures.push('empty source tree control failed')
+		const drifted = JSON.parse(fs.readFileSync(path.join(tree, 'tsconfig.json'), 'utf8'))
+		drifted.compilerOptions.allowJs = false
+		fs.writeFileSync(path.join(tree, 'tsconfig.json'), JSON.stringify(drifted))
+		let driftRejected = false
+		try { discoverInputs(tree, LIST) } catch (error) { driftRejected = error instanceof InputError }
+		if (!driftRejected) controls.failures.push('build-contract drift control failed')
+		report(`SELFTEST compiler-input-js-closure: ${jsClosure ? 'PASS' : 'FAIL'}`)
+		report(`SELFTEST empty-source-tree: ${emptyRejected ? 'PASS' : 'FAIL'}`)
+		report(`SELFTEST build-contract-drift: ${driftRejected ? 'PASS' : 'FAIL'}`)
+		report(`SELFTEST baseline-multiset: ${controls.failures.includes('baseline multiset duplicate control failed') ? 'FAIL' : 'PASS'}`)
+		report(`SELFTEST waiver-expiry: ${controls.failures.includes('stale waiver control failed') ? 'FAIL' : 'PASS'}`)
+		report(`SELFTEST result=${controls.failures.length ? 'FAIL' : 'PASS'} cases=${controls.count + 3}`)
+		return controls.failures.length ? 3 : 0
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true })
 	}
-	return fail ? 2 : 0
 }
 
-if (argv.includes('--selftest')) {
-	const at = argv.indexOf('--work')
-	process.exit(selftest(at >= 0 ? path.resolve(argv[at + 1]) : undefined))
+async function main() {
+	const args = parseArgs()
+	if (args.selftest) return selftest(args.work)
+	const controls = detectorControls()
+	if (controls.failures.length) {
+		printMetadata(args.baseline ? 'baseline' : 'absolute', 0, controls)
+		for (const failure of controls.failures) report(`controlFailure=${failure}`)
+		report('RESULT: FAIL negative-controls')
+		return 3
+	}
+	let candidate
+	try { candidate = scanTree(args.root) } catch (error) { if (error instanceof InputError) throw error; throw error }
+	let baseline
+	if (args.baseline) baseline = scanTree(args.baseline)
+	const outputHits = args.baseline ? multisetDifference(candidate.hits, baseline.hits) : candidate.hits
+	const rows = [...outputHits, ...candidate.waiverErrors]
+	printMetadata(args.baseline ? 'baseline' : 'absolute', candidate.files.length, controls)
+	emitFindings(rows)
+	if (candidate.waiverErrors.length) for (const error of candidate.waiverErrors) report(`waiverError=${error.id}\t${error.path}:${error.line}\t${error.text}`)
+	if (rows.length) { report(`RESULT: FAIL hits=${rows.length}`); return 1 }
+	report('RESULT: PASS')
+	return 0
 }
-const baselineAt = argv.indexOf('--baseline')
-const baseline = baselineAt >= 0 ? path.resolve(argv[baselineAt + 1] || '') : ''
-const rootArg = argv.find((a, i) => !a.startsWith('--') && (i === 0 || argv[i - 1] !== '--baseline'))
-if (!rootArg || (baselineAt >= 0 && !argv[baselineAt + 1])) usage('usage: frozen-source-check.cjs <source-tree> [--baseline <baseline-tree>] | --selftest [--work <dir>]')
-process.exit(scan(path.resolve(rootArg), baseline))
+
+main().then((code) => process.exit(code)).catch((error) => {
+	const code = error instanceof InputError ? 2 : 4
+	process.stderr.write(`frozen-source-check: ${error.message}\n`)
+	report(`RESULT: FAIL ${code === 2 ? 'input' : 'internal-error'}`)
+	process.exit(code)
+})

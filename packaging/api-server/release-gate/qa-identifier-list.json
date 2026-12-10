@@ -1,24 +1,61 @@
 {
-  "listVersion": "x402sdk-api-server-qa-identifiers-v1",
+  "listVersion": "x402sdk-api-server-qa-identifiers-v2",
   "buildInputRules": {
     "include": ["src/**/*.ts", "src/localServer/num.js", "src/localServer/workers/sw.ts.old"],
     "exclude": ["src/**/*.test.ts"],
-    "description": "Mirror tsconfig.json include/exclude for the production tsc build; scan all included source inputs, not only the API runtime closure."
+    "allowJs": true,
+    "rootDir": "./src",
+    "moduleResolution": "nodenext",
+    "compilerExtensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
+    "packageScripts": {
+      "build": "tsc --outDir dist",
+      "start": "node dist/server.js",
+      "stealth-browser": "node dist/endpoint/stealthBrowserDaemon.js"
+    },
+    "description": "Mirror tsconfig include/exclude plus allowJs relative-import closure; scan the actual TypeScript compiler source set, not only the API runtime closure."
   },
   "excludedPaths": [
-    { "path": "packaging/api-server/release-gate/", "reason": "Checker and list contain detector patterns and self-test fixtures; outside the TypeScript build input set." },
-    { "path": "packaging/cl-payout-v2/release-gate/", "reason": "Independent CL release gate; outside the TypeScript build input set and checked by its own gate." }
+    { "path": "packaging/api-server/release-gate/", "reason": "The checker, rule list, domain checker, and generated controls are gate tooling outside the TypeScript source set." },
+    { "path": "packaging/cl-payout-v2/release-gate/", "reason": "Independent CL release gate; checked by its own gate and outside the API compiler source set." }
   ],
+  "markers": {
+    "begin": "@qa-begin",
+    "end": "@qa-end",
+    "forbiddenTokens": ["@qa-", "@send-stand-in"]
+  },
   "gates": [
-    { "id": "qa-marker", "pattern": "// @qa-begin / // @qa-end marker spans", "what": "Any marker occurrence or line inside a marked QA span is forbidden in the production build input." },
-    { "id": "qa-prefix", "pattern": "\\bqa[A-Z_$][A-Za-z0-9_$]*\\b", "what": "QA-prefixed identifiers." },
-    { "id": "qa-constant", "pattern": "\\bQA_[A-Z0-9_$]+\\b", "what": "QA_* constants and identifiers." },
-    { "id": "qa-camel", "pattern": "\\b[A-Za-z_$][A-Za-z0-9_$]*Qa[A-Z][A-Za-z0-9_$]*\\b", "what": "Identifiers with an internal Qa camel-case segment." },
-    { "id": "qa-global-hook", "pattern": "__(?:qa|beamioQa)[A-Za-z0-9_$]*\\b", "what": "__qa and __beamioQa* global hooks." },
-    { "id": "for-tests-export", "pattern": "export declaration containing *ForTests", "what": "Exported test-only symbols ending in ForTests." },
-    { "id": "qa-env-switch", "pattern": "QA_* / BEAMIO_QA / WRITE_TEST / *_TEST_MODE environment switch", "what": "Test-only environment switches read by production build inputs; WRITE_TEST is an existing repository-specific example." },
-    { "id": "legacy-domain-host", "pattern": "http(s) URL host beamio.app", "what": "The retired beamio.app domain when used as an HTTP(S) URL host; filesystem paths and application IDs are excluded." },
-    { "id": "test-source-path", "pattern": "*.test.ts / __tests__/ / fixtures/ within selected build inputs", "what": "Test-only source paths that unexpectedly enter the formal build input set." }
+    { "id": "qa-marker", "kind": "markers", "pattern": "@qa-begin/@qa-end spans, malformed @qa-* and @send-stand-in tokens", "what": "Reject any QA marker, malformed QA marker, stand-in marker, nested span, isolated end, or unclosed span.", "controls": { "positive": "// @qa-begin\nprobe\n// @qa-end", "negative": "// normal marker-free source" } },
+    { "id": "qa-prefix", "kind": "regex", "pattern": "\\bqa[A-Z_$][A-Za-z0-9_$]*\\b", "flags": "g", "what": "QA-prefixed identifiers.", "controls": { "positive": "const qaProbeFlag = 1", "negative": "const quality = equal" } },
+    { "id": "qa-constant", "kind": "regex", "pattern": "\\bQA_[A-Z0-9_$]+\\b", "flags": "g", "what": "QA_* constants and identifiers.", "controls": { "positive": "const QA_PROBE = 1", "negative": "const PUBLIC_MODE = 1" } },
+    { "id": "qa-camel", "kind": "regex", "pattern": "\\b[A-Za-z_$][A-Za-z0-9_$]*Qa[A-Z][A-Za-z0-9_$]*\\b", "flags": "g", "what": "Identifiers with an internal Qa camel-case segment.", "controls": { "positive": "releaseQaProbe", "negative": "qualityAssurance" } },
+    { "id": "qa-global-hook", "kind": "regex", "pattern": "__(?:qa|beamioQa)[A-Za-z0-9_$]*\\b", "flags": "g", "what": "__qa and __beamioQa* global hooks.", "controls": { "positive": "globalThis.__beamioQaProbe", "negative": "globalThis.__beamioApi" } },
+    { "id": "qa-env-switch", "kind": "regex", "pattern": "\\b(?:QA_[A-Z0-9_]+|BEAMIO_QA(?:_[A-Z0-9_]+)?|WRITE_TEST|(?:[A-Z0-9_]+_)?TEST_MODE)\\b", "flags": "g", "what": "Test-only environment switches, including optional-chain access and local aliases when the switch name appears in source.", "controls": { "positive": "process.env?.WRITE_TEST; env.TEST_MODE; BEAMIO_QA_MODE", "negative": "process.env.NODE_ENV; process.env.TEST_DATABASE_URL" } },
+    { "id": "test-source-path", "kind": "path", "pattern": "(?:^|/)(?:[^/]+\\.(?:test|spec)\\.[^/]+|__tests__|__mocks__|fixtures|test)(?:/|$)", "flags": "i", "what": "Test-only source files may not be pulled into the production compiler graph.", "controls": { "positive": "src/__tests__/fixture.ts", "negative": "src/services/fixture.ts" } },
+    { "id": "for-test-generic", "kind": "regex", "pattern": "\\b[A-Za-z_$][A-Za-z0-9_$]*ForTest(?:s|ing)?\\b", "flags": "g", "what": "Test-only helper names and exports (general replacement rule 1).", "controls": { "positive": "resetOrderForTests", "negative": "resetOrderForUser" } },
+    { "id": "memory-store-double", "kind": "regex", "pattern": "\\bMem[A-Z]\\w*Store\\b", "flags": "g", "what": "In-memory store test doubles (general replacement rule 2).", "controls": { "positive": "MemPlantedStore", "negative": "MemoryStore" } },
+    { "id": "set-failure-hook", "kind": "regex", "pattern": "\\bsetFailure\\b", "flags": "g", "what": "Failure injection setters (general replacement rule 3).", "controls": { "positive": "setFailure(true)", "negative": "setFailureCount(1)" } },
+    { "id": "test-hook", "kind": "regex", "pattern": "\\btestHook\\w*\\b", "flags": "g", "what": "Test hooks (general replacement rule 4).", "controls": { "positive": "testHookBeforeSubmit", "negative": "hookBeforeSubmit" } },
+    { "id": "test-only", "kind": "regex", "pattern": "\\btestOnly\\w*\\b", "flags": "g", "what": "Test-only flags and exports (general replacement rule 5).", "controls": { "positive": "testOnlyRoute", "negative": "onlyTestData" } },
+    { "id": "inject-fault", "kind": "regex", "pattern": "\\binjectFault\\w*\\b", "flags": "g", "what": "Fault injection helpers (general replacement rule 6).", "controls": { "positive": "injectFaultOnce()", "negative": "faultInjectionCode" } }
   ],
-  "waivers": []
+  "waivers": [],
+  "domainRules": {
+    "modeName": "domain-check",
+    "pattern": "http(s) URL hosts and standalone beamio.app domain names",
+    "what": "Report the retired domain separately from QA findings, classified as code or comment.",
+    "hostPatterns": [
+      { "id": "domain-code", "regex": "https?:\\/\\/(?:[A-Za-z0-9-]+\\.)*beamio\\.app(?::[0-9]+)?(?=[\\/?#'\\\"`,;)}\\s]|$)", "flags": "gi" },
+      { "id": "domain-code", "regex": "(?<![A-Za-z0-9._\\/-])(?:[A-Za-z0-9-]+\\.)*beamio\\.app(?::[0-9]+)?(?=[\\/?#'\\\"`,;)}\\s]|$)", "flags": "gi" }
+    ],
+    "excludedPaths": [
+      { "path": "source text containing a /var/www/*.beamio.app/ directory path", "reason": "Filesystem directory names are not URL hosts." },
+      { "path": "source text containing the com.beamio.app application identifier", "reason": "The registered application identifier is not a domain host." }
+    ],
+    "controls": {
+      "codePositive": "const endpoint = 'https://beamio.app/api'",
+      "commentPositive": "// https://beamio.app is documented here",
+      "barePositive": "open beamio.app for details",
+      "negative": "const path = '/var/www/beamio.app/biz'; const id = 'com.beamio.app'"
+    }
+  }
 }
