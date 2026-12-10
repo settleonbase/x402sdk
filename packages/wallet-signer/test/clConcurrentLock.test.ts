@@ -22,7 +22,7 @@ test('CL derivation and Oracle registry signing contend on one lock with zero Or
 	writeFileSync(registry, JSON.stringify(signRegistry(keyring, body)), { mode: 0o640 })
 	t.after(() => { keyring.wipe(); hd.wipe(); rmSync(dir, { recursive: true, force: true }) })
 
-	const state = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 4)
+	const state = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 5)
 	const words = new Int32Array(state)
 	const allocatorPath = join(__dirname, '../src/walletAllocation.js')
 	const hdPath = join(__dirname, '../src/hd.js')
@@ -49,7 +49,11 @@ test('CL derivation and Oracle registry signing contend on one lock with zero Or
 					prior = observed;
 				}
 			}
-			if (workerData.role === 'cl') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+			if (workerData.role === 'cl') {
+				Atomics.store(state, 4, 1);
+				Atomics.notify(state, 4);
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30);
+			}
 			return () => { Atomics.store(state, 0, 0); Atomics.notify(state, 0); };
 		};
 		const hd = HdRoot.fromEntropy(new Uint8Array(32).fill(91));
@@ -90,7 +94,8 @@ test('CL derivation and Oracle registry signing contend on one lock with zero Or
 	await Promise.all([cl.ready, oracle.ready])
 	Atomics.store(words, 1, 1)
 	Atomics.notify(words, 1)
-	await new Promise((resolve) => setTimeout(resolve, 1))
+	Atomics.wait(words, 4, 0, 5000)
+	assert.equal(Atomics.load(words, 4), 1, 'CL acquired the registry lock before Oracle starts')
 	Atomics.store(words, 3, 1)
 	Atomics.notify(words, 3)
 	const [clResult, oracleResult] = await Promise.all([cl.done, oracle.done])
