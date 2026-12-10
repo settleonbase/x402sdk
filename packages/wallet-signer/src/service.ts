@@ -694,12 +694,7 @@ export class SignerService {
 	private withActiveArrayWallet<T>(array: string, address: string, sign: () => T): T {
 		if (!this.walletBelongsToLine(array,address,false)) throw denied('address is not an active wallet of this signing line')
 		if (array === 'PM') return sign()
-		if (!this.config?.registryAllocation) {
-			if (this.registry?.version === 2 || (this.p?.registry && loadRegistry(this.p.registry)?.version === 2)) {
-				throw denied('active V2 wallet registry requires its allocation authority')
-			}
-			return sign()
-		}
+		// V1 and V2 both verify through the shared registry lock. No external anchorFile is required (C4 P8).
 		return this.walletAllocator.withCurrentRegistry((file) => {
 			const actual = file.arrays.find((entry) => entry.name === array && entry.status === 'active')
 			if (!actual?.addresses.includes(getAddress(address))) throw denied('address is no longer active in the current signing line')

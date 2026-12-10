@@ -800,15 +800,13 @@ export class ClSignerPool {
 		const pm = getAddress(this.deps.pm())
 		if (row === undefined) {
 			const index = registry.addresses.length
-			const address = getAddress(this.deps.derive(registry.account, index))
-			if ([pm, this.config.contract, ...registry.addresses].includes(address) || BigInt(address) === 0n) {
-				throw denied('invalid derived CL signing wallet')
-			}
-			// The PM must hold the funds for the whole wallet: the target Gas plus three grant transactions at the price cap.
+			// Do not pre-derive by array position: the shared registry highWater (global child) may skip
+			// and differs from addresses.length. Address comes from WalletAllocator.reserve (C4-0).
 			const required = CL_CLUSTER_GAS_TOPUP_WEI + 3n * GRANT_GAS_CAP * BigInt(this.config.maxGrantGasPriceWei)
 			if (await this.balance(pm) < required) return { kind: 'wait', reason: 'pm-short' }
 			return {
-				kind: 'reserve', stage: 'planned', address, key: `cl:${registry.account}:${index}`, calldata: null, signs: false,
+				kind: 'reserve', stage: 'planned', address: '0x0000000000000000000000000000000000000000',
+				key: `cl:${registry.account}:${index}`, calldata: null, signs: false,
 				index, account: registry.account,
 			}
 		}
@@ -959,7 +957,6 @@ export class ClSignerPool {
 				}
 				const allocation = await this.deps.reserve(registry.account, step.index!)
 				const address = getAddress(allocation.address)
-				if (address !== step.address) throw denied('derived CL wallet differs from the previewed step')
 				const pm = getAddress(this.deps.pm())
 				if ([pm, this.config.contract, ...registry.addresses].includes(address) || BigInt(address) === 0n) {
 					throw denied('invalid derived CL signing wallet')
@@ -1049,8 +1046,6 @@ export class ClSignerPool {
 				this.deps.alert?.('info', `cl-expand-done:${row.index}`, `CL wallet ${row.address} is active`)
 				return
 			}
-			case 'reserve':
-				return
 		}
 	}
 

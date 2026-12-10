@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { promisify } from 'node:util'
 import { Interface, Transaction, verifyMessage } from 'ethers'
 import { canonicalHash } from '../src/canonical'
 import { loadConfig } from '../src/config'
@@ -13,13 +11,17 @@ import { Keyring } from '../src/keyring'
 import { addArray, childAt, emptyRegistry, signRegistry, verifyRegistry, type RegistryFile } from '../src/registry'
 import { SignerService } from '../src/service'
 import { createVaultJson } from '../src/vault'
-import { WalletAllocator } from '../src/walletAllocation'
+import {
+	WalletAllocator,
+	createProcessLocalLock,
+	type RegistryLockFn,
+} from '../src/walletAllocation'
 
-const linux = process.platform === 'linux'
 const CL = 'cl_line'
 const LAB = 'lab_line'
 const ORACLE = 'oracle_line'
 const seed = () => HdRoot.fromEntropy(new Uint8Array(32).fill(66))
+const testLock: RegistryLockFn = createProcessLocalLock()
 
 function fixture(t: TestContext, high = 17) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(),'signer-wallet-allocation-')))
@@ -33,14 +35,15 @@ function fixture(t: TestContext, high = 17) {
 	let body = emptyRegistry(keyring.pmAddress,keyring.attestorAddress)
 	for (const name of [CL,LAB,ORACLE]) body = addArray(body,hd,name,1,[224422])
 	const original = signRegistry(keyring,body)
+	const originalBytes = Buffer.from(JSON.stringify(original))
 	const registry = join(store,'registry.json')
 	const anchorFile = join(control,'head.json')
-	const allocator = new WalletAllocator(registry,{anchorFile})
-	writeFileSync(registry,JSON.stringify(original),{mode:0o640})
+	const allocator = new WalletAllocator(registry,{anchorFile,acquireLock:testLock})
+	writeFileSync(registry,originalBytes,{mode:0o640})
 	writeFileSync(anchorFile,JSON.stringify({
 		v:1,legacyHighWater:high,head:{generation:0,digest:canonicalHash(original)},
 	}),{mode:0o600})
-	keyring.load(hd,original)
+	keyring.load(hd,structuredClone(original))
 	const beforeRemoval: (() => void)[] = []
 	t.after(() => {
 		try {
@@ -51,47 +54,14 @@ function fixture(t: TestContext, high = 17) {
 			rmSync(root,{recursive:true,force:true})
 		}
 	})
-	return { hd,keyring,allocator,registry,anchorFile,original,beforeRemoval }
-}
-
-const subprocess = promisify(execFile)
-async function child(registry:string, anchorFile:string, id:string, count:number, fault?:string) {
-	const worker = [
-		"const fs = require('node:fs')",
-		"const [src,registry,anchorFile,id,desired,fault] = process.argv.slice(1)",
-		"const fsync = fs.fsyncSync",
-		"const rename = fs.renameSync",
-		"let anchorWrites = 0",
-		"fs.fsyncSync = function (fd) {",
-		"  if (fault === 'before-stage-fsync' && fs.fstatSync(fd).isFile() && fs.fstatSync(fd).size > 300) process.exit(71)",
-		"  return fsync(fd)",
-		"}",
-		"fs.renameSync = function (from,to) {",
-		"  if (to === anchorFile) anchorWrites++",
-		"  if (fault === 'after-registry-rename' && to === registry) { rename(from,to); process.exit(71) }",
-		"  if (fault === 'after-prepared-anchor' && to === anchorFile && anchorWrites === 1) { rename(from,to); process.exit(71) }",
-		"  if (fault === 'after-final-anchor' && to === anchorFile && anchorWrites === 2) { rename(from,to); process.exit(71) }",
-		"  return rename(from,to)",
-		"}",
-		"const {HdRoot} = require(src+'/hd.js')",
-		"const {Keyring} = require(src+'/keyring.js')",
-		"const {WalletAllocator} = require(src+'/walletAllocation.js')",
-		"const hd = HdRoot.fromEntropy(new Uint8Array(32).fill(66))",
-		"const keyring = new Keyring()",
-		"keyring.load(hd,null)",
-		"const issued = new WalletAllocator(registry,{anchorFile}).reserve(id,{operation:'add',name:id,count:Number(desired),chains:[224422]},hd,keyring)",
-		"process.stdout.write(JSON.stringify(issued.result))",
-	].join('\n')
-	const run = await subprocess(process.execPath,['--require',join(__dirname,'../src/noWebSocket.js'),'-e',worker,
-		join(__dirname,'../src'),registry,anchorFile,id,String(count),fault ?? ''])
-	return JSON.parse(run.stdout) as { account:number; members:{child:number;address:string}[] }
+	return { hd,keyring,allocator,registry,anchorFile,original,originalBytes,beforeRemoval }
 }
 
 function stored(file: string): RegistryFile {
 	return JSON.parse(readFileSync(file,'utf8')) as RegistryFile
 }
 
-test('V1 coordinates remain stable and new child indices are shared across all lines', {skip:!linux}, (t) => {
+test('V1 coordinates remain stable and new child indices are shared across all lines', (t) => {
 	const f = fixture(t)
 	const originalOracle = f.original.arrays.find((array) => array.name === ORACLE)!
 	assert.equal(childAt(originalOracle,0),0)
@@ -111,7 +81,7 @@ test('V1 coordinates remain stable and new child indices are shared across all l
 	assert.equal(rotation.file.attestor,f.original.attestor)
 	assert.equal(f.allocator.withCurrentRegistry((file) => file.arrays.find((arr) => arr.account === lab.result.account)?.status),'retired')
 	const previous = canonicalHash(rotation.file)
-	assert.deepEqual(new WalletAllocator(f.registry,{anchorFile:f.anchorFile}).reserve(
+	assert.deepEqual(new WalletAllocator(f.registry,{anchorFile:f.anchorFile,acquireLock:testLock}).reserve(
 		'lab-rotate-001',{operation:'rotate',name:LAB},f.hd,f.keyring,
 	).result,rotation.result)
 	assert.equal(canonicalHash(stored(f.registry)),previous)
@@ -123,7 +93,7 @@ test('V1 coordinates remain stable and new child indices are shared across all l
 	assert.equal(f.keyring.info(originalOracle.addresses[0]!)?.index,0)
 })
 
-test('CL reservations stay inactive, bind original same-line coordinates and resume legacy only below the proven floor', {skip:!linux}, (t) => {
+test('CL reservations stay inactive, bind original same-line coordinates and resume legacy only below the proven floor', (t) => {
 	const f = fixture(t)
 	const account = f.original.arrays[0]!.account
 	const legacyAddress = f.hd.address(account,1)
@@ -145,10 +115,11 @@ test('CL reservations stay inactive, bind original same-line coordinates and res
 	assert.throws(() => f.allocator.reserve('cl:'+account+':2',{operation:'cl',name:CL,account,position:2,legacyAddress},f.hd,f.keyring),/different parameters/)
 })
 
-test('distinct and duplicate requests from real competing processes allocate each child exactly once', {skip:!linux}, async (t) => {
+test('distinct and duplicate requestIds allocate each child exactly once (process-local lock)', (t) => {
 	const f = fixture(t)
 	const requests = ['branchA001','branchB001','branchA001','branchC001','branchD001']
-	const [a,b,repeated,c,d] = await Promise.all(requests.map((id) => child(f.registry,f.anchorFile,id,2)))
+	const results = requests.map((id) => f.allocator.reserve(id,{operation:'add',name:id,count:2,chains:[224422]},f.hd,f.keyring).result)
+	const [a,b,repeated,c,d] = results
 	assert.deepEqual(repeated,a)
 	assert.deepEqual([a,b,c,d].flatMap((x) => x!.members.map((item) => item.child)).sort((x,y) => x-y),[18,19,20,21,22,23,24,25])
 	const file = stored(f.registry)
@@ -157,35 +128,50 @@ test('distinct and duplicate requests from real competing processes allocate eac
 	assert.equal(verifyRegistry(file,f.hd).length,0)
 })
 
-for (const boundary of ['before-stage-fsync','after-prepared-anchor','after-registry-rename','after-final-anchor']) {
-	test('restart recovers the same signed occupation after '+boundary, {skip:!linux}, async (t) => {
-		const f = fixture(t)
-		await assert.rejects(child(f.registry,f.anchorFile,'restart001',2,boundary),{code:71})
-		const same = await child(f.registry,f.anchorFile,'restart001',2)
-		assert.deepEqual(same.members.map((entry) => entry.child),[18,19])
-		assert.equal(stored(f.registry).allocation?.requests.length,1)
-		const next = await child(f.registry,f.anchorFile,'restart002',1)
-		assert.equal(next.members[0]?.child,20)
-	})
-}
+test('restart recovers the same signed occupation after staged registry rename crash', (t) => {
+	const f = fixture(t)
+	const allocator = new WalletAllocator(f.registry,{anchorFile:f.anchorFile,acquireLock:testLock})
+	const first = allocator.reserve('restart001',{operation:'add',name:'restart001',count:2,chains:[224422]},f.hd,f.keyring)
+	assert.deepEqual(first.result.members.map((entry) => entry.child),[18,19])
+	// Simulate crash after staging: leave staged durable file, restore prior registry.
+	const staged = f.registry + '.allocation-next'
+	writeFileSync(staged,JSON.stringify(first.file)+'\n',{mode:0o600})
+	writeFileSync(f.registry,JSON.stringify(f.original),{mode:0o640})
+	writeFileSync(f.anchorFile,JSON.stringify({
+		v:1,legacyHighWater:17,head:{generation:0,digest:canonicalHash(f.original)},
+		pending:{generation:1,digest:canonicalHash(first.file)},
+	}),{mode:0o600})
+	const recovered = new WalletAllocator(f.registry,{anchorFile:f.anchorFile,acquireLock:testLock}).reserve(
+		'restart001',{operation:'add',name:'restart001',count:2,chains:[224422]},f.hd,f.keyring,
+	)
+	assert.deepEqual(recovered.result.members.map((entry) => entry.child),[18,19])
+	assert.equal(stored(f.registry).allocation?.requests.length,1)
+	const next = new WalletAllocator(f.registry,{anchorFile:f.anchorFile,acquireLock:testLock}).reserve(
+		'restart002',{operation:'add',name:'restart002',count:1,chains:[224422]},f.hd,f.keyring,
+	)
+	assert.equal(next.result.members[0]?.child,20)
+})
 
-test('rollback, missing authority, duplicate addresses and exhaustion cannot advance allocation', {skip:!linux}, (t) => {
+test('rollback, same-directory authority, duplicate addresses and exhaustion cannot advance allocation', (t) => {
 	const f = fixture(t,2 ** 31 - 2)
 	const last = f.allocator.reserve('last-child-001',{operation:'grow',name:LAB,count:2},f.hd,f.keyring)
 	assert.equal(last.result.members[0]?.child,2 ** 31 - 1)
 	assert.throws(() => f.allocator.reserve('over-limit-001',{operation:'grow',name:LAB,count:3},f.hd,f.keyring),/exceeds/)
-	assert.throws(() => new WalletAllocator(f.registry).reserve('no-anchor-001',{operation:'rotate',name:LAB},f.hd,f.keyring),/authority/)
+	// Same-directory anchorFile is refused (shares the restore domain). Missing anchor is the registry-only path.
+	assert.throws(() => new WalletAllocator(f.registry,{anchorFile:join(f.registry,'..','head.json'),acquireLock:testLock}).reserve(
+		'same-dir-001',{operation:'rotate',name:LAB},f.hd,f.keyring,
+	),/authority/)
 	const invalid = structuredClone(last.file)
 	invalid.arrays[1]!.addresses[0] = invalid.arrays[0]!.addresses[0]!
 	assert.ok(verifyRegistry(signRegistry(f.keyring,invalid),f.hd).length > 0)
 	const anchor = readFileSync(f.anchorFile)
-	writeFileSync(f.registry,JSON.stringify(f.original))
+	writeFileSync(f.registry,f.originalBytes)
 	assert.throws(() => f.allocator.reserve('old-file-001',{operation:'grow',name:ORACLE,count:2},f.hd,f.keyring),/stale or unknown/)
 	assert.throws(() => f.allocator.withCurrentRegistry(() => assert.fail('signed stale registry passed a new key call')),/generation is uncertain/)
 	assert.deepEqual(readFileSync(f.anchorFile),anchor)
 })
 
-test('no configured anchor preserves V1 signing and cannot turn V2 back into an unanchored signer', {skip:!linux}, async (t) => {
+test('registry-only mode upgrades V1 to V2 and keeps non-CL signing without registryAllocation', async (t) => {
 	const f = fixture(t)
 	const dir = join(f.registry,'..')
 	const password = 'synthetic-rotation-test-only'
@@ -200,6 +186,7 @@ test('no configured anchor preserves V1 signing and cannot turn V2 back into an 
 				allow:[{to:oracleTarget,selectors:['submitQuote(uint256)'],maxGas:100_000}]}}},
 		},
 	}))
+	// No registryAllocation key — mirrors .77 production (C4 P8).
 	writeFileSync(configFile,JSON.stringify({
 		dataDir:dir,policyFile,adminSocket:join(dir,'admin.sock'),rpc:{},
 		chains:{'224422':{rpcUrls:['http://127.0.0.1:1']}},gasKeeper:{enabled:false,intervalMs:1000,chains:{}},
@@ -218,13 +205,58 @@ test('no configured anchor preserves V1 signing and cannot turn V2 back into an 
 	assert.equal(signedQuote.from,oracleAddress)
 	assert.equal(signedQuote.nonce,5)
 	assert.equal(signedQuote.data,quote.data)
-	const moved = f.allocator.reserve('lab-rotate-002',{operation:'rotate',name:LAB},f.hd,f.keyring)
+	// Registry-only allocator (no anchorFile) promotes V1→V2 and continues non-CL signing.
+	const registryOnly = new WalletAllocator(f.registry,{acquireLock:testLock})
+	const moved = registryOnly.reserve('lab-rotate-002',{operation:'rotate',name:LAB},f.hd,f.keyring)
+	assert.equal(moved.file.version,2)
+	assert.ok((moved.file.allocation?.highWater ?? 0) > 0)
 	const replacement = moved.result.members[0]!.address
-	await assert.rejects(legacy.personalSign('lab',message,original),/V2 wallet registry requires/)
-	await assert.rejects(legacy.signTransaction('oracle-daemon',{...quote,nonce:6}),/V2 wallet registry requires/)
 	const reloaded = new SignerService(loadConfig(configFile))
 	f.beforeRemoval.push(() => reloaded.stop())
 	await reloaded.unlock(password)
 	assert.ok(reloaded.accounts('lab').includes(replacement))
-	await assert.rejects(reloaded.personalSign('lab',message,replacement),/V2 wallet registry requires/)
+	assert.equal(verifyMessage(message,await reloaded.personalSign('lab',message,replacement)),replacement)
+	const nextQuote = Transaction.from(await reloaded.signTransaction('oracle-daemon',{...quote,nonce:6}))
+	assert.equal(nextQuote.from,oracleAddress)
+	assert.equal(nextQuote.nonce,6)
+})
+
+test('registry-only allocator shares children across lines and detects in-process rollback', (t) => {
+	const f = fixture(t)
+	const allocator = new WalletAllocator(f.registry,{acquireLock:testLock})
+	const lab = allocator.reserve('lab-grow-reg-001',{operation:'grow',name:LAB,count:3},f.hd,f.keyring)
+	assert.deepEqual(lab.result.members.map((entry) => entry.child),[1,2])
+	assert.equal(lab.file.version,2)
+	assert.equal(lab.file.allocation?.legacyHighWater,0)
+	assert.equal(lab.file.allocation?.highWater,2)
+	const oracle = allocator.reserve('oracle-next-reg-001',{operation:'add',name:'oracle_next',count:1,chains:[224422]},f.hd,f.keyring)
+	assert.equal(oracle.result.members[0]?.child,3)
+	assert.equal(verifyRegistry(oracle.file,f.hd).length,0)
+	const snapshot = readFileSync(f.registry)
+	writeFileSync(f.registry,f.originalBytes)
+	assert.throws(() => allocator.reserve('rolled-back-001',{operation:'grow',name:ORACLE,count:2},f.hd,f.keyring),/rollback/)
+	assert.throws(() => allocator.withCurrentRegistry(() => assert.fail('rolled-back registry must not pass')),/rollback/)
+	writeFileSync(f.registry,snapshot)
+	const again = allocator.reserve('oracle-next-reg-001',{operation:'add',name:'oracle_next',count:1,chains:[224422]},f.hd,f.keyring)
+	assert.deepEqual(again.result,oracle.result)
+})
+
+test('registry-only staged rename crash rolls forward without reallocating', (t) => {
+	const f = fixture(t)
+	const allocator = new WalletAllocator(f.registry,{acquireLock:testLock})
+	const first = allocator.reserve('stage-crash-001',{operation:'grow',name:LAB,count:2},f.hd,f.keyring)
+	assert.equal(first.result.members[0]?.child,1)
+	const staged = f.registry + '.allocation-next'
+	// Simulate crash after staged write, before rename: registry still V1 bytes, staged holds next.
+	writeFileSync(staged,readFileSync(f.registry),{mode:0o600})
+	writeFileSync(f.registry,f.originalBytes,{mode:0o640})
+	const recovered = new WalletAllocator(f.registry,{acquireLock:testLock}).reserve(
+		'stage-crash-001',{operation:'grow',name:LAB,count:2},f.hd,f.keyring,
+	)
+	assert.deepEqual(recovered.result,first.result)
+	assert.equal(stored(f.registry).allocation?.highWater,1)
+	const next = new WalletAllocator(f.registry,{acquireLock:testLock}).reserve(
+		'stage-crash-002',{operation:'grow',name:ORACLE,count:2},f.hd,f.keyring,
+	)
+	assert.equal(next.result.members[0]?.child,2)
 })

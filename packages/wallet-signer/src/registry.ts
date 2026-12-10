@@ -159,7 +159,8 @@ function verifyAllocation(file: RegistryFile, hd: HdRoot, registered: Set<string
 			const position = item.position + offset
 			const coordinate = item.account+':'+member.child
 			const occupiesSequence = item.legacy !== true
-			const badNumber = occupiesSequence ? member.child !== last+1 || assignedChildren.has(member.child)
+			// Strictly increasing child sequence: skips are legal; duplicates / regressions are not.
+			const badNumber = occupiesSequence ? member.child <= last || assignedChildren.has(member.child)
 				: member.child !== item.position || member.child > ledger.legacyHighWater
 			if (!validChild(member.child) || badNumber || claimedCoordinates.has(coordinate) ||
 				hd.address(item.account,member.child) !== address ||

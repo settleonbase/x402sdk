@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
-	closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync,
+	closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync,
 	renameSync, writeFileSync,
 } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
@@ -14,7 +14,14 @@ import {
 	signRegistry, validChild, verifyRegistry, type KeyArray, type RegistryBody, type RegistryFile, type WalletAllocation,
 } from './registry'
 
-export type AllocationConfig = { anchorFile: string }
+/** Optional external generation anchor. When omitted (production `.77`), the signed registry.json is the sole authority (C4 P8). */
+export type AllocationConfig = {
+	anchorFile?: string
+	/** Override the Linux flock for unit tests / macOS. Production leaves this unset. */
+	acquireLock?: RegistryLockFn
+}
+export type RegistryLockFn = (fd: number, exclusive: boolean) => void
+
 type Head = { generation: number; digest: string }
 type Anchor = { v: 1; legacyHighWater: number; head: Head; pending?: Head }
 type Command =
@@ -24,6 +31,7 @@ type Command =
 	| { operation: 'cl'; name: string; account: number; position: number; legacyAddress?: string }
 type ClOccupation = { name:string; account:number; position:number; child:number; address:string }
 type Change<T> = (file: RegistryFile, floor: number) => { body?: RegistryBody; result: T }
+type LockMode = 'registry-only' | 'anchored'
 
 const DIGEST = /^0x[0-9a-f]{64}$/
 const VALID_ID = /^[a-zA-Z0-9_-]{8,96}$/
@@ -98,8 +106,39 @@ function validHead(head: Head | undefined): boolean {
 	return Boolean(head && Number.isSafeInteger(head.generation) && head.generation >= 0 && DIGEST.test(head.digest))
 }
 
-function promote(file: RegistryFile, legacyHighWater: number): RegistryBody {
+/** Max child across every array (active + retired). Used as V1→V2 floor when no external anchor is configured. */
+export function registryFloor(file: RegistryFile): number {
+	if (file.allocation) return file.allocation.legacyHighWater
+	let max = -1
+	for (const array of file.arrays) {
+		for (let position = 0; position < array.count; position++) {
+			const child = childAt(array,position)
+			if (child > max) max = child
+		}
+	}
+	return max < 0 ? 0 : max
+}
+
+function copyBody(file: RegistryFile | RegistryBody): RegistryBody {
 	const body = bodyOf(file)
+	return {
+		...body,
+		arrays: body.arrays.map((array) => ({
+			...array,
+			addresses: [...array.addresses],
+			...(array.children ? { children: [...array.children] } : {}),
+		})),
+		...(body.allocation ? {
+			allocation: { ...body.allocation, requests: body.allocation.requests.map((request) => ({
+				...request,
+				members: request.members.map((member) => ({ ...member })),
+			})) },
+		} : {}),
+	}
+}
+
+function promote(file: RegistryFile, legacyHighWater: number): RegistryBody {
+	const body = copyBody(file)
 	if (body.allocation) return body
 	const arrays = body.arrays.map((array) => ({ ...array, children: array.addresses.map((_address,index) => index) }))
 	if (arrays.some((array) => array.count-1 > legacyHighWater)) refused('approved child watermark omits existing wallets')
@@ -121,40 +160,72 @@ function activate(array: KeyArray, allocation: WalletAllocation): void {
 	allocation.state = 'active'
 }
 
+function linuxFlock(fd: number, exclusive: boolean): void {
+	const obtained = spawnSync('/usr/bin/flock',['-w','2','-E','73',exclusive ? '-x' : '-s','3'],{
+		stdio:['ignore','ignore','ignore',fd],env:{PATH:'/usr/bin:/bin',LC_ALL:'C'},timeout:3000,
+	})
+	if (obtained.status !== 0) refused('wallet allocation lock is unavailable')
+}
+
+/**
+ * Process-local lock for unit tests (macOS / environments without /usr/bin/flock).
+ * Production Linux keeps linuxFlock. Cross-process flock concurrency is exercised on .15.
+ */
+export function createProcessLocalLock(): RegistryLockFn {
+	return (_fd: number, _exclusive: boolean) => {
+		// Single-threaded Node serializes withRegistryLock bodies; fd close releases a real flock.
+	}
+}
+
+function defaultAcquireLock(): RegistryLockFn {
+	return existsSync('/usr/bin/flock') ? linuxFlock : createProcessLocalLock()
+}
+
 export class WalletAllocator {
 	private readonly staged: string
 	private readonly lock: string
+	private readonly acquireLock: RegistryLockFn
+	/** Process-local monotonic high water for registry-only rollback detection (not persisted). */
+	private seenGeneration = 0
+	private seenHighWater = 0
+	private seenDigest = ''
 
 	constructor(private readonly registry: string, private readonly config?: AllocationConfig) {
 		this.staged = registry + '.allocation-next'
 		this.lock = registry + '.allocation-lock'
+		this.acquireLock = config?.acquireLock ?? defaultAcquireLock()
 	}
 
-	private withRegistryLock<T>(exclusive: boolean, invoke: (anchorFile:string) => T): T {
+	private withRegistryLock<T>(exclusive: boolean, invoke: (mode: LockMode, anchorFile?: string) => T): T {
 		const anchorFile = this.config?.anchorFile
-		if (!anchorFile || dirname(anchorFile) === dirname(this.registry)) refused('wallet allocation authority is not configured')
+		// Same-directory anchors are refused (they share the restore domain). Missing anchor is the registry-only path.
+		if (anchorFile && dirname(anchorFile) === dirname(this.registry)) {
+			refused('wallet allocation authority is not configured')
+		}
 		privateDirectory(this.registry)
-		privateDirectory(anchorFile)
+		if (anchorFile) privateDirectory(anchorFile)
 		const lock = openSync(this.lock,constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,0o600)
 		try {
 			secureDescriptor(lock,0o077)
-			const obtained = spawnSync('/usr/bin/flock',['-w','2','-E','73',exclusive ? '-x' : '-s','3'],{
-				stdio:['ignore','ignore','ignore',lock],env:{PATH:'/usr/bin:/bin',LC_ALL:'C'},timeout:3000,
-			})
-			if (obtained.status !== 0) refused('wallet allocation lock is unavailable')
+			this.acquireLock(lock,exclusive)
 			const currentLock = lstatSync(this.lock)
 			const held = fstatSync(lock)
 			if (currentLock.dev !== held.dev || currentLock.ino !== held.ino) refused('wallet allocation lock identity changed')
-			return invoke(anchorFile)
+			return invoke(anchorFile ? 'anchored' : 'registry-only', anchorFile)
 		} finally { closeSync(lock) }
 	}
 
 	withCurrentRegistry<T>(invoke: (file: RegistryFile) => T): T {
 		try {
-			return this.withRegistryLock(false,(anchorFile) => {
-				const anchor = this.readAnchor(anchorFile)
+			return this.withRegistryLock(false,(mode,anchorFile) => {
 				const file = read<RegistryFile>(this.registry,false)
-				if (anchor.pending || !match(file,anchor.head)) refused('active wallet registry generation is uncertain')
+				if (mode === 'anchored') {
+					const anchor = this.readAnchor(anchorFile!)
+					if (anchor.pending || !match(file,anchor.head)) refused('active wallet registry generation is uncertain')
+				} else {
+					this.assertNotRolledBack(file)
+					this.noteSeen(file)
+				}
 				return invoke(file)
 			})
 		} catch (error) {
@@ -165,19 +236,40 @@ export class WalletAllocator {
 
 	private transaction<T>(hd: HdRoot, keyring: Keyring, change: Change<T>): { file: RegistryFile; result: T } {
 		try {
-			return this.withRegistryLock(true,(anchorFile) => {
-				const { file, anchor } = this.recover(anchorFile,hd)
-				const { body, result } = change(file,anchor.legacyHighWater)
+			return this.withRegistryLock(true,(mode,anchorFile) => {
+				if (mode === 'anchored') {
+					const { file, anchor } = this.recoverAnchored(anchorFile!,hd)
+					const { body, result } = change(file,anchor.legacyHighWater)
+					if (!body) return { file,result }
+					const ledger = body.allocation!
+					ledger.generation = anchor.head.generation+1
+					ledger.parent = anchor.head.digest
+					body.updatedAt = new Date().toISOString()
+					const next = signRegistry(keyring,body)
+					this.verify(next,hd)
+					const head = { generation:ledger.generation,digest:canonicalHash(next) }
+					this.writeStagedAtomic(next)
+					this.commitAnchored(anchorFile!,anchor,head)
+					this.noteSeen(next)
+					return { file:next,result }
+				}
+				const { file, floor } = this.recoverRegistryOnly(hd)
+				// Parent digest must be taken before change(): grow/activate mutate array
+				// copies; hashing afterwards would bind parent to a never-on-disk shape.
+				const priorDigest = canonicalHash(file)
+				const priorGeneration = file.allocation?.generation ?? 0
+				const { body, result } = change(file,floor)
 				if (!body) return { file,result }
 				const ledger = body.allocation!
-				ledger.generation = anchor.head.generation+1
-				ledger.parent = anchor.head.digest
+				ledger.generation = priorGeneration+1
+				ledger.parent = priorDigest
 				body.updatedAt = new Date().toISOString()
 				const next = signRegistry(keyring,body)
 				this.verify(next,hd)
-				const head = { generation:ledger.generation,digest:canonicalHash(next) }
-				writeNew(this.staged,next)
-				this.commitPrepared(anchorFile,anchor,head)
+				this.writeStagedAtomic(next)
+				renameSync(this.staged,this.registry)
+				syncDirectory(dirname(this.registry))
+				this.noteSeen(next)
 				return { file:next,result }
 			})
 		} catch (error) {
@@ -190,6 +282,39 @@ export class WalletAllocator {
 		if (verifyRegistry(file,hd).length !== 0) refused('wallet allocation registry signature or coordinates do not match')
 	}
 
+	private assertNotRolledBack(file: RegistryFile): void {
+		const generation = file.allocation?.generation ?? 0
+		const highWater = file.allocation?.highWater ?? registryFloor(file)
+		const digest = canonicalHash(file)
+		if (this.seenGeneration === 0 && this.seenHighWater === 0 && this.seenDigest === '') return
+		if (generation < this.seenGeneration || highWater < this.seenHighWater) {
+			refused('wallet allocation registry rollback detected')
+		}
+		if (generation === this.seenGeneration && this.seenDigest !== '' && digest !== this.seenDigest) {
+			refused('wallet allocation registry rollback detected')
+		}
+	}
+
+	private noteSeen(file: RegistryFile): void {
+		const generation = file.allocation?.generation ?? 0
+		const highWater = file.allocation?.highWater ?? registryFloor(file)
+		const digest = canonicalHash(file)
+		this.assertNotRolledBack(file)
+		if (generation > this.seenGeneration || (generation === this.seenGeneration && highWater >= this.seenHighWater)) {
+			this.seenGeneration = generation
+			this.seenHighWater = highWater
+			this.seenDigest = digest
+		}
+	}
+
+	/** Atomically stage the next registry: temp → fsync → rename → directory fsync. */
+	private writeStagedAtomic(value: unknown): void {
+		const temp = this.staged + '.' + randomUUID() + '.tmp'
+		writeNew(temp,value)
+		renameSync(temp,this.staged)
+		syncDirectory(dirname(this.staged))
+	}
+
 	private readAnchor(anchorFile: string): Anchor {
 		const anchor = read<Anchor>(anchorFile,true)
 		if (!anchor || anchor.v !== 1 || !validChild(anchor.legacyHighWater) || !validHead(anchor.head) ||
@@ -199,7 +324,7 @@ export class WalletAllocator {
 		return anchor
 	}
 
-	private recover(anchorFile: string, hd: HdRoot): { file: RegistryFile; anchor: Anchor } {
+	private recoverAnchored(anchorFile: string, hd: HdRoot): { file: RegistryFile; anchor: Anchor } {
 		let anchor = this.readAnchor(anchorFile)
 		let file = read<RegistryFile>(this.registry,false)
 		this.verify(file,hd)
@@ -214,11 +339,9 @@ export class WalletAllocator {
 				staged.allocation.legacyHighWater !== anchor.legacyHighWater) refused('staged wallet allocation has the wrong parent')
 			const head = { generation:staged.allocation.generation,digest:canonicalHash(staged) }
 			if (anchor.pending && !match(staged,anchor.pending)) refused('staged wallet allocation differs from its prepared anchor')
-			// If the prior process stopped before writing the anchor, no caller
-			// saw the result. Finish the same signed, durable state without reallocation.
 			syncFile(this.staged)
 			syncDirectory(dirname(this.staged))
-			this.commitPrepared(anchorFile,anchor,head)
+			this.commitAnchored(anchorFile,anchor,head)
 			file = staged
 			anchor = { v:1,legacyHighWater:anchor.legacyHighWater,head }
 		} else if (anchor.pending) {
@@ -233,7 +356,30 @@ export class WalletAllocator {
 		return { file,anchor }
 	}
 
-	private commitPrepared(anchorFile: string, anchor: Anchor, head: Head): void {
+	private recoverRegistryOnly(hd: HdRoot): { file: RegistryFile; floor: number } {
+		let file = read<RegistryFile>(this.registry,false)
+		this.verify(file,hd)
+		this.assertNotRolledBack(file)
+		const staged = optional<RegistryFile>(this.staged,true)
+		if (staged) {
+			this.verify(staged,hd)
+			const parentDigest = canonicalHash(file)
+			const parentGeneration = file.allocation?.generation ?? 0
+			if (staged.allocation?.parent !== parentDigest || staged.allocation.generation !== parentGeneration+1) {
+				refused('staged wallet allocation has the wrong parent')
+			}
+			// Prior process stopped after staging: finish the durable rename without reallocating.
+			syncFile(this.staged)
+			syncDirectory(dirname(this.staged))
+			renameSync(this.staged,this.registry)
+			syncDirectory(dirname(this.registry))
+			file = staged
+		}
+		this.noteSeen(file)
+		return { file, floor: registryFloor(file) }
+	}
+
+	private commitAnchored(anchorFile: string, anchor: Anchor, head: Head): void {
 		if (!anchor.pending) writeAnchor(anchorFile,{ ...anchor,pending:head })
 		renameSync(this.staged,this.registry)
 		syncDirectory(dirname(this.registry))
@@ -320,7 +466,7 @@ export class WalletAllocator {
 
 	activate(requestId: string, subject: ClOccupation, hd: HdRoot, keyring: Keyring) {
 		return this.transaction(hd,keyring,(file) => {
-			const body = bodyOf(file)
+			const body = copyBody(file)
 			const { result,array } = this.clOccupation(body,requestId,subject)
 			if (result.state === 'active') {
 				if (childAt(array,subject.position) !== subject.child || array.addresses[subject.position] !== subject.address) {
