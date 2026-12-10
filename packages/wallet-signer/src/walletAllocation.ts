@@ -20,7 +20,7 @@ export type AllocationConfig = {
 	/** Override the Linux flock for unit tests / macOS. Production leaves this unset. */
 	acquireLock?: RegistryLockFn
 }
-export type RegistryLockFn = (fd: number, exclusive: boolean) => void
+export type RegistryLockFn = (fd: number, exclusive: boolean) => void | (() => void)
 
 type Head = { generation: number; digest: string }
 type Anchor = { v: 1; legacyHighWater: number; head: Head; pending?: Head }
@@ -231,14 +231,18 @@ export class WalletAllocator {
 		privateDirectory(this.registry)
 		if (anchorFile) privateDirectory(anchorFile)
 		const lock = openSync(this.lock,constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,0o600)
+		let release: void | (() => void) = undefined
 		try {
 			secureDescriptor(lock,0o077)
-			this.acquireLock(lock,exclusive)
+			release = this.acquireLock(lock,exclusive)
 			const currentLock = lstatSync(this.lock)
 			const held = fstatSync(lock)
 			if (currentLock.dev !== held.dev || currentLock.ino !== held.ino) refused('wallet allocation lock identity changed')
 			return invoke(anchorFile ? 'anchored' : 'registry-only', anchorFile)
-		} finally { closeSync(lock) }
+		} finally {
+			try { if (typeof release === 'function') release() }
+			finally { closeSync(lock) }
+		}
 	}
 
 	withCurrentRegistry<T>(invoke: (file: RegistryFile) => T): T {
