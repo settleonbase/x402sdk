@@ -15,7 +15,7 @@ export type OnboardingLookupFileKind = 'pdf' | 'jpeg' | 'png' | 'gif' | 'webp' |
 export type ParsedOnboardingLookupFile = {
 	filename: string
 	kind: OnboardingLookupFileKind
-	geminiMime: string
+	mimeType: string
 	base64: string
 	byteLength: number
 	text?: string
@@ -31,7 +31,7 @@ export type OnboardingLookupFilesError =
 type ParseOk = { files: ParsedOnboardingLookupFile[] }
 type ParseErr = { error: OnboardingLookupFilesError }
 
-const GEMINI_MIME: Record<OnboardingLookupFileKind, string> = {
+const MIME_BY_KIND: Record<OnboardingLookupFileKind, string> = {
 	pdf: 'application/pdf',
 	jpeg: 'image/jpeg',
 	png: 'image/png',
@@ -188,7 +188,7 @@ function parseOne(raw: unknown): ParseErr | { file: ParsedOnboardingLookupFile }
 			file: {
 				filename,
 				kind: 'docx',
-				geminiMime: GEMINI_MIME.docx,
+				mimeType: MIME_BY_KIND.docx,
 				base64: buf.toString('base64'),
 				byteLength: buf.length,
 				text,
@@ -199,7 +199,7 @@ function parseOne(raw: unknown): ParseErr | { file: ParsedOnboardingLookupFile }
 		file: {
 			filename,
 			kind: sniffed,
-			geminiMime: GEMINI_MIME[sniffed],
+			mimeType: MIME_BY_KIND[sniffed],
 			base64: buf.toString('base64'),
 			byteLength: buf.length,
 		},

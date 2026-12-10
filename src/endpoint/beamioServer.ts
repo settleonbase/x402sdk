@@ -1,6 +1,6 @@
 import express, { Request, Response, Router} from 'express'
-import { GoogleGenAI } from '@google/genai'
 import { getClientIp, oracleBackoud, checkSign, BeamioTransfer, settleBeamioX402ToCardOwner, setOracleSnapshot, isOracleFresh, submitUsdcChargeSettleIndexer, resolveBeamioConetHttpRpcUrl, TX_CATEGORY_TERMINAL_RESET } from '../util'
+import { OPENAI_LIGHT_MODEL, onboardingOpenAiClient, beamioActionResult, beamioActionInvalidUserTextResult, beamioActionMissingKeyResult, beamioActionUpstreamErrorResult } from './openAiClient'
 import { checkSmartAccount } from '../MemberCard'
 import { linkMembershipKycPreCheck } from '../membershipKycLink'
 import { resolveAaUserOpRelayChainFromRequest } from '../aaTransferRelayChain'
@@ -2338,12 +2338,12 @@ const routing = ( router: Router ) => {
 		next()
 	})
 
-	/** POST /api/onboardingBusinessLookup — Cluster read: optional attachments (PDF/DOCX/image) + scrape public pages then Gemini English onboarding fields. */
+	/** POST /api/onboardingBusinessLookup — Cluster read: optional attachments (PDF/DOCX/image) + scrape public pages then AI English onboarding fields. */
 	router.post('/onboardingBusinessLookup', (req, res) => {
 		void onboardingBusinessLookupHandler(req, res)
 	})
 
-	/** POST /api/onboardingBusinessCardSetup — Cluster read: after lookup pick, scrape homepage branding + Gemini Card Setup assets. */
+	/** POST /api/onboardingBusinessCardSetup — Cluster read: after lookup pick, scrape homepage branding + AI Card Setup assets. */
 	router.post('/onboardingBusinessCardSetup', (req, res) => {
 		void onboardingBusinessCardSetupHandler(req, res)
 	})
@@ -8223,21 +8223,20 @@ const routing = ( router: Router ) => {
 		}
 	})
 
-	/** POST /api/ai/beamioAction - Cluster 直接调用 Gemini 2.5 Flash，根据用户意图返回 BeamioAction（读操作，无需 Master） */
+	/** POST /api/ai/beamioAction - Cluster 通过 OpenAI 轻量模型，根据用户意图返回 BeamioAction（读操作，无需 Master） */
 	router.post('/ai/beamioAction', async (req, res) => {
-		// Debug: 显示 UI 传入的原始数据
-		logger(Colors.cyan('[ai/beamioAction] DEBUG body:'), JSON.stringify(req.body, null, 2))
-		const apiKey = masterSetup?.GEMINI_API_KEY
-		if (!apiKey || typeof apiKey !== 'string' || !apiKey.trim()) {
-			logger(Colors.yellow('[ai/beamioAction] masterSetup.GEMINI_API_KEY not configured'))
-			return res.status(503).json({ error: 'AI service unavailable: GEMINI_API_KEY not configured' })
+		if (!onboardingOpenAiClient.hasApiKey()) {
+			logger(Colors.yellow('[ai/beamioAction] OPENAI_API_KEY not configured'))
+			const result = beamioActionMissingKeyResult()
+			return res.status(result.status).json(result.body)
 		}
 		const { messages, userText } = req.body as {
 			messages?: Array<{ role: 'user' | 'assistant'; content: string }>
 			userText?: string
 		}
 		if (!userText || typeof userText !== 'string' || !userText.trim()) {
-			return res.status(400).json({ error: 'Missing or invalid userText' })
+			const result = beamioActionInvalidUserTextResult()
+			return res.status(result.status).json(result.body)
 		}
 		const feedbackItems = await getAiLearningFeedback()
 		let feedbackPrompt = ''
@@ -8263,45 +8262,6 @@ const routing = ( router: Router ) => {
 					}
 				}
 			}
-		}
-		const BEAMIO_ACTION_SCHEMA = {
-			type: 'object' as const,
-			properties: {
-				type: {
-					type: 'string' as const,
-					enum: ['pay', 'request', 'cashcode', 'fuel', 'balance', 'history', 'contact', 'add-usdc', 'card-topup', 'text', 'custom-ui', 'edit-profile', 'send-chat', 'generate-avatar-image'],
-				},
-				params: {
-					type: 'object' as const,
-					properties: {
-						to: { type: 'string' as const },
-						amount: { type: 'number' as const },
-						currency: { type: 'string' as const, enum: ['USD', 'USDC', 'CAD', 'JPY', 'CNY', 'HKD', 'EUR', 'SGD', 'TWD'] },
-						note: { type: 'string' as const },
-						content: { type: 'string' as const },
-						text: { type: 'string' as const },
-						firstName: { type: 'string' as const },
-						lastName: { type: 'string' as const },
-						avatarSeed: { type: 'string' as const },
-						mode: { type: 'string' as const, enum: ['create', 'redeem'] },
-						query: { type: 'string' as const },
-						action: { type: 'string' as const, enum: ['view', 'pay', 'chat'] },
-						cardId: { type: 'string' as const },
-						limit: { type: 'number' as const },
-						prompt: { type: 'string' as const },
-						ui: {
-							type: 'object' as const,
-							properties: {
-								schema: { type: 'string' as const },
-								root: { type: 'object' as const },
-							},
-							required: ['schema', 'root'],
-						},
-					},
-					additionalProperties: true,
-				},
-			},
-			required: ['type', 'params'],
 		}
 		const BEAMIO_INFRA_PROMPT = `
 Beamio balance infrastructure (for your understanding when answering):
@@ -8365,54 +8325,33 @@ ${BEAMIO_SERVICE_CATALOG}
 ${UI_CATALOG_PROMPT}
 IMPORTANT: Reply in the SAME language as the user. If user asks in English, use English for text content. If user asks in 中文, use 中文. Match the user's language for all text responses.${feedbackPrompt}`
 		try {
-			const ai = new GoogleGenAI({ apiKey })
 			const history = Array.isArray(messages) ? messages : []
-			const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [
-				{ role: 'user', parts: [{ text: systemPrompt }] },
-				...history.slice(-10).map((m) => ({
-					role: (m.role === 'assistant' ? 'model' : 'user') as 'user' | 'model',
-					parts: [{ text: m.content }],
-				})),
-				{ role: 'user', parts: [{ text: userText.trim() }] },
-			]
-			const response = await ai.models.generateContent({
-				model: 'gemini-2.5-flash',
-				contents,
-				config: {
-					responseMimeType: 'application/json' as const,
-					responseSchema: BEAMIO_ACTION_SCHEMA,
-				},
+			const prompt = [
+				systemPrompt,
+				'Conversation history:',
+				...history.slice(-10).map((m) => `${m.role}: ${m.content}`),
+				`user: ${userText.trim()}`,
+			].join('\n\n')
+			const response = await onboardingOpenAiClient.generateText({
+				model: OPENAI_LIGHT_MODEL,
+				prompt,
+				timeoutMs: 20_000,
 			})
-			const text = (response as { text?: string })?.text?.trim()
-			if (!text) {
-				return res.status(502).json({ error: 'Empty response from AI' })
+			if (response.status === 'no_key') {
+				logger(Colors.yellow('[ai/beamioAction] OPENAI_API_KEY not configured'))
+				const result = beamioActionMissingKeyResult()
+				return res.status(result.status).json(result.body)
 			}
-			let action: Record<string, unknown>
-			try {
-				action = JSON.parse(text) as Record<string, unknown>
-			} catch {
-				logger(Colors.yellow('[ai/beamioAction] Invalid JSON from AI:'), text?.slice(0, 200))
-				return res.status(502).json({ error: 'Invalid JSON from AI' })
+			if (response.status === 'failed') {
+				const result = beamioActionUpstreamErrorResult(response.error)
+				return res.status(result.status).json(result.body)
 			}
-			if (!action || typeof action.type !== 'string' || typeof action.params !== 'object') {
-				return res.status(502).json({ error: 'Invalid action structure from AI' })
-			}
-			// Sanitize custom-ui with empty/invalid root (AI sometimes returns root: {})
-			if (action.type === 'custom-ui' && action.params && typeof action.params === 'object') {
-				const params = action.params as Record<string, unknown>
-				const ui = params.ui as Record<string, unknown> | undefined
-				const root = ui?.root
-				const isEmptyRoot = !root || (typeof root === 'object' && !('type' in root))
-				if (ui && isEmptyRoot) {
-					ui.root = { type: 'Card', props: { title: 'Balance' }, children: [{ type: 'BalanceDisplay' }, { type: 'ActionButton', props: { label: 'Add USDC', actionType: 'add-usdc' } }] }
-				}
-			}
-			// Debug: 显示返回给 UI 的 action
-			logger(Colors.cyan('[ai/beamioAction] DEBUG response action:'), JSON.stringify(action, null, 2))
-			return res.status(200).json({ action })
+			const result = beamioActionResult(response.text)
+			return res.status(result.status).json(result.body)
 		} catch (err: any) {
-			logger(Colors.red('[ai/beamioAction] error:'), err?.message ?? err)
-			return res.status(502).json({ error: err?.message ?? 'AI request failed' })
+			logger(Colors.red('[ai/beamioAction] OpenAI request failed'))
+			const result = beamioActionUpstreamErrorResult(typeof err?.message === 'string' ? err.message : 'AI request failed')
+			return res.status(result.status).json(result.body)
 		}
 	})
 

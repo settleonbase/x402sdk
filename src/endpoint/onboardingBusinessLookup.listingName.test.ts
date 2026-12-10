@@ -258,7 +258,7 @@ describe('host-agnostic listing chrome', () => {
 	})
 })
 
-describe('overlay does not copy listing chrome over Gemini', () => {
+describe('overlay does not copy listing chrome over AI results', () => {
 	it('keeps the AI storefront name on an opaque listing scrape', () => {
 		const sources = [
 			emptyPage({
@@ -283,7 +283,7 @@ describe('overlay does not copy listing chrome over Gemini', () => {
 		assert.notEqual(out[0].name, 'Restaurant ca-1725834231')
 	})
 
-	it('overlays LONGDHANG but keeps a better Gemini snippet over a generic delivery blurb', () => {
+	it('overlays LONGDHANG but keeps a better AI snippet over a generic delivery blurb', () => {
 		const sources = [
 			emptyPage({
 				url: ZOMI_LONGDHANG,
