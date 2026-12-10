@@ -60,8 +60,11 @@ export function startRpcServers(
 	svc: SignerService,
 	cfg: { tls?: TlsListen; unix?: UnixListen[]; proxied?: ProxiedListen; clPaymentTls?: ClPaymentTls },
 	onEvent: (e: ListenerEvent) => void = () => undefined,
+	opts?: { deferClListeners?: boolean },
 ): Server[] {
 	const servers: Server[] = []
+	const deferCl = opts?.deferClListeners === true
+	const deferredClBinds: Array<() => void> = []
 	if (cfg.tls) {
 		const t = cfg.tls
 		const srv = createHttpsServer(
@@ -108,15 +111,20 @@ export function startRpcServers(
 				onEvent({ client: 'vdr-payout', path: CL_PAYMENT_PATH, event: 'bind_failed' })
 			})
 			srv.on('close', () => svc.guardedClIngress?.setListening(false))
-			srv.listen(cl.port,'127.0.0.1', () => {
-				const address = srv.address()
-				if (!address || typeof address === 'string' || address.address !== '127.0.0.1' || address.family !== 'IPv4') {
-					srv.close()
-					return
-				}
-				svc.guardedClIngress?.setListening(true)
-				onEvent({ client: 'vdr-payout', path: CL_PAYMENT_PATH, event: 'listening' })
-			})
+			const bindClPaymentTls = () => {
+				if (srv.listening) return
+				srv.listen(cl.port, '127.0.0.1', () => {
+					const address = srv.address()
+					if (!address || typeof address === 'string' || address.address !== '127.0.0.1' || address.family !== 'IPv4') {
+						srv.close()
+						return
+					}
+					svc.guardedClIngress?.setListening(true)
+					onEvent({ client: 'vdr-payout', path: CL_PAYMENT_PATH, event: 'listening' })
+				})
+			}
+			if (deferCl) deferredClBinds.push(bindClPaymentTls)
+			else bindClPaymentTls()
 			servers.push(srv)
 		} catch {
 			onEvent({ client: 'vdr-payout', path: CL_PAYMENT_PATH, event: 'bind_failed' })
@@ -140,6 +148,7 @@ export function startRpcServers(
 	// Each unix listener is isolated: its bind or runtime errors close only that listener.
 	// The group comes from the setgid directory the socket is created in; there is no chown.
 	// If a declared gid does not match after listen, only this listener is closed.
+	// When deferClListeners is set, the vdr-payout unix socket waits for cold-start ready (P1).
 	for (const u of cfg.unix ?? []) {
 		const srv = createHttpServer((req, res) => {
 			if (rejectForgedProxyHeaders(svc, req, res, 'unix')) return
@@ -152,26 +161,36 @@ export function startRpcServers(
 			onEvent({ client: u.client, path: u.path, event: 'bind_failed', detail: err.message })
 			srv.close()
 		})
-		try {
-			if (existsSync(u.path)) unlinkSync(u.path)
-			srv.listen(u.path, () => {
-				try {
-					chmodSync(u.path, u.mode ?? 0o660)
-					if (u.gid !== undefined && statSync(u.path).gid !== u.gid) {
-						onEvent({ client: u.client, path: u.path, event: 'group_mismatch', detail: `expected gid ${u.gid}, socket gid ${statSync(u.path).gid}` })
+		const bindUnix = () => {
+			if (srv.listening) return
+			try {
+				if (existsSync(u.path)) unlinkSync(u.path)
+				srv.listen(u.path, () => {
+					try {
+						chmodSync(u.path, u.mode ?? 0o660)
+						if (u.gid !== undefined && statSync(u.path).gid !== u.gid) {
+							onEvent({ client: u.client, path: u.path, event: 'group_mismatch', detail: `expected gid ${u.gid}, socket gid ${statSync(u.path).gid}` })
+							srv.close()
+							return
+						}
+						onEvent({ client: u.client, path: u.path, event: 'listening' })
+					} catch (err) {
+						onEvent({ client: u.client, path: u.path, event: 'bind_failed', detail: errorMessage(err) })
 						srv.close()
-						return
 					}
-					onEvent({ client: u.client, path: u.path, event: 'listening' })
-				} catch (err) {
-					onEvent({ client: u.client, path: u.path, event: 'bind_failed', detail: errorMessage(err) })
-					srv.close()
-				}
-			})
-		} catch (err) {
-			onEvent({ client: u.client, path: u.path, event: 'bind_failed', detail: errorMessage(err) })
+				})
+			} catch (err) {
+				onEvent({ client: u.client, path: u.path, event: 'bind_failed', detail: errorMessage(err) })
+			}
 		}
+		if (deferCl && u.client === 'vdr-payout') deferredClBinds.push(bindUnix)
+		else bindUnix()
 		servers.push(srv)
+	}
+	if (deferCl) {
+		svc.registerClListenerOpener(() => {
+			for (const bind of deferredClBinds.splice(0)) bind()
+		})
 	}
 	return servers
 }

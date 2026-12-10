@@ -46,6 +46,7 @@ import { openVault, readVaultFile } from './vault'
 
 import { assertClaimStopActive, openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
+import { ClReplenisher } from './clReplenisher'
 import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
 import { WalletCluster, type ClusterGas, type ClusterLease } from './walletCluster'
 import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
@@ -125,6 +126,10 @@ export class SignerService {
 	private nextUnlockAt = 0
 	private readonly clAdmission?: ClAdmission
 	private readonly clPool?: ClSignerPool
+	private clReplenisher?: ClReplenisher
+	/** Opens deferred CL payment listeners once usableCount ≥ minWallets (P1). */
+	private clListenerOpener?: () => void
+	private clListenersOpened = false
 	private clWorker?: ReturnType<typeof setInterval>
 	private clWorkerCursor = 0
 	/** Unified CL payment line gate (protocol 49). Memory only: a new service is a process restart and holds nothing. */
@@ -259,7 +264,9 @@ export class SignerService {
 				onActive: (address) => this.admitClWallet(address),
 				checkEnrollment,
 				canManage: () => {
-					if (!this.guardedClIngress?.isListening() || !this.clAdmission || this.state !== 'unlocked' || this.config.claimStopObservation?.client !== pool.client ||
+					// isListening is intentionally not required: cold-start defers CL listeners until minWallets (P1).
+					// Payment dispatch still gates on isListening separately.
+					if (!this.guardedClIngress || !this.clAdmission || this.state !== 'unlocked' || this.config.claimStopObservation?.client !== pool.client ||
 						this.config.claimStopObservation.array !== pool.keyArray || this.config.claimStopObservation.chainId !== CL_CHAIN_ID) return false
 					try {
 						this.authorizeClient(pool.client)
@@ -269,6 +276,15 @@ export class SignerService {
 					} catch { return false }
 				},
 				audit: (event) => this.audit.write(event as never),
+			})
+			this.clReplenisher = new ClReplenisher({
+				pool: this.clPool,
+				checkEnrollment,
+				pmLockActive: () => this.txm.fixedPmLockActive(PM_REWARD_LIB_FROM),
+				openClListeners: () => this.openClListeners(),
+				reconcilePending: () => this.reconcileClPendingGrants(),
+				audit: (event) => this.audit.write(event as never),
+				alert: (level, code, message) => this.alerter.send(level, code, message),
 			})
 		}
 		this.typedDataReplay = new TypedDataReplayLog(this.p.typedDataReplay)
@@ -396,10 +412,13 @@ export class SignerService {
 		if (this.config.gasKeeper.enabled) this.gasKeeper.start()
 		// Unlock is a one-time event for the cluster: each member is read once and held top-ups get one attempt.
 		this.syncClWallets()
+		if (this.clReplenisher) this.clReplenisher.start()
+		else this.audit.write({ event: 'line.minWallets:not-configured' })
 		return this.fingerprint()
 	}
 
 	lock(reason = 'admin'): void {
+		this.clReplenisher?.stop()
 		this.gasKeeper.stop()
 		this.keyring.wipe()
 		this.hd?.wipe()
@@ -437,6 +456,14 @@ export class SignerService {
 		if (cluster === undefined) reasons.push('cluster-not-started')
 		// Protocol 49: a held payment line adds reason 'line' (withdrawReady and fullyReady already require no reasons). No top-level field.
 		reasons.push(...this.clLineGate.readinessReasons(CL_PAYMENT_LINE))
+		const replenish = this.clReplenisher?.status()
+		if (replenish && !replenish.readyLocked) {
+			if (!this.clListenersOpened) reasons.push('cl-listeners-deferred')
+			if (replenish.state === 'replenishing') reasons.push('replenishing')
+			else if (replenish.state === 'blocked') reasons.push(`replenish-blocked:${replenish.waitReason ?? 'unknown'}`)
+			else if (replenish.state === 'waiting') reasons.push(`replenish-waiting:${replenish.waitReason ?? 'unknown'}`)
+			else if (replenish.state === 'checking') reasons.push('replenishing')
+		}
 		return {
 			wallets: readiness.wallets,
 			withdrawReady: readiness.withdrawReady && reasons.length === 0,
@@ -446,6 +473,7 @@ export class SignerService {
 			withdrawMaxItems: this.clWithdrawMaxItems(),
 			cluster: cluster ?? { queued: 0, idle: 0, members: 0, parked: 0, completing: 0, membershipVersion: 0 },
 			expansion: locked ? null : pool.expansionStatus(),
+			replenish: replenish ?? null,
 		}
 	}
 
@@ -1742,6 +1770,50 @@ export class SignerService {
 		const target = grantedAdminTarget(rec.data)
 		if (target === null || target.toLowerCase() === pm.toLowerCase()) return
 		this.admitClWallet(target)
+		this.clReplenisher?.kick()
+	}
+
+	/** Registers the deferred CL listener opener (rpcServer). Idempotent replace. */
+	registerClListenerOpener(opener: () => void): void {
+		this.clListenerOpener = opener
+	}
+
+	/** Opens deferred CL payment listeners once (P1). Safe to call repeatedly. */
+	openClListeners(): void {
+		if (this.clListenersOpened) return
+		this.clListenersOpened = true
+		try {
+			this.clListenerOpener?.()
+			this.audit.write({ event: 'cl.listeners.opened' })
+		} catch (error: unknown) {
+			this.clListenersOpened = false
+			this.audit.write({ event: 'cl.listeners.open_failed', reason: (error as Error).message })
+			throw error
+		}
+	}
+
+	/**
+	 * Reconciles pending/sent/uncertain PM grants for pool-related targets. Read-only; never signs.
+	 * Confirmed grants admit the wallet the same way a mined grant does.
+	 */
+	private async reconcileClPendingGrants(): Promise<void> {
+		if (this.state !== 'unlocked' || !this.clPool) return
+		const path = join(this.config.dataDir, 'pm-grant-admin.json')
+		let state: Record<string, { status?: string }>
+		try {
+			state = JSON.parse(readFileSync(path, 'utf8')) as Record<string, { status?: string }>
+		} catch {
+			return
+		}
+		for (const [target, rec] of Object.entries(state)) {
+			const status = rec?.status
+			if (status !== 'pending' && status !== 'sent' && status !== 'uncertain') continue
+			try {
+				await this.pmReconcile(target)
+			} catch {
+				// Leave for the next tick; do not block replenish on a single bad record.
+			}
+		}
 	}
 
 	/**
