@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ethers } from 'ethers'
 import {
-	automaticLockMintRetryEnabled, deriveLockMintNonce, genesisStageRecoveryAction, paymentLedgerClaimHttpStatus,
+	automaticLockMintRetryEnabled, checkLockMintRetryRpcIndependence, deriveLockMintNonce, genesisStageRecoveryAction, paymentLedgerClaimHttpStatus,
 	reconcileBroadcastedLockMint, sendAndPersistLockMintBeforeWait, lockMintOperationIdMatchesPersisted, type LockMintReadProvider,
 } from './lockMintIdempotency.ts'
 
@@ -97,6 +97,18 @@ test('all RPC disagreements and read failures fail closed', async () => {
 
 test('one used replay budget always requires manual reconciliation', async () => {
 	assert.equal((await reconcile({ priorRetryCount: 1 })).action, 'manual')
+})
+
+test('same Base RPC configuration does not gate an initial LockMint send', () => {
+	assert.deepEqual(checkLockMintRetryRpcIndependence({
+		broadcasted: false, primaryRpc: 'https://mainnet.base.org', secondaryRpc: 'https://mainnet.base.org',
+	}), { action: 'proceed' })
+})
+
+test('same Base RPC configuration sends broadcasted replay to manual reconciliation', () => {
+	assert.deepEqual(checkLockMintRetryRpcIndependence({
+		broadcasted: true, primaryRpc: 'https://mainnet.base.org', secondaryRpc: 'https://mainnet.base.org',
+	}), { action: 'manual', reason: 'configured Base RPCs are not independent' })
 })
 
 test('Genesis recovery fails closed unless the claim receipt is confirmed', () => {

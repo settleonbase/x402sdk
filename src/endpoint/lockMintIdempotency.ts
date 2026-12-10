@@ -32,6 +32,22 @@ export function lockMintOperationIdMatchesPersisted(previous: string | null | un
 	return Boolean(previous) && previous!.toLowerCase() === candidate.toLowerCase()
 }
 
+export function checkLockMintRetryRpcIndependence(input: {
+	broadcasted: boolean
+	primaryRpc: string
+	secondaryRpc: string
+}): { action: 'proceed' } | { action: 'manual'; reason: 'configured Base RPCs are not independent' } {
+	if (!input.broadcasted) return { action: 'proceed' }
+	try {
+		if (new URL(input.primaryRpc).href === new URL(input.secondaryRpc).href) {
+			return { action: 'manual', reason: 'configured Base RPCs are not independent' }
+		}
+	} catch {
+		return { action: 'manual', reason: 'configured Base RPCs are not independent' }
+	}
+	return { action: 'proceed' }
+}
+
 export type BroadcastedLockMintDecision =
 	| { action: 'manual'; reason: string; blockNumber?: number }
 	| { action: 'pending'; reason: string; blockNumber?: number }

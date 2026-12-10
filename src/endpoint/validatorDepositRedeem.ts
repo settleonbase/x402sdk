@@ -8,7 +8,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import Colors from 'colors/safe'
 import { logger } from '../logger'
 import { claimPaymentLedger, markPaymentLedgerBroadcasted, releasePaymentLedgerLeaseForRetry, reservePaymentLedgerLockMintRetry, updatePaymentLedger, updatePaymentLedgerStage } from '../db'
-import { automaticLockMintRetryEnabled, deriveLockMintNonce, genesisStageRecoveryAction, lockMintOperationIdMatchesPersisted, paymentLedgerClaimHttpStatus, reconcileBroadcastedLockMint, sendAndPersistLockMintBeforeWait } from './lockMintIdempotency'
+import { automaticLockMintRetryEnabled, checkLockMintRetryRpcIndependence, deriveLockMintNonce, genesisStageRecoveryAction, lockMintOperationIdMatchesPersisted, paymentLedgerClaimHttpStatus, reconcileBroadcastedLockMint, sendAndPersistLockMintBeforeWait } from './lockMintIdempotency'
 import { BEAMIO_BASE_PUBLIC_TIP_RPC, masterSetup, resolveBeamioConetHttpRpcUrl, resolveBeamioBaseHttpRpcUrl } from '../util'
 import {
 	CONET_DEPOSIT_CONTRACT,
@@ -3889,10 +3889,11 @@ export const genesisNodeSeatFulfillProcess = async () => {
 
 		const bridgeResult = await withGenesisBridgeInitiatorBoth(async (sc) => {
 			const baseProvider = sc.walletBase.provider!
-			if (resolveBeamioBaseHttpRpcUrl() === BEAMIO_BASE_PUBLIC_TIP_RPC) throw new Error('LOCKMINT_MANUAL_RECONCILIATION: configured Base RPCs are not independent')
-			const secondaryProvider = new ethers.JsonRpcProvider(BEAMIO_BASE_PUBLIC_TIP_RPC, 8453, { staticNetwork: true })
 			let retryAudit: Record<string, unknown> | undefined
 			if (ledgerClaim.prevStatus === 'broadcasted') {
+				const rpcIndependence = checkLockMintRetryRpcIndependence({ broadcasted: true, primaryRpc: resolveBeamioBaseHttpRpcUrl(), secondaryRpc: BEAMIO_BASE_PUBLIC_TIP_RPC })
+				if (rpcIndependence.action === 'manual') throw new Error(`LOCKMINT_MANUAL_RECONCILIATION: ${rpcIndependence.reason}`)
+				const secondaryProvider = new ethers.JsonRpcProvider(BEAMIO_BASE_PUBLIC_TIP_RPC, 8453, { staticNetwork: true })
 				if (!ledgerClaim.broadcastTxHash || !ledgerClaim.operationId || ledgerClaim.broadcastTxNonce == null) {
 					throw new Error('LOCKMINT_MANUAL_RECONCILIATION: broadcast ledger fields are incomplete')
 				}
@@ -4354,10 +4355,11 @@ export const walletDepositFulfillProcess = async () => {
 
 		const bridgeResult = await withGenesisBridgeInitiatorBase(async (sc) => {
 			const baseProvider = sc.walletBase.provider!
-			if (resolveBeamioBaseHttpRpcUrl() === BEAMIO_BASE_PUBLIC_TIP_RPC) throw new Error('LOCKMINT_MANUAL_RECONCILIATION: configured Base RPCs are not independent')
-			const secondaryProvider = new ethers.JsonRpcProvider(BEAMIO_BASE_PUBLIC_TIP_RPC, 8453, { staticNetwork: true })
 			let retryAudit: Record<string, unknown> | undefined
 			if (ledgerClaim.prevStatus === 'broadcasted') {
+				const rpcIndependence = checkLockMintRetryRpcIndependence({ broadcasted: true, primaryRpc: resolveBeamioBaseHttpRpcUrl(), secondaryRpc: BEAMIO_BASE_PUBLIC_TIP_RPC })
+				if (rpcIndependence.action === 'manual') throw new Error(`LOCKMINT_MANUAL_RECONCILIATION: ${rpcIndependence.reason}`)
+				const secondaryProvider = new ethers.JsonRpcProvider(BEAMIO_BASE_PUBLIC_TIP_RPC, 8453, { staticNetwork: true })
 				if (!ledgerClaim.broadcastTxHash || !ledgerClaim.operationId || ledgerClaim.broadcastTxNonce == null) {
 					throw new Error('LOCKMINT_MANUAL_RECONCILIATION: broadcast ledger fields are incomplete')
 				}
