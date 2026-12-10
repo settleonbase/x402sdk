@@ -261,28 +261,17 @@ test('registry-only staged rename crash rolls forward without reallocating', (t)
 	assert.equal(next.result.members[0]?.child,2)
 })
 
-test('missing injected Linux flock fails closed instead of reading or writing the registry', (t) => {
+test('injected Linux flock fails closed when missing and accepts an existing path at construction', (t) => {
 	const f = fixture(t)
 	const missingFlock = join(dirname(f.registry),'missing-flock')
-	const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')
-	assert.ok(descriptor?.configurable, 'test runtime allows restoring its platform descriptor')
-	try {
-		Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' })
-		const noFlock = new WalletAllocator(f.registry,undefined,{flockPath:missingFlock})
-		assert.throws(() => noFlock.withCurrentRegistry(() => 'unsafe'), /wallet allocation lock is unavailable/)
-	} finally {
-		Object.defineProperty(process, 'platform', descriptor!)
-	}
-})
-
-test('existing injected Linux flock path does not take the missing-flock rejection branch', (t) => {
-	const f = fixture(t)
 	const placeholder = join(dirname(f.registry),'flock-placeholder')
 	writeFileSync(placeholder,'placeholder',{mode:0o600})
 	const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')
 	assert.ok(descriptor?.configurable, 'test runtime allows restoring its platform descriptor')
 	try {
 		Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' })
+		const noFlock = new WalletAllocator(f.registry,undefined,{flockPath:missingFlock})
+		assert.throws(() => noFlock.withCurrentRegistry(() => 'unsafe'), /wallet allocation lock is unavailable/)
 		assert.doesNotThrow(() => new WalletAllocator(f.registry,undefined,{flockPath:placeholder}))
 	} finally {
 		Object.defineProperty(process, 'platform', descriptor!)
