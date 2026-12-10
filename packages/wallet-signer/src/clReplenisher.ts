@@ -61,6 +61,7 @@ export class ClReplenisher {
 		this.waitReason = null
 		this.startedAt = this.now()
 		this.lastStaleAlertAt = 0
+		// Always tick once so STOP / PM-lock gate enterReady (P2). Do not open listeners from usableCount alone.
 		this.schedule(0)
 	}
 
@@ -146,12 +147,6 @@ export class ClReplenisher {
 	}
 
 	private async stepOnce(): Promise<void> {
-		const min = this.deps.pool.config.minWallets
-		if (this.deps.pool.usableCount() >= min) {
-			this.enterReady()
-			return
-		}
-
 		if (this.deps.pmLockActive()) {
 			this.setState('waiting', 'pm-lock')
 			return
@@ -165,6 +160,12 @@ export class ClReplenisher {
 				return
 			}
 			this.setState('blocked', errorMessage(error))
+			return
+		}
+
+		const min = this.deps.pool.config.minWallets
+		if (this.deps.pool.usableCount() >= min) {
+			this.enterReady()
 			return
 		}
 

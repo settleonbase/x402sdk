@@ -796,7 +796,15 @@ export class ClSignerPool {
 		if (ensure !== undefined) return ensure
 		if (opts.replenish) {
 			if (this.usableCount() >= this.config.minWallets) return { kind: 'wait', reason: 'at-min-wallets' }
-			if (this.registry().addresses.length >= this.config.maxWallets) return { kind: 'blocked', reason: 'at-max-wallets' }
+			if (this.registry().addresses.length >= this.config.maxWallets) {
+				// Cold-start unlock races fact hydration: soft-wait while admin/redeem/balance are unknown.
+				const factsPending = this.activeAddresses().some((address) => {
+					const known = this.known.get(address.toLowerCase())
+					return known?.admin === undefined || known?.redeemAdmin === undefined || known?.balance === undefined
+				})
+				if (factsPending) return { kind: 'wait', reason: 'admin-read' }
+				return { kind: 'blocked', reason: 'at-max-wallets' }
+			}
 			// Bypass cooldown only; in-flight is already covered by pendingRow above.
 			return this.nextStep(undefined)
 		}
@@ -833,7 +841,17 @@ export class ClSignerPool {
 			const row = this.enrollments.get(index)
 			if (row !== undefined && row.stage !== 'active') continue
 			if (address === pm || address === this.config.contract) continue
-			if (await this.adminRole(address, 'latest')) continue
+			// Soft-wait on a transient admin eth_call (fixture race / RPC glitch): do not block replenish.
+			let isAdmin: boolean
+			try {
+				isAdmin = await this.adminRole(address, 'latest')
+			} catch (error) {
+				if (error instanceof SignerError && error.code === ErrorCode.UPSTREAM) {
+					return { kind: 'wait', reason: 'admin-read' }
+				}
+				throw error
+			}
+			if (isAdmin) continue
 			const key = this.adminKey(address)
 			const record = this.deps.getGrant(PM_GRANT_CLIENT, key)
 			if (record?.status === 'reverted') return { kind: 'blocked', reason: 'admin-grant-reverted' }

@@ -44,7 +44,7 @@ import { TxManager, verifiedClWithdrawGasRefusal, type SendRequest, type SendRes
 import { TypedDataReplayLog, resolveTypedDataNonce } from './typedDataReplay'
 import { openVault, readVaultFile } from './vault'
 
-import { assertClaimStopActive, openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
+import { assertClaimBackgroundNotStopped, assertClaimStopActive, openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { ClReplenisher } from './clReplenisher'
 import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
@@ -204,11 +204,17 @@ export class SignerService {
 				if (!arr || !arr.chains.includes(CL_CHAIN_ID)) throw denied('CL signing wallet array is not available')
 				return arr
 			}
+			// Pool/replenish STOP gate: read the shared projection only. Do not open a withdraw transport lease
+			// (openClStop), so withdraw-path test stubs cannot clear enrollment STOP or steal observation slots.
 			const checkEnrollment = async () => {
-				const stop = this.openClStop({ client:pool.client,array:pool.keyArray,chainId:CL_CHAIN_ID,to:pool.contract,
-					idempotencyKey:'vdr-settle:cl-pool-stop-check' })
-				try { await stop.recheck() }
-				finally { stop.close() }
+				const observation = this.config.claimStopObservation
+				if (this.config.clScopeStop !== true || !observation) {
+					throw denied('CL STOP observation is unavailable', { reason: 'stop', clFailureKind: 'STOP' })
+				}
+				assertClaimBackgroundNotStopped(
+					{ client: pool.client, array: pool.keyArray, chainId: CL_CHAIN_ID, idempotencyKey: 'vdr-settle:cl-pool-stop-check' },
+					observation,
+				)
 			}
 
 			this.clPool = new ClSignerPool(pool, join(config.dataDir, 'cl-wallet-pool.jsonl'), {
@@ -308,6 +314,8 @@ export class SignerService {
 		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => {
 			this.clPool?.noteBalance(address, balance)
 			this.clCluster?.wake()
+			// Balance is a usableCount fact; kick after note so cold-start can enterReady.
+			this.clReplenisher?.kick()
 		}, config.clSignerPool.clusterTopUp === true)
 		// The payment path reports each balance its signing read finds, before the signature. A cluster member's top-up is requested unawaited there.
 		this.txm.setBalanceObserver((chainId, from, balanceWei) => this.observeSigningBalance(chainId, from, balanceWei))
@@ -1674,9 +1682,11 @@ export class SignerService {
 		pool.readAdmin(wallet).then(() => {
 			this.clCluster?.wake()
 			this.reassessCancelledWithdraws()
+			this.clReplenisher?.kick()
 		}).catch((error: unknown) => {
 			this.clCluster?.wake()
 			this.audit.write({ event: 'cl.pool.admin_read_failed', reason: (error as Error).message } as never)
+			this.clReplenisher?.kick()
 		})
 	}
 
@@ -1730,13 +1740,20 @@ export class SignerService {
 		}
 		void pool.isRedeemAdmin(wallet).then(async (redeemable) => {
 			this.clCluster?.wake()
-			if (!redeemable) return
+			if (!redeemable) {
+				// redeemAdmin=false is a usableCount fact; kick so replenish can react.
+				this.clReplenisher?.kick()
+				return
+			}
 			// The settlement route reads admin only for an admitted redeemable wallet; withdrawal demand resolves unknown admin facts on demand.
 			this.noteClAdmin(pool, wallet)
 			await this.admitClusterWallet(pool, cluster, wallet)
+			// Kick only after balance admission: premature kick races unlock before usableCount is hydrated.
+			this.clReplenisher?.kick()
 		}).catch((error: unknown) => {
 			this.audit.write({ event: 'cl.cluster.redeem_read_failed', reason: (error as Error).message } as never)
 			this.reportQueuedWithdrawReadFault()
+			this.clReplenisher?.kick()
 		})
 	}
 
