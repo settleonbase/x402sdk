@@ -173,6 +173,7 @@ export type ClSignerPoolDeps = {
 	/** `children` is the HD child of each member (same order as `addresses`); it lets an existing member be re-derived. */
 	registry(): { account: number; addresses: string[]; children?: number[] }
 	registryEvidence?(): RegistryFile
+	clJournalEvidence?(): ReadonlySet<string>
 	derive(account: number, child: number): string
 	reserve(account: number, position: number, legacyAddress?: string): Promise<{ child: number; address: string; requestId: string }>
 	confirm(wallet: ClPoolWallet): void
@@ -637,6 +638,9 @@ export class ClSignerPool {
 		if (!file) return
 		const array = file.arrays.find((entry) => entry.name === this.config.keyArray && entry.status === 'active')
 		if (!array) this.registryRollback()
+		for (const sender of this.deps.clJournalEvidence?.() ?? []) {
+			if (!array.addresses.some((address) => address.toLowerCase() === sender.toLowerCase())) this.registryRollback()
+		}
 		for (const row of this.enrollments.values()) {
 			if (row.requestId) {
 				const issued = file.allocation?.requests.find((request) => request.requestId === row.requestId)

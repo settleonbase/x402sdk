@@ -28,7 +28,7 @@ type ClaimRecordIdentity = Readonly<{
 	idempotencyKey?: string
 }>
 
-type WriterIdentity = Readonly<{
+export type ClaimStopWriterIdentity = Readonly<{
 	bootId: string
 	pid: number
 	startTicks: string
@@ -228,7 +228,7 @@ function sameFile(pathStat: Stats, fdStat: Stats): boolean {
 	return pathStat.isFile() && !pathStat.isSymbolicLink() && sameStableFile(pathStat, fdStat)
 }
 
-function parseProjection(bytes: Buffer, observation: ClaimStopObservation, writerLeaseFile: string): { stop: boolean; writer?: WriterIdentity } {
+function parseProjection(bytes: Buffer, observation: ClaimStopObservation, writerLeaseFile: string): { stop: boolean; writer?: ClaimStopWriterIdentity } {
 	const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
 	const parsed: unknown = JSON.parse(text)
 	if (JSON.stringify(parsed, null, 2) + '\n' !== text || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('projection not canonical')
@@ -254,7 +254,7 @@ function parseProjection(bytes: Buffer, observation: ClaimStopObservation, write
 		typeof raw.lockIno !== 'number' || !Number.isSafeInteger(raw.lockIno) || raw.lockIno <= 0 ||
 		typeof raw.witnessDev !== 'number' || !Number.isSafeInteger(raw.witnessDev) || raw.witnessDev < 0 ||
 		typeof raw.witnessIno !== 'number' || !Number.isSafeInteger(raw.witnessIno) || raw.witnessIno <= 0) throw new Error('writer projection invalid')
-	const writer: WriterIdentity = Object.freeze({
+	const writer: ClaimStopWriterIdentity = Object.freeze({
 		bootId: raw.bootId, pid: raw.pid, startTicks: raw.startTicks, uid: raw.uid, generation: raw.generation,
 		lockDev: raw.lockDev, lockIno: raw.lockIno, witnessDev: raw.witnessDev, witnessIno: raw.witnessIno,
 	})
@@ -265,7 +265,7 @@ function parseProjection(bytes: Buffer, observation: ClaimStopObservation, write
 	return { stop: control.stop, writer }
 }
 
-function sameWriter(a?: WriterIdentity, b?: WriterIdentity): boolean {
+function sameWriter(a?: ClaimStopWriterIdentity, b?: ClaimStopWriterIdentity): boolean {
 	return Boolean(a && b && a.bootId === b.bootId && a.pid === b.pid && a.startTicks === b.startTicks && a.uid === b.uid &&
 		a.generation === b.generation && a.lockDev === b.lockDev && a.lockIno === b.lockIno && a.witnessDev === b.witnessDev && a.witnessIno === b.witnessIno)
 }
@@ -288,7 +288,7 @@ function assertSharedObservationPaths(observation: ClaimStopObservation, project
 	assertChallengeSocket(challengeSocket, observation.expectedUid!, observation.expectedGid!)
 }
 
-function assertLiveWriter(writer: WriterIdentity, expectedUid: number, expectedGid: number, writerLeaseFile: string): void {
+function assertLiveWriter(writer: ClaimStopWriterIdentity, expectedUid: number, expectedGid: number, writerLeaseFile: string): void {
 	if (process.platform !== 'linux') throw new Error('linux process identity unavailable')
 	const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim().toLowerCase()
 	if (!BOOT_ID_RE.test(bootId) || bootId !== writer.bootId) throw new Error('boot identity mismatch')
@@ -348,7 +348,15 @@ cfg=json.loads(sys.stdin.read(4096))
 s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
 s.settimeout(0.75)
 s.connect(sys.argv[1])
-peer=struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
+if hasattr(socket,'SO_PEERCRED'):
+ peer=struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
+else:
+ import ctypes
+ uid=ctypes.c_uint(); gid=ctypes.c_uint()
+ libc=ctypes.CDLL(None,use_errno=True)
+ if libc.getpeereid(s.fileno(),ctypes.byref(uid),ctypes.byref(gid))!=0: raise SystemExit(20)
+ pid=struct.unpack('i',s.getsockopt(getattr(socket,'SOL_LOCAL',0),0x002,struct.calcsize('i')))[0]
+ peer=(pid,uid.value,gid.value)
 if peer[0] != cfg['pid'] or peer[1] != cfg['uid'] or peer[2] < 0: raise SystemExit(21)
 s.sendall((json.dumps({'v':1,'nonce':cfg['nonce']},separators=(',',':'))+'\\n').encode())
 b=b''
@@ -362,7 +370,7 @@ if r.get('v')!=1 or r.get('nonce')!=cfg['nonce'] or r.get('pid')!=cfg['pid'] or 
 print(json.dumps({'peerPid':peer[0],'peerUid':peer[1],'peerGid':peer[2],'reply':r},separators=(',',':')))
 `
 
-async function challengeReporter(socketPath: string, writer: WriterIdentity, expectedGid: number): Promise<void> {
+export async function challengeReporter(socketPath: string, writer: ClaimStopWriterIdentity, expectedGid: number): Promise<void> {
 	const nonce = randomBytes(24).toString('hex')
 	const cfg = { ...writer, nonce }
 	const response = await new Promise<Record<string, unknown>>((resolvePromise, reject) => {

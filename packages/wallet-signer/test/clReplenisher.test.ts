@@ -3,6 +3,11 @@ import { test } from 'node:test'
 import { ClReplenisher, type ClReplenisherDeps } from '../src/clReplenisher'
 import { ErrorCode, SignerError } from '../src/errors'
 import type { ClReplenishAdvance, ClSignerPool } from '../src/clSignerPool'
+import { runChallengePeer, type ChallengePeerMode } from './clChallengePeer'
+
+async function checkedChallenge(mode: ChallengePeerMode): Promise<void> {
+	try { await runChallengePeer(mode) } catch { throw stopDenied() }
+}
 
 type FakePool = {
 	config: { minWallets: number }
@@ -42,6 +47,7 @@ function harness(overrides: Partial<{
 	stop: boolean
 	pmLock: boolean
 	reconcile: () => Promise<void>
+	checkEnrollment: () => Promise<void>
 	intervalMs: number
 	now: () => number
 }> = {}) {
@@ -53,10 +59,10 @@ function harness(overrides: Partial<{
 	let retryCalls = 0
 	const deps: ClReplenisherDeps = {
 		pool: pool as unknown as ClSignerPool,
-		checkEnrollment: async () => {
+		checkEnrollment: overrides.checkEnrollment ?? (async () => {
 			checkCalls += 1
 			if (overrides.stop) throw stopDenied()
-		},
+		}),
 		pmLockActive: () => overrides.pmLock === true,
 		retryFundPending: () => { retryCalls += 1 },
 		openClListeners: () => { opened += 1 },
@@ -107,6 +113,25 @@ test('STOP waits without advancing an underfilled pool', async () => {
 	assert.equal(advanceCalls.length, 0)
 	assert.equal(h.opened(), 0)
 	assert.ok(h.alerts.some((a) => a.code === 'cl-replenish-waiting-stop'))
+	h.replenisher.stop()
+})
+
+test('replenishment is blocked by each failed live socket challenge and advances after a valid response', async () => {
+	for (const mode of ['silent', 'wrong', 'refused'] as const satisfies readonly ChallengePeerMode[]) {
+		const advance: string[] = []
+		const h = harness({ pool: fakePool(2, 0, async () => { advance.push('advance'); return { kind: 'advanced' } }),
+			checkEnrollment: () => checkedChallenge(mode), intervalMs: 20 })
+		h.replenisher.start()
+		await waitUntil(() => h.replenisher.status().waitReason === 'stop')
+		assert.deepEqual(advance, [], `${mode}: no wallet advancement after a failed challenge`)
+		assert.equal(h.opened(), 0, `${mode}: listeners stay closed`)
+		h.replenisher.stop()
+	}
+	const pool = fakePool(2, 0, async () => { pool.usable = 2; return { kind: 'advanced' } })
+	const h = harness({ pool, checkEnrollment: () => checkedChallenge('good'), intervalMs: 10 })
+	h.replenisher.start()
+	await waitUntil(() => h.replenisher.status().readyLocked)
+	assert.equal(h.opened(), 1, 'a matching live challenge permits replenishment and ready listeners')
 	h.replenisher.stop()
 })
 

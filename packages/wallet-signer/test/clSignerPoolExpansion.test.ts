@@ -9,6 +9,8 @@ import { CL_CLUSTER_GAS_TOPUP_WEI } from '../src/gasKeeper'
 import { ErrorCode } from '../src/errors'
 import type { SendRequest } from '../src/txManager'
 import { WalletCluster } from '../src/walletCluster'
+import type { RegistryFile } from '../src/registry'
+import { runChallengePeer, type ChallengePeerMode } from './clChallengePeer'
 
 // Expansion engine on the enrollment pool. Fixtures only; no chain, no network, no timers.
 const VDR = new Interface([
@@ -44,6 +46,9 @@ type Options = {
 	/** The amount an open top-up row of the staged wallet would be reused for; absent when no row is reused. */
 	openAmount?: string
 	enrollmentError?: Error
+	registryEvidence?: () => RegistryFile
+	clJournalEvidence?: () => ReadonlySet<string>
+	enrollmentCheck?: () => Promise<void>
 }
 
 function receiptFor(hash: string, event: 'RedeemAdminAdded' | 'AdminAdded', target: string) {
@@ -104,6 +109,8 @@ function fixture(t: TestContext, o: Options = {}) {
 	}
 	const deps: ClSignerPoolDeps = {
 		registry: () => ({ account: 10, addresses: [...active], children: active.map((_address, index) => index) }),
+		registryEvidence: o.registryEvidence,
+		clJournalEvidence: o.clJournalEvidence,
 		derive: o.derive ?? ((_account, index) => addresses[index]!),
 		reserve: async (account, index) => {
 			counts.reserve++
@@ -176,6 +183,7 @@ function fixture(t: TestContext, o: Options = {}) {
 		signQueue: () => sign,
 		// The check that runs right before the ACTIVATE step arms a one-time Gas read failure.
 		checkEnrollment: async () => {
+			if (o.enrollmentCheck) await o.enrollmentCheck()
 			if (enrollmentError) throw enrollmentError
 			if (armedFail) { armedFail = false; balanceDown = true }
 		},
@@ -544,6 +552,55 @@ test('manual pm.newAdmin step refuses a failed live enrollment challenge before 
 	assert.deepEqual(f.adminGrants, [])
 	assert.equal(f.counts.admin, 0)
 	pool.stop()
+})
+
+test('pm.newAdmin step refuses silent, wrong, or refused live challenge sockets and accepts a matching reply', async (t) => {
+	for (const mode of ['silent', 'wrong', 'refused'] as const satisfies readonly ChallengePeerMode[]) {
+		const f = fixture(t, { mode: 'manual', noAdminFirst: true, enrollmentCheck: () => runChallengePeer(mode) })
+		const pool = f.create()
+		await seed(pool)
+		const preview = await pool.preview()
+		assert.equal(preview.state, 'step')
+		if (preview.state !== 'step') continue
+		await assert.rejects(pool.step(preview.stepId))
+		assert.deepEqual(f.adminGrants, [], `${mode}: failed challenge did not sign admin grant`)
+		pool.stop()
+	}
+	const f = fixture(t, { mode: 'manual', noAdminFirst: true, enrollmentCheck: () => runChallengePeer('good') })
+	const pool = f.create()
+	await seed(pool)
+	const preview = await pool.preview()
+	assert.equal(preview.state, 'step')
+	if (preview.state === 'step') await pool.step(preview.stepId)
+	assert.deepEqual(f.adminGrants, [FIRST], 'matching challenge permits exactly the approved step')
+	pool.stop()
+})
+
+test('cold-start enrollment history matches registry allocation and CL transaction journal, with matching and rollback controls', async (t) => {
+	const route = [CL_POOL_CHAIN_ID, 'vdr-payout', 'cl_test', CONTRACT.toLowerCase()].join(':')
+	const stagedRequest = { requestId: 'cl:10:2', operation: 'cl', name: 'cl_test', account: 10, position: 2,
+		members: [{ child: 2, address: STAGED }] }
+	const evidence = (addresses: string[]) => ({ version: 2, arrays: [{ name: 'cl_test', status: 'active', addresses }],
+		allocation: { generation: 4, highWater: 2, requests: [stagedRequest] } }) as unknown as RegistryFile
+	const f = fixture(t, { registryEvidence: () => evidence([FIRST, SECOND, STAGED]), clJournalEvidence: () => new Set([FIRST, STAGED]) })
+	const row = { account: 10, index: 2, child: 2, requestId: 'cl:10:2', address: STAGED, pm: PM, stage: 'planned' }
+	appendFileSync(f.path, JSON.stringify({ route, row }) + '\n')
+	const pool = f.create()
+	assert.doesNotThrow(() => pool.verifyRegistryHistory(), 'matching registry, pool journal and tx journal remain usable')
+	pool.stop()
+
+	const rolledBack = fixture(t, { registryEvidence: () => evidence([FIRST, SECOND]), clJournalEvidence: () => new Set([FIRST, STAGED]) })
+	appendFileSync(rolledBack.path, JSON.stringify({ route, row }) + '\n')
+	const cold = rolledBack.create()
+	assert.throws(() => cold.verifyRegistryHistory(), /registry-rollback-detected/)
+	assert.ok(rolledBack.audit.includes('registry-rollback-detected'))
+	cold.stop()
+
+	const txRollback = fixture(t, { registryEvidence: () => evidence([FIRST, SECOND, STAGED]), clJournalEvidence: () => new Set([FIRST, NEXT]) })
+	appendFileSync(txRollback.path, JSON.stringify({ route, row }) + '\n')
+	const txCold = txRollback.create()
+	assert.throws(() => txCold.verifyRegistryHistory(), /registry-rollback-detected/)
+	txCold.stop()
 })
 
 // Earlier assertions: the id was sha256 of JSON with `kind` and `amountWei` inside, `assert.match(id, /^[0-9a-f]{64}$/)` and

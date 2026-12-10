@@ -221,6 +221,7 @@ export class SignerService {
 					if (!this.registry) throw denied('CL registry evidence is unavailable')
 					return this.registry
 				},
+				clJournalEvidence: () => this.txm.clJournalSenderAddresses(pool.client,pool.keyArray,CL_CHAIN_ID),
 				derive: (account, child) => this.mutable().hd.address(account,child),
 				reserve: (account,position,legacyAddress) => this.clStop.withWork(CL_SCOPE, async (work) => {
 					if (!work) throw denied('CL wallet occupation requires the live stop scope')

@@ -807,6 +807,13 @@ export class TxManager {
 		return new Set([...this.records.values()].filter((record) => !record.rewardLib).map((record) => record.from.toLowerCase()))
 	}
 
+	/** CL route senders are cold-start evidence for wallet registry history. */
+	clJournalSenderAddresses(client: string, array: string, chainId: number): ReadonlySet<string> {
+		if (!this.clJournalTrusted) throw new SignerError(ErrorCode.POLICY_DENIED, 'transaction journal is not trusted')
+		return new Set([...this.records.values()].filter((record) => !record.rewardLib && record.client === client &&
+			record.array === array && record.chainId === chainId).map((record) => record.from.toLowerCase()))
+	}
+
 	async estimateClGas(request: SendRequest, candidates: readonly string[]): Promise<{
 		limits: ReadonlyMap<string, bigint>; allOverCap: boolean; complete: boolean; allEstimateFailed?: boolean; failureReason?: string; failedCandidates?: number
 	}> {
