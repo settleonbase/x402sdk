@@ -209,8 +209,17 @@ export async function upsertPushDevice(params: {
 		await db.connect()
 		await ensurePushSchema(db)
 		const eoa = ethers.getAddress(params.eoa).toLowerCase()
-		await db.query(
-			`INSERT INTO beamio_push_devices
+		const lockPlatform = params.platform.toLowerCase()
+		let transactionStarted = false
+		try {
+			await db.query('BEGIN')
+			transactionStarted = true
+			await db.query(
+				`SELECT pg_advisory_xact_lock(hashtext($1 || E'\\x1f' || $2 || E'\\x1f' || $3))`,
+				[eoa, lockPlatform, params.bundleId],
+			)
+			await db.query(
+				`INSERT INTO beamio_push_devices
 				(eoa, device_token, platform, bundle_id, pgp_key_id, native_call_ui, full_screen_intent, call_kit, updated_at)
 			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
 			 ON CONFLICT (device_token) DO UPDATE SET
@@ -233,22 +242,27 @@ export async function upsertPushDevice(params: {
 				params.capabilities?.callKit === true,
 			],
 		)
-		// One live token per (eoa, platform). Stale production tokens left after a
-		// Debug reinstall caused false APNs 200 "delivered" while PushKit never
-		// woke the current install.
-		const pruned = await db.query(
-			`DELETE FROM beamio_push_devices
+			// Keep one live token per (eoa, platform, bundle_id).
+			const pruned = await db.query(
+				`DELETE FROM beamio_push_devices
 			  WHERE LOWER(eoa) = $1
 			    AND LOWER(platform) = LOWER($2)
 			    AND device_token <> $3
+			    AND bundle_id = $4
 			  RETURNING LEFT(device_token, 8) AS tok`,
-			[eoa, params.platform, params.deviceToken],
-		)
-		if (pruned.rowCount && pruned.rowCount > 0) {
-			const toks = (pruned.rows as Array<{ tok: string }>).map((r) => r.tok).join(',')
-			logger(Colors.gray(
-				`[push] pruned ${pruned.rowCount} stale ${params.platform} token(s) for eoa=${eoa.slice(0, 10)}… kept=${params.deviceToken.slice(0, 8)}… dropped=${toks}`,
-			))
+				[eoa, params.platform, params.deviceToken, params.bundleId],
+			)
+			if (pruned.rowCount && pruned.rowCount > 0) {
+				const toks = (pruned.rows as Array<{ tok: string }>).map((r) => r.tok).join(',')
+				logger(Colors.gray(
+					`[push] pruned ${pruned.rowCount} stale ${params.platform} token(s) for eoa=${eoa.slice(0, 10)}… kept=${params.deviceToken.slice(0, 8)}… dropped=${toks}`,
+				))
+			}
+			await db.query('COMMIT')
+			transactionStarted = false
+		} catch (error) {
+			if (transactionStarted) await db.query('ROLLBACK').catch(() => {})
+			throw error
 		}
 	} finally {
 		await db.end().catch(() => {})
@@ -509,7 +523,9 @@ async function sendApnsBadge(
 		// Only drop tokens that Apple says are gone on **both** hosts (410),
 		// never on BadDeviceToken env mismatch (400).
 		if (primary.status === 410 && alt.status === 410) {
-			void deleteDeviceToken(deviceToken)
+			void deleteDeviceToken(deviceToken).catch((error: unknown) => {
+				logger(Colors.yellow(`[push] delete token failed ${deviceToken.slice(0, 8)}… ${error instanceof Error ? error.message : String(error)}`))
+			})
 		}
 		logger(Colors.yellow(
 			`[APNs] badge fail status=${alt.status} host=${alt.host} topic=${topic} token=${deviceToken.slice(0, 8)}… ${alt.reason || ''}`,
@@ -517,7 +533,9 @@ async function sendApnsBadge(
 		return { ok: false, status: alt.status }
 	}
 	if (primary.status === 410) {
-		void deleteDeviceToken(deviceToken)
+		void deleteDeviceToken(deviceToken).catch((error: unknown) => {
+			logger(Colors.yellow(`[push] delete token failed ${deviceToken.slice(0, 8)}… ${error instanceof Error ? error.message : String(error)}`))
+		})
 	}
 	logger(Colors.yellow(
 		`[APNs] badge fail status=${primary.status} host=${primary.host} topic=${topic} token=${deviceToken.slice(0, 8)}… ${primary.reason || ''}`,
@@ -634,7 +652,9 @@ async function sendFcmBadge(
 			body: JSON.stringify(payload),
 		})
 		if (res.status === 404 || res.status === 410) {
-			void deleteDeviceToken(deviceToken)
+			void deleteDeviceToken(deviceToken).catch((error: unknown) => {
+				logger(Colors.yellow(`[push] delete token failed ${deviceToken.slice(0, 8)}… ${error instanceof Error ? error.message : String(error)}`))
+			})
 		}
 		if (!res.ok) {
 			const text = await res.text().catch(() => '')
@@ -778,7 +798,9 @@ async function sendApnsVoiceCall(
 			logger(Colors.yellow(
 				`[APNs] voiceCall dual-host permanent reject — DELETE token=${deviceToken.slice(0, 8)}… primary=${primary.reason || primary.status} alt=${alt.reason || alt.status}`,
 			))
-			void deleteDeviceToken(deviceToken)
+			void deleteDeviceToken(deviceToken).catch((error: unknown) => {
+				logger(Colors.yellow(`[push] delete token failed ${deviceToken.slice(0, 8)}… ${error instanceof Error ? error.message : String(error)}`))
+			})
 		} else if (isApnsSandboxVsProductionAuthKeyMismatch(primary, alt)) {
 			logger(Colors.yellow(
 				`[APNs] voiceCall sandbox/Debug token vs AuthKey mismatch — KEEP token=${deviceToken.slice(0, 8)}… primary=${primary.reason || primary.status} alt=${alt.reason || alt.status} (no false-deliver via stale production sibling)`,
@@ -790,7 +812,9 @@ async function sendApnsVoiceCall(
 		return { ok: false, status: alt.status }
 	}
 	if (primary.status === 410) {
-		void deleteDeviceToken(deviceToken)
+		void deleteDeviceToken(deviceToken).catch((error: unknown) => {
+			logger(Colors.yellow(`[push] delete token failed ${deviceToken.slice(0, 8)}… ${error instanceof Error ? error.message : String(error)}`))
+		})
 	}
 	logger(Colors.yellow(
 		`[APNs] voiceCall fail status=${primary.status} host=${primary.host} topic=${topic} token=${deviceToken.slice(0, 8)}… ${primary.reason || ''}`,
@@ -894,7 +918,9 @@ async function sendApnsVoiceCallAlert(
 			logger(Colors.yellow(
 				`[APNs] voiceCallAlert dual-host permanent reject — DELETE token=${deviceToken.slice(0, 8)}… primary=${primary.reason || primary.status} alt=${alt.reason || alt.status}`,
 			))
-			void deleteDeviceToken(deviceToken)
+			void deleteDeviceToken(deviceToken).catch((error: unknown) => {
+				logger(Colors.yellow(`[push] delete token failed ${deviceToken.slice(0, 8)}… ${error instanceof Error ? error.message : String(error)}`))
+			})
 		} else if (isApnsSandboxVsProductionAuthKeyMismatch(primary, alt)) {
 			logger(Colors.yellow(
 				`[APNs] voiceCallAlert sandbox/Debug token vs AuthKey mismatch — KEEP token=${deviceToken.slice(0, 8)}… primary=${primary.reason || primary.status} alt=${alt.reason || alt.status}`,
@@ -906,7 +932,9 @@ async function sendApnsVoiceCallAlert(
 		return { ok: false, status: alt.status }
 	}
 	if (primary.status === 410) {
-		void deleteDeviceToken(deviceToken)
+		void deleteDeviceToken(deviceToken).catch((error: unknown) => {
+			logger(Colors.yellow(`[push] delete token failed ${deviceToken.slice(0, 8)}… ${error instanceof Error ? error.message : String(error)}`))
+		})
 	}
 	logger(Colors.yellow(
 		`[APNs] voiceCallAlert fail status=${primary.status} host=${primary.host} topic=${topic} token=${deviceToken.slice(0, 8)}… ${primary.reason || ''}`,
@@ -937,7 +965,11 @@ async function sendFcmVoiceCall(cfg: FcmConfig, deviceToken: string, payload: Vo
 		}),
 	})
 	if (!res.ok) {
-		if (res.status === 404 || res.status === 410) void deleteDeviceToken(deviceToken)
+		if (res.status === 404 || res.status === 410) {
+			void deleteDeviceToken(deviceToken).catch((error: unknown) => {
+				logger(Colors.yellow(`[push] delete token failed ${deviceToken.slice(0, 8)}… ${error instanceof Error ? error.message : String(error)}`))
+			})
+		}
 		logger(Colors.yellow(`[FCM] voiceCall HTTP ${res.status}`))
 	}
 	return { ok: res.ok, status: res.status }
@@ -992,7 +1024,8 @@ export async function voiceCallPushPreCheck(body: any): Promise<{ ok: true; payl
 }
 
 export async function voiceCallPushProcess(payload: VoiceCallPushPayload): Promise<{ success: true; delivered: number }> {
-	const devices = await listDevicesForEoa(payload.calleeEoa)
+	const devices = (await listDevicesForEoa(payload.calleeEoa))
+		.filter((device) => !POS_PUSH_BUNDLE_IDS.has(device.bundleId))
 	const apnsCfg = readApnsConfig()
 	const fcmCfg = readFcmConfig()
 	let delivered = 0
