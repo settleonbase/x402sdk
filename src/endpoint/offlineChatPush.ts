@@ -150,13 +150,17 @@ function buildNotifyOfflineChatMessage(params: {
 	].join('\n')
 }
 
+async function lookupRegisteredGuardianNodeWallet(wallet: string): Promise<boolean> {
+	const rpc = (process.env.CONET_RPC_URL || CONET_RPC_URL || 'https://rpc1.conet.network').trim()
+	const provider = new ethers.JsonRpcProvider(rpc)
+	const sc = new ethers.Contract(ADDRESS_PGP, ADDRESS_PGP_NODE_ABI, provider)
+	const hash: string = await sc.nodeWallet2KeyHash(ethers.getAddress(wallet))
+	return !!hash && hash !== ethers.ZeroHash
+}
+
 async function isRegisteredGuardianNodeWallet(wallet: string): Promise<boolean> {
 	try {
-		const rpc = (process.env.CONET_RPC_URL || CONET_RPC_URL || 'https://rpc1.conet.network').trim()
-		const provider = new ethers.JsonRpcProvider(rpc)
-		const sc = new ethers.Contract(ADDRESS_PGP, ADDRESS_PGP_NODE_ABI, provider)
-		const hash: string = await sc.nodeWallet2KeyHash(ethers.getAddress(wallet))
-		return !!hash && hash !== ethers.ZeroHash
+		return await lookupRegisteredGuardianNodeWallet(wallet)
 	} catch (e: any) {
 		logger(Colors.yellow(`[notifyOfflineChat] guardian check failed: ${e?.message ?? e}`))
 		return false
@@ -1006,10 +1010,18 @@ export async function voiceCallPushPreCheck(body: any): Promise<{ ok: true; payl
 		return { ok: false, error: 'Invalid relay signature', status: 403 }
 	}
 	const signer = ethers.getAddress(nodeWallet)
-	const okNode = await isRegisteredGuardianNodeWallet(signer)
-	if (!okNode) {
-		logger(Colors.yellow(`[voiceCallPush] unregistered signer ${signer.slice(0, 6)}…${signer.slice(-4)}`))
-		return { ok: false, error: 'Signer is not a registered Guardian node', status: 403 }
+	let signerCheckResult: 'registered' | 'unregistered' | 'error' = 'error'
+	try {
+		signerCheckResult = await lookupRegisteredGuardianNodeWallet(signer) ? 'registered' : 'unregistered'
+	} catch {
+		signerCheckResult = 'error'
+	}
+	if (signerCheckResult !== 'registered') {
+		const abbreviatedSigner = `${signer.slice(0, 6)}…${signer.slice(-4)}`
+		logger(Colors.yellow(`[voiceCallPush] signer_check signer=${abbreviatedSigner} result=${signerCheckResult}`))
+		if (process.env.VOICE_CALL_PUSH_SIGNER_CHECK === 'enforce') {
+			return { ok: false, error: 'Signer is not a registered Guardian node', status: 403 }
+		}
 	}
 	return {
 		ok: true,
