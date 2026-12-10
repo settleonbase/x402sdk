@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
 import { connect } from 'node:net'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -33,7 +33,7 @@ function answer(method: string): unknown {
 		case 'eth_maxPriorityFeePerGas': return '0x3b9aca00'
 		case 'eth_getBalance': return '0x3635c9adc5dea00000'
 		case 'eth_getTransactionCount': return '0x0'
-		case 'eth_call': return '0x'
+		case 'eth_call': return '0x' + '0'.repeat(63) + '1'
 		case 'eth_estimateGas': return '0x7a120'
 		case 'eth_getBlockByNumber':
 			return {
@@ -107,7 +107,8 @@ function admin(socketPath: string, cmd: string, args: Record<string, unknown> = 
 }
 
 test('four local sockets stay up and the three old entries reconnect with the old deny-list names', async () => {
-	const dir = mkdtempSync(join(tmpdir(), 'oneshot-keep-'))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'oneshot-keep-')))
+	chmodSync(dir, 0o700)
 	const sent = { n: 0 }
 	const mock = await listenMock(sent)
 	const adminSock = join(dir, 'admin.sock')
@@ -171,11 +172,11 @@ test('four local sockets stay up and the three old entries reconnect with the ol
 		const firstOracle = await post(oracleSock, 'signer_status')
 		const firstVdr = await post(vdrSock, 'signer_status')
 		const firstLab = await post(labSock, 'signer_getAddress', { keyArray: 'lab_mining_pool_payout' })
-		const signedRegistry = readFileSync(join(dir,'registry.json'))
-		const noAllocation = await admin(adminSock,'array.grow',{name:'lab_mining_pool_payout',count:2,requestId:'disabled-growth'})
-		assert.equal(noAllocation.ok,false)
-		assert.match(JSON.stringify(noAllocation),/allocation authority is not configured/)
-		assert.deepEqual(readFileSync(join(dir,'registry.json')),signedRegistry)
+		// C4-0: missing registryAllocation uses the registry-only path; grow is allowed (not refused).
+		const beforeGrow = readFileSync(join(dir,'registry.json'))
+		const registryOnlyGrow = await admin(adminSock,'array.grow',{name:'lab_mining_pool_payout',count:2,requestId:'registry-only-growth'})
+		assert.equal(registryOnlyGrow.ok,true, JSON.stringify(registryOnlyGrow))
+		assert.notDeepEqual(readFileSync(join(dir,'registry.json')), beforeGrow)
 		const firstAdmin = await admin(adminSock, 'status')
 		const firstOneshot = await admin(adminSock, 'pm.oneshot.status')
 		const disabledVdrGas = await admin(adminSock, 'pm.oneshot.vdr-gas-0.1', { ownerPassword: 'isolation-password-not-a-secret' })

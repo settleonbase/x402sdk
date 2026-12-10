@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { chmodSync, chownSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -84,7 +84,7 @@ async function service(t: TestContext, o: { pool: boolean }) {
 		}
 		config.claimStopObservation = {
 			client: CLIENT, array: ARRAY, chainId: CHAIN, projectionFile: join(dir, 'stop.json'), writerLeaseFile: join(dir, 'lease'),
-			challengeSocket: join(dir, 'challenge.sock'), expectedUid: process.getuid!(), expectedGid: process.getgid!(),
+			challengeSocket: join(dir, 'c.sock'), expectedUid: process.getuid!(), expectedGid: process.getgid!(),
 		}
 		ingress = { isListening: () => true } as unknown as GuardedClIngress
 	}
@@ -303,9 +303,11 @@ async function stopFixture(t: TestContext, o: { rules: unknown[]; cluster: boole
 	const gid = process.getgid!()
 	const raws: string[] = []
 	const rpc = await startRpc(raws)
-	const challenge = join(dir, 'challenge.sock')
-	const lease = join(dir, 'lease')
-	const projection = join(dir, 'stop.json')
+	const obs = join(dir, 'cs')
+	mkdirSync(obs, { mode: 0o700 })
+	const challenge = join(obs, 'c.sock')
+	const lease = join(obs, 'lease')
+	const projection = join(obs, 'stop.json')
 	let svc: SignerService | undefined
 	let writer: ChildProcess | undefined
 	let worker: ReturnType<typeof setInterval> | undefined
@@ -317,11 +319,13 @@ async function stopFixture(t: TestContext, o: { rules: unknown[]; cluster: boole
 		await rpc.close()
 		rmSync(dir, { recursive: true, force: true })
 	})
+	chownSync(dir, uid, gid)
+	chmodSync(dir, 0o700)
 	writeFileSync(lease, '', { mode: 0o640 })
 	chownSync(lease, uid, gid)
 	chmodSync(lease, 0o640)
-	chownSync(dir, uid, gid)
-	chmodSync(dir, 0o2710)
+	chownSync(obs, uid, gid)
+	chmodSync(obs, 0o2710)
 	const generation = randomBytes(16).toString('hex')
 	const live = await startLiveWriter(lease, challenge, generation)
 	writer = live.child

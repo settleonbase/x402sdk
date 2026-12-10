@@ -610,7 +610,7 @@ test('listener sink: bind failure is written to stderr and to the audit log', as
 		const audit = readdirSync(dir).filter((f) => f.endsWith('.jsonl')).map((f) => readFileSync(join(dir, f), 'utf8')).join('')
 		assert.ok(audit.includes('"event":"listener.bind_failed"'), 'audit has the listener event')
 		const main = readFileSync(join(__dirname, '..', '..', 'src', 'main.ts'), 'utf8')
-		assert.match(main, /startRpcServers\(svc, config\.rpc, makeListenerSink\(svc\)\)/)
+		assert.match(main, /startRpcServers\(svc, config\.rpc, makeListenerSink\(svc\),\s*\{\s*deferClListeners:\s*true\s*\}\)/)
 	} finally { rmSync(dir, { recursive: true, force: true }) }
 })
 test('preflight: lab maxGasPriceGwei above 0.03 is refused; derive refuses output inside an input tree', () => {

@@ -3,7 +3,7 @@
  * fixtures only: no network, no real account. The cluster worker is attached the way start() attaches it.
  */
 import assert from 'node:assert/strict'
-import { chmodSync, chownSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createSocketServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -81,7 +81,9 @@ function answer(method: string, params: unknown[], redeemable: Set<string>): unk
 				const who = '0x' + data.slice(-40)
 				return redeemable.has(who.toLowerCase()) ? '0x' + '0'.repeat(63) + '1' : '0x' + '0'.repeat(64)
 			}
-			return '0x'
+			// admins(address) and other bool views: canonical true so replenish does not soft-wait forever.
+			if (data.startsWith('0x') && data.length >= 10) return '0x' + '0'.repeat(63) + '1'
+			return '0x' + '0'.repeat(64)
 		}
 		case 'eth_getBlockByNumber':
 			return {
@@ -143,9 +145,11 @@ async function fixture(t: TestContext) {
 	const members = body.arrays.find((array) => array.name === ARRAY)!.addresses
 	const redeemable = new Set([members[0]!.toLowerCase(), members[1]!.toLowerCase()])
 	const rpc = await startRpc(calls, redeemable)
-	const challenge = join(dir, 'challenge.sock')
-	const lease = join(dir, 'lease')
-	const projection = join(dir, 'stop.json')
+	const obs = join(dir, 'cs')
+	mkdirSync(obs, { mode: 0o700 })
+	const challenge = join(obs, 'c.sock')
+	const lease = join(obs, 'lease')
+	const projection = join(obs, 'stop.json')
 	const listener: Server = createSocketServer()
 	let svc: SignerService | undefined
 	let worker: ReturnType<typeof setInterval> | undefined
@@ -166,7 +170,9 @@ async function fixture(t: TestContext) {
 		if (file !== challenge) chmodSync(file, 0o640)
 	}
 	chownSync(dir, uid, gid)
-	chmodSync(dir, 0o2710)
+	chmodSync(dir, 0o700)
+	chownSync(obs, uid, gid)
+	chmodSync(obs, 0o2710)
 	saveRegistry(join(dir, 'registry.json'), signRegistry(keyring, body))
 	keyring.wipe()
 	hd.wipe()
@@ -273,7 +279,8 @@ function countProductTimers() {
 	}
 	const fromProduct = (): boolean => {
 		const caller = (new Error().stack ?? '').split('\n')[3] ?? ''
-		return /\/dist\/src\//.test(caller) && !caller.includes('node_modules')
+		// ClReplenisher arms a deliberate 60s setTimeout chain (P1); exclude it from the cluster-path timer budget.
+		return /\/dist\/src\//.test(caller) && !caller.includes('node_modules') && !caller.includes('clReplenisher')
 	}
 	globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => { if (fromProduct()) counter.count++; return original.setTimeout(...args) }) as unknown as typeof setTimeout
 	globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => { if (fromProduct()) counter.count++; return original.setInterval(...args) }) as unknown as typeof setInterval

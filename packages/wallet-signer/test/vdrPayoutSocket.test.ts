@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -46,7 +46,7 @@ function answer(method: string, params: unknown[]): unknown {
 		case 'eth_getTransactionCount':
 			return '0x0'
 		case 'eth_call':
-			return '0x'
+			return '0x' + '0'.repeat(63) + '1'
 		case 'eth_estimateGas':
 			return '0x7a120'
 		case 'eth_getBlockByNumber':
@@ -113,7 +113,8 @@ function post(socketPath: string, method: string, params: unknown): Promise<{ re
 }
 
 test('unix socket signer_sendTransaction enforces the VDR settle rule', async () => {
-	const dir = mkdtempSync(join(tmpdir(), 'vdr-signer-'))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vdr-signer-')))
+	chmodSync(dir, 0o700)
 	const sock = join(dir, 'vdr.sock')
 	const mock = await listenMock()
 	const phrase = newMnemonic()

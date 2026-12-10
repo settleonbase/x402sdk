@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -48,7 +48,7 @@ function answer(method: string, params: unknown[]): unknown {
 		case 'eth_getTransactionCount':
 			return '0x0'
 		case 'eth_call':
-			return '0x'
+			return '0x' + '0'.repeat(63) + '1'
 		case 'eth_estimateGas':
 			return '0x7a120'
 		case 'eth_getBlockByNumber':
@@ -132,7 +132,8 @@ const VDR_POLICY = {
 }
 
 async function setup(labCount = 1): Promise<Fixture> {
-	const dir = mkdtempSync(join(tmpdir(), 'lab-signer-'))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'lab-signer-')))
+	chmodSync(dir, 0o700)
 	const labSock = join(dir, 'lab-payout.sock')
 	const vdrSock = join(dir, 'vdr.sock')
 	const mock = await listenMock()

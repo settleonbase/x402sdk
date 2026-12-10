@@ -4,7 +4,7 @@
  * call. Synthetic fixtures only: no network, no real account. The fixture mirrors clusterGasReads.test.ts.
  */
 import assert from 'node:assert/strict'
-import { chmodSync, chownSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createSocketServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -133,9 +133,11 @@ async function fixture(t: TestContext) {
 	const members = body.arrays.find((array) => array.name === ARRAY)!.addresses
 	const redeemable = new Set([members[0]!.toLowerCase(), members[1]!.toLowerCase()])
 	const rpc = await startRpc(calls, redeemable)
-	const challenge = join(dir, 'challenge.sock')
-	const lease = join(dir, 'lease')
-	const projection = join(dir, 'stop.json')
+	const obs = join(dir, 'cs')
+	mkdirSync(obs, { mode: 0o700 })
+	const challenge = join(obs, 'c.sock')
+	const lease = join(obs, 'lease')
+	const projection = join(obs, 'stop.json')
 	const listener: Server = createSocketServer()
 	let svc: SignerService | undefined
 	let worker: ReturnType<typeof setInterval> | undefined
@@ -156,7 +158,9 @@ async function fixture(t: TestContext) {
 		if (file !== challenge) chmodSync(file, 0o640)
 	}
 	chownSync(dir, uid, gid)
-	chmodSync(dir, 0o2710)
+	chmodSync(dir, 0o700)
+	chownSync(obs, uid, gid)
+	chmodSync(obs, 0o2710)
 	saveRegistry(join(dir, 'registry.json'), signRegistry(keyring, body))
 	keyring.wipe()
 	hd.wipe()

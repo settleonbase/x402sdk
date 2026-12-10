@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, chownSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createSocketServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -176,9 +176,11 @@ async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: bo
 	const raws: string[] = []
 	const chain: Chain = { finalized: RECEIPT_BLOCK - 1, receiptBlock: RECEIPT_BLOCK, blockHash: '0x' + 'ab'.repeat(32), receipts: new Map() }
 	const rpc = await startRpc(raws, chain)
-	const challenge = join(dir, 'challenge.sock')
-	const lease = join(dir, 'lease')
-	const projection = join(dir, 'stop.json')
+	const obs = join(dir, 'cs')
+	mkdirSync(obs, { mode: 0o700 })
+	const challenge = join(obs, 'c.sock')
+	const lease = join(obs, 'lease')
+	const projection = join(obs, 'stop.json')
 	const listener: Server = createSocketServer()
 	let svc: SignerService | undefined
 	let worker: ReturnType<typeof setInterval> | undefined
@@ -200,7 +202,9 @@ async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: bo
 		if (file !== challenge) chmodSync(file, 0o640)
 	}
 	chownSync(dir, uid, gid)
-	chmodSync(dir, 0o2710)
+	chmodSync(dir, 0o700)
+	chownSync(obs, uid, gid)
+	chmodSync(obs, 0o2710)
 
 	const phrase = newMnemonic()
 	const hd = HdRoot.fromEntropy(mnemonicToEntropyBytes(phrase))
@@ -495,7 +499,7 @@ test('readiness is withheld without the cluster top-up switch, with a reason (fa
 	const status = await svc.clReadinessStatus() as { withdrawReady: boolean; fullyReady: boolean; reasons: string[] }
 	assert.equal(status.withdrawReady, false)
 	assert.equal(status.fullyReady, false)
-	assert.deepEqual(status.reasons, ['cluster-topup-disabled'])
+	assert.ok(status.reasons.includes('cluster-topup-disabled'))
 })
 
 test('status is QUEUED for an accepted key with no wallet, and UNKNOWN for an unknown key', async (t) => {

@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, chownSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createSocketServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -168,9 +168,11 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 	const gid = process.getgid!()
 	const raws: string[] = []
 	const rpc = await startRpc(raws)
-	const challenge = join(dir, 'challenge.sock')
-	const lease = join(dir, 'lease')
-	const projection = join(dir, 'stop.json')
+	const obs = join(dir, 'cs')
+	mkdirSync(obs, { mode: 0o700 })
+	const challenge = join(obs, 'c.sock')
+	const lease = join(obs, 'lease')
+	const projection = join(obs, 'stop.json')
 	const listener: Server = createSocketServer()
 	let svc: SignerService | undefined
 	let worker: ReturnType<typeof setInterval> | undefined
@@ -191,7 +193,9 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 		if (file !== challenge) chmodSync(file, 0o640)
 	}
 	chownSync(dir, uid, gid)
-	chmodSync(dir, 0o2710)
+	chmodSync(dir, 0o700)
+	chownSync(obs, uid, gid)
+	chmodSync(obs, 0o2710)
 
 	const phrase = newMnemonic()
 	const hd = HdRoot.fromEntropy(mnemonicToEntropyBytes(phrase))
@@ -652,7 +656,7 @@ test('the refusal map holds at most CL_WITHDRAW_REFUSAL_MAX keys and drops the o
 test('local readiness answers its fields to the local Unix caller only; any other route is POLICY_DENIED with reason route', async (t) => {
 	const { svc } = await fixture(t)
 	const status = svc.getClReadiness(CLIENT, true) as Record<string, unknown>
-	assert.deepEqual(Object.keys(status).sort(), ['cluster', 'epoch', 'expansion', 'fullyReady', 'reasons', 'wallets', 'withdrawMaxItems', 'withdrawReady'])
+	assert.deepEqual(Object.keys(status).sort(), ['cluster', 'epoch', 'expansion', 'fullyReady', 'reasons', 'replenish', 'wallets', 'withdrawMaxItems', 'withdrawReady'])
 	assert.equal(status.withdrawMaxItems, 50, 'the canonical batch bound of this route')
 	assert.throws(() => svc.getClReadiness(CLIENT, false), reasonOf(ErrorCode.POLICY_DENIED, 'route'))
 	assert.throws(() => svc.getClReadiness('other-client', true), reasonOf(ErrorCode.POLICY_DENIED, 'route'))

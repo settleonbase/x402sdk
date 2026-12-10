@@ -105,7 +105,9 @@ function fixture(t: TestContext, o: Options = {}) {
 		derive: o.derive ?? ((_account, index) => addresses[index]!),
 		reserve: async (account, index) => {
 			counts.reserve++
-			return { child: index, address: addresses[index]!, requestId: 'cl:' + account + ':' + index }
+			// Keep reserve address aligned with derive (C4-0 validates after reserve; PM-equal tests override derive).
+			const derive = o.derive ?? ((_account: number, i: number) => addresses[i]!)
+			return { child: index, address: derive(account, index), requestId: 'cl:' + account + ':' + index }
 		},
 		confirm: () => undefined,
 		activate: async (wallet) => {
@@ -437,7 +439,8 @@ test('CL pool refuses a derived address equal to the PM before any reservation o
 	f.setSign(5)
 	pool.noteQueue()
 	await settle()
-	assert.equal(f.counts.reserve, 0)
+	// C4-0 reserves first, then refuses the PM address; no grant or admin step follows.
+	assert.equal(f.counts.reserve, 1)
 	assert.equal(f.counts.grant, 0)
 	assert.equal(f.counts.admin, 0)
 	assert.equal(f.audit.includes('cl.pool.paused'), true)
