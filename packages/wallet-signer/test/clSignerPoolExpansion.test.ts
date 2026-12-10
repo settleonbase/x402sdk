@@ -43,6 +43,7 @@ type Options = {
 	activateBalanceFailure?: boolean
 	/** The amount an open top-up row of the staged wallet would be reused for; absent when no row is reused. */
 	openAmount?: string
+	enrollmentError?: Error
 }
 
 function receiptFor(hash: string, event: 'RedeemAdminAdded' | 'AdminAdded', target: string) {
@@ -81,6 +82,7 @@ function fixture(t: TestContext, o: Options = {}) {
 	let adminReceiptIsFinal = false
 	let balanceDown = false
 	let armedFail = false
+	let enrollmentError = o.enrollmentError
 	/** Every RPC the pool makes through this fixture (bounded chain reads). */
 	const reads = { rpc: 0 }
 	const config = normalizeClSignerPoolConfig({
@@ -173,7 +175,10 @@ function fixture(t: TestContext, o: Options = {}) {
 		},
 		signQueue: () => sign,
 		// The check that runs right before the ACTIVATE step arms a one-time Gas read failure.
-		checkEnrollment: async () => { if (armedFail) { armedFail = false; balanceDown = true } },
+		checkEnrollment: async () => {
+			if (enrollmentError) throw enrollmentError
+			if (armedFail) { armedFail = false; balanceDown = true }
+		},
 		canManage: () => true,
 		audit: (event) => {
 			audit.push(event.event)
@@ -204,6 +209,7 @@ function fixture(t: TestContext, o: Options = {}) {
 		setBalance(address: string, value: bigint) { balances.set(address, value) },
 		/** Sets or clears the open top-up row amount, to test the fund amount binding after a preview. */
 		setOpenAmount(value: string | undefined) { o.openAmount = value },
+		failEnrollment(error: Error) { enrollmentError = error },
 	}
 }
 
@@ -522,6 +528,21 @@ test('CL pool ensureRoles adds only addAdmin to an existing member, one approved
 	assert.equal(f.counts.reserve, 0)
 	const after = await pool.preview()
 	assert.equal(after.state === 'step' && after.kind === 'addAdmin' && after.address === FIRST, false)
+	pool.stop()
+})
+
+test('manual pm.newAdmin step refuses a failed live enrollment challenge before signing', async (t) => {
+	const f = fixture(t, { mode: 'manual', noAdminFirst: true })
+	const pool = f.create()
+	await seed(pool)
+	const preview = await pool.preview()
+	assert.equal(preview.state, 'step')
+	if (preview.state !== 'step') return
+	assert.equal(preview.kind, 'addAdmin')
+	f.failEnrollment(new Error('challenge.sock live response failed'))
+	await assert.rejects(pool.step(preview.stepId), /challenge\.sock live response failed/)
+	assert.deepEqual(f.adminGrants, [])
+	assert.equal(f.counts.admin, 0)
 	pool.stop()
 })
 

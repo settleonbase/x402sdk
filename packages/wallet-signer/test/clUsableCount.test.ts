@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -18,7 +18,7 @@ const VDR = new Interface([
 
 type Roles = { admin: boolean; redeem: boolean; balance: bigint }
 
-function pool(members: readonly string[], roles: Record<string, Roles>, minWallets = 2) {
+function pool(members: readonly string[], roles: Record<string, Roles>, minWallets = 2, invalidJournal = false) {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-usable-'))
 	const config = normalizeClSignerPoolConfig({
 		client: 'vdr-payout', keyArray: 'cl_pool', contract: CONTRACT,
@@ -55,8 +55,10 @@ function pool(members: readonly string[], roles: Record<string, Roles>, minWalle
 		canManage: () => true,
 		audit: () => undefined,
 	} as unknown as ClSignerPoolDeps
+	const journal = join(dir, 'pool.jsonl')
+	if (invalidJournal) writeFileSync(journal, '{broken json\n', { mode: 0o600 })
 	return {
-		pool: new ClSignerPool(config, join(dir, 'pool.jsonl'), deps),
+		pool: new ClSignerPool(config, journal, deps),
 		cleanup: () => rmSync(dir, { recursive: true, force: true }),
 	}
 }
@@ -120,6 +122,18 @@ test('pending balance fact waits before reserve even below maxWallets', async ()
 		assert.equal(f.pool.factsPending(), true)
 		assert.deepEqual(await f.pool.advanceReplenish(), { kind: 'wait', reason: 'admin-read' })
 		assert.equal(f.pool.usableCount(), 0)
+	} finally {
+		f.cleanup()
+	}
+})
+
+test('untrusted pool journal cannot count active wallets or replenish', async () => {
+	const roles = { [A.toLowerCase()]: { admin: true, redeem: true, balance: FUNDED } }
+	const f = pool([A], roles, 2, true)
+	try {
+		assert.equal(f.pool.usableCount(), 0)
+		assert.equal(f.pool.factsPending(), true)
+		assert.deepEqual(await f.pool.advanceReplenish(), { kind: 'blocked', reason: 'journal-unavailable' })
 	} finally {
 		f.cleanup()
 	}
