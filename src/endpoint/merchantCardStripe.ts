@@ -20,9 +20,12 @@ import {
 	updateMerchantCardStripeAccountById,
 	updateMerchantCardStripeSession,
 	claimPaymentLedger,
-	updatePaymentLedgerLegacyUnleased as updatePaymentLedger,
+	updatePaymentLedger,
+	releasePaymentLedgerLeaseForRetry,
+	startPaymentLedgerLeaseHeartbeat,
 	getCardByAddress,
 } from '../db'
+import { canMarkPaymentLedgerFailed, hasStripeSessionFence } from './paymentLedgerGuards'
 import {
     executeForAdminPool,
     executeForAdminProcess,
@@ -1302,11 +1305,12 @@ async function fulfillMerchantCardStripeGift(params: {
 			redeemValidBefore: meta.gift_redeem_valid_before || '0',
 		})
 		if (!pre.success) throw new Error(pre.error)
-		if (!(await claimMerchantCardStripeSession(params.sessionId))) return
+		const sessionClaimStartedAt = await claimMerchantCardStripeSession(params.sessionId)
+		if (!sessionClaimStartedAt) return
 		await updateMerchantCardStripeSession({
 			sessionId: params.sessionId,
 			status: 'succeeded',
-			fulfillmentStatus: 'payment_succeeded',
+			expectedFulfillmentStartedAt: sessionClaimStartedAt,
 		})
 		purchaseMerchantGiftRedeemPool.push({
 			...pre.preChecked,
@@ -1315,12 +1319,14 @@ async function fulfillMerchantCardStripeGift(params: {
 				sessionId: params.sessionId,
 				fulfillmentStatus: 'fulfillment_succeeded',
 				txHash: createTxHash,
+				expectedFulfillmentStartedAt: sessionClaimStartedAt,
 			}),
 			onFailure: (error) => updateMerchantCardStripeSession({
 				sessionId: params.sessionId,
 				status: 'failed',
 				fulfillmentStatus: 'fulfillment_failed',
 				lastError: error,
+				expectedFulfillmentStartedAt: sessionClaimStartedAt,
 			}),
 		})
 		kickPurchaseMerchantGiftRedeemProcess()
@@ -1357,11 +1363,12 @@ async function fulfillMerchantCardStripeGift(params: {
 		peerLegs: peerLegs as PurchaseMerchantGiftRedeemBody['peerLegs'],
 	})
 	if (!pre.success) throw new Error(pre.error)
-	if (!(await claimMerchantCardStripeSession(params.sessionId))) return
+	const sessionClaimStartedAt = await claimMerchantCardStripeSession(params.sessionId)
+	if (!sessionClaimStartedAt) return
 	await updateMerchantCardStripeSession({
 		sessionId: params.sessionId,
 		status: 'succeeded',
-		fulfillmentStatus: 'payment_succeeded',
+		expectedFulfillmentStartedAt: sessionClaimStartedAt,
 	})
 	purchaseMerchantGiftRedeemPool.push({
 		...pre.preChecked,
@@ -1370,12 +1377,14 @@ async function fulfillMerchantCardStripeGift(params: {
 			sessionId: params.sessionId,
 			fulfillmentStatus: 'fulfillment_succeeded',
 			txHash: createTxHash,
+			expectedFulfillmentStartedAt: sessionClaimStartedAt,
 		}),
 		onFailure: (error) => updateMerchantCardStripeSession({
 			sessionId: params.sessionId,
 			status: 'failed',
 			fulfillmentStatus: 'fulfillment_failed',
 			lastError: error,
+			expectedFulfillmentStartedAt: sessionClaimStartedAt,
 		}),
 	})
 	kickPurchaseMerchantGiftRedeemProcess()
@@ -1390,12 +1399,14 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
     if (meta.product !== 'merchantCardStripe') return
     if (!['topup', 'membership', 'gift', 'charge'].includes(meta.kind ?? '')) throw new Error('Invalid merchantCardStripe kind')
 	if (meta.kind === 'charge') {
-		if (!(await claimMerchantCardStripeSession(sessionId))) return
+		const sessionClaimStartedAt = await claimMerchantCardStripeSession(sessionId)
+		if (!sessionClaimStartedAt) return
 		await updateMerchantCardStripeSession({
 			sessionId,
 			status: 'succeeded',
 			fulfillmentStatus: 'fulfillment_succeeded',
 			paymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : null,
+			expectedFulfillmentStartedAt: sessionClaimStartedAt,
 		})
 		return
 	}
@@ -1418,6 +1429,9 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 	if ((session.currency ?? '').toLowerCase() !== normalizeStripeCurrency(meta.currency)) {
 		throw new Error('Stripe currency does not match the fulfillment snapshot')
 	}
+	let claimedPaymentRef: string | undefined
+	let ledgerLeaseToken: string | undefined
+	let sessionClaimStartedAt: string | null = null
     try {
         const tierIndex = meta.membership_tier_index == null ? undefined : Number(meta.membership_tier_index)
         const prepared = await nfcTopupPreparePayload({
@@ -1451,16 +1465,36 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 			payer: meta.buyer_eoa,
 			recipient: prepared.cardAddr,
 			amount6: meta.amount_fiat6,
+			authorizationNonce: prepared.nonce,
 		})
 		if (!ledgerClaim.claimed) return
+		claimedPaymentRef = paymentRef
+		ledgerLeaseToken = ledgerClaim.leaseToken
+		if (!ledgerLeaseToken) throw new Error('Payment ledger claim did not return a lease token')
+		startPaymentLedgerLeaseHeartbeat(paymentRef, ledgerLeaseToken)
 		// Claim only after all deterministic preflights pass. A failed preflight
 		// therefore remains retryable after the merchant repairs authorization.
-		if (!(await claimMerchantCardStripeSession(sessionId))) return
+		sessionClaimStartedAt = await claimMerchantCardStripeSession(sessionId)
+		if (!sessionClaimStartedAt) {
+			const local = await getMerchantCardStripeSessionStatus(sessionId)
+			if (local?.fulfillmentStatus === 'fulfillment_succeeded') {
+				await updatePaymentLedger(paymentRef, {
+					status: 'succeeded',
+					fulfillmentTxHash: local.txHash,
+					leaseToken: ledgerLeaseToken,
+				})
+			} else {
+				await releasePaymentLedgerLeaseForRetry(paymentRef, ledgerLeaseToken)
+			}
+			claimedPaymentRef = undefined
+			ledgerLeaseToken = undefined
+			return
+		}
 		await updateMerchantCardStripeSession({
 			sessionId,
 			status: 'succeeded',
-			fulfillmentStatus: 'payment_succeeded',
 			paymentIntentId: typeof session.payment_intent === 'string' ? session.payment_intent : null,
+			expectedFulfillmentStartedAt: sessionClaimStartedAt,
 		})
         executeForAdminPool.push({
             cardAddr: prepared.cardAddr,
@@ -1471,32 +1505,31 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
             topupKind: 2,
             topupFeeBUnits: 20_000_000n,
             stripeSessionId: sessionId,
+			stripePaymentRef: paymentRef,
+			stripeLedgerLeaseToken: ledgerLeaseToken,
+			stripeSessionClaimStartedAt: sessionClaimStartedAt,
             ...(membershipFeeStage ? { membershipFeeStage } : {}),
         })
-        void executeForAdminProcess().catch((error) => {
-			void updatePaymentLedger(paymentRef, {
+		void executeForAdminProcess().catch((error) =>
+			logger(Colors.red(`[merchantCardStripe] worker failed: ${error?.message ?? error}`)),
+		)
+    } catch (error: any) {
+		if (canMarkPaymentLedgerFailed({ claimedPaymentRef, ledgerLeaseToken, onChainConfirmed: false })) {
+			await updatePaymentLedger(claimedPaymentRef!, {
 				status: 'failed',
 				lastError: error?.message ?? String(error),
+				leaseToken: ledgerLeaseToken!,
 			}).catch(() => {})
-            void updateMerchantCardStripeSession({
-                sessionId,
-                status: 'failed',
-                fulfillmentStatus: 'fulfillment_failed',
-                lastError: error?.message ?? String(error),
-            })
-        })
-		await updatePaymentLedger(paymentRef, { status: 'succeeded' })
-    } catch (error: any) {
-		await updatePaymentLedger(stripePaymentRef(sessionId), {
-			status: 'failed',
-			lastError: error?.message ?? String(error),
-		}).catch(() => {})
-        await updateMerchantCardStripeSession({
-            sessionId,
-            status: 'failed',
-            fulfillmentStatus: 'fulfillment_failed',
-            lastError: error?.message ?? String(error),
-        })
+		}
+		if (hasStripeSessionFence(sessionClaimStartedAt)) {
+			await updateMerchantCardStripeSession({
+				sessionId,
+				status: 'failed',
+				fulfillmentStatus: 'fulfillment_failed',
+				lastError: error?.message ?? String(error),
+				expectedFulfillmentStartedAt: sessionClaimStartedAt,
+			})
+		}
         throw error
     }
 }
@@ -1509,12 +1542,14 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 	if (meta.product !== 'merchantCardStripe') return
 	if (!['topup', 'membership', 'gift', 'charge'].includes(meta.kind ?? '')) throw new Error('Invalid merchantCardStripe kind')
 	if (meta.kind === 'charge') {
-		if (!(await claimMerchantCardStripeSession(paymentIntentId))) return
+		const sessionClaimStartedAt = await claimMerchantCardStripeSession(paymentIntentId)
+		if (!sessionClaimStartedAt) return
 		await updateMerchantCardStripeSession({
 			sessionId: paymentIntentId,
 			status: 'succeeded',
 			fulfillmentStatus: 'fulfillment_succeeded',
 			paymentIntentId,
+			expectedFulfillmentStartedAt: sessionClaimStartedAt,
 		})
 		return
 	}
@@ -1539,6 +1574,9 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 	if (paymentIntent.currency.toLowerCase() !== normalizeStripeCurrency(chargeCurrency)) {
 		throw new Error('Stripe currency does not match the fulfillment snapshot')
 	}
+	let claimedPaymentRef: string | undefined
+	let ledgerLeaseToken: string | undefined
+	let sessionClaimStartedAt: string | null = null
 	try {
 		const tierIndex = meta.membership_tier_index == null ? undefined : Number(meta.membership_tier_index)
 		const prepared = await nfcTopupPreparePayload({
@@ -1571,14 +1609,34 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 			payer: meta.buyer_eoa,
 			recipient: prepared.cardAddr,
 			amount6: meta.amount_fiat6,
+			authorizationNonce: prepared.nonce,
 		})
 		if (!ledgerClaim.claimed) return
-		if (!(await claimMerchantCardStripeSession(paymentIntentId))) return
+		claimedPaymentRef = paymentRef
+		ledgerLeaseToken = ledgerClaim.leaseToken
+		if (!ledgerLeaseToken) throw new Error('Payment ledger claim did not return a lease token')
+		startPaymentLedgerLeaseHeartbeat(paymentRef, ledgerLeaseToken)
+		sessionClaimStartedAt = await claimMerchantCardStripeSession(paymentIntentId)
+		if (!sessionClaimStartedAt) {
+			const local = await getMerchantCardStripeSessionStatus(paymentIntentId)
+			if (local?.fulfillmentStatus === 'fulfillment_succeeded') {
+				await updatePaymentLedger(paymentRef, {
+					status: 'succeeded',
+					fulfillmentTxHash: local.txHash,
+					leaseToken: ledgerLeaseToken,
+				})
+			} else {
+				await releasePaymentLedgerLeaseForRetry(paymentRef, ledgerLeaseToken)
+			}
+			claimedPaymentRef = undefined
+			ledgerLeaseToken = undefined
+			return
+		}
 		await updateMerchantCardStripeSession({
 			sessionId: paymentIntentId,
 			status: 'succeeded',
-			fulfillmentStatus: 'payment_succeeded',
 			paymentIntentId,
+			expectedFulfillmentStartedAt: sessionClaimStartedAt,
 		})
 		executeForAdminPool.push({
 			cardAddr: prepared.cardAddr,
@@ -1589,32 +1647,31 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 			topupKind: 2,
 			topupFeeBUnits: 20_000_000n,
 			stripeSessionId: paymentIntentId,
+			stripePaymentRef: paymentRef,
+			stripeLedgerLeaseToken: ledgerLeaseToken,
+			stripeSessionClaimStartedAt: sessionClaimStartedAt,
 			...(membershipFeeStage ? { membershipFeeStage } : {}),
 		})
-		void executeForAdminProcess().catch((error) => {
-			void updatePaymentLedger(paymentRef, {
+		void executeForAdminProcess().catch((error) =>
+			logger(Colors.red(`[merchantCardStripe] worker failed: ${error?.message ?? error}`)),
+		)
+	} catch (error: any) {
+		if (canMarkPaymentLedgerFailed({ claimedPaymentRef, ledgerLeaseToken, onChainConfirmed: false })) {
+			await updatePaymentLedger(claimedPaymentRef!, {
 				status: 'failed',
 				lastError: error?.message ?? String(error),
+				leaseToken: ledgerLeaseToken!,
 			}).catch(() => {})
-			void updateMerchantCardStripeSession({
+		}
+		if (hasStripeSessionFence(sessionClaimStartedAt)) {
+			await updateMerchantCardStripeSession({
 				sessionId: paymentIntentId,
 				status: 'failed',
 				fulfillmentStatus: 'fulfillment_failed',
 				lastError: error?.message ?? String(error),
+				expectedFulfillmentStartedAt: sessionClaimStartedAt,
 			})
-		})
-		await updatePaymentLedger(paymentRef, { status: 'succeeded' })
-	} catch (error: any) {
-		await updatePaymentLedger(stripePaymentRef(paymentIntentId), {
-			status: 'failed',
-			lastError: error?.message ?? String(error),
-		}).catch(() => {})
-		await updateMerchantCardStripeSession({
-			sessionId: paymentIntentId,
-			status: 'failed',
-			fulfillmentStatus: 'fulfillment_failed',
-			lastError: error?.message ?? String(error),
-		})
+		}
 		throw error
 	}
 }

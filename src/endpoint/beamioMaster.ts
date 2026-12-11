@@ -11,8 +11,9 @@ import {addUser, addFollow, removeFollow, regiestChatRoute, ipfsDataPool, ipfsDa
 	registerBeamioTagForAddress,
 	normalizeBeamioAccountName,
 	isBeamioAccountNameAvailable} from '../db'
-import { claimPaymentLedger, updatePaymentLedgerLegacyUnleased as updatePaymentLedger } from '../db'
+import { claimPaymentLedger, updatePaymentLedger } from '../db'
 import { buildUsdcPaymentRef, confirmUsdcTransfer } from '../usdcPaymentRecord'
+import { canMarkPaymentLedgerFailed } from './paymentLedgerGuards'
 import {coinbaseHooks, coinbaseToken, coinbaseOfframp} from '../coinbase'
 import { ethers } from 'ethers'
 import { normalizeEip3009WalletSignature } from '../eip3009SignatureNormalize'
@@ -5912,6 +5913,8 @@ const routing = ( router: Router ) => {
 				requestHash?: string
 			}
 			let claimedPaymentRef: string | undefined
+			let ledgerLeaseToken: string | undefined
+			let onChainConfirmed = false
 			try {
 				const tokenSym = String(paymentToken ?? 'USDC').trim().toUpperCase()
 				const tokenMap: Record<string, string> = {
@@ -5948,7 +5951,6 @@ const routing = ( router: Router ) => {
 					signature,
 					requestHash,
 				})
-				claimedPaymentRef = payment.paymentRef
 				if (suppliedPaymentRef && suppliedPaymentRef !== payment.paymentRef) {
 					return res.status(400).json({ success: false, error: 'paymentRef does not match payment authorization' }).end()
 				}
@@ -5976,6 +5978,9 @@ const routing = ( router: Router ) => {
 						paymentRef: payment.paymentRef,
 					}).end()
 				}
+				claimedPaymentRef = payment.paymentRef
+				ledgerLeaseToken = claim.leaseToken
+				if (!ledgerLeaseToken) throw new Error('Payment ledger claim did not return a lease token')
 
 				const pk = (masterSetup as { settle_contractAdmin?: string[] }).settle_contractAdmin?.[0]
 				if (!pk) {
@@ -6079,6 +6084,7 @@ const routing = ( router: Router ) => {
 						if (!rcpt || rcpt.status !== 1) {
 							return res.status(502).json({ success: false, error: `CADD transferFrom reverted on-chain (tx=${txHash})`, txHash }).end()
 						}
+						onChainConfirmed = true
 						await confirmUsdcTransfer({
 							chain: 'base',
 							txHash: txTransfer.hash,
@@ -6147,6 +6153,7 @@ const routing = ( router: Router ) => {
 						if (!rcpt || rcpt.status !== 1) {
 							return res.status(502).json({ success: false, error: `${tokenSym} transferWithAuthorization reverted on-chain (tx=${txHash})`, txHash }).end()
 						}
+						onChainConfirmed = true
 						await confirmUsdcTransfer({
 							chain: 'base',
 							txHash: tx.hash,
@@ -6164,6 +6171,7 @@ const routing = ( router: Router ) => {
 				await updatePaymentLedger(payment.paymentRef, {
 					status: 'succeeded',
 					sourceTxHash: txHash,
+					leaseToken: ledgerLeaseToken,
 				})
 				return res.status(200).json({
 					success: true,
@@ -6177,10 +6185,11 @@ const routing = ( router: Router ) => {
 				}).end()
 			} catch (err: any) {
 				logger(Colors.red(`[tokenTransferRawSig] ${err?.message ?? err}`))
-				if (claimedPaymentRef) {
-					await updatePaymentLedger(claimedPaymentRef, {
+				if (canMarkPaymentLedgerFailed({ claimedPaymentRef, ledgerLeaseToken, onChainConfirmed })) {
+					await updatePaymentLedger(claimedPaymentRef!, {
 						status: 'failed',
 						lastError: err?.message ?? String(err),
+						leaseToken: ledgerLeaseToken!,
 					}).catch(() => {})
 				}
 				return res.status(500).json({ success: false, error: err?.message ?? String(err) }).end()
@@ -6250,6 +6259,8 @@ const routing = ( router: Router ) => {
 				requestHash?: string
 			}
 			let claimedPaymentRef: string | undefined
+			let ledgerLeaseToken: string | undefined
+			let onChainConfirmed = false
 			try {
 				if (!cardAddress || !ethers.isAddress(cardAddress)) {
 					return res.status(400).json({ success: false, error: 'Missing or invalid cardAddress' }).end()
@@ -6304,7 +6315,6 @@ const routing = ( router: Router ) => {
 					signature,
 					requestHash: requestHash ?? sidNorm,
 				})
-				claimedPaymentRef = payment.paymentRef
 				if (suppliedPaymentRef && suppliedPaymentRef !== payment.paymentRef) {
 					return res.status(400).json({ success: false, error: 'paymentRef does not match payment authorization' }).end()
 				}
@@ -6329,6 +6339,9 @@ const routing = ( router: Router ) => {
 						paymentRef: payment.paymentRef,
 					}).end()
 				}
+				claimedPaymentRef = payment.paymentRef
+				ledgerLeaseToken = claim.leaseToken
+				if (!ledgerLeaseToken) throw new Error('Payment ledger claim did not return a lease token')
 
 				// fast-fail：本地 ECDSA 复算 EIP-712 TransferWithAuthorization；与支付 token 合约同 domain/types。
 				// 复算失败 ⇒ 不烧 gas、直接 400；复算通过 ⇒ 链上 USDC 合约会再校验一次（nonce 防重放只能在链上做）。
@@ -6431,6 +6444,7 @@ const routing = ( router: Router ) => {
 						logger(Colors.red(`[usdcChargeRawSig] tx reverted on-chain status=${rcpt?.status} hash=${txHash}`))
 						return res.status(502).json({ success: false, error: `USDC transferWithAuthorization reverted on-chain (tx=${txHash})`, USDC_tx: txHash }).end()
 					}
+					onChainConfirmed = true
 					await confirmUsdcTransfer({
 						chain: 'base',
 						txHash: tx.hash,
@@ -6488,6 +6502,7 @@ const routing = ( router: Router ) => {
 				await updatePaymentLedger(payment.paymentRef, {
 					status: 'succeeded',
 					sourceTxHash: txHash,
+					leaseToken: ledgerLeaseToken,
 				})
 
 				return res.status(200).json({
@@ -6506,10 +6521,11 @@ const routing = ( router: Router ) => {
 				}).end()
 			} catch (err: any) {
 				logger(Colors.red(`[usdcChargeRawSig] master error: ${err?.message ?? err}`))
-				if (claimedPaymentRef) {
-					await updatePaymentLedger(claimedPaymentRef, {
+				if (canMarkPaymentLedgerFailed({ claimedPaymentRef, ledgerLeaseToken, onChainConfirmed })) {
+					await updatePaymentLedger(claimedPaymentRef!, {
 						status: 'failed',
 						lastError: err?.message ?? String(err),
+						leaseToken: ledgerLeaseToken!,
 					}).catch(() => {})
 				}
 				if (!res.headersSent) {
@@ -6525,6 +6541,8 @@ const routing = ( router: Router ) => {
 		 */
 		router.post('/receiveUsdc3009', async (req: any, res: any) => {
 			let claimedPaymentRef: string | undefined
+			let ledgerLeaseToken: string | undefined
+			let onChainConfirmed = false
 			let settleSc: ReturnType<typeof shiftSettleBase> | undefined
 			try {
 				const {
@@ -6594,7 +6612,6 @@ const routing = ( router: Router ) => {
 					authorizationNonce: nonce,
 					signature: signatureNorm,
 				})
-				claimedPaymentRef = payment.paymentRef
 				if (suppliedPaymentRef && suppliedPaymentRef !== payment.paymentRef) {
 					return res.status(400).json({ success: false, error: 'paymentRef does not match payment authorization' }).end()
 				}
@@ -6620,6 +6637,9 @@ const routing = ( router: Router ) => {
 						paymentRef: payment.paymentRef,
 					}).end()
 				}
+				claimedPaymentRef = payment.paymentRef
+				ledgerLeaseToken = claim.leaseToken
+				if (!ledgerLeaseToken) throw new Error('Payment ledger claim did not return a lease token')
 
 				const provider = new ethers.JsonRpcProvider(BASE_RPC_URL)
 				const eip712Read = new ethers.Contract(
@@ -6669,6 +6689,7 @@ const routing = ( router: Router ) => {
 					await updatePaymentLedger(payment.paymentRef, {
 						status: 'failed',
 						lastError: 'Signature recovery failed',
+						leaseToken: ledgerLeaseToken,
 					}).catch(() => {})
 					return res.status(400).json({ success: false, error: 'Signature recovery failed (malformed sig)' }).end()
 				}
@@ -6676,6 +6697,7 @@ const routing = ( router: Router ) => {
 					await updatePaymentLedger(payment.paymentRef, {
 						status: 'failed',
 						lastError: 'EIP-3009 signer mismatch',
+						leaseToken: ledgerLeaseToken,
 					}).catch(() => {})
 					return res.status(400).json({
 						success: false,
@@ -6688,6 +6710,7 @@ const routing = ( router: Router ) => {
 					await updatePaymentLedger(payment.paymentRef, {
 						status: 'failed',
 						lastError: 'Settle_BasePool busy',
+						leaseToken: ledgerLeaseToken,
 					}).catch(() => {})
 					return res.status(503).json({
 						success: false,
@@ -6728,6 +6751,7 @@ const routing = ( router: Router ) => {
 							status: 'failed',
 							lastError: `reverted tx=${txHash}`,
 							sourceTxHash: txHash ?? undefined,
+							leaseToken: ledgerLeaseToken,
 						}).catch(() => {})
 						return res.status(502).json({
 							success: false,
@@ -6735,6 +6759,7 @@ const routing = ( router: Router ) => {
 							txHash,
 						}).end()
 					}
+					onChainConfirmed = true
 					await confirmUsdcTransfer({
 						chain: 'base',
 						txHash: tx.hash,
@@ -6746,11 +6771,14 @@ const routing = ( router: Router ) => {
 				} catch (txErr: any) {
 					const msg = txErr?.shortMessage ?? txErr?.message ?? String(txErr)
 					logger(Colors.red(`[receiveUsdc3009] submit tx failed: ${msg}`))
-					await updatePaymentLedger(payment.paymentRef, {
-						status: 'failed',
-						lastError: msg,
-						sourceTxHash: txHash ?? undefined,
-					}).catch(() => {})
+					if (!onChainConfirmed) {
+						await updatePaymentLedger(payment.paymentRef, {
+							status: 'failed',
+							lastError: msg,
+							sourceTxHash: txHash ?? undefined,
+							leaseToken: ledgerLeaseToken,
+						}).catch(() => {})
+					}
 					return res.status(502).json({
 						success: false,
 						error: `USDC transferWithAuthorization failed: ${msg}`,
@@ -6760,6 +6788,7 @@ const routing = ( router: Router ) => {
 				await updatePaymentLedger(payment.paymentRef, {
 					status: 'succeeded',
 					sourceTxHash: txHash,
+					leaseToken: ledgerLeaseToken,
 				})
 				logger(Colors.green(
 					`[receiveUsdc3009] OK from=${fromNorm} to=${toNorm} tx=${txHash} usdc6=${valueBig.toString()} block=${blockNumber}`,
@@ -6777,10 +6806,11 @@ const routing = ( router: Router ) => {
 				}).end()
 			} catch (err: any) {
 				logger(Colors.red(`[receiveUsdc3009] master error: ${err?.message ?? err}`))
-				if (claimedPaymentRef) {
-					await updatePaymentLedger(claimedPaymentRef, {
+				if (canMarkPaymentLedgerFailed({ claimedPaymentRef, ledgerLeaseToken, onChainConfirmed })) {
+					await updatePaymentLedger(claimedPaymentRef!, {
 						status: 'failed',
 						lastError: err?.message ?? String(err),
+						leaseToken: ledgerLeaseToken!,
 					}).catch(() => {})
 				}
 				if (!res.headersSent) {

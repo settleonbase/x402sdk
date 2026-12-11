@@ -2499,6 +2499,7 @@ export async function updateMerchantCardStripeSession(params: {
 	txHash?: string | null
 	paymentIntentId?: string | null
 	lastError?: string | null
+	expectedFulfillmentStartedAt?: string | null
 }): Promise<void> {
 	const db = new Client({ connectionString: DB_URL })
 	try {
@@ -2513,7 +2514,9 @@ export async function updateMerchantCardStripeSession(params: {
 				last_error = $6,
 				fulfillment_started_at = CASE WHEN $3 IN ('fulfillment_failed', 'payment_pending') THEN NULL ELSE fulfillment_started_at END,
 				updated_at = NOW()
-			 WHERE session_id = $1 OR payment_intent_id = $1`,
+				 WHERE (session_id = $1 OR payment_intent_id = $1)
+				   AND (NOT (COALESCE($3, '') = 'fulfillment_failed' OR COALESCE($2, '') = 'failed') OR fulfillment_status <> 'fulfillment_succeeded')
+				   AND ($7::timestamptz IS NULL OR (fulfillment_status = 'fulfillment_processing' AND fulfillment_started_at = $7::timestamptz))`,
 			[
 				params.sessionId,
 				params.status ?? null,
@@ -2521,6 +2524,7 @@ export async function updateMerchantCardStripeSession(params: {
 				params.txHash ?? null,
 				params.paymentIntentId ?? null,
 				params.lastError ?? null,
+				params.expectedFulfillmentStartedAt ?? null,
 			],
 		)
 	} finally {
@@ -2529,7 +2533,7 @@ export async function updateMerchantCardStripeSession(params: {
 }
 
 /** Atomically claims a paid Stripe session for on-chain fulfillment. */
-export async function claimMerchantCardStripeSession(sessionId: string): Promise<boolean> {
+export async function claimMerchantCardStripeSession(sessionId: string): Promise<string | null> {
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
@@ -2545,10 +2549,11 @@ export async function claimMerchantCardStripeSession(sessionId: string): Promise
 					fulfillment_status <> 'fulfillment_processing'
 					OR fulfillment_started_at IS NULL
 					OR fulfillment_started_at < NOW() - INTERVAL '30 minutes'
-				)`,
+				)
+			RETURNING fulfillment_started_at::text AS fulfillment_started_at`,
 			[sessionId],
 		)
-		return result.rowCount === 1
+		return result.rows[0]?.fulfillment_started_at ?? null
 	} finally {
 		await db.end().catch(() => {})
 	}

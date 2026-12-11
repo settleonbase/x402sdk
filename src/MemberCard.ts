@@ -214,7 +214,9 @@ import {
 	upsertReferralRegistryTreeMember,
 	type NfcLinkAppSessionDb,
 	updateMerchantCardStripeSession,
+	updatePaymentLedger,
 } from './db'
+import { canMarkPaymentLedgerFailed, hasStripeSessionFence } from './endpoint/paymentLedgerGuards'
 import { invalidateIssuedCouponSeriesQueryCachesForCard } from './endpoint/issuedCouponSeriesQueryCache'
 import { syncAllIssuedCouponSocialPromotionFromShareMetadata } from './endpoint/issuedCouponSocialPromotionMetadataSync'
 import { fetchUIDAssetsForEOA, scheduleEnsureNfcBeamioTagForEoa } from './endpoint/getUIDAssetsLogic'
@@ -3240,6 +3242,9 @@ export const executeForAdminPool: Array<{
 	membershipFeeStage?: NfcTopupMembershipFeeStage
 	/** Stripe Checkout session id for post-receipt idempotency bookkeeping. */
 	stripeSessionId?: string
+	stripePaymentRef?: string
+	stripeLedgerLeaseToken?: string
+	stripeSessionClaimStartedAt?: string
 }> = []
 
 /** Base `executeForAdmin` 已返回 txHash 且 HTTP 已 200 之后的后台任务（BUint / indexer / metadata），不占用 Settle_ContractPool 主槽位 */
@@ -4071,6 +4076,8 @@ export const executeForAdminProcess = async () => {
 		return setTimeout(() => executeForAdminProcess(), 3000)
 	}
 	let stripeSigner: StripeCardFulfillmentSigner | null = null
+	let stripeTransactionBroadcast = false
+	let stripeOnChainRejected = false
 	try {
 		const mintParsed = tryParseMintPointsByAdminArgs(obj.data)
 		if (obj.stripeFulfillment && !obj.adminSignature) {
@@ -4297,6 +4304,7 @@ export const executeForAdminProcess = async () => {
 			]),
 			logTag: 'executeForAdminProcess',
 		})
+		if (obj.stripePaymentRef) stripeTransactionBroadcast = true
 		logger(Colors.green(`[executeForAdminProcess] tx=${tx.hash} | uid=${obj.uid ?? '(not provided)'} | wallet=${recipientEOA ?? 'N/A'} | AA=${aaAddr ?? 'N/A'}`))
 		const shouldWaitReceiptBeforeSuccess =
 			isAdminManager || Boolean(mintParsed) || Boolean(burnParsedForLog) || Boolean(burnIssuedNftParsed)
@@ -4306,19 +4314,26 @@ export const executeForAdminProcess = async () => {
 				logTag: 'executeForAdminProcess',
 			})
 			if (!adminRelayCheck.ok) {
+				if (obj.stripePaymentRef) stripeOnChainRejected = true
 				throw new Error(
 					`executeForAdmin transaction failed on-chain: ${tx.hash} (${adminRelayCheck.reason}) userOpHash=${adminRelayCheck.userOpHash ?? 'n/a'}`
 				)
 			}
 			if (obj.stripeSessionId) {
-				void updateMerchantCardStripeSession({
+				await updateMerchantCardStripeSession({
 					sessionId: obj.stripeSessionId,
 					status: 'succeeded',
 					fulfillmentStatus: 'fulfillment_succeeded',
 					txHash: tx.hash,
-				}).catch((e) =>
-					logger(Colors.yellow(`[merchantCardStripe] session status update failed: ${e?.message ?? e}`)),
-				)
+					expectedFulfillmentStartedAt: obj.stripeSessionClaimStartedAt,
+				})
+			}
+			if (obj.stripePaymentRef && obj.stripeLedgerLeaseToken) {
+				await updatePaymentLedger(obj.stripePaymentRef, {
+					status: 'succeeded',
+					fulfillmentTxHash: tx.hash,
+					leaseToken: obj.stripeLedgerLeaseToken,
+				})
 			}
 		}
 		void syncPosTerminalAdminBindingAfterTx(tx, obj.cardAddr, obj.data).catch(() => {})
@@ -4349,12 +4364,27 @@ export const executeForAdminProcess = async () => {
 		}
 	} catch (e: any) {
 		logger(Colors.red(`[executeForAdminProcess] failed: ${e?.message ?? e}`))
-		if (obj.stripeSessionId) {
+		if (obj.stripePaymentRef && obj.stripeLedgerLeaseToken && canMarkPaymentLedgerFailed({
+			claimedPaymentRef: obj.stripePaymentRef,
+			ledgerLeaseToken: obj.stripeLedgerLeaseToken,
+			onChainConfirmed: stripeTransactionBroadcast && !stripeOnChainRejected,
+		})) {
+			await updatePaymentLedger(obj.stripePaymentRef, {
+				status: 'failed',
+				lastError: e?.shortMessage ?? e?.message ?? 'Stripe fulfillment failed',
+				leaseToken: obj.stripeLedgerLeaseToken,
+			}).catch((ledgerErr: any) =>
+				logger(Colors.yellow(`[merchantCardStripe] ledger failure update failed: ${ledgerErr?.message ?? ledgerErr}`)),
+			)
+		}
+		if (obj.stripeSessionId && hasStripeSessionFence(obj.stripeSessionClaimStartedAt)
+			&& (!stripeTransactionBroadcast || stripeOnChainRejected)) {
 			void updateMerchantCardStripeSession({
 				sessionId: obj.stripeSessionId,
 				status: 'failed',
 				fulfillmentStatus: 'fulfillment_failed',
 				lastError: e?.shortMessage ?? e?.message ?? 'Stripe fulfillment failed',
+				expectedFulfillmentStartedAt: obj.stripeSessionClaimStartedAt,
 			}).catch((statusErr: any) =>
 				logger(Colors.yellow(`[merchantCardStripe] failed status update failed: ${statusErr?.message ?? statusErr}`)),
 			)
