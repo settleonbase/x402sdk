@@ -17,12 +17,22 @@ function loadFunctions(relativePath: string, names: string[], globals: Record<st
 	const source = readSource(relativePath)
 	const sourceFile = ts.createSourceFile(relativePath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 	const declarations = names.map((name) => {
-		const declaration = sourceFile.statements.find(
+		const functionDeclaration = sourceFile.statements.find(
 			(statement): statement is ts.FunctionDeclaration =>
 				ts.isFunctionDeclaration(statement) && statement.name?.text === name,
 		)
-		assert.ok(declaration, `Missing function ${name} in ${relativePath}`)
-		return declaration.getText(sourceFile).replace(/^export\s+/, '')
+		if (functionDeclaration) return functionDeclaration.getText(sourceFile).replace(/^export\s+/, '')
+		const variableStatement = sourceFile.statements.find(
+			(statement): statement is ts.VariableStatement =>
+				ts.isVariableStatement(statement) && statement.declarationList.declarations.some(
+					(declaration) => ts.isIdentifier(declaration.name) && declaration.name.text === name,
+				),
+		)
+		const variableDeclaration = variableStatement?.declarationList.declarations.find(
+			(declaration) => ts.isIdentifier(declaration.name) && declaration.name.text === name,
+		)
+		assert.ok(variableDeclaration?.initializer, `Missing function ${name} in ${relativePath}`)
+		return `const ${name} = ${variableDeclaration.initializer.getText(sourceFile)}`
 	})
 	const js = ts.transpileModule(declarations.join('\n'), {
 		compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -118,13 +128,13 @@ test('all Stripe Checkout return URLs use their approved hosts and preserve path
 	assert.ok(kit.merchantKitStripeCancelUrl().startsWith('https://biz.beamio.ca/biz/native-pos'))
 	assert.equal(new URL(fuel.fuelPackStripeSuccessUrl()).origin + '/biz', 'https://biz.beamio.ca/biz')
 	assert.equal(new URL(kit.merchantKitStripeSuccessUrl()).origin + '/biz', 'https://biz.beamio.ca/biz')
+	for (const url of [fuel.fuelPackStripeSuccessUrl(), kit.merchantKitStripeSuccessUrl()]) {
+		assert.notEqual(new URL(url).origin + '/biz', 'https://beamio.ca/biz')
+	}
 	;(fuel.process as { env: Record<string, string> }).env.FUEL_PACK_STRIPE_RETURN_BASE = 'https://fuel.example/return/'
 	;(kit.process as { env: Record<string, string> }).env.MERCHANT_KIT_STRIPE_RETURN_BASE = 'https://kit.example/return/'
 	assert.ok(fuel.fuelPackStripeSuccessUrl().startsWith('https://fuel.example/return/native-pos'))
 	assert.ok(kit.merchantKitStripeSuccessUrl().startsWith('https://kit.example/return/native-pos'))
-	for (const url of [fuel.fuelPackStripeSuccessUrl(), kit.merchantKitStripeSuccessUrl()]) {
-		assert.notEqual(new URL(url).origin + '/biz', 'https://beamio.ca/biz')
-	}
 	const merchantCard = readSource('src/endpoint/merchantCardStripe.ts')
 	assert.match(merchantCard, /const APP_BASE_URL = 'https:\/\/beamio\.ca'/)
 	assert.match(merchantCard, /success_url: merchantCardStripeCheckoutReturnUrls\(/)
@@ -143,20 +153,42 @@ test('fragment proxy accepts current and legacy inbound hosts without accepting 
 	assert.equal(fragment.explorerProxyImageUrl(`https://beamio.app/api/fragment?hash=${hash}`),
 		`https://beamio.ca/api/fragment?hash=${hash}`)
 	assert.equal(fragment.parseFragmentHashFromImageUrl(`https://beamio.ca.evil.com/api/fragment?hash=${hash}`), null)
+	assert.equal(fragment.parseFragmentHashFromImageUrl(`https://evilbeamio.ca/api/fragment?hash=${hash}`), null)
 	assert.equal(fragment.parseFragmentHashFromImageUrl(`https://beamio.app.evil.com/api/fragment?hash=${hash}`), null)
 })
 
-test('all three backend fetch targets use beamio.ca while migration DB URI stays deferred', () => {
-	const message = readSource('src/BeamioMessage.ts')
-	const util = readSource('src/util.ts')
+test('all three backend fetch targets issue mocked requests to beamio.ca while migration DB URI stays deferred', async () => {
+	const requestedUrls: string[] = []
+	const fetchMock = async (input: RequestInfo | URL) => {
+		requestedUrls.push(String(input))
+		return { status: 200, ok: true, json: async () => ({ mocked: true }) }
+	}
+	const messageSearch = loadFunctions('src/BeamioMessage.ts', ['searchUsername'], {
+		URLSearchParams,
+		searchUrl: 'https://beamio.ca/api/search-users',
+		fetch: fetchMock,
+	}).searchUsername
+	const utilSearch = loadFunctions('src/util.ts', ['searchUsername'], {
+		URLSearchParams,
+		searchUrl: 'https://beamio.ca/api/search-users',
+		fetch: fetchMock,
+	}).searchUsername
+	const metadataFetch = loadFunctions('src/endpoint/longDhangConetMigration.ts', ['fetchOldCardMetadataFromApi'], {
+		CARD_METADATA_FETCH_BASE_URI: 'https://beamio.ca/api/metadata/0x',
+		LONGDHANG_OLD_BASE_CARD: '0x0000000000000000000000000000000000000001',
+		ethers: { getAddress: (address: string) => address },
+		fetch: fetchMock,
+	})['fetchOldCardMetadataFromApi']
+
+	assert.deepEqual(await messageSearch('alice'), { mocked: true })
+	assert.deepEqual(await utilSearch('bob'), { mocked: true })
+	assert.deepEqual(await metadataFetch(), { mocked: true })
+	assert.equal(requestedUrls.length, 3)
+	assert.deepEqual(requestedUrls.map((url) => new URL(url).hostname), ['beamio.ca', 'beamio.ca', 'beamio.ca'])
+
 	const migration = readSource('src/endpoint/longDhangConetMigration.ts')
-	assert.match(message, /const beamioApi = 'https:\/\/beamio\.ca'/)
-	assert.match(util, /const beamioApi = 'https:\/\/beamio\.ca'/)
-	assert.match(migration, /const CARD_METADATA_FETCH_BASE_URI = 'https:\/\/beamio\.ca\/api\/metadata\/0x'/)
 	assert.match(migration, /const CARD_METADATA_BASE_URI = 'https:\/\/beamio\.app\/api\/metadata\/0x'/)
-	assert.match(migration, /const url = `\$\{CARD_METADATA_FETCH_BASE_URI\}/)
-	assert.match(migration, /uri: CARD_METADATA_BASE_URI,/)
-	assert.match(migration, /uri: CARD_METADATA_BASE_URI,/)
+	assert.equal([...migration.matchAll(/uri: CARD_METADATA_BASE_URI,/g)].length, 2)
 })
 
 test.after(() => {
