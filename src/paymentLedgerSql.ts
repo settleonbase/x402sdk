@@ -41,7 +41,7 @@ export const PAYMENT_LEDGER_CLAIM_SELECT_SQL = `SELECT status, source_tx_hash, f
 export const PAYMENT_LEDGER_CLAIM_RENEW_SQL = `UPDATE beamio_payment_ledger
 				 SET status=CASE WHEN status='broadcasted' THEN 'broadcasted' ELSE 'processing' END,
 				     lease_until=NOW() + ($2 * INTERVAL '1 second'),
-				     lease_token=$3, last_error=NULL, updated_at=NOW()
+			     lease_token=$3, last_error=NULL, updated_at=NOW()
 				 WHERE payment_ref=$1
 				 RETURNING status, source_tx_hash, fulfillment_tx_hash, last_error,
 				 operation_id, broadcast_tx_hash, broadcast_tx_nonce, lockmint_retry_count, stage_meta`
