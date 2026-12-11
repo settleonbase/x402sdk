@@ -54,7 +54,37 @@ import {
 	normalizeMerchantDisplayName,
 } from './merchantCardStripeDisplay'
 
-const APP_BASE_URL = 'https://beamio.app'
+const APP_BASE_URL = 'https://beamio.ca'
+
+export function buildStripeConnectOAuthAuthorizationUrl(params: {
+	clientId: string
+	state: string
+	redirectUri: string
+}): string {
+	const query = new URLSearchParams({
+		response_type: 'code',
+		client_id: params.clientId,
+		scope: 'read_write',
+		state: params.state,
+		redirect_uri: params.redirectUri,
+	})
+	return `https://connect.stripe.com/oauth/authorize?${query.toString()}`
+}
+
+export function merchantCardStripeCheckoutReturnUrls(params: {
+	kind: string
+	cardAddress: string
+}): { successUrl: string; cancelUrl: string } {
+	const isGift = params.kind === 'gift'
+	return {
+		successUrl: isGift
+			? `${APP_BASE_URL}/gift/${params.cardAddress}?session_id={CHECKOUT_SESSION_ID}`
+			: `${APP_BASE_URL}/app/#/stripe-payment-return?session_id={CHECKOUT_SESSION_ID}`,
+		cancelUrl: isGift
+			? `${APP_BASE_URL}/gift/${params.cardAddress}?cancelled=1&session_id={CHECKOUT_SESSION_ID}`
+			: `${APP_BASE_URL}/app/#/stripe-payment-return?cancelled=1&session_id={CHECKOUT_SESSION_ID}`,
+	}
+}
 
 function stripePaymentRef(providerRef: string): string {
 	return ethers.keccak256(ethers.toUtf8Bytes(`beamio-stripe-payment:v1|${providerRef}`))
@@ -417,15 +447,12 @@ export async function createMerchantCardStripeOAuthUrl(params: {
 		expiresAt: new Date(Date.now() + 10 * 60 * 1000),
 	})
 	if (!authorizationStored) throw new Error('This Stripe connection authorization has already been used')
-	const query = new URLSearchParams({
-		response_type: 'code',
-		client_id: clientId,
-		scope: 'read_write',
-		state,
-		redirect_uri: getStripeConnectRedirectUri(),
-	})
 	return {
-		url: `https://connect.stripe.com/oauth/authorize?${query.toString()}`,
+		url: buildStripeConnectOAuthAuthorizationUrl({
+			clientId,
+			state,
+			redirectUri: getStripeConnectRedirectUri(),
+		}),
 		state,
 		fulfillmentAdmin,
 		fulfillmentAdmins,
@@ -723,12 +750,8 @@ export async function createMerchantCardStripeCheckoutSession(params: {
 		},
 		// SilentPassUI uses HashRouter. Keep the session query inside the hash so
 		// Stripe returns to a URL that the PWA router can actually match.
-		success_url: params.kind === 'gift'
-			? `${APP_BASE_URL}/gift/${cardAddress}?session_id={CHECKOUT_SESSION_ID}`
-			: `${APP_BASE_URL}/app/#/stripe-payment-return?session_id={CHECKOUT_SESSION_ID}`,
-		cancel_url: params.kind === 'gift'
-			? `${APP_BASE_URL}/gift/${cardAddress}?cancelled=1&session_id={CHECKOUT_SESSION_ID}`
-			: `${APP_BASE_URL}/app/#/stripe-payment-return?cancelled=1&session_id={CHECKOUT_SESSION_ID}`,
+		success_url: merchantCardStripeCheckoutReturnUrls({ kind: params.kind, cardAddress }).successUrl,
+		cancel_url: merchantCardStripeCheckoutReturnUrls({ kind: params.kind, cardAddress }).cancelUrl,
 	}, { idempotencyKey: businessIdempotencyKey })
 	const inserted = await createMerchantCardStripeSession({
 		sessionId: session.id,

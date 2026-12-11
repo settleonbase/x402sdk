@@ -277,7 +277,7 @@ function getStripeClient(): Stripe | null {
 function getMerchantKitStripeReturnBase(): string {
 	const env =
 		(typeof process !== 'undefined' && process.env?.MERCHANT_KIT_STRIPE_RETURN_BASE?.trim()) || ''
-	return env.replace(/\/$/, '') || 'https://beamio.app/biz'
+	return env.replace(/\/$/, '') || 'https://biz.beamio.ca/biz'
 }
 
 export function merchantKitStripeSuccessUrl(): string {

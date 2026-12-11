@@ -11,7 +11,7 @@ export const DEFAULT_METADATA_FRAGMENT_HASH =
 const FRAGMENT_HASH_RE = /^0x[a-fA-F0-9]{64}$/
 
 function beamioPublicApiOrigin(): string {
-	return (process.env.BEAMIO_PUBLIC_API_ORIGIN || 'https://beamio.app').replace(/\/$/, '')
+	return (process.env.BEAMIO_PUBLIC_API_ORIGIN || 'https://beamio.ca').replace(/\/$/, '')
 }
 
 function ipfsFragmentOrigin(): string {
@@ -49,7 +49,7 @@ export function normalizeFragmentHash(raw: string): string | null {
 	return `0x${body.toLowerCase()}`
 }
 
-/** Parse `hash` from ipfs.conet.network `/api/getFragment` URLs (and already-proxied beamio.app URLs). */
+/** Parse `hash` from IPFS fragment URLs and already-proxied Beamio URLs. */
 export function parseFragmentHashFromImageUrl(url: string): string | null {
 	try {
 		const u = new URL(url.trim())
@@ -57,6 +57,8 @@ export function parseFragmentHashFromImageUrl(url: string): string | null {
 		if (host === 'ipfs.conet.network' || host.endsWith('.ipfs.conet.network')) {
 			if (!u.pathname.endsWith('/getFragment')) return null
 		} else if (host === 'beamio.app' || host.endsWith('.beamio.app')) {
+			if (u.pathname !== '/api/fragment') return null
+		} else if (host === 'beamio.ca' || host.endsWith('.beamio.ca')) {
 			if (u.pathname !== '/api/fragment') return null
 		} else {
 			return null
@@ -68,7 +70,7 @@ export function parseFragmentHashFromImageUrl(url: string): string | null {
 	}
 }
 
-/** Rewrite CoNET fragment URLs to `https://beamio.app/api/fragment?hash=…` for explorer crawlers. */
+/** Rewrite CoNET and legacy Beamio fragment URLs to the current API host for explorer crawlers. */
 export function explorerProxyImageUrl(image: string | undefined): string | undefined {
 	if (!image || typeof image !== 'string') return image
 	const trimmed = image.trim()
@@ -116,7 +118,7 @@ async function buildResizedFragment(hash: string, width: number, t: string): Pro
 	upstream.searchParams.set('hash', hash)
 	if (t) upstream.searchParams.set('t', t)
 	const upstreamRes = await fetch(upstream.toString(), {
-		headers: { 'User-Agent': 'Beamio/1.0 (https://beamio.app)' },
+		headers: { 'User-Agent': 'Beamio/1.0 (https://beamio.ca)' },
 		redirect: 'follow',
 	})
 	if (!upstreamRes.ok) return null
@@ -199,7 +201,7 @@ async function proxyFragmentToResponse(req: Request, res: Response): Promise<voi
 	const t = typeof req.query.t === 'string' ? req.query.t.trim() : ''
 	if (t) upstream.searchParams.set('t', t)
 
-	const headers: Record<string, string> = { 'User-Agent': 'Beamio/1.0 (https://beamio.app)' }
+	const headers: Record<string, string> = { 'User-Agent': 'Beamio/1.0 (https://beamio.ca)' }
 	if (typeof req.headers.range === 'string') headers.Range = req.headers.range
 
 	const upstreamRes = await fetch(upstream.toString(), { headers, redirect: 'follow' })

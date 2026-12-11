@@ -2709,7 +2709,7 @@ const PayMeProcess = async () => {
 }
 
 
-const beamioApi = 'https://beamio.app'
+const beamioApi = 'https://beamio.ca'
 const searchUrl = `${beamioApi}/api/search-users`
 
 const searchUsername = async (keyward: string) => {

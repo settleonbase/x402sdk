@@ -7,6 +7,41 @@ import { resolveAaUserOpRelayChainFromRequest } from '../aaTransferRelayChain'
 import { join, resolve } from 'node:path'
 import fs from 'node:fs'
 import {logger} from '../logger'
+
+export function renderMerchantCardStripeOAuthCompletionHtml(params: {
+	status: 'success' | 'error'
+	cardAddress?: string
+	message: string
+}): string {
+	const payload = JSON.stringify({
+		type: 'beamio:merchant-card-stripe-oauth-complete',
+		status: params.status,
+		cardAddress: params.cardAddress ?? '',
+		message: params.message,
+	}).replace(/</g, '\\u003c')
+	const title = params.status === 'success' ? 'Stripe connected' : 'Stripe connection failed'
+	const fallbackUrl = 'https://biz.beamio.ca/biz/#/'
+	return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head>
+<body style="margin:0;background:#f5f7f9;color:#0f172a;font-family:system-ui,-apple-system,sans-serif">
+<main style="max-width:32rem;margin:12vh auto;padding:2rem;text-align:center">
+<h1 style="margin:0 0 .75rem;font-size:1.5rem">${title}</h1>
+<p style="margin:0 0 1.5rem;line-height:1.5">${params.message}</p>
+<a href="${fallbackUrl}" style="color:#fff;background:#635bff;border-radius:.75rem;padding:.7rem 1rem;text-decoration:none;font-weight:600">Return to Merchant OS</a>
+</main>
+<script>
+(() => {
+  const result = ${payload};
+  if (window.opener) {
+    window.opener.postMessage(result, 'https://biz.beamio.ca');
+    window.setTimeout(() => window.close(), 150);
+  }
+})();
+</script>
+</body>
+</html>`
+}
 import type { RequestOptions } from 'node:http'
 import {request} from 'node:http'
 import { inspect } from 'node:util'
@@ -2130,7 +2165,7 @@ function buildBusinessStartKetExplorerMetadata(tokenIdBigInt: bigint): JsonObjec
 			name,
 			description,
 			image: BUSINESS_START_KET_METADATA_IMAGE_URL,
-			externalUrl: 'https://beamio.app/app/',
+			externalUrl: 'https://beamio.ca/app/',
 			decimals: 0,
 			attributes: [
 				{ trait_type: 'asset_type', value: 'BUSINESS_START_KET' },
@@ -2150,7 +2185,7 @@ function buildBusinessStartKetContractMetadata(): JsonObject {
 			description:
 				'Business Starter Kit ERC-1155 on CoNET. Token #0 is the merchant card issuance certificate on Beamio.',
 			image: BUSINESS_START_KET_METADATA_IMAGE_URL,
-			externalUrl: 'https://beamio.app/app/',
+			externalUrl: 'https://beamio.ca/app/',
 			attributes: [
 				{ trait_type: 'asset_type', value: 'BUSINESS_START_KET' },
 				{ trait_type: 'contract', value: CONET_BUSINESS_START_KET },
@@ -2366,7 +2401,7 @@ const routing = ( router: Router ) => {
 	router.get('/manifest.json', (req, res) => {
 		const startUrl = (req.query.start_url as string) || req.get('Referer') || ''
 		const protocol = req.get('X-Forwarded-Proto') || req.protocol || 'https'
-		const host = req.get('Host') || 'beamio.app'
+		const host = req.get('Host') || 'beamio.ca'
 		const origin = `${protocol}://${host}`
 		const fallbackStartUrl = `${origin}/app/`
 		const url = startUrl && startUrl.startsWith('http') ? startUrl : fallbackStartUrl
@@ -8153,7 +8188,7 @@ const routing = ( router: Router ) => {
 		const params = new URLSearchParams({ model: 'flux' })
 		if (key) params.set('key', key)
 		const url = `${baseUrl}?${params.toString()}`
-		const headers: Record<string, string> = { 'User-Agent': 'Beamio/1.0 (https://beamio.app)' }
+		const headers: Record<string, string> = { 'User-Agent': 'Beamio/1.0 (https://beamio.ca)' }
 		if (key) headers['Authorization'] = `Bearer ${key}`
 		try {
 			const ctrl = new AbortController()
@@ -11556,7 +11591,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 			amount: amountRaw,
 			currency: currencyRaw,
 			acceptTokens: 'USDC',
-			paymentUrl: `https://beamio.app/Vouchers?Amount=${encodeURIComponent(amountRaw)}&currency=USDC&acceptTokens=USDC&to=${encodeURIComponent(to)}`,
+			paymentUrl: `https://beamio.ca/Vouchers?Amount=${encodeURIComponent(amountRaw)}&currency=USDC&acceptTokens=USDC&to=${encodeURIComponent(to)}`,
 		}).end()
 	})
 
@@ -14458,37 +14493,10 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 			cardAddress?: string
 			message: string
 		}) => {
-			const payload = JSON.stringify({
-				type: 'beamio:merchant-card-stripe-oauth-complete',
-				status: params.status,
-				cardAddress: params.cardAddress ?? '',
-				message: params.message,
-			}).replace(/</g, '\\u003c')
-			const title = params.status === 'success' ? 'Stripe connected' : 'Stripe connection failed'
-			const fallbackUrl = 'https://biz.beamio.app/biz/#/'
 			return res
 				.status(params.status === 'success' ? 200 : 400)
 				.type('html')
-				.send(`<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title></head>
-<body style="margin:0;background:#f5f7f9;color:#0f172a;font-family:system-ui,-apple-system,sans-serif">
-<main style="max-width:32rem;margin:12vh auto;padding:2rem;text-align:center">
-<h1 style="margin:0 0 .75rem;font-size:1.5rem">${title}</h1>
-<p style="margin:0 0 1.5rem;line-height:1.5">${params.message}</p>
-<a href="${fallbackUrl}" style="color:#fff;background:#635bff;border-radius:.75rem;padding:.7rem 1rem;text-decoration:none;font-weight:600">Return to Merchant OS</a>
-</main>
-<script>
-(() => {
-  const result = ${payload};
-  if (window.opener) {
-    window.opener.postMessage(result, 'https://biz.beamio.app');
-    window.setTimeout(() => window.close(), 150);
-  }
-})();
-</script>
-</body>
-</html>`)
+				.send(renderMerchantCardStripeOAuthCompletionHtml(params))
 		}
 		if (error) {
 			return sendOAuthCompletionPage({
@@ -14989,7 +14997,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 		// WhatsApp/Meta cache by the pasted URL. Links without `v=` that once failed to fetch
 		// `/og/s/` stick as title-only forever — 302 onto a layout-stable `v=` forces re-key.
 		if (targetRaw && !hasBust) {
-			const redirect = new URL('https://beamio.app/app-download')
+			const redirect = new URL('https://beamio.ca/app-download')
 			redirect.searchParams.set('target', targetRaw)
 			redirect.searchParams.set('v', layoutAppDownloadCacheBust())
 			res.setHeader('Cache-Control', 'no-store')

@@ -72,6 +72,7 @@ export const LONGDHANG_OLD_BASE_CARD_DEPLOY_BLOCK = 46_475_352
 const DEFAULT_BASE_LOG_CHUNK = 15_000
 const DEFAULT_MAX_RUN_ITEMS = 25
 const CARD_METADATA_BASE_URI = 'https://beamio.app/api/metadata/0x'
+const CARD_METADATA_FETCH_BASE_URI = 'https://beamio.ca/api/metadata/0x'
 const ZERO_INPUT_HASH = ethers.ZeroHash as `0x${string}`
 
 const ERC1155_TRANSFER_ABI = new ethers.Interface([
@@ -409,7 +410,7 @@ function metadataFilePathForCard0(cardAddress: string): { dir: string; path: str
 
 async function fetchOldCardMetadataFromApi(): Promise<Record<string, unknown> | null> {
 	const token0 = '0'.repeat(64)
-	const url = `${CARD_METADATA_BASE_URI}${ethers.getAddress(LONGDHANG_OLD_BASE_CARD).slice(2).toLowerCase()}${token0}.json`
+	const url = `${CARD_METADATA_FETCH_BASE_URI}${ethers.getAddress(LONGDHANG_OLD_BASE_CARD).slice(2).toLowerCase()}${token0}.json`
 	try {
 		const res = await fetch(url)
 		if (!res.ok) return null

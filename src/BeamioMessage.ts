@@ -8,7 +8,7 @@ import conetPGPABI from "./ABI/conetPGP.json"
   
 
 
-const beamioApi = 'https://beamio.app'
+const beamioApi = 'https://beamio.ca'
 
 const conetDepinProvider = new ethers.JsonRpcProvider('https://publicrpc.conet.network')
 const searchUrl = `${beamioApi}/api/search-users`

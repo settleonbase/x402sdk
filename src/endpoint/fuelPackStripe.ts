@@ -308,7 +308,7 @@ function getFuelPackStripeReturnBase(): string {
 		(typeof process !== 'undefined' && process.env?.FUEL_PACK_STRIPE_RETURN_BASE?.trim()) ||
 		(typeof process !== 'undefined' && process.env?.MERCHANT_KIT_STRIPE_RETURN_BASE?.trim()) ||
 		''
-	return env.replace(/\/$/, '') || 'https://beamio.app/biz'
+	return env.replace(/\/$/, '') || 'https://biz.beamio.ca/biz'
 }
 
 export function fuelPackStripeSuccessUrl(): string {

@@ -5,6 +5,7 @@
  */
 import Stripe from 'stripe'
 import { masterSetup } from '../util'
+import { logger } from '../logger'
 
 export function getStripeBeamioSecretKey(): string {
 	const setup = masterSetup as { StripeBeamio?: string }
@@ -53,11 +54,20 @@ export function getStripeBeamioPublishableKey(): string {
 
 export function getStripeConnectRedirectUri(): string {
 	const setup = masterSetup as { StripeConnectRedirectUri?: string; stripeConnectRedirectUri?: string }
-	return (
+	const redirectUri = (
 		(typeof process !== 'undefined' && process.env?.STRIPE_CONNECT_REDIRECT_URI?.trim()) ||
 		setup.StripeConnectRedirectUri?.trim() ||
-		'https://beamio.app/api/merchantCardStripe/oauth/callback'
+		'https://beamio.ca/api/merchantCardStripe/oauth/callback'
 	)
+	try {
+		const host = new URL(redirectUri).hostname.toLowerCase()
+		if (host !== 'beamio.ca' && !host.endsWith('.beamio.ca')) {
+			logger(`[stripeBeamio] Stripe Connect redirect uses non-Beamio.ca host: ${host}`)
+		}
+	} catch {
+		// Preserve the configured value; downstream Stripe validation reports invalid URIs.
+	}
+	return redirectUri
 }
 
 export function getStripeBeamioClient(): Stripe | null {
