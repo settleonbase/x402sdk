@@ -1,5 +1,6 @@
 import dns from 'node:dns/promises'
 import net from 'node:net'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { Request, Response } from 'express'
 import Colors from 'colors/safe'
 import sharp from 'sharp'
@@ -7,12 +8,11 @@ import { logger } from '../logger'
 import { normalizeOnboardingCountryCode } from '../onboardingCountries'
 import {
 	parseOnboardingLookupFiles,
-	summarizeOnboardingLookupFiles,
 	type ParsedOnboardingLookupFile,
 } from './onboardingLookupFiles'
 import { isStealthChallengeHtml, STEALTH_BROWSER_UA } from './stealthBrowserChallenge'
 import { fetchHtmlViaStealthBrowser } from './stealthBrowserClient'
-import { OPENAI_LIGHT_MODEL, OPENAI_SEARCH_MODEL, onboardingOpenAiClient, parseOpenAiCandidatesText, withOpenAiBudget, withOpenAiClient, type OpenAiContentPart, type OpenAiResult } from './openAiClient'
+import { OPENAI_LIGHT_MODEL, OPENAI_SEARCH_MODEL, OPENAI_SEARCH_MAX_TOOL_CALLS, OPENAI_SEARCH_REASONING_EFFORT, getRemainingOpenAiBudgetMs, onboardingOpenAiClient, parseOpenAiCandidatesText, withOpenAiBudget, withOpenAiClient, type OpenAiContentPart, type OpenAiReasoningEffort, type OpenAiResult, type OpenAiStage, type OpenAiStageMetric } from './openAiClient'
 
 const CHANNELS = ['physical', 'digital', 'app'] as const
 const PHYSICAL_CATS = [
@@ -113,6 +113,43 @@ const VISIBLE_TOTAL = 12_000
 const MAX_NAME_SITES = 3
 const MAX_EXTRA_LANG_URL = 2
 const MAX_EXTRA_LANG_NAME = 1
+
+export const LOOKUP_TOTAL_BUDGET_MS = 55_000 // must be <= nginx proxy_read_timeout - 5s
+export const CARD_SETUP_TOTAL_BUDGET_MS = 45_000
+export const DISCOVER_SEARCH_TIMEOUT_MS = 30_000
+export const DISCOVER_FALLBACK_TIMEOUT_MS = 10_000
+export const DISCOVER_STRUCTURE_TIMEOUT_MS = 12_000
+export const ANALYZE_TIMEOUT_MS = 15_000
+export const ANALYZE_KNOWN_TIMEOUT_MS = 12_000
+export const ATTACHMENTS_TIMEOUT_MS = 25_000
+export const CARD_SETUP_AI_TIMEOUT_MS = 15_000
+export const MIN_SCRAPE_RESERVE_MS = 10_000
+export const MIN_FALLBACK_BUDGET_MS = 10_000
+export const MIN_STEALTH_BUDGET_MS = 20_000
+export const MIN_AI_CALL_BUDGET_MS = 3_000
+
+export function shouldUseNoSearchFallback(query: string, timedOut: boolean, remainingMs: number): boolean {
+	return timedOut && !looksLikeOpaqueListingPageUrl(query) && remainingMs >= MIN_FALLBACK_BUDGET_MS
+}
+
+export function budgetedScrapeTimeout(maxTimeoutMs: number, remainingMs: number | undefined, reserveMs = MIN_SCRAPE_RESERVE_MS): number {
+	return remainingMs === undefined ? maxTimeoutMs : Math.max(0, Math.min(maxTimeoutMs, remainingMs - reserveMs))
+}
+
+type LookupObservation = { startedAt: number; aiCalls: number; scrapeMs: number; fallbackUsed: boolean; candidates: number; result: string; mode: string }
+const lookupObservation = new AsyncLocalStorage<LookupObservation>()
+
+function recordAiMetric(_metric: OpenAiStageMetric): void {
+	const observation = lookupObservation.getStore()
+	if (observation) observation.aiCalls += 1
+}
+
+function emitLookupSummary(res: Response): void {
+	const observation = lookupObservation.getStore()
+	if (!observation || (res as Response & { __aiSummaryLogged?: boolean }).__aiSummaryLogged) return
+	;(res as Response & { __aiSummaryLogged?: boolean }).__aiSummaryLogged = true
+	logger(`[onboardingBusinessLookup] ai_summary mode=${observation.mode} totalMs=${Date.now() - observation.startedAt} aiCalls=${observation.aiCalls} scrapeMs=${observation.scrapeMs} fallbackUsed=${observation.fallbackUsed} candidates=${observation.candidates} result=${observation.result}`)
+}
 
 export function createFixedWindowRateLimiter(max: number, windowMs: number): (key: string, now?: number) => boolean {
 	const byKey = new Map<string, { windowStart: number; count: number }>()
@@ -1755,7 +1792,10 @@ async function scrapeWebsiteBranding(website: string): Promise<{
 	const start = parsePublicHttpUrl(website)
 	if (!start || start.protocol !== 'https:') return { images: [], themeColors: [] }
 	for (const u of websiteFetchStarts(start)) {
-		const fetched = await fetchHtmlSafe(u, MAX_REDIRECTS, apexHost(u.hostname))
+		const remaining = getRemainingOpenAiBudgetMs()
+		const timeoutMs = budgetedScrapeTimeout(FETCH_TIMEOUT_MS, remaining, CARD_SETUP_AI_TIMEOUT_MS)
+		if (timeoutMs < 2_000) break
+		const fetched = await fetchHtmlSafe(u, MAX_REDIRECTS, apexHost(u.hostname), { timeoutMs, allowStealth: false })
 		if (fetched) return extractPageBranding(fetched.html, fetched.url)
 	}
 	return { images: [], themeColors: [] }
@@ -1858,9 +1898,15 @@ async function fetchViaStealthIfAllowed(
 	start: URL,
 	stayApex: string,
 	allowStealth: boolean,
+	remainingBudgetMs: number | undefined,
 ): Promise<{ url: string; html: string; contentLang: string } | null> {
 	if (!allowStealth) return null
-	const got = await fetchHtmlViaStealthBrowser(start.toString())
+	if (remainingBudgetMs !== undefined && remainingBudgetMs < MIN_STEALTH_BUDGET_MS) return null
+	const timeoutMs = budgetedScrapeTimeout(40_000, remainingBudgetMs, Math.max(MIN_SCRAPE_RESERVE_MS, CARD_SETUP_AI_TIMEOUT_MS))
+	if (timeoutMs <= 0) return null
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs) })
+	const got = await Promise.race([fetchHtmlViaStealthBrowser(start.toString()), timeout]).finally(() => { if (timer) clearTimeout(timer) })
 	if (!got?.html) return null
 	let final: URL
 	try {
@@ -1881,14 +1927,18 @@ async function fetchHtmlSafe(
 	start: URL,
 	hopsLeft: number,
 	stayApex = '',
-	opts?: { allowStealth?: boolean },
+	opts?: { allowStealth?: boolean; timeoutMs?: number },
 ): Promise<{ url: string; html: string; contentLang: string } | null> {
 	if (hopsLeft < 0) return null
 	const apex = stayApex || apexHost(start.hostname)
 	if (!(await assertPublicHost(start))) return null
-	const allowStealth = opts?.allowStealth !== false
+	const budgetRemaining = getRemainingOpenAiBudgetMs()
+	const timeoutMs = budgetedScrapeTimeout(Math.min(FETCH_TIMEOUT_MS, opts?.timeoutMs ?? FETCH_TIMEOUT_MS), budgetRemaining)
+	if (timeoutMs < 2_000) return null
+	const allowStealth = opts?.allowStealth !== false &&
+		(budgetRemaining === undefined || budgetRemaining >= MIN_STEALTH_BUDGET_MS)
 	const ac = new AbortController()
-	const timer = setTimeout(() => ac.abort(), FETCH_TIMEOUT_MS)
+	const timer = setTimeout(() => ac.abort(), timeoutMs)
 	let escalate = false
 	try {
 		const res = await fetch(start.toString(), {
@@ -1940,12 +1990,15 @@ async function fetchHtmlSafe(
 		clearTimeout(timer)
 	}
 	if (!escalate) return null
-	return fetchViaStealthIfAllowed(start, apex, allowStealth)
+	return fetchViaStealthIfAllowed(start, apex, allowStealth, getRemainingOpenAiBudgetMs())
 }
 
 async function collectPageSources(start: URL, maxExtraLang: number): Promise<PageSource[]> {
 	const stay = apexHost(start.hostname)
-	const fetched = await fetchHtmlSafe(start, MAX_REDIRECTS, stay)
+	const remaining = getRemainingOpenAiBudgetMs()
+	const timeoutMs = budgetedScrapeTimeout(FETCH_TIMEOUT_MS, remaining)
+	if (timeoutMs < 2_000) return []
+	const fetched = await fetchHtmlSafe(start, MAX_REDIRECTS, stay, { timeoutMs })
 	if (!fetched) return []
 	const primary = htmlToPageSource(
 		fetched.html,
@@ -1956,7 +2009,11 @@ async function collectPageSources(start: URL, maxExtraLang: number): Promise<Pag
 	if (isUnusableScrapeSource(primary)) return []
 	const extras = pickAlternateLangUrls(fetched.html, fetched.url, maxExtraLang)
 	const extraPages = await Promise.all(
-		extras.map((u) => fetchHtmlSafe(u, MAX_REDIRECTS, stay, { allowStealth: false })),
+		extras.map((u) => {
+			const left = getRemainingOpenAiBudgetMs()
+			const pageTimeout = budgetedScrapeTimeout(FETCH_TIMEOUT_MS, left)
+			return pageTimeout < 2_000 ? Promise.resolve(null) : fetchHtmlSafe(u, MAX_REDIRECTS, stay, { allowStealth: false, timeoutMs: pageTimeout })
+		}),
 	)
 	const sources = [primary]
 	let used = primary.visibleText.length
@@ -1973,10 +2030,19 @@ async function collectPageSources(start: URL, maxExtraLang: number): Promise<Pag
 }
 
 async function collectWebsitePageSources(start: URL, maxExtraLang: number): Promise<PageSource[]> {
+	const startedAt = Date.now()
 	for (const u of websiteFetchStarts(start)) {
+		const remaining = getRemainingOpenAiBudgetMs()
+		if (remaining !== undefined && remaining < MIN_SCRAPE_RESERVE_MS + 2_000) break
 		const pages = await collectPageSources(u, maxExtraLang)
-		if (pages.length) return pages.filter((s) => !isUnusableScrapeSource(s))
+		if (pages.length) {
+			const observation = lookupObservation.getStore()
+			if (observation) observation.scrapeMs += Date.now() - startedAt
+			return pages.filter((s) => !isUnusableScrapeSource(s))
+		}
 	}
+	const observation = lookupObservation.getStore()
+	if (observation) observation.scrapeMs += Date.now() - startedAt
 	return []
 }
 
@@ -2300,13 +2366,13 @@ function compactSources(sources: PageSource[]): unknown[] {
 	}))
 }
 
-type AiJsonResult = { status: 'no_key' } | { status: 'failed' } | { status: 'ok'; items: unknown[] }
-type AiTextResult = { status: 'no_key' } | { status: 'failed' } | { status: 'ok'; text: string }
-type AiObjectResult = { status: 'ok'; value: Record<string, unknown> } | { status: 'no_key' } | { status: 'failed' }
+type AiJsonResult = { status: 'no_key' } | { status: 'failed'; timedOut?: boolean; outcome: string } | { status: 'ok'; items: unknown[] }
+type AiTextResult = { status: 'no_key' } | { status: 'failed'; timedOut?: boolean; outcome: string } | { status: 'ok'; text: string }
+type AiObjectResult = { status: 'ok'; value: Record<string, unknown> } | { status: 'no_key' } | { status: 'failed'; timedOut?: boolean; outcome: string }
 
 function logOpenAiFailure(scope: string, result: OpenAiResult): void {
 	if (result.status === 'failed') {
-		logger(Colors.yellow(`[${scope}] OpenAI request failed:`), result.statusCode ?? '-', result.code ?? '-', result.error)
+		logger(Colors.yellow(`[${scope}] OpenAI request failed:`), result.statusCode ?? '-', result.code ?? '-', result.outcome)
 	}
 }
 
@@ -2314,7 +2380,7 @@ async function openAiJson(
 	prompt: string,
 	schemaName: string,
 	schema: typeof LOOKUP_SCHEMA | typeof DISCOVER_SCHEMA | typeof CARD_SETUP_SCHEMA,
-	options: { timeoutMs: number; scope: string; content?: OpenAiContentPart[]; model?: string },
+	options: { timeoutMs: number; scope: string; content?: OpenAiContentPart[]; model?: string; stage?: OpenAiStage; reasoningEffort?: OpenAiReasoningEffort; maxToolCalls?: number },
 ): Promise<AiJsonResult> {
 	const result = await onboardingOpenAiClient.generateJson({
 		prompt,
@@ -2323,11 +2389,16 @@ async function openAiJson(
 		model: options.model ?? OPENAI_LIGHT_MODEL,
 		timeoutMs: options.timeoutMs,
 		content: options.content,
+		stage: options.stage,
+		scope: options.scope as OpenAiStageMetric['scope'],
+		reasoningEffort: options.reasoningEffort,
+		maxToolCalls: options.maxToolCalls,
+		onMetric: recordAiMetric,
 	})
 	if (result.status !== 'ok') {
 		logOpenAiFailure(options.scope, result)
 		if (result.status === 'no_key') logger(Colors.yellow(`[${options.scope}] OPENAI_API_KEY not configured`))
-		return result
+		return result.status === 'failed' ? { status: 'failed', timedOut: result.timedOut, outcome: result.outcome } : result
 	}
 	const items = parseOpenAiCandidatesText(result.text)
 	if (items === null) {
@@ -2341,7 +2412,7 @@ async function openAiObject(
 	prompt: string,
 	schemaName: string,
 	schema: typeof CARD_SETUP_SCHEMA,
-	options: { timeoutMs: number; scope: string },
+	options: { timeoutMs: number; scope: string; stage?: OpenAiStage },
 ): Promise<AiObjectResult> {
 	const result = await onboardingOpenAiClient.generateJson({
 		prompt,
@@ -2349,11 +2420,14 @@ async function openAiObject(
 		schema,
 		model: OPENAI_LIGHT_MODEL,
 		timeoutMs: options.timeoutMs,
+		stage: options.stage ?? 'card_setup',
+		scope: options.scope as OpenAiStageMetric['scope'],
+		onMetric: recordAiMetric,
 	})
 	if (result.status !== 'ok') {
 		logOpenAiFailure(options.scope, result)
 		if (result.status === 'no_key') logger(Colors.yellow(`[${options.scope}] OPENAI_API_KEY not configured`))
-		return result
+		return result.status === 'failed' ? { status: 'failed', timedOut: result.timedOut, outcome: result.outcome } : result
 	}
 	if (!result.text) return { status: 'ok', value: {} }
 	try {
@@ -2367,17 +2441,22 @@ async function openAiObject(
 	}
 }
 
-async function openAiText(prompt: string, options: { timeoutMs: number; scope: string; search?: boolean }): Promise<AiTextResult> {
+async function openAiText(prompt: string, options: { timeoutMs: number; scope: string; search?: boolean; stage?: OpenAiStage; reasoningEffort?: OpenAiReasoningEffort; maxToolCalls?: number }): Promise<AiTextResult> {
 	const result = await onboardingOpenAiClient.generateText({
 		prompt,
 		model: options.search ? OPENAI_SEARCH_MODEL : OPENAI_LIGHT_MODEL,
 		timeoutMs: options.timeoutMs,
 		search: options.search,
+		stage: options.stage ?? 'discover_search',
+		scope: options.scope as OpenAiStageMetric['scope'],
+		reasoningEffort: options.reasoningEffort,
+		maxToolCalls: options.maxToolCalls,
+		onMetric: recordAiMetric,
 	})
 	if (result.status !== 'ok') {
 		logOpenAiFailure(options.scope, result)
 		if (result.status === 'no_key') logger(Colors.yellow(`[${options.scope}] OPENAI_API_KEY not configured`))
-		return result
+		return result.status === 'failed' ? { status: 'failed', timedOut: result.timedOut, outcome: result.outcome } : result
 	}
 	return { status: 'ok', text: clip(result.text, 24_000) }
 }
@@ -2421,23 +2500,20 @@ Rules:
 - brandColor: #RRGGBB. If scraped theme colors are listed, you MUST copy one of those exact values. If none were scraped, you may infer a public brand color for THIS named venue.
 - discoverCopy: English, 1–2 sentences for Discover, at most ${CARD_SETUP_DISCOVER_COPY_MAX} characters. Do not invent Canada or a city from cuisine words.
 - ${CUISINE_NOT_LOCATION_RULE}`
-	return openAiObject(prompt, 'card_setup', CARD_SETUP_SCHEMA, { timeoutMs: 15_000, scope: 'onboardingBusinessCardSetup' })
+	return openAiObject(prompt, 'card_setup', CARD_SETUP_SCHEMA, { timeoutMs: CARD_SETUP_AI_TIMEOUT_MS, scope: 'onboardingBusinessCardSetup', stage: 'card_setup' })
 }
 
 function discoverBusinessesSearchPrompt(query: string): string {
 	const zbjListing = /(?:^|\/\/)(?:www\.)?zbj\.com\/fw\/\d+/i.test(query)
-	return `Research the public business identity behind this onboarding query.
+	return `Find the real public business matching this query. Use web search and return concise plain text with up to five candidates, each with name, official HTTPS website if clearly verified, location only if supported, and source URL. Do not invent facts. Never return the marketplace as the merchant.
 Query: ${JSON.stringify(query)}
-Use web search. Do not rely on memory and do not stop at the marketplace title.
-Find the actual merchant, seller, service team, or company associated with the exact listing.
-Return plain text evidence, not JSON. Include:
-- the exact seller/company name as published;
-- Chinese name and an English transliteration if available;
-- official website, only when a result clearly belongs to that company;
-- city/province/country only when supported;
-- the exact source URLs and short quoted evidence for every identity claim.
-If sources disagree, describe the conflict and rank the strongest source.
-${zbjListing ? 'This is an opaque ZBJ /fw/{id} listing. Search the full URL, the numeric listing id, and quoted seller/provider terms. The ZBJ marketplace name and generic service category are not the seller.' : ''}`
+${zbjListing ? 'This is an opaque ZBJ listing; identify its seller, not the marketplace or generic service title.' : ''}`
+}
+
+function discoverBusinessesNoSearchFallbackPrompt(query: string): string {
+	return `Without web search, return JSON candidates only for a highly familiar public business that confidently matches this query. Never guess an official website or address. If uncertain, ambiguous, or fictional, return {"candidates":[]}.
+Query: ${JSON.stringify(query)}
+Return the required candidate schema and no additional text.`
 }
 
 function discoverBusinessesPrompt(query: string, groundedEvidence: string): string {
@@ -2468,18 +2544,44 @@ ${zbjListing ? `This is an opaque ZBJ service listing URL. Identify the seller/p
 
 async function askOpenAiDiscover(
 	query: string,
-): Promise<{ failed: boolean; list: DiscoveredBusiness[] }> {
+	observation: LookupObservation | undefined = lookupObservation.getStore(),
+): Promise<{ failed: boolean; list: DiscoveredBusiness[]; fallbackUsed: boolean }> {
 	const grounded = await openAiText(discoverBusinessesSearchPrompt(query), {
-		timeoutMs: 25_000,
+		timeoutMs: DISCOVER_SEARCH_TIMEOUT_MS,
 		scope: 'onboardingBusinessLookup',
 		search: true,
+		stage: 'discover_search',
+		reasoningEffort: OPENAI_SEARCH_REASONING_EFFORT,
+		maxToolCalls: OPENAI_SEARCH_MAX_TOOL_CALLS,
 	})
-	if (grounded.status !== 'ok') return { failed: true, list: [] }
+	if (grounded.status !== 'ok') {
+		const remaining = getRemainingOpenAiBudgetMs() ?? 0
+		const canFallback = grounded.status === 'failed' && shouldUseNoSearchFallback(query, grounded.timedOut === true, remaining)
+		if (!canFallback) return { failed: true, list: [], fallbackUsed: false }
+		const fallback = await openAiJson(discoverBusinessesNoSearchFallbackPrompt(query), 'discover_businesses', DISCOVER_SCHEMA, {
+			timeoutMs: DISCOVER_FALLBACK_TIMEOUT_MS,
+			scope: 'onboardingBusinessLookup',
+			model: OPENAI_LIGHT_MODEL,
+			stage: 'discover_fallback_no_search',
+		})
+		const out: DiscoveredBusiness[] = []
+		if (fallback.status === 'ok') {
+			for (const item of fallback.items) {
+				const parsed = parseDiscoveredBusiness(item)
+				if (parsed && !looksLikeNonVenueListingLabel(parsed.name, query)) out.push(parsed)
+				if (out.length >= MAX_CANDIDATES) break
+			}
+		}
+		const fallbackUsed = true
+		if (observation) observation.fallbackUsed = fallbackUsed
+		return out.length ? { failed: false, list: out, fallbackUsed } : { failed: true, list: [], fallbackUsed }
+	}
 	const result = await openAiJson(discoverBusinessesPrompt(query, grounded.text), 'discover_businesses', DISCOVER_SCHEMA, {
-		timeoutMs: 15_000,
+		timeoutMs: DISCOVER_STRUCTURE_TIMEOUT_MS,
 		scope: 'onboardingBusinessLookup',
+		stage: 'discover_structure',
 	})
-	if (result.status !== 'ok') return { failed: true, list: [] }
+	if (result.status !== 'ok') return { failed: true, list: [], fallbackUsed: false }
 	const out: DiscoveredBusiness[] = []
 	for (const item of result.items) {
 		const parsed = parseDiscoveredBusiness(item)
@@ -2491,7 +2593,7 @@ async function askOpenAiDiscover(
 		out.push(parsed)
 		if (out.length >= MAX_CANDIDATES) break
 	}
-	return { failed: false, list: out }
+	return { failed: false, list: out, fallbackUsed: false }
 }
 
 async function askOpenAiAnalyze(
@@ -2500,6 +2602,7 @@ async function askOpenAiAnalyze(
 	fallbackWebsite: string,
 ): Promise<{ failed: boolean; list: OnboardingBusinessLookupCandidate[] }> {
 	if (!sources.length) return { failed: false, list: [] }
+	if ((getRemainingOpenAiBudgetMs() ?? MIN_AI_CALL_BUDGET_MS) < MIN_AI_CALL_BUDGET_MS) return { failed: true, list: [] }
 	const prompt = `You help Beamio Merchant OS onboarding. Analyze the scraped public pages (they may be Chinese, Japanese, German, or another language) and return JSON candidates for a merchant to review.
 
 Query: ${JSON.stringify(query)}
@@ -2529,8 +2632,9 @@ Rules:
 - Never use an empty string for channelKind, orgType, or country. Use "unknown" instead.`
 
 	const result = await openAiJson(prompt, 'onboarding_business_lookup', LOOKUP_SCHEMA, {
-		timeoutMs: 15_000,
+		timeoutMs: ANALYZE_TIMEOUT_MS,
 		scope: 'onboardingBusinessLookup',
+		stage: 'analyze_sources',
 	})
 	if (result.status !== 'ok') return { failed: true, list: [] }
 	const out: OnboardingBusinessLookupCandidate[] = []
@@ -2547,6 +2651,7 @@ async function askOpenAiAnalyzeAttachments(
 	sources: PageSource[],
 	fallbackWebsite: string,
 ): Promise<{ failed: boolean; list: OnboardingBusinessLookupCandidate[] }> {
+	if ((getRemainingOpenAiBudgetMs() ?? MIN_AI_CALL_BUDGET_MS) < MIN_AI_CALL_BUDGET_MS) return { failed: true, list: [] }
 	const extraParts = await buildOpenAiAttachmentParts(files)
 	const prompt = `You help Beamio Merchant OS onboarding. The merchant attached files (menu, flyer, PDF, photo of a storefront or business card) and may have typed a query. Extract real businesses from the attachments and any scraped pages.
 
@@ -2575,8 +2680,9 @@ Rules:
 - Never use an empty string for channelKind, orgType, or country. Use "unknown" instead.`
 
 	const result = await openAiJson(prompt, 'onboarding_business_lookup', LOOKUP_SCHEMA, {
-		timeoutMs: 25_000,
+		timeoutMs: ATTACHMENTS_TIMEOUT_MS,
 		scope: 'onboardingBusinessLookup',
+		stage: 'analyze_attachments',
 		content: extraParts,
 	})
 	if (result.status !== 'ok') return { failed: true, list: [] }
@@ -2613,6 +2719,7 @@ async function askOpenAiAnalyzeKnownBusinesses(
 	discovered: DiscoveredBusiness[],
 ): Promise<{ failed: boolean; list: OnboardingBusinessLookupCandidate[] }> {
 	if (!discovered.length) return { failed: false, list: [] }
+	if ((getRemainingOpenAiBudgetMs() ?? MIN_AI_CALL_BUDGET_MS) < MIN_AI_CALL_BUDGET_MS) return { failed: true, list: [] }
 	const prompt = `You help Beamio Merchant OS onboarding. These public businesses were found by name, but there is no scraped website text. Use widely known public facts about EACH listed business (the kind of shop it is) to fill English onboarding fields.
 
 Query: ${JSON.stringify(query)}
@@ -2639,8 +2746,9 @@ Rules:
 - Never use an empty string for channelKind, orgType, or country. Use "unknown" instead when you truly cannot tell.`
 
 	const result = await openAiJson(prompt, 'onboarding_business_lookup', LOOKUP_SCHEMA, {
-		timeoutMs: 15_000,
+		timeoutMs: ANALYZE_KNOWN_TIMEOUT_MS,
 		scope: 'onboardingBusinessLookup',
+		stage: 'analyze_known',
 	})
 	if (result.status !== 'ok') return { failed: true, list: [] }
 	const out: OnboardingBusinessLookupCandidate[] = []
@@ -3035,11 +3143,7 @@ async function handleAttachmentLookup(
 		analyzed = overlayScrapedVenueForWebsiteQuery(overlayQuery, sources, analyzed)
 	}
 
-	logger(
-		Colors.cyan('[onboardingBusinessLookup] attach sources='),
-		String(sources.length),
-		sources.map((s) => `${clip(s.lang || '?', 12)} ${clip(s.title, 40)}`).join(' | '),
-	)
+	logger(`[onboardingBusinessLookup] attachment sources=${sources.length}`)
 
 	if (analyzed.length) {
 		res.json({
@@ -3096,7 +3200,8 @@ async function handleOnboardingBusinessLookupRequest(req: Request, res: Response
 		res.status(400).json({ ok: false, error: 'query_required' })
 		return
 	}
-	logger(Colors.cyan('[onboardingBusinessLookup]'), clip(query, 80), summarizeOnboardingLookupFiles(files), ip)
+	const observation = lookupObservation.getStore()
+	if (observation) observation.mode = files.length ? 'attachments' : looksLikeWebsiteQuery(query) ? 'url' : 'name'
 	if (files.length) {
 		await handleAttachmentLookup(query, files, res)
 		return
@@ -3124,11 +3229,7 @@ async function handleOnboardingBusinessLookupRequest(req: Request, res: Response
 	const sites = uniqueSourceWebsites(sources)
 	singleSiteFallback = sites.length === 1 ? sites[0] : ''
 
-	logger(
-		Colors.cyan('[onboardingBusinessLookup] sources='),
-		String(sources.length),
-		sources.map((s) => `${clip(s.lang || '?', 12)} ${clip(s.title, 40)}`).join(' | '),
-	)
+	logger(`[onboardingBusinessLookup] sources=${sources.length}`)
 
 	let analyzed: OnboardingBusinessLookupCandidate[] = []
 	let analyzeFailed = false
@@ -3169,13 +3270,7 @@ async function handleOnboardingBusinessLookupRequest(req: Request, res: Response
 			const knowledge = await askOpenAiAnalyzeKnownBusinesses(query, discovered)
 			knownFailed = knowledge.failed
 			known = mergeKnownOntoDiscovered(discovered, knowledge.list)
-			logger(
-				Colors.cyan('[onboardingBusinessLookup] knowledge='),
-				String(known.length),
-				known
-					.map((c) => `${clip(c.name, 32)} ${c.channelKind || '-'} ${c.category || '-'}`)
-					.join(' | '),
-			)
+			logger(`[onboardingBusinessLookup] knowledge=${known.length}`)
 		} catch (e) {
 			knownFailed = true
 			logger(Colors.yellow('[onboardingBusinessLookup] OpenAI knowledge completion failed'))
@@ -3240,7 +3335,6 @@ async function handleOnboardingBusinessCardSetupRequest(req: Request, res: Respo
 	const country = normalizeOnboardingCountryCode(String(body.country ?? ''))
 	const city = clip(String(body.city ?? ''), 80)
 
-	logger(Colors.cyan('[onboardingBusinessCardSetup]'), clip(name, 80), website || '-', ip)
 
 	let scraped: { images: ScrapedBrandingImage[]; themeColors: string[] } = {
 		images: [],
@@ -3250,7 +3344,7 @@ async function handleOnboardingBusinessCardSetupRequest(req: Request, res: Respo
 		try {
 			scraped = await scrapeWebsiteBranding(website)
 		} catch (e) {
-			logger(Colors.yellow('[onboardingBusinessCardSetup] scrape:'), (e as Error)?.message ?? e)
+			logger(Colors.yellow('[onboardingBusinessCardSetup] scrape failed'))
 		}
 		scraped = {
 			images: demoteUnmatchedLogos(scraped.images, name, website),
@@ -3284,7 +3378,7 @@ async function handleOnboardingBusinessCardSetupRequest(req: Request, res: Respo
 		})
 	} catch (e) {
 		logger(Colors.yellow('[onboardingBusinessCardSetup] OpenAI request failed'))
-		aiResult = { status: 'failed' }
+		aiResult = { status: 'failed', outcome: 'upstream_error' }
 	}
 
 	const g = aiResult.status === 'ok' ? aiResult.value : {}
@@ -3341,9 +3435,20 @@ async function handleOnboardingBusinessCardSetupRequest(req: Request, res: Respo
 }
 
 export function onboardingBusinessLookupHandler(req: Request, res: Response): Promise<void> {
-	return withOpenAiBudget(45_000, () => handleOnboardingBusinessLookupRequest(req, res))
+	const observation: LookupObservation = { startedAt: Date.now(), aiCalls: 0, scrapeMs: 0, fallbackUsed: false, candidates: 0, result: 'unknown', mode: 'name' }
+	return lookupObservation.run(observation, async () => {
+		const originalJson = res.json.bind(res)
+		res.json = ((body: unknown) => {
+			const value = body as { ok?: unknown; error?: unknown; candidates?: unknown }
+			observation.candidates = Array.isArray(value?.candidates) ? value.candidates.length : 0
+			observation.result = value?.ok === true ? 'ok' : typeof value?.error === 'string' ? value.error.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 40) : 'error'
+			emitLookupSummary(res)
+			return originalJson(body as never)
+		}) as Response['json']
+		await withOpenAiBudget(LOOKUP_TOTAL_BUDGET_MS, () => handleOnboardingBusinessLookupRequest(req, res))
+	})
 }
 
 export function onboardingBusinessCardSetupHandler(req: Request, res: Response): Promise<void> {
-	return withOpenAiBudget(45_000, () => handleOnboardingBusinessCardSetupRequest(req, res))
+	return withOpenAiBudget(CARD_SETUP_TOTAL_BUDGET_MS, () => handleOnboardingBusinessCardSetupRequest(req, res))
 }

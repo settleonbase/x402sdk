@@ -8,8 +8,10 @@ import { registerBeamioActionRoute } from './beamioActionRoute.js'
 import {
 	buildOpenAiAttachmentParts,
 	createFixedWindowRateLimiter,
+	budgetedScrapeTimeout,
 	pickAllowlistedImageUrl,
 	sanitizeCandidate,
+	shouldUseNoSearchFallback,
 	type OnboardingBusinessLookupCandidate,
 } from './onboardingBusinessLookup.js'
 import {
@@ -21,6 +23,8 @@ import {
 	OPENAI_API_BASE_URL,
 	OPENAI_LIGHT_MODEL,
 	OPENAI_SEARCH_MODEL,
+	OPENAI_SEARCH_MAX_TOOL_CALLS,
+	OPENAI_SEARCH_REASONING_EFFORT,
 	parseOpenAiCandidatesText,
 	withOpenAiBudget,
 	withOpenAiClient,
@@ -201,8 +205,9 @@ describe('OpenAI client request construction', () => {
 			const result = await client.generateText({ prompt: 'x', timeoutMs: 20_000 })
 			assert.equal(result.status, 'failed')
 			assert.equal(calls, 1)
-			assert.match(logged[0], /\[redacted\]/)
+			assert.match(logged[0], /ai_stage/)
 			assert.doesNotMatch(logged[0], /sk-test-REDACTME/)
+			if (result.status === 'failed') assert.match(result.error, /\[redacted\]/)
 		}
 	})
 
@@ -460,5 +465,179 @@ describe('injected production HTTP routes', () => {
 		} finally {
 			await server.close()
 		}
+	})
+})
+
+describe('B1 timeout budget and safe fallback', () => {
+	const discovered = { name: 'Synthetic Cafe', website: '', snippet: 'A cafe.', city: '', country: '', province: '' }
+	const timeoutError = () => { const error = new Error('Request timed out'); error.name = 'AbortError'; return error }
+
+	it('A1 applies the search effort and tool limit', async () => {
+		let request: OpenAiRequest | undefined
+		const client = createOpenAiClient({
+			getApiKey: () => 'sk-test-REDACTME',
+			createResponse: async (value) => { request = value; return { output_text: 'evidence' } },
+		})
+		await client.generateText({
+			prompt: 'synthetic query', model: OPENAI_SEARCH_MODEL, search: true, timeoutMs: 30_000,
+			reasoningEffort: OPENAI_SEARCH_REASONING_EFFORT, maxToolCalls: OPENAI_SEARCH_MAX_TOOL_CALLS,
+		})
+		assert.deepEqual(request?.reasoning, { effort: 'low' })
+		assert.equal(request?.max_tool_calls, 2)
+		assert.deepEqual(request?.tools, [{ type: 'web_search', search_context_size: 'low' }])
+	})
+
+	it('A2 caps the SDK timeout at the remaining total budget', async () => {
+		let timeout = 0
+		const client = createOpenAiClient({ getApiKey: () => 'synthetic', createResponse: async (_value, options) => { timeout = options.timeout; return { output_text: '' } } })
+		await withOpenAiBudget(80, () => client.generateText({ prompt: 'x', timeoutMs: 30_000 }))
+		assert.ok(timeout > 0 && timeout <= 80)
+	})
+
+	it('A3 reports exhausted budget without calling the transport', async () => {
+		let calls = 0
+		const client = createOpenAiClient({ getApiKey: () => 'synthetic', createResponse: async () => { calls++; return { output_text: '' } } })
+		const result = await withOpenAiBudget(0, () => client.generateText({ prompt: 'x', timeoutMs: 100 }))
+		assert.equal(calls, 0)
+		assert.equal(result.status, 'failed')
+		if (result.status === 'failed') assert.equal(result.outcome, 'budget_exhausted')
+	})
+
+	it('A4 clips scraping and skips low-budget scraping and completion while preserving discovered candidates', async () => {
+		assert.equal(budgetedScrapeTimeout(8_000, 18_000), 8_000)
+		assert.equal(budgetedScrapeTimeout(8_000, 12_000), 2_000)
+		assert.equal(budgetedScrapeTimeout(8_000, 9_999), 0)
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		const originalNow = Date.now
+		let offset = 0
+		try {
+			Date.now = () => originalNow() + offset
+			server.setResponse(async (request) => {
+				if (request.tools?.length) return 'verified evidence'
+				offset = 54_000
+				return JSON.stringify({ candidates: [discovered] })
+			})
+			const result = await server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' })
+			assert.equal(result.body.ok, true)
+			assert.equal((result.body.candidates as unknown[]).length, 1)
+			assert.equal(server.requests.length, 2)
+		} finally {
+			Date.now = originalNow
+			await server.close()
+		}
+	})
+
+	it('B1 recovers a known business after search timeout with one no-search fallback', async () => {
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		try {
+			server.setResponse(async (request) => {
+				if (request.tools?.length) throw timeoutError()
+				if (server.requests.length === 2) return JSON.stringify({ candidates: [discovered] })
+				return '{"candidates":[]}'
+			})
+			const result = await server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' })
+			assert.equal(result.body.ok, true)
+			assert.equal((result.body.candidates as unknown[]).length, 1)
+			assert.equal(server.requests.filter((request) => request.tools?.length).length, 1)
+			assert.equal(server.requests.length, 3)
+			assert.equal(server.requests[1].tools, undefined)
+			assert.equal(server.requests[1].model, OPENAI_LIGHT_MODEL)
+		} finally { await server.close() }
+	})
+
+	it('B2 returns ai_unavailable when the timeout fallback has no candidates', async () => {
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		try {
+			server.setResponse(async (request) => request.tools?.length ? Promise.reject(timeoutError()) : '{"candidates":[]}')
+			assert.deepEqual(await server.post('/onboardingBusinessLookup', { query: 'Unknown Synthetic Shop' }), {
+				status: 200, body: { ok: false, error: 'ai_unavailable' },
+			})
+			assert.equal(server.requests.length, 2)
+		} finally { await server.close() }
+	})
+
+	it('B3 does not fallback after rate limit, authentication, quota, or missing-key outcomes', async () => {
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		try {
+			for (const [status, code] of [[429, 'rate_limit_exceeded'], [401, 'invalid_api_key'], [429, 'insufficient_quota']] as const) {
+				server.setResponse(async () => { const error = new Error('synthetic failure'); Object.assign(error, { status, code }); throw error })
+				const before = server.requests.length
+				const result = await server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' })
+				assert.deepEqual(result.body, { ok: false, error: 'ai_unavailable' })
+				assert.equal(server.requests.length - before, 1)
+			}
+			server.setKey(undefined)
+			const beforeNoKey = server.requests.length
+			assert.deepEqual((await server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' })).body, { ok: false, error: 'ai_unavailable' })
+			assert.equal(server.requests.length, beforeNoKey)
+		} finally { await server.close() }
+	})
+
+	it('B4 does not fallback when the search leaves less than ten seconds', async () => {
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		const originalNow = Date.now
+		let offset = 0
+		try {
+			Date.now = () => originalNow() + offset
+			server.setResponse(async () => { offset = 46_000; throw timeoutError() })
+			assert.deepEqual((await server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' })).body, { ok: false, error: 'ai_unavailable' })
+			assert.equal(server.requests.length, 1)
+		} finally { Date.now = originalNow; await server.close() }
+	})
+
+	it('B5 excludes opaque listing URLs and insufficient budgets from fallback', () => {
+		assert.equal(shouldUseNoSearchFallback('https://www.zbj.com/fw/123456', true, 20_000), false)
+		assert.equal(shouldUseNoSearchFallback('Synthetic Cafe', true, 9_999), false)
+		assert.equal(shouldUseNoSearchFallback('Synthetic Cafe', false, 20_000), false)
+	})
+
+	it('B6 keeps fictional names as confirmed empty results', async () => {
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		try {
+			server.setResponse(async (request) => request.tools?.length ? 'no matching public business' : '{"candidates":[]}')
+			assert.deepEqual(await server.post('/onboardingBusinessLookup', { query: 'Definitely Fictional Shop 92831' }), {
+				status: 200, body: { ok: true, candidates: [] },
+			})
+			assert.equal(server.requests.length, 2)
+			assert.equal(server.requests.some((request) => request.input && JSON.stringify(request.input).includes('Without web search')), false)
+		} finally { await server.close() }
+	})
+
+	it('C1 emits one stage metric with stable attribution fields', async () => {
+		const logs: string[] = []
+		const metrics: Array<Record<string, unknown>> = []
+		const client = createOpenAiClient({
+			getApiKey: () => 'synthetic',
+			log: (message) => logs.push(message),
+			onMetric: (metric) => metrics.push(metric as unknown as Record<string, unknown>),
+			createResponse: async () => ({ output_text: 'synthetic output' }),
+		})
+		const result = await client.generateText({
+			prompt: 'synthetic query', model: OPENAI_SEARCH_MODEL,
+			timeoutMs: 100, search: true, stage: 'discover_search', scope: 'onboardingBusinessLookup',
+			reasoningEffort: 'low', maxToolCalls: 2,
+		})
+		assert.equal(result.status, 'ok')
+		assert.equal(metrics.length, 1)
+		assert.equal(metrics[0].outcome, 'ok')
+		assert.equal(metrics[0].seq, 1)
+		assert.equal(metrics[0].stage, 'discover_search')
+		assert.match(logs[0], /ai_stage seq=1 stage=discover_search/)
+	})
+
+	it('C2 keeps keys, bearer tokens, prompts, email, phone, and unsafe codes out of logs and metrics', async () => {
+		const logs: string[] = []
+		const metrics: Array<Record<string, unknown>> = []
+		const client = createOpenAiClient({
+			getApiKey: () => 'sk-synthetic-secret-value', log: (message) => logs.push(message),
+			onMetric: (metric) => metrics.push(metric as unknown as Record<string, unknown>),
+			createResponse: async () => { const error = new Error('sk-synthetic-secret-value Bearer synthetic-token caller@example.test 604-555-0100'); Object.assign(error, { status: 429, code: 'bad code/private' }); throw error },
+		})
+		await client.generateText({ prompt: 'SYNTHETIC_PROMPT_SENTINEL caller@example.test 604-555-0100', timeoutMs: 100, stage: 'discover_search' })
+		const combined = `${JSON.stringify(metrics)} ${logs.join('\n')}`
+		for (const sensitive of ['sk-synthetic-secret-value', 'Bearer synthetic-token', 'SYNTHETIC_PROMPT_SENTINEL', 'caller@example.test', '604-555-0100']) {
+			assert.equal(combined.includes(sensitive), false)
+		}
+		assert.match(String(metrics[0].code), /^[A-Za-z0-9_.-]{1,40}$/)
 	})
 })

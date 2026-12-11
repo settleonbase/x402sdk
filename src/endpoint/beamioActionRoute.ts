@@ -34,6 +34,8 @@ export function createBeamioActionHandler(dependencies: BeamioActionRouteDepende
 				schemaName: 'beamio_action',
 				schema: BEAMIO_ACTION_SCHEMA,
 				timeoutMs: 20_000,
+				stage: 'beamio_action',
+				scope: 'beamioAction',
 			})
 			if (response.status === 'no_key') {
 				const result = beamioActionMissingKeyResult()

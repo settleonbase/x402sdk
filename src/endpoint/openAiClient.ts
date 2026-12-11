@@ -1,9 +1,37 @@
 import OpenAI from 'openai'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { logger } from '../logger'
 
 export const OPENAI_SEARCH_MODEL = 'gpt-6.2-sol'
 export const OPENAI_LIGHT_MODEL = 'gpt-6-luna'
+export const OPENAI_SEARCH_REASONING_EFFORT = 'low' as const
+export const OPENAI_SEARCH_MAX_TOOL_CALLS = 2
 export const OPENAI_API_BASE_URL = 'https://api.openai.com/v1'
+
+export type OpenAiStageOutcome =
+	| 'ok' | 'ok_empty' | 'timeout' | 'budget_exhausted' | 'rate_limited'
+	| 'auth_or_quota' | 'upstream_error' | 'no_key'
+
+export type OpenAiStage =
+	| 'discover_search' | 'discover_fallback_no_search' | 'discover_structure'
+	| 'analyze_sources' | 'analyze_known' | 'analyze_attachments' | 'card_setup' | 'beamio_action'
+export type OpenAiReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high'
+
+export type OpenAiStageMetric = {
+	scope: 'onboardingBusinessLookup' | 'onboardingBusinessCardSetup' | 'beamioAction'
+	seq: number
+	stage: OpenAiStage
+	model: string
+	search: boolean
+	effort: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'default'
+	maxTools: number | '-'
+	timeoutMs: number
+	durationMs: number
+	budgetLeftMs: number
+	outcome: OpenAiStageOutcome
+	status: number | '-'
+	code: string | '-'
+}
 
 export type OpenAiSchema = {
 	type: 'object'
@@ -24,13 +52,14 @@ export type OpenAiCreateResponse = (
 
 export type OpenAiResult =
 	| { status: 'no_key' }
-	| { status: 'failed'; error: string; statusCode?: number; code?: string }
+	| { status: 'failed'; error: string; statusCode?: number; code?: string; timedOut?: boolean; outcome: OpenAiStageOutcome }
 	| { status: 'ok'; text: string }
 
 type OpenAiClientOptions = {
 	getApiKey?: () => string | undefined
 	createResponse?: OpenAiCreateResponse
 	log?: (message: string) => void
+	onMetric?: (metric: OpenAiStageMetric) => void
 }
 
 export function parseOpenAiCandidatesText(text: string): unknown[] | null {
@@ -43,10 +72,15 @@ export function parseOpenAiCandidatesText(text: string): unknown[] | null {
 	}
 }
 
-const openAiBudget = new AsyncLocalStorage<number>()
+const openAiBudget = new AsyncLocalStorage<{ deadline: number; callSeq: number }>()
 
 export function withOpenAiBudget<T>(budgetMs: number, run: () => Promise<T>): Promise<T> {
-	return openAiBudget.run(Date.now() + budgetMs, run)
+	return openAiBudget.run({ deadline: Date.now() + budgetMs, callSeq: 0 }, run)
+}
+
+export function getRemainingOpenAiBudgetMs(): number | undefined {
+	const context = openAiBudget.getStore()
+	return context ? Math.max(0, context.deadline - Date.now()) : undefined
 }
 
 function defaultApiKey(): string | undefined {
@@ -56,7 +90,7 @@ function defaultApiKey(): string | undefined {
 	return setup.masterSetup?.OPENAI_API_KEY
 }
 
-function errorDetails(error: unknown): { message: string; statusCode?: number; code?: string } {
+function errorDetails(error: unknown): { message: string; statusCode?: number; code?: string; timedOut: boolean } {
 	const value = error as { message?: unknown; status?: unknown; statusCode?: unknown; code?: unknown }
 	const rawMessage = typeof value?.message === 'string' ? value.message : 'OpenAI request failed'
 	const message = rawMessage
@@ -64,12 +98,28 @@ function errorDetails(error: unknown): { message: string; statusCode?: number; c
 		.replace(/Bearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
 		.slice(0, 280)
 	const status = Number(value?.status ?? value?.statusCode)
-	const code = typeof value?.code === 'string' ? value.code.slice(0, 80) : undefined
-	return { message, ...(Number.isFinite(status) ? { statusCode: status } : {}), ...(code ? { code } : {}) }
+	const code = safeCode(value?.code)
+	return { message, ...(Number.isFinite(status) ? { statusCode: status } : {}), ...(code ? { code } : {}), timedOut: isTimeoutError(error, rawMessage) }
 }
 
-function isTerminalCredentialError(details: { statusCode?: number; code?: string }): boolean {
-	return details.statusCode === 401 || /insufficient_quota/i.test(details.code ?? '')
+function safeCode(value: unknown): string | undefined {
+	if (typeof value !== 'string') return undefined
+	const cleaned = value.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 40)
+	return cleaned || undefined
+}
+
+function isTimeoutError(error: unknown, message?: string): boolean {
+	const value = error as { name?: unknown; code?: unknown }
+	return value?.name === 'AbortError' || value?.name === 'TimeoutError' ||
+		/timeout|timed out|aborted/i.test(String(value?.code ?? '') + ' ' + (message ?? ''))
+}
+
+function classifyOpenAiError(details: { statusCode?: number; code?: string; timedOut: boolean }): OpenAiStageOutcome {
+	if (details.statusCode === 401 || /insufficient_quota/i.test(details.code ?? '')) return 'auth_or_quota'
+	if (details.statusCode === 429 && /quota/i.test(details.code ?? '')) return 'auth_or_quota'
+	if (details.statusCode === 429) return 'rate_limited'
+	if (details.timedOut) return 'timeout'
+	return 'upstream_error'
 }
 
 function defaultCreateResponse(apiKey: string): OpenAiCreateResponse {
@@ -86,6 +136,7 @@ function defaultCreateResponse(apiKey: string): OpenAiCreateResponse {
 export function createOpenAiClient(options: OpenAiClientOptions = {}) {
 	const getApiKey = options.getApiKey ?? defaultApiKey
 	const log = options.log ?? (() => undefined)
+	const onMetric = options.onMetric
 
 	async function request(input: {
 		model: string
@@ -94,12 +145,34 @@ export function createOpenAiClient(options: OpenAiClientOptions = {}) {
 		schema?: { name: string; value: OpenAiSchema }
 		search?: boolean
 		content?: OpenAiContentPart[]
+		stage?: OpenAiStage
+		scope?: OpenAiStageMetric['scope']
+		reasoningEffort?: OpenAiReasoningEffort
+		maxToolCalls?: number
+		onMetric?: (metric: OpenAiStageMetric) => void
 	}): Promise<OpenAiResult> {
+		const startedAt = Date.now()
+		const budget = openAiBudget.getStore()
+		const seq = budget ? ++budget.callSeq : 1
+		const stage = input.stage ?? 'discover_structure'
+		const scope = input.scope ?? 'onboardingBusinessLookup'
+		const remaining = Math.max(0, budget ? Math.min(input.timeoutMs, budget.deadline - startedAt) : input.timeoutMs)
+		const emit = (outcome: OpenAiStageOutcome, status: number | '-' = '-', code: string | '-' = '-', timeoutMs = remaining) => {
+			const metric: OpenAiStageMetric = {
+				scope, seq, stage, model: input.model, search: Boolean(input.search),
+				effort: input.reasoningEffort ?? 'default', maxTools: input.maxToolCalls ?? '-',
+				timeoutMs: Math.max(0, timeoutMs), durationMs: Math.max(0, Date.now() - startedAt),
+				budgetLeftMs: getRemainingOpenAiBudgetMs() ?? 0, outcome, status, code,
+			}
+			try { (input.onMetric ?? onMetric)?.(metric) } catch { /* metrics must not change request behavior */ }
+			log(`[${scope}] ai_stage seq=${seq} stage=${stage} model=${metric.model} search=${metric.search} effort=${metric.effort} maxTools=${metric.maxTools} timeoutMs=${metric.timeoutMs} durationMs=${metric.durationMs} budgetLeftMs=${metric.budgetLeftMs} outcome=${outcome} status=${status} code=${code}`)
+		}
 		const apiKey = getApiKey()
-		if (typeof apiKey !== 'string' || !apiKey.trim()) return { status: 'no_key' }
-		const deadline = openAiBudget.getStore()
-		const remaining = deadline === undefined ? input.timeoutMs : Math.min(input.timeoutMs, deadline - Date.now())
-		if (remaining <= 0) return { status: 'failed', error: 'AI request budget exhausted' }
+		if (typeof apiKey !== 'string' || !apiKey.trim()) { emit('no_key', '-', '-', remaining); return { status: 'no_key' } }
+		if (remaining <= 0) {
+			emit('budget_exhausted', '-', '-', 0)
+			return { status: 'failed', error: 'AI request budget exhausted', outcome: 'budget_exhausted' }
+		}
 
 		const body: OpenAiRequest = {
 			model: input.model,
@@ -110,6 +183,8 @@ export function createOpenAiClient(options: OpenAiClientOptions = {}) {
 			...(input.search
 				? { tools: [{ type: 'web_search' as const, search_context_size: 'low' as const }] }
 				: {}),
+			...(input.reasoningEffort ? { reasoning: { effort: input.reasoningEffort } } : {}),
+			...(input.maxToolCalls !== undefined ? { max_tool_calls: input.maxToolCalls } : {}),
 			...(input.schema
 				? {
 						text: {
@@ -127,14 +202,14 @@ export function createOpenAiClient(options: OpenAiClientOptions = {}) {
 		try {
 			const create = options.createResponse ?? defaultCreateResponse(apiKey)
 			const response = await create(body, { timeout: remaining, maxRetries: 0 })
-			return { status: 'ok', text: typeof response.output_text === 'string' ? response.output_text.trim() : '' }
+			const text = typeof response.output_text === 'string' ? response.output_text.trim() : ''
+			emit(text ? 'ok' : 'ok_empty')
+			return { status: 'ok', text }
 		} catch (error) {
 			const details = errorDetails(error)
-			log(`OpenAI request failed${details.statusCode ? ` (${details.statusCode})` : ''}: ${details.message}`)
-			if (isTerminalCredentialError(details)) {
-				return { status: 'failed', error: details.message, statusCode: details.statusCode, code: details.code }
-			}
-			return { status: 'failed', error: details.message, statusCode: details.statusCode, code: details.code }
+			const outcome = classifyOpenAiError(details)
+			emit(outcome, details.statusCode ?? '-', details.code ?? '-')
+			return { status: 'failed', error: details.message, statusCode: details.statusCode, code: details.code, timedOut: details.timedOut, outcome }
 		}
 	}
 
@@ -143,7 +218,7 @@ export function createOpenAiClient(options: OpenAiClientOptions = {}) {
 			const apiKey = getApiKey()
 			return typeof apiKey === 'string' && Boolean(apiKey.trim())
 		},
-		generateText(input: { prompt: string; model?: string; timeoutMs: number; search?: boolean }) {
+		generateText(input: { prompt: string; model?: string; timeoutMs: number; search?: boolean; stage?: OpenAiStage; scope?: OpenAiStageMetric['scope']; reasoningEffort?: OpenAiReasoningEffort; maxToolCalls?: number; onMetric?: (metric: OpenAiStageMetric) => void }) {
 			return request({
 				...input,
 				model: input.model ?? (input.search ? OPENAI_SEARCH_MODEL : OPENAI_LIGHT_MODEL),
@@ -156,6 +231,11 @@ export function createOpenAiClient(options: OpenAiClientOptions = {}) {
 			model?: string
 			timeoutMs: number
 			content?: OpenAiContentPart[]
+			stage?: OpenAiStage
+			scope?: OpenAiStageMetric['scope']
+			reasoningEffort?: OpenAiReasoningEffort
+			maxToolCalls?: number
+			onMetric?: (metric: OpenAiStageMetric) => void
 		}) {
 			return request({
 				...input,
@@ -168,7 +248,7 @@ export function createOpenAiClient(options: OpenAiClientOptions = {}) {
 
 export type OpenAiClient = ReturnType<typeof createOpenAiClient>
 
-const defaultOpenAiClient = createOpenAiClient()
+const defaultOpenAiClient = createOpenAiClient({ log: (message) => logger(message) })
 const openAiClientContext = new AsyncLocalStorage<OpenAiClient>()
 
 export function withOpenAiClient<T>(client: OpenAiClient, run: () => Promise<T>): Promise<T> {
