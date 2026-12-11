@@ -165,6 +165,7 @@ test('unix socket signer_sendTransaction enforces the VDR settle rule', async ()
 	const svc = new SignerService(cfg)
 	await svc.unlock(PASSWORD)
 	const servers = startRpcServers(svc, cfg.rpc)
+	for (let attempt = 0; attempt < 100 && !svc.clListenersReady(); attempt++) await new Promise((resolve) => setTimeout(resolve, 5))
 	const send = (data: string, extra: Record<string, unknown> = {}) => post(sock, 'signer_sendTransaction', {
 		keyArray: 'beamio_vdr_payout',
 		chainId: 224422,
@@ -175,6 +176,7 @@ test('unix socket signer_sendTransaction enforces the VDR settle rule', async ()
 		...extra,
 	})
 	try {
+		assert.equal(svc.clListenersReady(), true, 'the bound vdr-payout Unix listener marks its ingress ready')
 		const one = await send(settleData(1))
 		assert.equal(one.error, undefined, JSON.stringify(one.error))
 		assert.match(one.result?.hash ?? '', /^0x[0-9a-f]{64}$/)

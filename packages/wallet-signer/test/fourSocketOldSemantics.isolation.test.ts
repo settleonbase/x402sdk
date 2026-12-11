@@ -170,9 +170,10 @@ test('four local sockets stay up and the three old entries reconnect with the ol
 	}
 	try {
 		const firstOracle = await post(oracleSock, 'signer_status')
+		assert.equal(svc.clListenersReady(), true, 'the bound vdr-payout Unix listener marks its ingress ready')
 		const firstVdr = await post(vdrSock, 'signer_status')
 		const firstLab = await post(labSock, 'signer_getAddress', { keyArray: 'lab_mining_pool_payout' })
-		// C4-0: missing registryAllocation uses the registry-only path; grow is allowed (not refused).
+		// Missing registryAllocation uses the registry-only path; growth remains available.
 		const beforeGrow = readFileSync(join(dir,'registry.json'))
 		const registryOnlyGrow = await admin(adminSock,'array.grow',{name:'lab_mining_pool_payout',count:2,requestId:'registry-only-growth'})
 		assert.equal(registryOnlyGrow.ok,true, JSON.stringify(registryOnlyGrow))

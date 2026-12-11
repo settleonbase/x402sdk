@@ -182,6 +182,7 @@ async function setup(labCount = 1): Promise<Fixture> {
 		}
 	}
 	const servers = startRpcServers(svc, cfg.rpc)
+	for (let attempt = 0; attempt < 100 && !svc.clListenersReady(); attempt++) await new Promise((resolve) => setTimeout(resolve, 5))
 	return { dir, labSock, vdrSock, labAddr, vdrAddr, svc, servers, signCalls, mock }
 }
 
@@ -296,6 +297,7 @@ test('lab socket: every out-of-scope call is refused before signing', async () =
 test('socket admission: other sockets cannot reach the lab wallet', async () => {
 	const f = await setup()
 	try {
+		assert.equal(f.svc.clListenersReady(), true, 'the bound vdr-payout Unix listener marks its ingress ready')
 		const viaVdr = await sendWithdraw(f, f.vdrSock, withdrawData(), { keyArray: 'lab_mining_pool_payout' })
 		assert.ok(viaVdr.error, 'vdr socket must not sign with the lab array')
 		const addrViaVdr = await post(f.vdrSock, 'signer_getAddress', { keyArray: 'lab_mining_pool_payout' })

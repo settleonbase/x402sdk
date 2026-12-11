@@ -97,6 +97,26 @@ test('usableCount counts only ACTIVE wallets with admin+redeemAdmin and funded b
 	}
 })
 
+test('a required admission read failure excludes that wallet and lock clears qualification cache', async () => {
+	const members = [A, B]
+	const roles = {
+		[A.toLowerCase()]: { admin: true, redeem: true, balance: FUNDED },
+		[B.toLowerCase()]: { admin: true, redeem: true, balance: FUNDED },
+	}
+	const f = pool(members, roles)
+	try {
+		await seed(f.pool, members, roles)
+		assert.equal(f.pool.usableCount(), 2)
+		f.pool.noteRequiredReadFailure(A, 'admission-balance-read')
+		assert.equal(f.pool.usableCount(), 1, 'a failed required read cannot qualify for signing')
+		f.pool.clearQualificationCache()
+		assert.equal(f.pool.usableCount(), 0, 'lock removes all volatile qualification facts')
+		assert.equal(f.pool.factsPending(), true)
+	} finally {
+		f.cleanup()
+	}
+})
+
 test('advanceReplenish returns at-min-wallets wait when already usable enough', async () => {
 	const members = [A, B]
 	const roles = {
@@ -122,6 +142,36 @@ test('pending balance fact waits before reserve even below maxWallets', async ()
 		assert.equal(f.pool.factsPending(), true)
 		assert.deepEqual(await f.pool.advanceReplenish(), { kind: 'wait', reason: 'admin-read' })
 		assert.equal(f.pool.usableCount(), 0)
+	} finally {
+		f.cleanup()
+	}
+})
+
+test('factsPending clears a wallet once any known fact proves it ineligible', async () => {
+	const roles = { [A.toLowerCase()]: { admin: false, redeem: false, balance: FUNDED } }
+	const cases: { name: string; prove: (pool: ClSignerPool) => Promise<void> }[] = [
+		{ name: 'admin=false', prove: async (p) => { await p.readAdmin(A) } },
+		{ name: 'redeemAdmin=false', prove: async (p) => { await p.isRedeemAdmin(A) } },
+		{ name: 'known zero balance', prove: async (p) => { p.noteBalance(A, 0n) } },
+		{ name: 'known low balance', prove: async (p) => { p.noteBalance(A, LOW) } },
+	]
+	for (const item of cases) {
+		const f = pool([A], roles, 2)
+		try {
+			await item.prove(f.pool)
+			assert.equal(f.pool.factsPending(), false, item.name)
+		} finally {
+			f.cleanup()
+		}
+	}
+})
+
+test('factsPending remains true for an eligible-or-unknown wallet with genuinely missing facts', async () => {
+	const roles = { [A.toLowerCase()]: { admin: true, redeem: true, balance: FUNDED } }
+	const f = pool([A], roles, 2)
+	try {
+		await f.pool.readAdmin(A)
+		assert.equal(f.pool.factsPending(), true, 'redeemAdmin and balance are still unknown')
 	} finally {
 		f.cleanup()
 	}

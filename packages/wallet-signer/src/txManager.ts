@@ -807,6 +807,14 @@ export class TxManager {
 		return new Set([...this.records.values()].filter((record) => !record.rewardLib).map((record) => record.from.toLowerCase()))
 	}
 
+	/** Targets of transactions signed by the PM key; these addresses are occupied for child allocation. */
+	journalPmTargetAddresses(pm: string): ReadonlySet<string> {
+		if (!this.clJournalTrusted) throw new SignerError(ErrorCode.POLICY_DENIED, 'transaction journal is not trusted')
+		const owner = pm.toLowerCase()
+		return new Set([...this.records.values()].filter((record) => !record.rewardLib && record.from.toLowerCase() === owner)
+			.map((record) => record.to.toLowerCase()))
+	}
+
 	/** CL route senders are cold-start evidence for wallet registry history. */
 	clJournalSenderAddresses(client: string, array: string, chainId: number): ReadonlySet<string> {
 		if (!this.clJournalTrusted) throw new SignerError(ErrorCode.POLICY_DENIED, 'transaction journal is not trusted')

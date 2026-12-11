@@ -186,7 +186,7 @@ test('registry-only mode upgrades V1 to V2 and keeps non-CL signing without regi
 				allow:[{to:oracleTarget,selectors:['submitQuote(uint256)'],maxGas:100_000}]}}},
 		},
 	}))
-	// No registryAllocation key — mirrors .77 production (C4 P8).
+	// No registryAllocation key exercises the registry-only allocation path.
 	writeFileSync(configFile,JSON.stringify({
 		dataDir:dir,policyFile,adminSocket:join(dir,'admin.sock'),rpc:{},
 		chains:{'224422':{rpcUrls:['http://127.0.0.1:1']}},gasKeeper:{enabled:false,intervalMs:1000,chains:{}},

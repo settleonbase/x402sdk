@@ -33,7 +33,7 @@ function main(): void {
 	}
 	const svc = new SignerService(config, undefined, clIngress)
 	const admin = startAdminFromConfig(svc, config)
-	// P1: defer vdr-payout.sock and /cl/v1/payment until usableCount ≥ minWallets.
+	// Defer both CL ingress listeners until the configured usable wallet count is reached.
 	const rpc = startRpcServers(svc, config.rpc, makeListenerSink(svc), { deferClListeners: true })
 	svc.start()
 	process.stdout.write(`[wallet-signer] started LOCKED; admin=${config.adminSocket} tls=${config.rpc.tls ? `${config.rpc.tls.host}:${config.rpc.tls.port}` : 'off'} proxied=${describeProxied(config.rpc.proxied)}\n`)

@@ -11,13 +11,13 @@ import { runPmGrantAdmin, runRegisteredPmGrantAdmin, reconcilePmGrant, grantedAd
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { FunctionFragment, Transaction, TypedDataEncoder, getAddress, isAddress, keccak256, type TypedDataField } from 'ethers'
+import { FunctionFragment, Interface, Transaction, TypedDataEncoder, getAddress, isAddress, keccak256, type TypedDataField } from 'ethers'
 import { DefaultAlerter, type Alerter } from './alerts'
 import { AuditLog } from './audit'
 import { canonicalHash } from './canonical'
 import { paths, type Config } from './config'
 import { ErrorCode, SignerError, denied } from './errors'
-import { CL_CLUSTER_CHAIN_ID, clusterTopUpNeeded, GasKeeper } from './gasKeeper'
+import { CL_CLUSTER_CHAIN_ID, clusterTopUpNeeded, GasKeeper, normalizeKeeperState } from './gasKeeper'
 import { createLabInitialGasReadProvider, PM_LAB_INITIAL_GAS_CHAIN_ID, readLabInitialGasPendingNonce, readLabInitialGasSnapshot, runPmLabInitialGas } from './pmLabInitialGas'
 import { HdRoot } from './hd'
 import { Keyring } from './keyring'
@@ -51,6 +51,11 @@ import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
 import { WalletCluster, type ClusterGas, type ClusterLease } from './walletCluster'
 import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
 import { CL_PAYMENT_LINE, ClLineGate } from './clLineGate'
+
+const CL_CHILD_ROLE_VIEW = new Interface([
+	'function admins(address) view returns (bool)',
+	'function redeemAdmins(address) view returns (bool)',
+])
 
 /** A settlement child prepared inside the job scope and ready for a cluster lease. */
 type ClSendPlan = { request: SendRequest; limits: ReadonlyMap<string, bigint>; qualificationVersion: number; atCeiling?: boolean }
@@ -127,9 +132,10 @@ export class SignerService {
 	private readonly clAdmission?: ClAdmission
 	private readonly clPool?: ClSignerPool
 	private clReplenisher?: ClReplenisher
-	/** Opens deferred CL payment listeners once usableCount ≥ minWallets. */
+	/** Opens the paired CL listeners after two usable wallets are confirmed. */
 	private clListenerOpener?: () => void
 	private clListenersOpened = false
+	private clListenerGeneration = 0
 	private clWorker?: ReturnType<typeof setInterval>
 	private clWorkerCursor = 0
 	/** Unified CL payment line gate (protocol 49). Memory only: a new service is a process restart and holds nothing. */
@@ -222,6 +228,8 @@ export class SignerService {
 					return this.registry
 				},
 				clJournalEvidence: () => this.txm.clJournalSenderAddresses(pool.client,pool.keyArray,CL_CHAIN_ID),
+				pmGrantTargets: () => this.readPmGrantTargets(),
+				pmGrantHistoryTargets: () => this.readPoolPmGrantHistoryTargets(),
 				derive: (account, child) => this.mutable().hd.address(account,child),
 				reserve: (account,position,legacyAddress) => this.clStop.withWork(CL_SCOPE, async (work) => {
 					if (!work) throw denied('CL wallet occupation requires the live stop scope')
@@ -293,6 +301,7 @@ export class SignerService {
 				pmLockActive: () => this.txm.fixedPmLockActive(PM_REWARD_LIB_FROM),
 				retryFundPending: () => this.gasKeeper.retryClusterHoldsNow(),
 				openClListeners: () => this.openClListeners(),
+				isClListenersReady: () => this.clListenersOpened,
 				reconcilePending: () => this.reconcileClPendingGrants(),
 				audit: (event) => this.audit.write(event as never),
 				alert: (level, code, message) => this.alerter.send(level, code, message),
@@ -319,8 +328,8 @@ export class SignerService {
 		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => {
 			this.clPool?.noteBalance(address, balance)
 			this.clCluster?.wake()
-			// Balance is a usableCount fact; kick after note so cold-start can enterReady.
-			this.clReplenisher?.kick()
+			// A completed keeper read may settle a funding fact; this lifecycle wakeup is never coalesced.
+			this.clReplenisher?.kick('fund-settled')
 		}, config.clSignerPool.clusterTopUp === true)
 		// The payment path reports each balance its signing read finds, before the signature. A cluster member's top-up is requested unawaited there.
 		this.txm.setBalanceObserver((chainId, from, balanceWei) => this.observeSigningBalance(chainId, from, balanceWei))
@@ -420,6 +429,7 @@ export class SignerService {
 		this.hd = hd
 		this.pmAddress = getAddress(reg.pm)
 		this.state = 'unlocked'
+		this.clListenerGeneration++
 		this.clLineGate.invalidateInFlight(Date.now())
 		this.failedUnlocks = 0
 		this.nextUnlockAt = 0
@@ -438,9 +448,11 @@ export class SignerService {
 	}
 
 	lock(reason = 'admin'): void {
+		this.clListenerGeneration++
 		this.clReplenisher?.stop()
 		this.gasKeeper.stop()
 		this.keyring.wipe()
+		this.clPool?.clearQualificationCache?.()
 		this.hd?.wipe()
 		this.hd = null
 		if (this.state === 'unlocked') this.state = 'locked'
@@ -477,13 +489,15 @@ export class SignerService {
 		// Protocol 49: a held payment line adds reason 'line' (withdrawReady and fullyReady already require no reasons). No top-level field.
 		reasons.push(...this.clLineGate.readinessReasons(CL_PAYMENT_LINE))
 		const replenish = this.clReplenisher?.status()
-		if (replenish && !replenish.readyLocked) {
-			if (!this.clListenersOpened) reasons.push('cl-listeners-deferred')
+		if (this.guardedClIngress && !this.clListenersOpened) reasons.push('cl-listeners-deferred')
+		const ingressGateClosed = this.guardedClIngress ? !this.clListenersOpened : !replenish?.readyLocked
+		if (replenish && ingressGateClosed) {
 			if (replenish.state === 'replenishing') reasons.push('replenishing')
 			else if (replenish.state === 'blocked') reasons.push(`replenish-blocked:${replenish.waitReason ?? 'unknown'}`)
 			else if (replenish.state === 'waiting') reasons.push(`replenish-waiting:${replenish.waitReason ?? 'unknown'}`)
 			else if (replenish.state === 'checking') reasons.push('replenishing')
 		}
+		if (replenish?.waitReason === 'registry-rollback-detected') reasons.push('registry-rollback-detected')
 		return {
 			wallets: readiness.wallets,
 			withdrawReady: readiness.withdrawReady && reasons.length === 0,
@@ -733,23 +747,73 @@ export class SignerService {
 		const candidates = this.walletAllocator.nextChildWindow(hd,16)
 		const provider = this.txm.provider(CL_CHAIN_ID)
 		const occupied = new Set(this.txm.journalSenderAddresses())
+		for (const address of this.txm.journalPmTargetAddresses(this.requireUnlocked().pm)) occupied.add(address)
+		for (const address of this.readPmGrantTargets()) occupied.add(address)
+		for (const address of this.readGasKeeperTargets()) occupied.add(address)
 		for (const row of this.clPool?.stages() ?? []) occupied.add(row.address.toLowerCase())
 		for (const child of candidates) {
 			const address = hd.address(account,child)
 			if (occupied.has(address.toLowerCase())) continue
-			const [nonce, code, balance] = await Promise.all([
+			const poolContract = this.config.clSignerPool?.contract
+			if (!poolContract) throw denied('CL child role probe contract is unavailable')
+			const [nonce, code, balance, adminRaw, redeemRaw] = await Promise.all([
 				provider.send('eth_getTransactionCount',[address,'latest']),
 				provider.send('eth_getCode',[address,'latest']),
 				provider.send('eth_getBalance',[address,'latest']),
+				provider.send('eth_call',[{ to: poolContract, data: CL_CHILD_ROLE_VIEW.encodeFunctionData('admins',[address]) },'latest']),
+				provider.send('eth_call',[{ to: poolContract, data: CL_CHILD_ROLE_VIEW.encodeFunctionData('redeemAdmins',[address]) },'latest']),
 			])
 			if (typeof nonce !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(nonce) ||
 				typeof code !== 'string' || !/^0x(?:[0-9a-f]{2})*$/i.test(code) ||
-				typeof balance !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(balance)) {
+				typeof balance !== 'string' || !/^0x(?:0|[1-9a-f][0-9a-f]*)$/i.test(balance) ||
+				typeof adminRaw !== 'string' || !/^0x0{63}[01]$/i.test(adminRaw) ||
+				typeof redeemRaw !== 'string' || !/^0x0{63}[01]$/i.test(redeemRaw)) {
 				throw denied('CL child occupation probe returned an invalid response')
 			}
-			if (BigInt(nonce) === 0n && code === '0x' && BigInt(balance) === 0n) return [child]
+			if (BigInt(nonce) === 0n && code === '0x' && BigInt(balance) === 0n &&
+				adminRaw.endsWith('0') && redeemRaw.endsWith('0')) return [child]
 		}
 		throw denied('CL safe child probe window is exhausted or unavailable')
+	}
+
+	private readPmGrantTargets(): ReadonlySet<string> {
+		const path = join(this.config.dataDir, 'pm-grant-admin.json')
+		if (!existsSync(path)) return new Set()
+		const state = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+		const targets = new Set<string>()
+		for (const address of Object.keys(state)) {
+			if (!isAddress(address)) throw denied('PM grant state contains an invalid target address')
+			targets.add(address.toLowerCase())
+		}
+		return targets
+	}
+
+	private readGasKeeperTargets(): ReadonlySet<string> {
+		if (!existsSync(this.p.gasState)) return new Set()
+		const state = normalizeKeeperState(JSON.parse(readFileSync(this.p.gasState, 'utf8')))
+		if (!state) throw denied('Gas keeper state is unreadable for child allocation')
+		const targets = new Set<string>()
+		for (const row of state.spend) {
+			if (row.address === '' && row.idempotencyKey.startsWith('migrated-global:')) continue
+			if (!isAddress(row.address)) throw denied('Gas keeper state contains an invalid target address')
+			targets.add(row.address.toLowerCase())
+		}
+		return targets
+	}
+
+	private readPoolPmGrantHistoryTargets(): ReadonlySet<string> {
+		const path = join(this.config.dataDir, 'pm-grant-admin.json')
+		if (!existsSync(path)) return new Set()
+		const state = JSON.parse(readFileSync(path, 'utf8')) as Record<string, { status?: unknown }>
+		const external = new Set((this.config.pmGrantAdmin?.targets ?? []).map((address) => getAddress(address).toLowerCase()))
+		const targets = new Set<string>()
+		for (const [target, record] of Object.entries(state)) {
+			if (!isAddress(target)) throw denied('PM grant state contains an invalid target address')
+			const key = getAddress(target).toLowerCase()
+			if (record?.status === 'aborted' || external.has(key)) continue
+			targets.add(key)
+		}
+		return targets
 	}
 
 	private walletBelongsToLine(array: string, address: string, recovery: boolean): boolean {
@@ -976,8 +1040,19 @@ export class SignerService {
 		return lease
 	}
 
-	async acceptClPayment(client: string, p: SendParams & { admissionVersion: unknown }, authentication: VerifiedClRequest | null, work?: ScopeWork) {
-		if (p.admissionVersion === CL_WITHDRAW_VERSION) return this.acceptClWithdraw(client, p, authentication, work)
+	async acceptClPayment(client: string, p: SendParams & { admissionVersion: unknown }, authentication: VerifiedClRequest | null, work?: ScopeWork, listenerEpoch?: number) {
+		if (listenerEpoch !== undefined && (!this.clListenersOpened || listenerEpoch !== this.clListenerGeneration)) throw denied('unified CL ingress changed while request was being admitted', { reason: 'route' })
+		if (this.clListenersOpened && this.clPool) {
+			if (this.clReplenisher?.status().waitReason === 'registry-rollback-detected') {
+				throw denied('registry-rollback-detected', { reason: 'registry-rollback-detected' })
+			}
+			try { this.clPool.verifyRegistryHistory() }
+			catch {
+				this.clReplenisher?.block('registry-rollback-detected')
+				throw denied('registry-rollback-detected', { reason: 'registry-rollback-detected' })
+			}
+		}
+		if (p.admissionVersion === CL_WITHDRAW_VERSION) return this.acceptClWithdraw(client, p, authentication, work, listenerEpoch)
 		if (!authentication || !this.guardedClIngress || !work || p.admissionVersion !== CL_JOB_VERSION || !this.clAdmission || !this.clPool || !this.hasGuardedClPolicy()) throw denied('unified CL admission is unavailable', { reason: 'policy' })
 		this.authorizeClient(client)
 		const chainId = p.chainId === undefined ? CL_CHAIN_ID : Number(p.chainId)
@@ -1001,6 +1076,7 @@ export class SignerService {
 		const stop = this.withdrawStop(() => this.openClStop(stopRequest,false))
 		try { await this.recheckStop(stop) }
 		finally { stop.close() }
+		if (listenerEpoch !== undefined && (!this.clListenersOpened || listenerEpoch !== this.clListenerGeneration)) throw denied('unified CL ingress changed while request was being admitted', { reason: 'route' })
 		// Protocol 49, reject_intake: a new settlement is refused while the payment line is held. A job the admission ledger already knows is a replay.
 		if (!this.clLineGate.decide(CL_PAYMENT_LINE, 'intake').allow && this.clAdmission!.jobStatus(reservation).status === 'UNKNOWN') {
 			throw denied('CL payment line is held; new intake is refused', { reason: 'line' })
@@ -1042,7 +1118,8 @@ export class SignerService {
 	 * queued or sending gets the same ACCEPTED answer and is not queued twice. Above CL_WITHDRAW_PENDING_MAX waiting requests the answer is
 	 * QUEUE_FULL and nothing is queued. An accepted request joins the cluster FIFO with the settlement work.
 	 */
-	async acceptClWithdraw(client: string, p: SendParams & { admissionVersion: unknown }, authentication: VerifiedClRequest | null, work?: ScopeWork) {
+	async acceptClWithdraw(client: string, p: SendParams & { admissionVersion: unknown }, authentication: VerifiedClRequest | null, work?: ScopeWork, listenerEpoch?: number) {
+		if (listenerEpoch !== undefined && (!this.clListenersOpened || listenerEpoch !== this.clListenerGeneration)) throw denied('unified CL ingress changed while request was being admitted', { reason: 'route' })
 		const cluster = this.clCluster
 		const pool = this.clPool
 		if (!authentication || !this.guardedClIngress || !work || !this.clAdmission || !pool || !cluster || this.config.clWithdrawBatch !== true || this.config.clScopeStop !== true) {
@@ -1078,6 +1155,7 @@ export class SignerService {
 			if (state === 'closed') throw clGasLimitRefusal({ client, paymentKey: identity.key, fingerprint: identity.fingerprint })
 		}
 		await recoverDurableRefusalIntent()
+		if (listenerEpoch !== undefined && (!this.clListenersOpened || listenerEpoch !== this.clListenerGeneration)) throw denied('unified CL ingress changed while request was being admitted', { reason: 'route' })
 		const checkPersistentGasRefusal = () => {
 			const state = this.txm.clWithdrawGasRefusalState(client,identity.key,identity.fingerprint)
 			if (state === 'unknown') throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal status is unreadable or unresolved; the original key must wait',{ clGasRefusalPending:true })
@@ -1100,6 +1178,7 @@ export class SignerService {
 		const stop = this.withdrawStop(() => this.openClStop({ client, array: identity.array, chainId, to: identity.to, idempotencyKey: identity.key, data: identity.data }, false))
 		try { await stop.recheck().catch((error: unknown) => { throw withdrawDenied('stop', error) }) }
 		finally { stop.close() }
+		if (listenerEpoch !== undefined && (!this.clListenersOpened || listenerEpoch !== this.clListenerGeneration)) throw denied('unified CL ingress changed while request was being admitted', { reason: 'route' })
 		checkPersistentGasRefusal()
 		// The STOP check awaited, so duplicate and capacity are decided again on the synchronous path that queues the request.
 		const again = this.clWithdrawQueued.get(seen)
@@ -1171,6 +1250,11 @@ export class SignerService {
 			if (waiting) this.clWithdrawPending--
 			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
 			throw error
+		}
+		if (listenerEpoch !== undefined && (!this.clListenersOpened || listenerEpoch !== this.clListenerGeneration)) {
+			if (waiting) this.clWithdrawPending--
+			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
+			throw denied('unified CL ingress changed while request was being admitted', { reason: 'route' })
 		}
 		void cluster.run(identity.key, async (wallet: string, lease: ClusterLease) => {
 			if (!acceptsWallet(wallet)) throw new SignerError(ErrorCode.NO_IDLE_KEY, 'CL withdrawal wallet readiness changed before signing', { preSignWallet: wallet })
@@ -1713,15 +1797,15 @@ export class SignerService {
 	}
 
 	/** Reads one member's admin fact after an admission or grant event. A failed read is audited and leaves the member's admin fact unknown. */
-	private noteClAdmin(pool: ClSignerPool, wallet: string): void {
+	private noteClAdmin(pool: ClSignerPool, wallet: string, kickSource: 'unlock-hydrated' | 'grant-terminal' = 'unlock-hydrated'): void {
 		pool.readAdmin(wallet).then(() => {
 			this.clCluster?.wake()
 			this.reassessCancelledWithdraws()
-			this.clReplenisher?.kick()
+			this.clReplenisher?.kick(kickSource)
 		}).catch((error: unknown) => {
 			this.clCluster?.wake()
 			this.audit.write({ event: 'cl.pool.admin_read_failed', reason: (error as Error).message } as never)
-			this.clReplenisher?.kick()
+			this.clReplenisher?.kick(kickSource)
 		})
 	}
 
@@ -1770,25 +1854,25 @@ export class SignerService {
 		if (!pool.activeAddresses().some((member) => member.toLowerCase() === wallet.toLowerCase())) return
 		// A grant on a member already in the cluster changes its admin fact only.
 		if (cluster.hasMember(wallet)) {
-			this.noteClAdmin(pool, wallet)
+			this.noteClAdmin(pool, wallet, 'unlock-hydrated')
 			return
 		}
 		void pool.isRedeemAdmin(wallet).then(async (redeemable) => {
 			this.clCluster?.wake()
 			if (!redeemable) {
 				// redeemAdmin=false is a usableCount fact; kick so replenish can react.
-				this.clReplenisher?.kick()
+				this.clReplenisher?.kick('unlock-hydrated')
 				return
 			}
 			// The settlement route reads admin only for an admitted redeemable wallet; withdrawal demand resolves unknown admin facts on demand.
-			this.noteClAdmin(pool, wallet)
+			this.noteClAdmin(pool, wallet, 'unlock-hydrated')
 			await this.admitClusterWallet(pool, cluster, wallet)
 			// Kick only after balance admission: premature kick races unlock before usableCount is hydrated.
-			this.clReplenisher?.kick()
+			this.clReplenisher?.kick('unlock-hydrated')
 		}).catch((error: unknown) => {
 			this.audit.write({ event: 'cl.cluster.redeem_read_failed', reason: (error as Error).message } as never)
 			this.reportQueuedWithdrawReadFault()
-			this.clReplenisher?.kick()
+			this.clReplenisher?.kick('unlock-hydrated')
 		})
 	}
 
@@ -1822,7 +1906,7 @@ export class SignerService {
 		const target = grantedAdminTarget(rec.data)
 		if (target === null || target.toLowerCase() === pm.toLowerCase()) return
 		this.admitClWallet(target)
-		this.clReplenisher?.kick()
+		this.clReplenisher?.kick('grant-terminal')
 	}
 
 	/** Registers the deferred CL listener opener (rpcServer). Idempotent replace. */
@@ -1830,17 +1914,31 @@ export class SignerService {
 		this.clListenerOpener = opener
 	}
 
-	/** Opens deferred CL payment listeners once. Safe to call repeatedly. */
+	/** The paired Unix and loopback TLS listeners are healthy only as a group. */
+	setClListenersReady(ready: boolean, unexpectedClose = false): void {
+		const lostReady = this.clListenersOpened && !ready
+		const changed = this.clListenersOpened !== ready
+		if (changed) this.clListenerGeneration++
+		this.clListenersOpened = ready
+		this.guardedClIngress?.setListening(ready)
+		if (ready && changed) this.audit.write({ event: 'cl.listeners.opened' })
+		if (ready && changed) this.clReplenisher?.kick('event')
+		if (!ready) {
+			this.clLineGate.invalidateInFlight(Date.now())
+			if (unexpectedClose && lostReady) this.clReplenisher?.kick('listener-down')
+		}
+	}
+
+	clListenersReady(): boolean { return this.clListenersOpened }
+	clListenerEpoch(): number { return this.clListenerGeneration }
+
+	/** Attempts to open both deferred CL listeners. Safe to retry after a bind failure. */
 	openClListeners(): void {
 		if (this.clListenersOpened) return
-		this.clListenersOpened = true
 		try {
 			this.clListenerOpener?.()
-			this.audit.write({ event: 'cl.listeners.opened' })
 		} catch (error: unknown) {
-			this.clListenersOpened = false
 			this.audit.write({ event: 'cl.listeners.open_failed', reason: (error as Error).message })
-			throw error
 		}
 	}
 
@@ -1905,6 +2003,7 @@ export class SignerService {
 		if (wallet === undefined) return
 		pool.noteBalance(wallet, balanceWei)
 		cluster.wake()
+		this.clReplenisher?.kick('balance')
 		if (!clusterTopUpNeeded(balanceWei)) return
 		this.audit.write({ event: 'cl.cluster.gas.low', chainId, address: wallet.toLowerCase(), balanceWei: balanceWei.toString() } as never)
 		void this.gasKeeper.holdClusterWallet(wallet)

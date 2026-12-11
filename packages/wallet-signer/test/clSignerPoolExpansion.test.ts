@@ -45,6 +45,8 @@ type Options = {
 	activateBalanceFailure?: boolean
 	/** The amount an open top-up row of the staged wallet would be reused for; absent when no row is reused. */
 	openAmount?: string
+	/** Existing grant transaction record used by cold-start history checks. */
+	grantRecord?: ReturnType<ClSignerPoolDeps['getGrant']>
 	enrollmentError?: Error
 	registryEvidence?: () => RegistryFile
 	clJournalEvidence?: () => ReadonlySet<string>
@@ -80,7 +82,7 @@ function fixture(t: TestContext, o: Options = {}) {
 	const audit: string[] = []
 	let clock = CLOCK
 	let sign = 0
-	let grant: ReturnType<ClSignerPoolDeps['getGrant']>
+	let grant: ReturnType<ClSignerPoolDeps['getGrant']> = o.grantRecord
 	let adminGrant: ReturnType<ClSignerPoolDeps['getGrant']>
 	let reverted = false
 	let receiptIsFinal = false
@@ -369,6 +371,37 @@ test('CL pool caps growth at maxWallets', async (t) => {
 	pool.stop()
 })
 
+test('replenish blocks an existing pool at minWallets when redeemAdmin is missing instead of growing again', async (t) => {
+	const f = fixture(t, { maxWallets: 3, cooldownMs: 0 })
+	f.latest.delete(FIRST)
+	f.finalized.delete(FIRST)
+	const pool = f.create()
+	await seed(pool)
+	await Promise.all([pool.readAdmin(FIRST), pool.readAdmin(SECOND)])
+	const result = await pool.advanceReplenish()
+	assert.deepEqual(result, { kind: 'blocked', reason: 'redeem-admin-missing' })
+	assert.equal(f.counts.reserve, 0, 'a configured maxWallets above minWallets cannot permit a third child here')
+	pool.stop()
+})
+
+test('replenish waits on a pending addAdmin transaction instead of reserving a new child', async (t) => {
+	const f = fixture(t, { mode: 'manual', noAdminFirst: true, maxWallets: 3, cooldownMs: 0 })
+	const pool = f.create()
+	await seed(pool)
+	await Promise.all([pool.readAdmin(FIRST), pool.readAdmin(SECOND)])
+	const step = await pool.preview()
+	assert.equal(step.state, 'step')
+	if (step.state !== 'step') return
+	assert.equal(step.kind, 'addAdmin')
+	await pool.step(step.stepId)
+	f.adminLatest.delete(FIRST) // The signed addAdmin remains unmined, so its chain role is still false.
+	await pool.readAdmin(FIRST)
+	const result = await pool.advanceReplenish()
+	assert.deepEqual(result, { kind: 'wait', reason: 'admin-grant-pending' })
+	assert.equal(f.counts.reserve, 0, 'a pending role grant blocks child growth')
+	pool.stop()
+})
+
 test('CL pool holds the cooldown after an activation and starts the next wallet only when it ends', async (t) => {
 	const f = fixture(t, { preActivated: true, maxWallets: 4, cooldownMs: 1000, queueAbove: 1 })
 	const pool = f.create()
@@ -578,12 +611,18 @@ test('pm.newAdmin step refuses silent, wrong, or refused live challenge sockets 
 
 test('cold-start enrollment history matches registry allocation and CL transaction journal, with matching and rollback controls', async (t) => {
 	const route = [CL_POOL_CHAIN_ID, 'vdr-payout', 'cl_test', CONTRACT.toLowerCase()].join(':')
-	const stagedRequest = { requestId: 'cl:10:2', operation: 'cl', name: 'cl_test', account: 10, position: 2,
-		members: [{ child: 2, address: STAGED }] }
-	const evidence = (addresses: string[]) => ({ version: 2, arrays: [{ name: 'cl_test', status: 'active', addresses }],
-		allocation: { generation: 4, highWater: 2, requests: [stagedRequest] } }) as unknown as RegistryFile
-	const f = fixture(t, { registryEvidence: () => evidence([FIRST, SECOND, STAGED]), clJournalEvidence: () => new Set([FIRST, STAGED]) })
+	const stagedRequest = (state: 'reserved' | 'active' = 'reserved') => ({ requestId: 'cl:10:2', operation: 'cl' as const, name: 'cl_test', account: 10, position: 2,
+		members: [{ child: 2, address: STAGED }], state })
+	const evidence = (addresses: string[], state: 'reserved' | 'active' = 'reserved') => ({ version: 2, arrays: [{ name: 'cl_test', status: 'active', addresses }],
+		allocation: { generation: 4, highWater: 2, requests: [stagedRequest(state)] } }) as unknown as RegistryFile
+	const f = fixture(t, { registryEvidence: () => evidence([FIRST, SECOND]), clJournalEvidence: () => new Set([FIRST]) })
 	const row = { account: 10, index: 2, child: 2, requestId: 'cl:10:2', address: STAGED, pm: PM, stage: 'planned' }
+	const grantRecord = { hash: GRANT, from: PM, to: CONTRACT, data: VDR.encodeFunctionData('addRedeemAdmin', [STAGED]), value: '0', chainId: CL_POOL_CHAIN_ID, array: 'PM', method: 'clPool.addRedeemAdmin' }
+	const journalThroughAuthorized = () => [
+		{ route, row },
+		{ route, row: { ...row, stage: 'armed' } },
+		{ route, row: { ...row, stage: 'authorized', proof: { block: { number: '0xa', hash: BLOCK }, transactionHash: GRANT } } },
+	].map((entry) => JSON.stringify(entry) + '\n').join('')
 	appendFileSync(f.path, JSON.stringify({ route, row }) + '\n')
 	const pool = f.create()
 	assert.doesNotThrow(() => pool.verifyRegistryHistory(), 'matching registry, pool journal and tx journal remain usable')
@@ -601,6 +640,39 @@ test('cold-start enrollment history matches registry allocation and CL transacti
 	const txCold = txRollback.create()
 	assert.throws(() => txCold.verifyRegistryHistory(), /registry-rollback-detected/)
 	txCold.stop()
+
+	for (const stage of ['armed', 'authorized'] as const) {
+		const pending = fixture(t, { registryEvidence: () => evidence([FIRST, SECOND]), clJournalEvidence: () => new Set([FIRST]), grantRecord })
+		if (stage === 'armed') appendFileSync(pending.path, JSON.stringify({ route, row }) + '\n' + JSON.stringify({ route, row: { ...row, stage: 'armed' } }) + '\n')
+		else appendFileSync(pending.path, journalThroughAuthorized())
+		const beforeEnroll = pending.create()
+		assert.doesNotThrow(() => beforeEnroll.verifyRegistryHistory(), `${stage} may remain reserved before its array slot is enrolled`)
+		beforeEnroll.stop()
+	}
+
+	const enrolledSeam = fixture(t, { registryEvidence: () => evidence([FIRST, SECOND, STAGED], 'active'), clJournalEvidence: () => new Set([FIRST, STAGED]), grantRecord })
+	appendFileSync(enrolledSeam.path, journalThroughAuthorized())
+	const seam = enrolledSeam.create()
+	assert.doesNotThrow(() => seam.verifyRegistryHistory(), 'enroll activates allocation before the pool journal advances beyond authorized')
+	seam.stop()
+
+	const missingEnrolledSlot = fixture(t, { registryEvidence: () => evidence([FIRST, SECOND], 'active'), clJournalEvidence: () => new Set([FIRST]), grantRecord })
+	appendFileSync(missingEnrolledSlot.path, journalThroughAuthorized())
+	const missing = missingEnrolledSlot.create()
+	assert.throws(() => missing.verifyRegistryHistory(), /registry-rollback-detected/, 'an active allocation with its array slot missing is rollback')
+	missing.stop()
+
+	const rolledBackAllocation = fixture(t, { registryEvidence: () => evidence([FIRST, SECOND, STAGED], 'reserved'), clJournalEvidence: () => new Set([FIRST, STAGED]), grantRecord })
+	appendFileSync(rolledBackAllocation.path, journalThroughAuthorized())
+	const revertedAllocation = rolledBackAllocation.create()
+	assert.throws(() => revertedAllocation.verifyRegistryHistory(), /registry-rollback-detected/, 'an allocation reverted to reserved after array enrollment is rollback')
+	revertedAllocation.stop()
+
+	const missingGrant = fixture(t, { registryEvidence: () => evidence([FIRST, SECOND, STAGED], 'active'), clJournalEvidence: () => new Set([FIRST, STAGED]) })
+	appendFileSync(missingGrant.path, journalThroughAuthorized())
+	const missingGrantRecord = missingGrant.create()
+	assert.throws(() => missingGrantRecord.verifyRegistryHistory(), /registry-rollback-detected/, 'an authorized proof without its matching durable grant record is rollback')
+	missingGrantRecord.stop()
 })
 
 // Earlier assertions: the id was sha256 of JSON with `kind` and `amountWei` inside, `assert.match(id, /^[0-9a-f]{64}$/)` and

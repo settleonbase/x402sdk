@@ -554,6 +554,7 @@ test('an intake whose STOP recheck reports STOP is refused, so the recheck is co
 test('safe child probing skips every candidate occupied by txjournal or any CL pool journal stage', async (t) => {
 	const { svc, internals } = await fixture(t)
 	const service = internals as unknown as {
+		config: { dataDir: string }
 		registry: { arrays: Array<{ name: string; account: number }> }
 		mutable(): { hd: HdRoot }
 		findSafeChildren(account: number, hd: HdRoot): Promise<number[]>
@@ -561,27 +562,45 @@ test('safe child probing skips every candidate occupied by txjournal or any CL p
 		clPool: { stages(): Array<{ index: number; address: string; stage: string }> }
 		txm: {
 			journalSenderAddresses(): ReadonlySet<string>
+			journalPmTargetAddresses(): ReadonlySet<string>
 			provider(chainId: number): { send(method: string, params: unknown[]): Promise<unknown> }
 		}
 	}
 	const hd = service.mutable().hd
 	const account = service.registry.arrays.find((array) => array.name === ARRAY)!.account
-	const txOccupied = hd.address(account, 1).toLowerCase()
-	const poolOccupied = hd.address(account, 2).toLowerCase()
-	const safeAddress = hd.address(account, 3).toLowerCase()
-	service.walletAllocator.nextChildWindow = () => [1, 2, 3]
+	const pmGrantOccupied = hd.address(account, 1).toLowerCase()
+	const txOccupied = hd.address(account, 2).toLowerCase()
+	const poolOccupied = hd.address(account, 3).toLowerCase()
+	const safeAddress = hd.address(account, 4).toLowerCase()
+	service.walletAllocator.nextChildWindow = () => [1, 2, 3, 4]
 	service.txm.journalSenderAddresses = () => new Set([txOccupied])
+	service.txm.journalPmTargetAddresses = () => new Set()
 	service.clPool.stages = () => [{ index: 99, address: poolOccupied, stage: 'planned' }]
+	writeFileSync(join(service.config.dataDir, 'pm-grant-admin.json'), JSON.stringify({ [pmGrantOccupied]: { status: 'pending' } }))
 	const queried: Array<{ method: string; address: string }> = []
+	let occupiedRole = false
+	const roleProbe = new Interface(['function admins(address) view returns (bool)', 'function redeemAdmins(address) view returns (bool)'])
 	service.txm.provider = () => ({ send: async (method, params) => {
-		queried.push({ method, address: String(params[0]).toLowerCase() })
+		let address: string
+		if (method === 'eth_call') {
+			const data = String((params[0] as { data: string }).data)
+			const name = data.slice(0, 10).toLowerCase() === roleProbe.getFunction('admins')!.selector.toLowerCase() ? 'admins' : 'redeemAdmins'
+			address = String(roleProbe.decodeFunctionData(name, data)[0]).toLowerCase()
+		} else address = String(params[0]).toLowerCase()
+		queried.push({ method, address })
 		if (method === 'eth_getTransactionCount') return '0x0'
 		if (method === 'eth_getCode') return '0x'
+		if (method === 'eth_call') return '0x' + (occupiedRole ? '0'.repeat(63) + '1' : '0'.repeat(64))
 		return '0x0'
 	} })
-	assert.deepEqual(await service.findSafeChildren(account, hd), [3])
+	assert.deepEqual(await service.findSafeChildren(account, hd), [4])
 	assert.deepEqual(new Set(queried.map(({ address }) => address)), new Set([safeAddress]), 'RPC occupation reads run only for the unjournaled child')
-	assert.equal(queried.length, 3)
+	assert.equal(queried.length, 5)
+	queried.length = 0
+	occupiedRole = true
+	await assert.rejects(service.findSafeChildren(account, hd), /CL safe child probe window is exhausted or unavailable/, 'either on-chain role makes the only unoccupied child unavailable')
+	assert.deepEqual(new Set(queried.map(({ address }) => address)), new Set([safeAddress]), 'both role reads target only the unoccupied child')
+	assert.equal(queried.length, 5)
 	void svc
 })
 

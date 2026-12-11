@@ -64,7 +64,43 @@ export function startRpcServers(
 ): Server[] {
 	const servers: Server[] = []
 	const deferCl = opts?.deferClListeners === true
-	const deferredClBinds: Array<() => void> = []
+	const deferredClBinds: Array<(attemptId?: number) => void> = []
+	const pairedCl = deferCl && cfg.clPaymentTls !== undefined
+	let clUnixBound = false
+	let clTlsBound = false
+	let clPairClosing = false
+	let clPairOpening = false
+	let clAttemptId = 0
+	let clTlsAvailable = false
+	let clPairServiceEpoch: number | undefined
+	const clPairServers: Server[] = []
+	const serverAttempt = new WeakMap<Server, number>()
+	const closingServers = new WeakSet<Server>()
+	const clPairEpochCurrent = () => clPairServiceEpoch === undefined ||
+		(typeof svc.clListenerEpoch !== 'function' || svc.clListenerEpoch() === clPairServiceEpoch)
+	const updateClHealth = (attemptId: number) => {
+		if (pairedCl && attemptId === clAttemptId) {
+			const ready = clUnixBound && clTlsBound
+			if (ready) clPairOpening = false
+			svc.setClListenersReady(ready)
+			if (ready && typeof svc.clListenerEpoch === 'function') clPairServiceEpoch = svc.clListenerEpoch()
+		}
+	}
+	const failClPair = (attemptId = clAttemptId, runtime = false) => {
+		if (!pairedCl) return
+		if (attemptId !== clAttemptId) return
+		const wasReady = typeof svc.clListenersReady === 'function' && svc.clListenersReady()
+		clAttemptId++
+		clPairClosing = true
+		clPairOpening = false
+		clUnixBound = false
+		clTlsBound = false
+		svc.setClListenersReady(false, runtime && wasReady)
+		for (const server of clPairServers) if (server.listening) {
+			closingServers.add(server)
+			server.close()
+		}
+	}
 	if (cfg.tls) {
 		const t = cfg.tls
 		const srv = createHttpsServer(
@@ -103,30 +139,75 @@ export function startRpcServers(
 					!svc.guardedClIngress?.matchClient(identity, cert?.fingerprint256 ?? '')) {
 					return send(res, 403, { error: 'CL TLS identity or path refused' })
 				}
+				if (req.method === 'GET' && typeof svc.clListenersReady === 'function' && !svc.clListenersReady()) {
+					return send(res, 503, { error: 'unified CL ingress is unavailable' })
+				}
 				if (req.method === 'GET') return send(res, 200, { generation: svc.clRpcAdmissionGeneration() })
 				void handle(svc, { client: identity, via: 'cl-payment-tls', fingerprint: cert.fingerprint256 }, req, res)
 			})
+			clTlsAvailable = true
 			srv.on('error', () => {
-				svc.guardedClIngress?.setListening(false)
+				if (pairedCl) failClPair(serverAttempt.get(srv) ?? clAttemptId, true)
+				else {
+					svc.guardedClIngress?.setListening(false)
+					svc.setClListenersReady?.(false)
+				}
 				onEvent({ client: 'vdr-payout', path: CL_PAYMENT_PATH, event: 'bind_failed' })
 			})
-			srv.on('close', () => svc.guardedClIngress?.setListening(false))
-			const bindClPaymentTls = () => {
-				if (srv.listening) return
-				srv.listen(cl.port, '127.0.0.1', () => {
+			srv.on('close', () => {
+					closingServers.delete(srv)
+				if (!pairedCl) {
+					svc.guardedClIngress?.setListening(false)
+					svc.setClListenersReady?.(false)
+				}
+				else if (!clPairClosing) failClPair(serverAttempt.get(srv) ?? clAttemptId, true)
+			})
+			const bindClPaymentTls = (attemptId = clAttemptId) => {
+				if (pairedCl && attemptId !== clAttemptId) { if (srv.listening) srv.close(); return }
+				if (closingServers.has(srv)) { srv.once('close', () => bindClPaymentTls(attemptId)); return }
+				if (srv.listening) {
+					if (pairedCl) {
+						const address = srv.address()
+						if (!address || typeof address === 'string' || address.address !== '127.0.0.1' || address.family !== 'IPv4') { failClPair(attemptId); return }
+						serverAttempt.set(srv, attemptId)
+						clTlsBound = true
+						updateClHealth(attemptId)
+					} else srv.once('close', () => bindClPaymentTls(attemptId))
+					return
+				}
+				if (pairedCl) serverAttempt.set(srv, attemptId)
+				try { srv.listen(cl.port, '127.0.0.1', () => {
+					if (pairedCl && attemptId !== clAttemptId) { srv.close(); return }
+					if (pairedCl && !clPairEpochCurrent()) { failClPair(attemptId); return }
 					const address = srv.address()
 					if (!address || typeof address === 'string' || address.address !== '127.0.0.1' || address.family !== 'IPv4') {
-						srv.close()
+						if (pairedCl) failClPair(attemptId)
+						else srv.close()
 						return
 					}
-					svc.guardedClIngress?.setListening(true)
+					if (pairedCl) {
+						clTlsBound = true
+						updateClHealth(attemptId)
+					} else {
+						svc.guardedClIngress?.setListening(true)
+						svc.setClListenersReady?.(true)
+					}
 					onEvent({ client: 'vdr-payout', path: CL_PAYMENT_PATH, event: 'listening' })
-				})
+				}) } catch {
+					if (pairedCl) failClPair(attemptId)
+					else {
+						svc.guardedClIngress?.setListening(false)
+						svc.setClListenersReady?.(false)
+					}
+				}
 			}
 			if (deferCl) deferredClBinds.push(bindClPaymentTls)
 			else bindClPaymentTls()
 			servers.push(srv)
+			if (pairedCl) clPairServers.push(srv)
 		} catch {
+			clTlsAvailable = false
+			if (pairedCl) failClPair()
 			onEvent({ client: 'vdr-payout', path: CL_PAYMENT_PATH, event: 'bind_failed' })
 		}
 	}
@@ -148,7 +229,7 @@ export function startRpcServers(
 	// Each unix listener is isolated: its bind or runtime errors close only that listener.
 	// The group comes from the setgid directory the socket is created in; there is no chown.
 	// If a declared gid does not match after listen, only this listener is closed.
-	// When deferClListeners is set, the vdr-payout unix socket waits for cold-start ready (P1).
+	// When deferred, the vdr-payout unix socket waits for cold-start readiness.
 	for (const u of cfg.unix ?? []) {
 		const srv = createHttpServer((req, res) => {
 			if (rejectForgedProxyHeaders(svc, req, res, 'unix')) return
@@ -158,38 +239,84 @@ export function startRpcServers(
 			})
 		})
 		srv.on('error', (err: Error) => {
+			if (pairedCl && u.client === 'vdr-payout') {
+				clUnixBound = false
+				failClPair(serverAttempt.get(srv) ?? clAttemptId, true)
+			} else if (u.client === 'vdr-payout') {
+				svc.setClListenersReady?.(false, true)
+			}
 			onEvent({ client: u.client, path: u.path, event: 'bind_failed', detail: err.message })
-			srv.close()
+			if (srv.listening) srv.close()
 		})
-		const bindUnix = () => {
-			if (srv.listening) return
+		if (pairedCl && u.client === 'vdr-payout') srv.on('close', () => {
+			closingServers.delete(srv)
+			if (!clPairClosing) failClPair(serverAttempt.get(srv) ?? clAttemptId, true)
+		})
+		else if (u.client === 'vdr-payout') srv.on('close', () => svc.setClListenersReady?.(false, true))
+		const bindUnix = (attemptId = clAttemptId) => {
+			if (pairedCl && u.client === 'vdr-payout' && attemptId !== clAttemptId) { if (srv.listening) srv.close(); return }
+			if (pairedCl && u.client === 'vdr-payout' && closingServers.has(srv)) { srv.once('close', () => bindUnix(attemptId)); return }
+			if (srv.listening) {
+				if (pairedCl && u.client === 'vdr-payout') {
+					if (!existsSync(u.path) || (u.gid !== undefined && statSync(u.path).gid !== u.gid)) { failClPair(attemptId); return }
+					serverAttempt.set(srv, attemptId)
+					clUnixBound = true
+					updateClHealth(attemptId)
+				} else srv.once('close', () => bindUnix(attemptId))
+				return
+			}
 			try {
+				if (pairedCl && u.client === 'vdr-payout') serverAttempt.set(srv, attemptId)
 				if (existsSync(u.path)) unlinkSync(u.path)
 				srv.listen(u.path, () => {
 					try {
+						if (pairedCl && u.client === 'vdr-payout' && attemptId !== clAttemptId) { srv.close(); return }
+						if (pairedCl && u.client === 'vdr-payout' && !clPairEpochCurrent()) { failClPair(attemptId); return }
 						chmodSync(u.path, u.mode ?? 0o660)
 						if (u.gid !== undefined && statSync(u.path).gid !== u.gid) {
 							onEvent({ client: u.client, path: u.path, event: 'group_mismatch', detail: `expected gid ${u.gid}, socket gid ${statSync(u.path).gid}` })
 							srv.close()
 							return
 						}
+						if (pairedCl && u.client === 'vdr-payout') {
+							clUnixBound = true
+							updateClHealth(attemptId)
+						} else if (u.client === 'vdr-payout') {
+							svc.setClListenersReady?.(true)
+						}
 						onEvent({ client: u.client, path: u.path, event: 'listening' })
 					} catch (err) {
+						if (pairedCl && u.client === 'vdr-payout') failClPair(attemptId)
 						onEvent({ client: u.client, path: u.path, event: 'bind_failed', detail: errorMessage(err) })
 						srv.close()
 					}
 				})
 			} catch (err) {
+				if (pairedCl && u.client === 'vdr-payout') failClPair(attemptId)
 				onEvent({ client: u.client, path: u.path, event: 'bind_failed', detail: errorMessage(err) })
 			}
 		}
 		if (deferCl && u.client === 'vdr-payout') deferredClBinds.push(bindUnix)
 		else bindUnix()
 		servers.push(srv)
+		if (pairedCl && u.client === 'vdr-payout') clPairServers.push(srv)
 	}
 	if (deferCl) {
 		svc.registerClListenerOpener(() => {
-			for (const bind of deferredClBinds.splice(0)) bind()
+			if (pairedCl) {
+				if (clPairOpening && clPairEpochCurrent()) return
+				if (clUnixBound && clTlsBound && clPairServers.every((server) => server.listening) && clPairEpochCurrent()) return
+				if (clPairOpening) failClPair(clAttemptId)
+				clAttemptId++
+				clPairClosing = false
+				clUnixBound = false
+				clTlsBound = false
+				clPairOpening = true
+				clPairServiceEpoch = typeof svc.clListenerEpoch === 'function' ? svc.clListenerEpoch() : undefined
+				updateClHealth(clAttemptId)
+			}
+			if (pairedCl && (!svc.guardedClIngress || !clTlsAvailable)) { failClPair(clAttemptId); return }
+			for (const bind of deferredClBinds) bind(clAttemptId)
 		})
 	}
 	return servers
@@ -261,6 +388,10 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 	const client = id.client
 	try {
 		if (!client) return send(res, 401, { error: 'client certificate required' })
+		if ((id.via === 'cl-payment-tls' || client === 'vdr-payout') &&
+			typeof svc.clListenersReady === 'function' && !svc.clListenersReady()) {
+			return send(res, 503, { error: 'unified CL ingress is unavailable' })
+		}
 		try {
 			svc.authorizeClient(client)
 			checkToken(svc, client, req)
@@ -270,6 +401,7 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 		}
 		if (req.method === 'GET' && req.url === '/healthz') return send(res, 200, { state: svc.state })
 		if (req.method !== 'POST') return send(res, 405, { error: 'POST only' })
+		const listenerEpoch = typeof svc.clListenerEpoch === 'function' ? svc.clListenerEpoch() : undefined
 		const generation = svc.clRpcAdmissionGeneration()
 		const body = await readBody(req)
 		let parsed: RpcRequest
@@ -279,6 +411,10 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 			return send(res, 200, rpcError(null, new SignerError(ErrorCode.PARSE_ERROR, 'parse error')))
 		}
 		try {
+			if ((id.via === 'cl-payment-tls' || client === 'vdr-payout') && typeof svc.clListenersReady === 'function' &&
+				(!svc.clListenersReady() || listenerEpoch !== svc.clListenerEpoch())) {
+				throw new SignerError(ErrorCode.POLICY_DENIED, 'unified CL ingress changed while request was being read')
+			}
 			const admission = String(parsed.method) === 'signer_sendTransaction' &&
 				parsed.params !== null && typeof parsed.params === 'object' && Object.hasOwn(parsed.params, 'admissionVersion')
 			let authenticatedIngress: VerifiedClRequest | null = null
@@ -301,7 +437,7 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 						throw new SignerError(ErrorCode.INVALID_PARAMS,'CL admission requires a correlated request object')
 					}
 					if (!work) throw new SignerError(ErrorCode.POLICY_DENIED, 'unified CL admission is unavailable')
-					const committed = await svc.acceptClPayment(client, params as never, authenticatedIngress, work)
+					const committed = await svc.acceptClPayment(client, params as never, authenticatedIngress, work, listenerEpoch)
 					// Admission committed and its durable effect completed. Keep the activity lock
 					// through delivery, without treating an undelivered queue-only ACK as a signature.
 					if (Object.keys(committed).sort().join() === 'admissionVersion,paymentKey,requestFingerprint,status' &&

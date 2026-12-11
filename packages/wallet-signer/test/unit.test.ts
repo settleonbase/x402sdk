@@ -989,7 +989,7 @@ test('post-sign service checks each newly created signature but not typed-data r
 			activeAddresses: () => [address],
 			registrySet: () => new Set<string>(),
 			takeRate() {},
-			// C4 P8: sign paths verify through withCurrentRegistry; stub for this unit fixture.
+			// Sign paths verify through withCurrentRegistry; stub for this unit fixture.
 			walletAllocator: {
 				withCurrentRegistry: <T,>(fn: (file: { arrays: Array<{ name: string; status: string; addresses: string[] }> }) => T): T =>
 					fn({ arrays: [{ name: 'lab', status: 'active', addresses: [address] }] }),

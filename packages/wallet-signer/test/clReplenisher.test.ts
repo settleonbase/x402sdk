@@ -50,6 +50,7 @@ function harness(overrides: Partial<{
 	checkEnrollment: () => Promise<void>
 	intervalMs: number
 	now: () => number
+	listenersReady: boolean
 }> = {}) {
 	const pool = overrides.pool ?? fakePool(2, 0)
 	const audits: string[] = []
@@ -57,6 +58,7 @@ function harness(overrides: Partial<{
 	let opened = 0
 	let checkCalls = 0
 	let retryCalls = 0
+	let listenersReady = overrides.listenersReady ?? true
 	const deps: ClReplenisherDeps = {
 		pool: pool as unknown as ClSignerPool,
 		checkEnrollment: overrides.checkEnrollment ?? (async () => {
@@ -66,6 +68,7 @@ function harness(overrides: Partial<{
 		pmLockActive: () => overrides.pmLock === true,
 		retryFundPending: () => { retryCalls += 1 },
 		openClListeners: () => { opened += 1 },
+		...(overrides.listenersReady === undefined ? {} : { isClListenersReady: () => listenersReady }),
 		reconcilePending: overrides.reconcile ?? (async () => undefined),
 		audit: (event) => { audits.push(String(event.event)) },
 		alert: (level, code) => { alerts.push({ level, code }) },
@@ -73,7 +76,7 @@ function harness(overrides: Partial<{
 		intervalMs: overrides.intervalMs ?? 5,
 	}
 	const replenisher = new ClReplenisher(deps)
-	return { replenisher, pool, audits, alerts, opened: () => opened, checkCalls: () => checkCalls, retryCalls: () => retryCalls }
+	return { replenisher, pool, audits, alerts, opened: () => opened, setListenersReady: (value: boolean) => { listenersReady = value }, checkCalls: () => checkCalls, retryCalls: () => retryCalls }
 }
 
 function waitUntil(check: () => boolean, ms = 2_000): Promise<void> {
@@ -159,13 +162,99 @@ test('advance to minWallets then enter ready', async () => {
 	h.replenisher.stop()
 })
 
-test('pending wallet facts keep listeners closed even when the last known usable count reaches minWallets', async () => {
+test('opens CL ingress at two usable wallets and continues replenishing to ten', async () => {
+	const advances: number[] = []
+	const pool = fakePool(10, 1, async () => {
+		pool.usable += 1
+		advances.push(pool.usable)
+		return { kind: 'advanced' as const }
+	})
+	const h = harness({ pool, intervalMs: 10 })
+	h.replenisher.start()
+	await waitUntil(() => h.opened() > 0)
+	assert.equal(pool.usableCount(), 2)
+	assert.equal(h.replenisher.status().readyLocked, true)
+	await waitUntil(() => h.replenisher.status().state === 'ready')
+	assert.equal(pool.usableCount(), 10)
+	assert.deepEqual(advances, [2, 3, 4, 5, 6, 7, 8, 9, 10])
+	assert.equal(h.opened(), 1)
+	h.replenisher.stop()
+})
+
+test('unknown extra members do not block two confirmed wallets from opening CL ingress', async () => {
+	const pool = fakePool(10, 2)
+	pool.factsPending = () => true
+	const h = harness({ pool, intervalMs: 20 })
+	h.replenisher.start()
+	await waitUntil(() => h.replenisher.status().readyLocked)
+	assert.equal(h.opened(), 1)
+	assert.equal(h.replenisher.status().state, 'waiting')
+	h.replenisher.stop()
+})
+
+test('unlock reads are left to the initial hydration; pending facts get one read pass per 60-second cadence', async () => {
+	let now = 1_000
+	let reads = 0
+	const pool = fakePool(10, 1)
+	pool.factsPending = () => true
+	;(pool as unknown as { rehydratePendingFacts(): Promise<void> }).rehydratePendingFacts = async () => { reads++ }
+	const h = harness({ pool, intervalMs: 60_000, now: () => now })
+	h.replenisher.start()
+	await waitUntil(() => h.replenisher.status().waitReason === 'admin-read')
+	assert.equal(reads, 0, 'startup does not race the unlock hydration reads')
+	now += 60_000
+	h.replenisher.kick('unlock-hydrated')
+	await waitUntil(() => reads === 1)
+	h.replenisher.kick('grant-terminal')
+	await new Promise((resolve) => setTimeout(resolve, 20))
+	assert.equal(reads, 1, 'a later event in the same minute cannot start a second hydration pass')
+	h.replenisher.stop()
+})
+
+test('balance kicks coalesce while grant-terminal wakes the replenisher immediately', async () => {
+	const h = harness({ pool: fakePool(2, 0), intervalMs: 60_000 })
+	h.replenisher.start()
+	await waitUntil(() => h.checkCalls() === 1)
+	h.replenisher.kick('balance')
+	await new Promise((resolve) => setTimeout(resolve, 20))
+	assert.equal(h.checkCalls(), 1, 'ordinary balance events do not defeat the queue cadence')
+	h.replenisher.kick('grant-terminal')
+	await waitUntil(() => h.checkCalls() === 2)
+	h.replenisher.stop()
+})
+
+test('a busy pool waits and retries instead of blocking replenishment', async () => {
+	const h = harness({
+		pool: fakePool(2, 0, new SignerError(ErrorCode.UPSTREAM, 'CL wallet pool is busy; retry')),
+		intervalMs: 10,
+	})
+	h.replenisher.start()
+	await waitUntil(() => h.replenisher.status().state === 'waiting')
+	assert.equal(h.replenisher.status().waitReason, 'pool-busy')
+	assert.equal(h.opened(), 0)
+	h.replenisher.stop()
+})
+
+test('keeps the cold-start timer alive at target until both listeners recover', async () => {
+	const pool = fakePool(10, 10)
+	const h = harness({ pool, intervalMs: 20, listenersReady: false })
+	h.replenisher.start()
+	await waitUntil(() => h.opened() >= 2)
+	assert.equal(h.replenisher.status().state, 'waiting')
+	assert.equal(h.replenisher.status().waitReason, 'cl-ingress')
+	h.setListenersReady(true)
+	await waitUntil(() => h.replenisher.status().state === 'ready')
+	assert.equal(pool.usableCount(), 10, 'target wallets are not exceeded while retrying listener binds')
+	h.replenisher.stop()
+})
+
+test('unknown facts do not block ingress when two wallets are already confirmed usable', async () => {
 	const pool = fakePool(2, 2, { kind: 'wait', reason: 'facts-pending' })
 	pool.factsPending = () => true
 	const h = harness({ pool, intervalMs: 10 })
 	h.replenisher.start()
-	await waitUntil(() => h.replenisher.status().waitReason === 'facts-pending')
-	assert.equal(h.opened(), 0)
+	await waitUntil(() => h.replenisher.status().state === 'ready')
+	assert.equal(h.opened(), 1)
 	h.replenisher.stop()
 })
 
@@ -189,6 +278,17 @@ test('fee cap blocks without advancing and stale replenishment raises its period
 	h.replenisher.kick()
 	await waitUntil(() => h.alerts.some((alert) => alert.code === 'cl-replenish-stale'))
 	assert.equal(h.opened(), 0)
+	h.replenisher.stop()
+})
+
+test('stale warning remains active after ingress opens while the pool is below its replenishment target', async () => {
+	let now = 1_000
+	const h = harness({ pool: fakePool(10, 2), now: () => now, intervalMs: 5 })
+	h.replenisher.start()
+	await waitUntil(() => h.replenisher.status().waitReason === 'fund-pending' && h.opened() === 1)
+	now += 10 * 60_000
+	h.replenisher.kick('fund-settled')
+	await waitUntil(() => h.alerts.some((alert) => alert.code === 'cl-replenish-stale'))
 	h.replenisher.stop()
 })
 

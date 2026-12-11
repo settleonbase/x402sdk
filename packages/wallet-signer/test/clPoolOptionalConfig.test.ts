@@ -12,7 +12,7 @@ import { addArray, emptyRegistry, saveRegistry, signRegistry } from '../src/regi
 import { SignerService } from '../src/service'
 import { createVaultJson } from '../src/vault'
 
-const PASSWORD = 'p5-audit-test-password'
+const PASSWORD = 'cl-pool-config-test-password'
 
 test('omitted pool config stays optional and invalid configured pools fail closed', () => {
 	assert.equal(normalizeClSignerPoolConfig(undefined), undefined)
@@ -28,7 +28,7 @@ test('omitted pool config stays optional and invalid configured pools fail close
 })
 
 test('real unlock audits an active non-CL signing line without rejecting it', async (t) => {
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cl-p5-not-configured-')))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'cl-pool-optional-config-')))
 	let svc: SignerService | undefined
 	t.after(() => { svc?.stop(); rmSync(dir, { recursive: true, force: true }) })
 	const phrase = newMnemonic()

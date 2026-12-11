@@ -12,7 +12,7 @@ const writer: ClaimStopWriterIdentity = {
 let sequence = 0
 
 export async function runChallengePeer(mode: ChallengePeerMode): Promise<void> {
-	const path = join('/tmp', `c4-${process.pid}-${sequence++}.sock`)
+	const path = join('/tmp', `challenge-peer-${process.pid}-${sequence++}.sock`)
 	const server = createServer((socket: Socket) => {
 		if (mode === 'silent') return
 		let data = ''

@@ -174,6 +174,9 @@ export type ClSignerPoolDeps = {
 	registry(): { account: number; addresses: string[]; children?: number[] }
 	registryEvidence?(): RegistryFile
 	clJournalEvidence?(): ReadonlySet<string>
+	pmGrantTargets?(): ReadonlySet<string>
+	/** PM grant history that belongs to pool-derived children (not external allowlisted targets or aborted grants). */
+	pmGrantHistoryTargets?(): ReadonlySet<string>
 	derive(account: number, child: number): string
 	reserve(account: number, position: number, legacyAddress?: string): Promise<{ child: number; address: string; requestId: string }>
 	confirm(wallet: ClPoolWallet): void
@@ -368,6 +371,7 @@ export class ClSignerPool {
 	private qualificationVersionValue = 0
 	/** Failed required reads are distinct from a confirmed missing role or a known low balance. */
 	private readonly readFailures = new Map<string,{ stage:'redeem-role-read'|'admission-balance-read' }>()
+	private readonly redeemReads = new Map<string, Promise<boolean>>()
 	private readonly enrollments = new Map<number, Enrollment>()
 	private managing = false
 	private running = false
@@ -450,12 +454,23 @@ export class ClSignerPool {
 		})
 	}
 
+	registryAddressCount(): number { return this.registry().addresses.length }
+
 	/**
 	 * Reads the redeem role of one member at the latest block. Read on unlock, admission and grant events only, never on a timer.
 	 * The result is recorded for `assessWallets`.
 	 */
 	async isRedeemAdmin(address: string): Promise<boolean> {
 		const key = address.toLowerCase()
+		const pending = this.redeemReads.get(key)
+		if (pending) return pending
+		const read = this.readRedeemAdmin(address, key)
+		this.redeemReads.set(key, read)
+		try { return await read }
+		finally { if (this.redeemReads.get(key) === read) this.redeemReads.delete(key) }
+	}
+
+	private async readRedeemAdmin(address: string, key: string): Promise<boolean> {
 		try {
 			await this.checkChain()
 			const redeemAdmin = await this.role(address, 'latest')
@@ -614,16 +629,64 @@ export class ClSignerPool {
 		const minimum = BigInt(this.config.minGasBalanceWei)
 		let count = 0
 		for (const address of this.activeAddresses()) {
-			const known = this.known.get(address.toLowerCase())
-			if (known?.admin === true && known?.redeemAdmin === true && (known.balance ?? 0n) >= minimum) count += 1
+			const key = address.toLowerCase()
+			const known = this.known.get(key)
+			if (!this.readFailures.has(key) && known?.admin === true && known?.redeemAdmin === true && (known.balance ?? 0n) >= minimum) count += 1
 		}
 		return count
 	}
 
+	/** Clear process-local qualification cache after the signer locks. */
+	clearQualificationCache(): void {
+		this.known.clear()
+		this.readFailures.clear()
+		this.redeemReads.clear()
+		this.qualificationVersionValue++
+	}
+
+	/** One bounded hydration pass: only members with an unknown or failed fact are read. */
+	async rehydratePendingFacts(): Promise<void> {
+		if (!this.journalAvailable || !this.deps.canManage()) return
+		for (const address of this.activeAddresses()) {
+			const key = address.toLowerCase()
+			const known = this.known.get(key)
+			const failed = this.readFailures.get(key)
+			if (failed?.stage === 'redeem-role-read' || known?.redeemAdmin === undefined) {
+				await this.isRedeemAdmin(address)
+			}
+			const current = this.known.get(key)
+			if (failed?.stage === 'admission-balance-read' ||
+				((current?.redeemAdmin === true || current?.admin === true) && current.balance === undefined)) {
+				try {
+					const balance = await this.balance(address)
+					this.noteBalance(address, balance)
+				} catch (error) {
+					this.noteRequiredReadFailure(address, 'admission-balance-read')
+					if (error instanceof Error) throw error
+					throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet balance read failed')
+				}
+			}
+			const latest = this.known.get(key)
+			if (latest?.redeemAdmin === true && latest.admin === undefined) {
+				try { await this.readAdmin(address) }
+				catch { /* the next 60-second pass retries this failed member only */ }
+			}
+			const admitted = this.known.get(key)
+			if (admitted?.admin === true && admitted.redeemAdmin === true && (admitted.balance ?? 0n) >= BigInt(this.config.minGasBalanceWei)) {
+				this.deps.onActive(address)
+			}
+		}
+	}
+
 	factsPending(): boolean {
 		if (!this.journalAvailable) return true
+		const minimum = BigInt(this.config.minGasBalanceWei)
 		return this.activeAddresses().some((address) => {
-			const known = this.known.get(address.toLowerCase())
+			const key = address.toLowerCase()
+			const known = this.known.get(key)
+			if (known?.admin === false || known?.redeemAdmin === false) return false
+			if (this.readFailures.has(key)) return true
+			if (known?.balance !== undefined && known.balance < minimum) return false
 			return known?.admin === undefined || known?.redeemAdmin === undefined || known?.balance === undefined
 		})
 	}
@@ -641,14 +704,26 @@ export class ClSignerPool {
 		for (const sender of this.deps.clJournalEvidence?.() ?? []) {
 			if (!array.addresses.some((address) => address.toLowerCase() === sender.toLowerCase())) this.registryRollback()
 		}
+		const registered = new Set(file.arrays.flatMap((entry) => entry.addresses.map((address) => address.toLowerCase())))
+		for (const target of this.deps.pmGrantHistoryTargets?.() ?? []) if (!registered.has(target.toLowerCase())) this.registryRollback()
 		for (const row of this.enrollments.values()) {
+			let allocationActive = false
 			if (row.requestId) {
 				const issued = file.allocation?.requests.find((request) => request.requestId === row.requestId)
 				const member = issued?.members[0]
 				if (!member || member.child !== row.child || member.address.toLowerCase() !== row.address.toLowerCase() ||
 					issued?.account !== row.account || issued.position !== row.index || issued.name !== this.config.keyArray) this.registryRollback()
+				allocationActive = issued.state === 'active'
 			}
-			if (row.stage !== 'planned' && array.addresses[row.index]?.toLowerCase() !== row.address.toLowerCase()) this.registryRollback()
+			const allocationEnrolled = row.stage === 'admin-armed' || row.stage === 'admin-authorized' || row.stage === 'funded' || row.stage === 'active'
+			const slot = array.addresses[row.index]?.toLowerCase()
+			const slotMatches = slot === row.address.toLowerCase()
+			if (allocationActive || allocationEnrolled || slotMatches) {
+				if ((row.requestId && !allocationActive) || slot !== row.address.toLowerCase()) this.registryRollback()
+			} else if (array.addresses.length !== row.index) {
+				// A retained allocation is pre-enrollment only while its exact append slot is still unused.
+				this.registryRollback()
+			}
 			if (row.proof) {
 				const record = this.deps.getGrant(GRANT_CLIENT,this.grantKey(row.address))
 				if (!record || record.hash.toLowerCase() !== row.proof.transactionHash.toLowerCase()) this.registryRollback()
@@ -847,6 +922,15 @@ export class ClSignerPool {
 		if (opts.replenish) {
 			if (this.usableCount() >= this.config.minWallets) return { kind: 'wait', reason: 'at-min-wallets' }
 			if (this.factsPending()) return { kind: 'wait', reason: 'admin-read' }
+			if (this.registry().addresses.length >= this.config.minWallets) {
+				const minimum = BigInt(this.config.minGasBalanceWei)
+				const facts = this.activeAddresses().map((address) => this.known.get(address.toLowerCase()))
+				if (facts.some((known) => known?.redeemAdmin === false)) return { kind: 'blocked', reason: 'redeem-admin-missing' }
+				if (facts.some((known) => known?.redeemAdmin === true && known.balance !== undefined && known.balance < minimum)) {
+					return { kind: 'wait', reason: 'fund-pending' }
+				}
+				return { kind: 'blocked', reason: 'redeem-admin-missing' }
+			}
 			if (this.registry().addresses.length >= this.config.maxWallets) {
 				return { kind: 'blocked', reason: 'at-max-wallets' }
 			}
@@ -900,7 +984,7 @@ export class ClSignerPool {
 			const key = this.adminKey(address)
 			const record = this.deps.getGrant(PM_GRANT_CLIENT, key)
 			if (record?.status === 'reverted') return { kind: 'blocked', reason: 'admin-grant-reverted' }
-			if (record !== undefined) continue
+			if (record !== undefined) return { kind: 'wait', reason: 'admin-grant-pending' }
 			const child = registry.children?.[index]
 			return {
 				kind: 'admin', stage: 'active', address, key, calldata: PM_ADD_ADMIN.encodeFunctionData('addAdmin', [address]), signs: true,
