@@ -164,8 +164,9 @@ export function createOpenAiClient(options: OpenAiClientOptions = {}) {
 				timeoutMs: Math.max(0, timeoutMs), durationMs: Math.max(0, Date.now() - startedAt),
 				budgetLeftMs: getRemainingOpenAiBudgetMs() ?? 0, outcome, status, code,
 			}
-			try { (input.onMetric ?? onMetric)?.(metric) } catch { /* metrics must not change request behavior */ }
-			log(`[${scope}] ai_stage seq=${seq} stage=${stage} model=${metric.model} search=${metric.search} effort=${metric.effort} maxTools=${metric.maxTools} timeoutMs=${metric.timeoutMs} durationMs=${metric.durationMs} budgetLeftMs=${metric.budgetLeftMs} outcome=${outcome} status=${status} code=${code}`)
+			try { input.onMetric?.(metric) } catch { /* metrics must not change request behavior */ }
+			try { onMetric?.(metric) } catch { /* metrics must not change request behavior */ }
+			log(`[${scope}] ai_stage scope=${scope} seq=${seq} stage=${stage} model=${metric.model} search=${metric.search} effort=${metric.effort} maxTools=${metric.maxTools} timeoutMs=${metric.timeoutMs} durationMs=${metric.durationMs} budgetLeftMs=${metric.budgetLeftMs} outcome=${outcome} status=${status} code=${code}`)
 		}
 		const apiKey = getApiKey()
 		if (typeof apiKey !== 'string' || !apiKey.trim()) { emit('no_key', '-', '-', remaining); return { status: 'no_key' } }
@@ -209,7 +210,7 @@ export function createOpenAiClient(options: OpenAiClientOptions = {}) {
 			const details = errorDetails(error)
 			const outcome = classifyOpenAiError(details)
 			emit(outcome, details.statusCode ?? '-', details.code ?? '-')
-			return { status: 'failed', error: details.message, statusCode: details.statusCode, code: details.code, timedOut: details.timedOut, outcome }
+			return { status: 'failed', error: details.message, statusCode: details.statusCode, code: details.code, timedOut: outcome === 'timeout', outcome }
 		}
 	}
 

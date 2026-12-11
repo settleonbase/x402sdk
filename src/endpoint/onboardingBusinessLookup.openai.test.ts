@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import dns from 'node:dns/promises'
 import express, { Router } from 'express'
 import { once } from 'node:events'
 import type { AddressInfo } from 'node:net'
@@ -29,21 +30,30 @@ import {
 	withOpenAiBudget,
 	withOpenAiClient,
 	type OpenAiRequest,
+	type OpenAiStageMetric,
 } from './openAiClient.js'
 
 type RouteRegistrar = (router: Router, client: ReturnType<typeof createOpenAiClient>) => void
 
-async function createRouteTestServer(register: RouteRegistrar) {
+async function createRouteTestServer(register: RouteRegistrar, hooks: {
+	onMetric?: (metric: OpenAiStageMetric) => void
+	log?: (message: string) => void
+} = {}) {
 	const app = express()
 	app.use(express.json({ limit: '2mb' }))
 	const router = express.Router()
 	let apiKey: string | undefined = 'sk-test-REDACTME'
 	let respond: (request: OpenAiRequest) => Promise<string> = async () => '{"candidates":[]}'
 	const requests: OpenAiRequest[] = []
+	const requestOptions: Array<{ timeout: number; maxRetries: 0 }> = []
+	const metrics: OpenAiStageMetric[] = []
 	const client = createOpenAiClient({
 		getApiKey: () => apiKey,
-		createResponse: async (request) => {
+		onMetric: (metric) => { metrics.push(metric); hooks.onMetric?.(metric) },
+		log: hooks.log ?? ((message) => console.log(message)),
+		createResponse: async (request, options) => {
 			requests.push(request)
+			requestOptions.push(options)
 			return { output_text: await respond(request) }
 		},
 	})
@@ -54,6 +64,8 @@ async function createRouteTestServer(register: RouteRegistrar) {
 	const address = server.address() as AddressInfo
 	return {
 		requests,
+		requestOptions,
+		metrics,
 		setKey(value: string | undefined) { apiKey = value },
 		setResponse(value: (request: OpenAiRequest) => Promise<string>) { respond = value },
 		async post(path: string, body: unknown, ip = `route-test-${Math.random()}`) {
@@ -68,6 +80,22 @@ async function createRouteTestServer(register: RouteRegistrar) {
 			server.close()
 			await once(server, 'close')
 		},
+	}
+}
+
+async function withMockedPublicFetch<T>(fetchMock: (url: URL, init?: RequestInit) => Promise<Response>, run: () => Promise<T>): Promise<T> {
+	const dnsModule = dns as unknown as { lookup: (...args: unknown[]) => Promise<unknown> }
+	const originalLookup = dnsModule.lookup
+	const originalFetch = globalThis.fetch
+	dnsModule.lookup = async () => [{ address: '93.184.216.34', family: 4 }]
+	globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+		const url = new URL(typeof input === 'string' || input instanceof URL ? input.toString() : input.url)
+		if (url.hostname === '127.0.0.1' || url.hostname === 'localhost') return originalFetch(input, init)
+		return fetchMock(url, init)
+	}) as typeof fetch
+	try { return await run() } finally {
+		dnsModule.lookup = originalLookup
+		globalThis.fetch = originalFetch
 	}
 }
 
@@ -185,6 +213,22 @@ describe('OpenAI client request construction', () => {
 			assert.deepEqual(await client.generateText({ prompt: 'x', timeoutMs: 20_000 }), { status: 'no_key' })
 		}
 		assert.equal(calls, 0)
+	})
+
+	it('invokes input and client metrics independently when either callback throws', async () => {
+		let inputMetricCalls = 0
+		let clientMetricCalls = 0
+		let transportCalls = 0
+		const client = createOpenAiClient({
+			getApiKey: () => 'synthetic',
+			onMetric: () => { clientMetricCalls += 1; throw new Error('client metric failed') },
+			createResponse: async () => { transportCalls += 1; return { output_text: 'synthetic response' } },
+		})
+		const result = await client.generateText({
+			prompt: 'synthetic', timeoutMs: 100,
+			onMetric: () => { inputMetricCalls += 1; throw new Error('input metric failed') },
+		})
+		assert.deepEqual([result.status, transportCalls, inputMetricCalls, clientMetricCalls], ['ok', 1, 1, 1])
 	})
 
 	it('redacts credentials and stops after authentication, rate, server, and quota errors', async () => {
@@ -472,19 +516,24 @@ describe('B1 timeout budget and safe fallback', () => {
 	const discovered = { name: 'Synthetic Cafe', website: '', snippet: 'A cafe.', city: '', country: '', province: '' }
 	const timeoutError = () => { const error = new Error('Request timed out'); error.name = 'AbortError'; return error }
 
-	it('A1 applies the search effort and tool limit', async () => {
-		let request: OpenAiRequest | undefined
-		const client = createOpenAiClient({
-			getApiKey: () => 'sk-test-REDACTME',
-			createResponse: async (value) => { request = value; return { output_text: 'evidence' } },
-		})
-		await client.generateText({
-			prompt: 'synthetic query', model: OPENAI_SEARCH_MODEL, search: true, timeoutMs: 30_000,
-			reasoningEffort: OPENAI_SEARCH_REASONING_EFFORT, maxToolCalls: OPENAI_SEARCH_MAX_TOOL_CALLS,
-		})
-		assert.deepEqual(request?.reasoning, { effort: 'low' })
-		assert.equal(request?.max_tool_calls, 2)
-		assert.deepEqual(request?.tools, [{ type: 'web_search', search_context_size: 'low' }])
+	it('A1 routes Discover through search with bounded transport options and no search-only options on other stages', async () => {
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		try {
+			server.setResponse(async (request) => request.tools?.length ? 'synthetic evidence' : JSON.stringify({ candidates: [discovered] }))
+			await server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' })
+			const index = server.requests.findIndex((request) => request.tools?.length)
+			assert.ok(index >= 0)
+			const searchRequest = server.requests[index]
+			assert.deepEqual(searchRequest.reasoning, { effort: 'low' })
+			assert.equal(searchRequest.max_tool_calls, 2)
+			assert.deepEqual(searchRequest.tools, [{ type: 'web_search', search_context_size: 'low' }])
+			assert.ok(server.requestOptions[index].timeout <= 30_000)
+			assert.equal(server.requestOptions[index].maxRetries, 0)
+			const nonSearchIndex = server.requests.findIndex((request) => !request.tools?.length)
+			assert.ok(nonSearchIndex >= 0)
+			assert.equal(server.requests[nonSearchIndex].reasoning, undefined)
+			assert.equal(server.requests[nonSearchIndex].max_tool_calls, undefined)
+		} finally { await server.close() }
 	})
 
 	it('A2 caps the SDK timeout at the remaining total budget', async () => {
@@ -559,12 +608,13 @@ describe('B1 timeout budget and safe fallback', () => {
 	it('B3 does not fallback after rate limit, authentication, quota, or missing-key outcomes', async () => {
 		const server = await createRouteTestServer(onboardingRouteRegistrar)
 		try {
-			for (const [status, code] of [[429, 'rate_limit_exceeded'], [401, 'invalid_api_key'], [429, 'insufficient_quota']] as const) {
-				server.setResponse(async () => { const error = new Error('synthetic failure'); Object.assign(error, { status, code }); throw error })
+			for (const [status, code, message] of [[429, 'rate_limit_exceeded', 'request timed out'], [401, 'invalid_api_key', 'request aborted'], [429, 'insufficient_quota', 'request timed out']] as const) {
+				server.setResponse(async () => { const error = new Error(message); Object.assign(error, { status, code }); throw error })
 				const before = server.requests.length
 				const result = await server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' })
 				assert.deepEqual(result.body, { ok: false, error: 'ai_unavailable' })
 				assert.equal(server.requests.length - before, 1)
+				assert.equal(server.metrics.at(-1)?.outcome, status === 401 || code === 'insufficient_quota' ? 'auth_or_quota' : 'rate_limited')
 			}
 			server.setKey(undefined)
 			const beforeNoKey = server.requests.length
@@ -585,10 +635,50 @@ describe('B1 timeout budget and safe fallback', () => {
 		} finally { Date.now = originalNow; await server.close() }
 	})
 
-	it('B5 excludes opaque listing URLs and insufficient budgets from fallback', () => {
-		assert.equal(shouldUseNoSearchFallback('https://www.zbj.com/fw/123456', true, 20_000), false)
+	it('B5 excludes URL, marketplace, opaque ZBJ URL-derived queries, and insufficient budgets from fallback', async () => {
+		assert.equal(shouldUseNoSearchFallback('https://shop.example.com', true, 20_000), false)
+		assert.equal(shouldUseNoSearchFallback('https://www.yelp.com/biz/synthetic-cafe', true, 20_000), false)
+		assert.equal(shouldUseNoSearchFallback('https://www.zbj.com/fw/123456 synthetic seller evidence', true, 20_000, 'url'), false)
+		assert.equal(shouldUseNoSearchFallback('www.example.com Synthetic Cafe', true, 20_000), false)
+		assert.equal(shouldUseNoSearchFallback('Synthetic Cafe', true, 20_000, 'url'), false)
+		assert.equal(shouldUseNoSearchFallback('Synthetic Cafe', true, 20_000), true)
 		assert.equal(shouldUseNoSearchFallback('Synthetic Cafe', true, 9_999), false)
 		assert.equal(shouldUseNoSearchFallback('Synthetic Cafe', false, 20_000), false)
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		const originalNow = Date.now
+		let offset = 0
+		try {
+			Date.now = () => originalNow() + offset
+			server.setResponse(async (request) => {
+				if (request.tools?.length) throw timeoutError()
+				return '{"candidates":[]}'
+			})
+			await withMockedPublicFetch(async (url) => {
+				if (url.hostname === 'www.zbj.com' && url.pathname.startsWith('/fw/')) {
+					return new Response('<html><head><title>ZBJ</title></head><body><main>Independent seller Synthetic Seller</main></body></html>', { status: 200, headers: { 'content-type': 'text/html' } })
+				}
+				return new Response('', { status: 404 })
+			}, async () => {
+				for (const query of ['https://shop.example.com', 'https://www.yelp.com/biz/synthetic-cafe', 'https://www.zbj.com/fw/123456']) {
+					const before = server.metrics.length
+					await server.post('/onboardingBusinessLookup', { query })
+					assert.equal(server.metrics.slice(before).some((metric) => metric.stage === 'discover_fallback_no_search'), false)
+				}
+			})
+			const searchRequests = server.requests.filter((request) => request.tools?.length)
+			assert.ok(searchRequests.length >= 2)
+			assert.equal(server.requests.filter((request) => JSON.stringify(request.input).includes('Without web search')).length, 0)
+			const zbjSearch = searchRequests.find((request) => JSON.stringify(request.input).includes('zbj.com/fw/123456'))
+			assert.ok(zbjSearch)
+			assert.ok(JSON.stringify(zbjSearch.input).includes('Synthetic Seller'))
+			const beforeName = server.metrics.length
+			server.setResponse(async (request) => request.tools?.length ? Promise.reject(timeoutError()) : '{"candidates":[{"name":"Synthetic Cafe","website":"","snippet":"A cafe.","city":"","country":"","province":""}]}')
+			await server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' })
+			assert.ok(server.metrics.slice(beforeName).some((metric) => metric.stage === 'discover_fallback_no_search'))
+		} finally {
+			Date.now = originalNow
+			await server.close()
+		}
 	})
 
 	it('B6 keeps fictional names as confirmed empty results', async () => {
@@ -603,26 +693,121 @@ describe('B1 timeout budget and safe fallback', () => {
 		} finally { await server.close() }
 	})
 
-	it('C1 emits one stage metric with stable attribution fields', async () => {
-		const logs: string[] = []
-		const metrics: Array<Record<string, unknown>> = []
-		const client = createOpenAiClient({
-			getApiKey: () => 'synthetic',
-			log: (message) => logs.push(message),
-			onMetric: (metric) => metrics.push(metric as unknown as Record<string, unknown>),
-			createResponse: async () => ({ output_text: 'synthetic output' }),
-		})
-		const result = await client.generateText({
-			prompt: 'synthetic query', model: OPENAI_SEARCH_MODEL,
-			timeoutMs: 100, search: true, stage: 'discover_search', scope: 'onboardingBusinessLookup',
-			reasoningEffort: 'low', maxToolCalls: 2,
-		})
-		assert.equal(result.status, 'ok')
-		assert.equal(metrics.length, 1)
-		assert.equal(metrics[0].outcome, 'ok')
-		assert.equal(metrics[0].seq, 1)
-		assert.equal(metrics[0].stage, 'discover_search')
-		assert.match(logs[0], /ai_stage seq=1 stage=discover_search/)
+	it('C1 routes full-name and timeout-fallback flows with complete sequential metrics and one summary each', async () => {
+		for (const fallbackExpected of [false, true]) {
+			const captured: string[] = []
+			const originalLog = console.log
+			console.log = (...args: unknown[]) => { captured.push(args.map(String).join(' ')) }
+			let clientCallbackCalls = 0
+			const server = await createRouteTestServer(onboardingRouteRegistrar, { onMetric: () => { clientCallbackCalls += 1 } })
+			try {
+				server.setResponse(async (request) => {
+					if (request.tools?.length) {
+						if (fallbackExpected) throw timeoutError()
+						return 'synthetic evidence'
+					}
+					return JSON.stringify({ candidates: [discovered] })
+				})
+				await server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' })
+				const stages = server.metrics
+				assert.ok(stages.length >= 2)
+				assert.deepEqual(stages.map((metric) => metric.seq), stages.map((_metric, index) => index + 1))
+				for (const metric of stages) {
+					assert.deepEqual(Object.keys(metric).sort(), ['budgetLeftMs', 'code', 'durationMs', 'effort', 'maxTools', 'model', 'outcome', 'scope', 'search', 'seq', 'stage', 'status', 'timeoutMs'].sort())
+				}
+				assert.equal(clientCallbackCalls, stages.length)
+				assert.equal(stages[0].stage, 'discover_search')
+				assert.equal(stages.some((metric) => metric.stage === 'discover_fallback_no_search'), fallbackExpected)
+				const stageLines = captured.filter((line) => line.includes('ai_stage'))
+				assert.equal(stageLines.length, stages.length)
+				for (let index = 0; index < stageLines.length; index += 1) {
+					assert.match(stageLines[index], new RegExp(`ai_stage .*seq=${stages[index].seq} stage=${stages[index].stage}`))
+					for (const field of ['scope', 'seq', 'stage', 'model', 'search', 'effort', 'maxTools', 'timeoutMs', 'durationMs', 'budgetLeftMs', 'outcome', 'status', 'code']) {
+						assert.match(stageLines[index], new RegExp(`\\b${field}=`))
+					}
+				}
+				const summaries = captured.filter((line) => line.includes('ai_summary'))
+				assert.equal(summaries.length, 1)
+				assert.ok(summaries[0].includes(`aiCalls=${stages.length}`))
+			} finally {
+				console.log = originalLog
+				await server.close()
+			}
+		}
+	})
+
+	it('C1 keeps seq counters isolated across two concurrent lookup routes', async () => {
+		const captured: string[] = []
+		const originalLog = console.log
+		console.log = (...args: unknown[]) => { captured.push(args.map(String).join(' ')) }
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		let searches = 0
+		let releaseSearches!: () => void
+		const bothSearching = new Promise<void>((resolve) => { releaseSearches = resolve })
+		try {
+			server.setResponse(async (request) => {
+				if (request.tools?.length) {
+					searches += 1
+					if (searches === 2) releaseSearches()
+					await bothSearching
+					return 'synthetic evidence'
+				}
+				return JSON.stringify({ candidates: [discovered] })
+			})
+			await Promise.all([
+				server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' }, 'parallel-a'),
+				server.post('/onboardingBusinessLookup', { query: 'Synthetic Cafe' }, 'parallel-b'),
+			])
+			assert.equal(server.metrics.filter((metric) => metric.stage === 'discover_search').length, 2)
+			assert.deepEqual(server.metrics.filter((metric) => metric.stage === 'discover_search').map((metric) => metric.seq), [1, 1])
+			assert.equal(server.metrics.filter((metric) => metric.stage === 'discover_structure').length, 2)
+			assert.deepEqual(server.metrics.filter((metric) => metric.stage === 'discover_structure').map((metric) => metric.seq), [2, 2])
+			const stageLines = captured.filter((line) => line.includes('ai_stage'))
+			assert.equal(stageLines.filter((line) => line.includes('stage=discover_search')).length, 2)
+			assert.equal(stageLines.filter((line) => line.includes('stage=discover_structure')).length, 2)
+			assert.equal(stageLines.filter((line) => line.includes('stage=discover_search') && line.includes('seq=1')).length, 2)
+			assert.equal(stageLines.filter((line) => line.includes('stage=discover_structure') && line.includes('seq=2')).length, 2)
+			assert.equal(captured.filter((line) => line.includes('ai_summary')).length, 2)
+		} finally {
+			console.log = originalLog
+			await server.close()
+		}
+	})
+
+	it('reserveMs survives four-hop Card Setup redirects and leaves the full AI window', async () => {
+		const server = await createRouteTestServer(onboardingRouteRegistrar)
+		const originalNow = Date.now
+		let offset = 0
+		let redirects = 0
+		const delays: number[] = []
+		const originalSetTimeout = globalThis.setTimeout
+		globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+			if (timeout !== undefined) delays.push(timeout)
+			return originalSetTimeout(handler, timeout, ...args)
+		}) as typeof setTimeout
+		try {
+			Date.now = () => originalNow() + offset
+			server.setResponse(async () => JSON.stringify({ logoUrl: '', backgroundUrl: '', brandColor: '', discoverCopy: 'Synthetic brand' }))
+			await withMockedPublicFetch(async (url) => {
+				offset += 7_500
+				if (redirects < 3) {
+					redirects += 1
+					return new Response(null, { status: 302, headers: { location: `https://shop.example.com/redirect/${redirects}` } })
+				}
+				return new Response('<html><body>Synthetic brand</body></html>', { status: 200, headers: { 'content-type': 'text/html' } })
+			}, async () => {
+				await server.post('/onboardingBusinessCardSetup', { name: 'Synthetic Cafe', website: 'https://shop.example.com' })
+			})
+			assert.equal(redirects, 3)
+			assert.equal(server.requests.length, 1)
+			assert.ok(server.requestOptions[0].timeout >= 14_999 && server.requestOptions[0].timeout <= 15_000)
+			const finalRedirectFetchTimeout = delays.at(-1) ?? 0
+			assert.ok(finalRedirectFetchTimeout >= 7_499 && finalRedirectFetchTimeout <= 7_500, `expected recursive fetch timeout of about 7500ms; got ${delays.join(',')}`)
+		} finally {
+			Date.now = originalNow
+			globalThis.setTimeout = originalSetTimeout
+			await server.close()
+		}
 	})
 
 	it('C2 keeps keys, bearer tokens, prompts, email, phone, and unsafe codes out of logs and metrics', async () => {

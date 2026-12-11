@@ -128,8 +128,11 @@ export const MIN_FALLBACK_BUDGET_MS = 10_000
 export const MIN_STEALTH_BUDGET_MS = 20_000
 export const MIN_AI_CALL_BUDGET_MS = 3_000
 
-export function shouldUseNoSearchFallback(query: string, timedOut: boolean, remainingMs: number): boolean {
-	return timedOut && !looksLikeOpaqueListingPageUrl(query) && remainingMs >= MIN_FALLBACK_BUDGET_MS
+export function shouldUseNoSearchFallback(query: string, timedOut: boolean, remainingMs: number, source: 'name' | 'url' = 'name'): boolean {
+	const containsUrl = /(?:https?:\/\/|www\.)\S+/i.test(query)
+	const looksLikeDomain = /(?:^|\s)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)+(?::\d+)?(?:\/[^\s]*)?(?:$|\s)/i.test(query)
+	return source === 'name' && timedOut && !containsUrl && !looksLikeDomain &&
+		!isMarketplaceListingUrl(query) && !looksLikeOpaqueListingPageUrl(query) && remainingMs >= MIN_FALLBACK_BUDGET_MS
 }
 
 export function budgetedScrapeTimeout(maxTimeoutMs: number, remainingMs: number | undefined, reserveMs = MIN_SCRAPE_RESERVE_MS): number {
@@ -1795,7 +1798,7 @@ async function scrapeWebsiteBranding(website: string): Promise<{
 		const remaining = getRemainingOpenAiBudgetMs()
 		const timeoutMs = budgetedScrapeTimeout(FETCH_TIMEOUT_MS, remaining, CARD_SETUP_AI_TIMEOUT_MS)
 		if (timeoutMs < 2_000) break
-		const fetched = await fetchHtmlSafe(u, MAX_REDIRECTS, apexHost(u.hostname), { timeoutMs, allowStealth: false })
+		const fetched = await fetchHtmlSafe(u, MAX_REDIRECTS, apexHost(u.hostname), { timeoutMs, allowStealth: false, reserveMs: CARD_SETUP_AI_TIMEOUT_MS })
 		if (fetched) return extractPageBranding(fetched.html, fetched.url)
 	}
 	return { images: [], themeColors: [] }
@@ -1927,13 +1930,13 @@ async function fetchHtmlSafe(
 	start: URL,
 	hopsLeft: number,
 	stayApex = '',
-	opts?: { allowStealth?: boolean; timeoutMs?: number },
+	opts?: { allowStealth?: boolean; timeoutMs?: number; reserveMs?: number },
 ): Promise<{ url: string; html: string; contentLang: string } | null> {
 	if (hopsLeft < 0) return null
 	const apex = stayApex || apexHost(start.hostname)
 	if (!(await assertPublicHost(start))) return null
 	const budgetRemaining = getRemainingOpenAiBudgetMs()
-	const timeoutMs = budgetedScrapeTimeout(Math.min(FETCH_TIMEOUT_MS, opts?.timeoutMs ?? FETCH_TIMEOUT_MS), budgetRemaining)
+	const timeoutMs = budgetedScrapeTimeout(Math.min(FETCH_TIMEOUT_MS, opts?.timeoutMs ?? FETCH_TIMEOUT_MS), budgetRemaining, opts?.reserveMs)
 	if (timeoutMs < 2_000) return null
 	const allowStealth = opts?.allowStealth !== false &&
 		(budgetRemaining === undefined || budgetRemaining >= MIN_STEALTH_BUDGET_MS)
@@ -2049,11 +2052,12 @@ async function collectWebsitePageSources(start: URL, maxExtraLang: number): Prom
 async function discoverOfficialSitesFromQuery(
 	query: string,
 	extraLang: number,
+	source: 'name' | 'url' = 'name',
 ): Promise<{ discovered: DiscoveredBusiness[]; discoverFailed: boolean; sources: PageSource[] }> {
 	let discovered: DiscoveredBusiness[] = []
 	let discoverAiFailed = false
 	try {
-		const result = await askOpenAiDiscover(query)
+		const result = await askOpenAiDiscover(query, undefined, source)
 		discoverAiFailed = result.failed
 		discovered = result.list
 	} catch (e) {
@@ -2106,7 +2110,7 @@ async function scrapeWebsiteThenMaybeDiscover(
 		return { sources, discovered: [], discoverFailed: false }
 	}
 	const dq = discoverQueryFromWebsiteUrl(start, originalQuery, sources[0])
-	const hop = await discoverOfficialSitesFromQuery(dq, MAX_EXTRA_LANG_NAME)
+	const hop = await discoverOfficialSitesFromQuery(dq, MAX_EXTRA_LANG_NAME, 'url')
 	return {
 		sources: mergeDiscoverHopSources(sources, hop.sources),
 		discovered: hop.discovered,
@@ -2545,6 +2549,7 @@ ${zbjListing ? `This is an opaque ZBJ service listing URL. Identify the seller/p
 async function askOpenAiDiscover(
 	query: string,
 	observation: LookupObservation | undefined = lookupObservation.getStore(),
+	source: 'name' | 'url' = 'name',
 ): Promise<{ failed: boolean; list: DiscoveredBusiness[]; fallbackUsed: boolean }> {
 	const grounded = await openAiText(discoverBusinessesSearchPrompt(query), {
 		timeoutMs: DISCOVER_SEARCH_TIMEOUT_MS,
@@ -2556,7 +2561,8 @@ async function askOpenAiDiscover(
 	})
 	if (grounded.status !== 'ok') {
 		const remaining = getRemainingOpenAiBudgetMs() ?? 0
-		const canFallback = grounded.status === 'failed' && shouldUseNoSearchFallback(query, grounded.timedOut === true, remaining)
+		const canFallback = grounded.status === 'failed' && grounded.outcome === 'timeout' &&
+			shouldUseNoSearchFallback(query, grounded.outcome === 'timeout', remaining, source)
 		if (!canFallback) return { failed: true, list: [], fallbackUsed: false }
 		const fallback = await openAiJson(discoverBusinessesNoSearchFallbackPrompt(query), 'discover_businesses', DISCOVER_SCHEMA, {
 			timeoutMs: DISCOVER_FALLBACK_TIMEOUT_MS,
@@ -3221,7 +3227,7 @@ async function handleOnboardingBusinessLookupRequest(req: Request, res: Response
 			discoverFailed = hop.discoverFailed
 		}
 	} else {
-		const hop = await discoverOfficialSitesFromQuery(query, MAX_EXTRA_LANG_NAME)
+		const hop = await discoverOfficialSitesFromQuery(query, MAX_EXTRA_LANG_NAME, 'name')
 		discoverFailed = hop.discoverFailed
 		discovered = hop.discovered
 		sources = hop.sources
