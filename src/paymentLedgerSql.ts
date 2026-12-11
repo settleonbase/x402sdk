@@ -69,6 +69,31 @@ export const PAYMENT_LEDGER_EXPECTED_COLUMNS = [
 ] as const
 export const PAYMENT_LEDGER_EXPECTED_STATUSES = ['claimed', 'processing', 'broadcasted', 'succeeded', 'failed'] as const
 
+export const MERCHANT_CARD_STRIPE_SESSION_UPDATE_SQL = `UPDATE beamio_stripe_card_sessions SET
+	status = COALESCE($2, status),
+	fulfillment_status = COALESCE($3, fulfillment_status),
+	tx_hash = COALESCE($4, tx_hash),
+	payment_intent_id = COALESCE($5, payment_intent_id),
+	last_error = $6,
+	fulfillment_started_at = CASE WHEN $3 IN ('fulfillment_failed', 'payment_pending') THEN NULL ELSE fulfillment_started_at END,
+	updated_at = NOW()
+	 WHERE (session_id = $1 OR payment_intent_id = $1)
+	   AND (NOT (COALESCE($3, '') = 'fulfillment_failed' OR COALESCE($2, '') = 'failed') OR fulfillment_status <> 'fulfillment_succeeded')
+	   AND ($7::timestamptz IS NULL OR (fulfillment_status = 'fulfillment_processing' AND fulfillment_started_at = $7::timestamptz))`
+
+export const MERCHANT_CARD_STRIPE_SESSION_CLAIM_SQL = `UPDATE beamio_stripe_card_sessions
+	    SET fulfillment_started_at = NOW(),
+	        fulfillment_status = 'fulfillment_processing',
+	        updated_at = NOW()
+	  WHERE (session_id = $1 OR payment_intent_id = $1)
+	    AND fulfillment_status <> 'fulfillment_succeeded'
+	    AND (fulfillment_status <> 'fulfillment_processing' OR fulfillment_started_at IS NULL OR fulfillment_started_at < NOW() - INTERVAL '30 minutes')
+	  RETURNING fulfillment_started_at::text AS fulfillment_started_at`
+
+export const MERCHANT_CARD_STRIPE_SESSION_STATUS_SQL = `SELECT status, fulfillment_status, tx_hash, last_error
+	FROM beamio_stripe_card_sessions
+	WHERE session_id = $1 OR payment_intent_id = $1`
+
 export type PaymentLedgerSchemaQuery = (sql: string) => Promise<{ rows: QueryResultRow[] }>
 export type PaymentLedgerSchemaCheck = { ok: boolean; missingColumns: string[]; statusConstraintValid: boolean }
 
