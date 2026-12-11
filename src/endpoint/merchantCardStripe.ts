@@ -25,7 +25,7 @@ import {
 	startPaymentLedgerLeaseHeartbeat,
 	getCardByAddress,
 } from '../db'
-import { canMarkPaymentLedgerFailed, hasStripeSessionFence } from './paymentLedgerGuards'
+import { canMarkPaymentLedgerFailed, hasStripeSessionFence, isCheckoutDerivedPaymentIntent } from './paymentLedgerGuards'
 import {
     executeForAdminPool,
     executeForAdminProcess,
@@ -730,6 +730,7 @@ export async function createMerchantCardStripeCheckoutSession(params: {
 			transfer_data: { destination: local.stripeAccountId },
 			metadata: {
 				product: 'merchantCardStripe',
+				checkout_flow: '1',
 				card_address: cardAddress,
 				buyer_eoa: buyerEoa,
 				amount_fiat6: params.amountFiat6,
@@ -1540,6 +1541,7 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 	if (paymentIntent.status !== 'succeeded') return
 	const meta = paymentIntent.metadata ?? {}
 	if (meta.product !== 'merchantCardStripe') return
+	if (isCheckoutDerivedPaymentIntent(meta)) return
 	if (!['topup', 'membership', 'gift', 'charge'].includes(meta.kind ?? '')) throw new Error('Invalid merchantCardStripe kind')
 	if (meta.kind === 'charge') {
 		const sessionClaimStartedAt = await claimMerchantCardStripeSession(paymentIntentId)
