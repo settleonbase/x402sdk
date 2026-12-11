@@ -1870,32 +1870,6 @@ export async function updatePaymentLedger(
 	}
 }
 
-/** Temporary, explicitly named compatibility path removed when legacy callers migrate to leases. */
-export async function updatePaymentLedgerLegacyUnleased(
-	paymentRef: string,
-	update: {
-		status: 'claimed' | 'processing' | 'broadcasted' | 'succeeded' | 'failed'
-		sourceTxHash?: string | null
-		fulfillmentTxHash?: string | null
-		lastError?: string | null
-	},
-): Promise<void> {
-	const db = new Client({ connectionString: DB_URL })
-	try {
-		await db.connect()
-		await ensurePaymentLedgerSchema(db)
-		await db.query(
-			`UPDATE beamio_payment_ledger SET status=$2,
-				 source_tx_hash=COALESCE($3, source_tx_hash),
-				 fulfillment_tx_hash=COALESCE($4, fulfillment_tx_hash), last_error=$5,
-				 lease_until=NULL, lease_token=NULL, updated_at=NOW() WHERE payment_ref=$1`,
-			[paymentRef, update.status, update.sourceTxHash ?? null, update.fulfillmentTxHash ?? null, update.lastError ?? null],
-		)
-	} finally {
-		await db.end().catch(() => {})
-	}
-}
-
 /** beamio_cards 表：存储 createCard 创建的卡，供最新发行卡列表等查询。total_points_minted_6、holder_count 初始为 0，可由 indexer 后续更新。 */
 const BEAMIO_CARDS_TABLE = `CREATE TABLE IF NOT EXISTS beamio_cards (
 	id SERIAL PRIMARY KEY,
