@@ -73,6 +73,11 @@ test('payment ledger claim returns HTTP 409 unless succeeded', () => {
 	for (const status of ['claimed', 'processing', 'broadcasted', 'failed'] as const) assert.equal(paymentLedgerClaimHttpStatus(status), 409)
 })
 
+test('audit address redaction preserves a full 32-byte hash', () => {
+	const hash = `0x${'a'.repeat(64)}`
+	assert.equal(sanitizeLockMintAuditText(hash), hash)
+})
+
 test('finalized reads pin both RPCs and one replay audit captures original and EOA nonces', async () => {
 	const blockTags: number[] = []
 	const getBlockTags: string[] = []

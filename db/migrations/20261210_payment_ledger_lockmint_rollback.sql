@@ -1,4 +1,5 @@
 BEGIN;
+LOCK TABLE beamio_payment_ledger IN ACCESS EXCLUSIVE MODE;
 
 DO $$
 BEGIN

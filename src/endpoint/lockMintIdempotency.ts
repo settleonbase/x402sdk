@@ -47,7 +47,7 @@ export async function reserveLockMintRetryAfterOperationIdCheck(input: {
 
 export function sanitizeLockMintAuditText(value: unknown): string {
 	return String(value)
-		.replace(/0x[a-fA-F0-9]{40}/g, '[address]')
+		.replace(/\b0x[a-fA-F0-9]{40}\b/g, '[address]')
 		.replace(/https?:\/\/\S+/gi, '[rpc-url]')
 		.replace(/(?:private[ _-]?key|mnemonic|seed phrase|authorization|bearer|api[ _-]?key|token)\s*[:=]?\s*\S+/gi, '[redacted]')
 		.slice(0, 500)

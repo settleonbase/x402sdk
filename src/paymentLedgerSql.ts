@@ -72,6 +72,17 @@ export const PAYMENT_LEDGER_EXPECTED_STATUSES = ['claimed', 'processing', 'broad
 export type PaymentLedgerSchemaQuery = (sql: string) => Promise<{ rows: QueryResultRow[] }>
 export type PaymentLedgerSchemaCheck = { ok: boolean; missingColumns: string[]; statusConstraintValid: boolean }
 
+/** Shares an in-flight schema check and caches success only. */
+export function createSuccessfulAsyncCheckCache(): (check: () => Promise<void>) => Promise<void> {
+	let ready = false
+	let pending: Promise<void> | undefined
+	return async check => {
+		if (ready) return
+		if (!pending) pending = check().then(() => { ready = true }).finally(() => { pending = undefined })
+		await pending
+	}
+}
+
 /** This preflight is intentionally read-only: both statements are SELECTs. */
 export async function checkPaymentLedgerSchema(query: PaymentLedgerSchemaQuery): Promise<PaymentLedgerSchemaCheck> {
 	const [columnResult, constraintResult] = await Promise.all([
@@ -81,6 +92,7 @@ export async function checkPaymentLedgerSchema(query: PaymentLedgerSchemaQuery):
 	const present = new Set(columnResult.rows.map(row => String(row.column_name)))
 	const missingColumns = PAYMENT_LEDGER_EXPECTED_COLUMNS.filter(column => !present.has(column))
 	const definition = String(constraintResult.rows[0]?.definition ?? '')
-	const statusConstraintValid = PAYMENT_LEDGER_EXPECTED_STATUSES.every(status => definition.includes(`'${status}'`))
+	const statusConstraintValid = definition.includes('status') && !definition.includes('NOT ')
+		&& PAYMENT_LEDGER_EXPECTED_STATUSES.every(status => definition.includes(`'${status}'`))
 	return { ok: missingColumns.length === 0 && statusConstraintValid, missingColumns: [...missingColumns], statusConstraintValid }
 }

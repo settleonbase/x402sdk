@@ -4199,19 +4199,19 @@ export const genesisNodeSeatFulfillProcess = async () => {
 		if (String(msg).includes('LOCKMINT_MANUAL_RECONCILIATION')) {
 			const safeReason = sanitizeLockMintAuditText(msg)
 			logger(Colors.yellow('[genesisNodeSeatFulfill] manual LockMint reconciliation required'), { paymentRef, reason: safeReason })
-			if (paymentRef) await updatePaymentLedger(paymentRef, { status: lockMintBroadcasted ? 'broadcasted' : 'failed', lastError: safeReason, leaseToken: ledgerLeaseToken }).catch(() => {})
+			if (paymentRef && ledgerLeaseToken) await updatePaymentLedger(paymentRef, { status: lockMintBroadcasted ? 'broadcasted' : 'failed', lastError: safeReason, leaseToken: ledgerLeaseToken }).catch(() => {})
 			if (obj.res && !obj.res.headersSent) obj.res.status(409).json({ success: false, error: 'LockMint result requires manual reconciliation' }).end()
 			return
 		}
 		if (String(msg).includes('GENESIS_BRIDGE_INITIATOR_BOTH_BUSY')) {
 			genesisNodeSeatFulfillPool.unshift(obj)
-			if (paymentRef) await releasePaymentLedgerLeaseForRetry(paymentRef, ledgerLeaseToken).catch(() => {})
+			if (paymentRef && ledgerLeaseToken) await releasePaymentLedgerLeaseForRetry(paymentRef, ledgerLeaseToken).catch(() => {})
 			return
 		}
 		logger(Colors.red('[genesisNodeSeatFulfillProcess] failed:'), msg)
-		if (paymentRef && !lockMintBroadcasted) {
+		if (paymentRef && ledgerLeaseToken && !lockMintBroadcasted) {
 			await updatePaymentLedger(paymentRef, { status: 'failed', lastError: sanitizeLockMintAuditText(msg), leaseToken: ledgerLeaseToken }).catch(() => {})
-		} else if (paymentRef) {
+		} else if (paymentRef && ledgerLeaseToken) {
 			await updatePaymentLedger(paymentRef, { status: 'broadcasted', lastError: sanitizeLockMintAuditText(msg), leaseToken: ledgerLeaseToken }).catch(() => {})
 		}
 		if (obj.res && !obj.res.headersSent) {
@@ -4526,17 +4526,17 @@ export const walletDepositFulfillProcess = async () => {
 		if (String(msg).includes('LOCKMINT_MANUAL_RECONCILIATION')) {
 			const safeReason = sanitizeLockMintAuditText(msg)
 			logger(Colors.yellow('[walletDepositFulfill] manual LockMint reconciliation required'), { paymentRef, reason: safeReason })
-			if (paymentRef) await updatePaymentLedger(paymentRef, { status: lockMintBroadcasted ? 'broadcasted' : 'failed', lastError: safeReason, leaseToken: ledgerLeaseToken }).catch(() => {})
+			if (paymentRef && ledgerLeaseToken) await updatePaymentLedger(paymentRef, { status: lockMintBroadcasted ? 'broadcasted' : 'failed', lastError: safeReason, leaseToken: ledgerLeaseToken }).catch(() => {})
 			if (obj.res && !obj.res.headersSent) obj.res.status(409).json({ success: false, error: 'LockMint result requires manual reconciliation' }).end()
 			return
 		}
 		if (String(msg).includes('GENESIS_BRIDGE_INITIATOR_BASE_BUSY')) {
 			walletDepositFulfillPool.unshift(obj)
-			if (paymentRef) await releasePaymentLedgerLeaseForRetry(paymentRef, ledgerLeaseToken).catch(() => {})
+			if (paymentRef && ledgerLeaseToken) await releasePaymentLedgerLeaseForRetry(paymentRef, ledgerLeaseToken).catch(() => {})
 			return
 		}
 		logger(Colors.red('[walletDepositFulfillProcess] failed:'), msg)
-		if (paymentRef) {
+		if (paymentRef && ledgerLeaseToken) {
 			await updatePaymentLedger(paymentRef, {
 				status: lockMintBroadcasted ? 'broadcasted' : 'failed',
 				lastError: sanitizeLockMintAuditText(msg), leaseToken: ledgerLeaseToken,

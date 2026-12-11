@@ -3,6 +3,7 @@ import { Client } from "pg"
 import { randomBytes } from 'node:crypto'
 import {
 	checkPaymentLedgerSchema,
+	createSuccessfulAsyncCheckCache,
 	PAYMENT_LEDGER_BASE_TABLE_SQL,
 	PAYMENT_LEDGER_BROADCASTED_SQL,
 	PAYMENT_LEDGER_CLAIM_INSERT_SQL,
@@ -16,7 +17,7 @@ import {
 	PAYMENT_LEDGER_SOURCE_TX_INDEX_SQL,
 	PAYMENT_LEDGER_UPDATE_STAGE_SQL,
 } from './paymentLedgerSql'
-import { shouldReclaimPaymentLedgerEntry } from './endpoint/lockMintIdempotency'
+import { sanitizeLockMintAuditText, shouldReclaimPaymentLedgerEntry } from './endpoint/lockMintIdempotency'
 import AccountRegistryAbi from "./ABI/beamio-AccountRegistry.json"
 import { logger } from "./logger"
 import { inspect } from "util"
@@ -1625,8 +1626,7 @@ const DB_URL = "postgres://postgres:your_password@127.0.0.1:5432/postgres"
  * top-up, bridge or reward side effect.  This is intentionally additive so
  * historical accounting tables remain readable.
  */
-let paymentLedgerSchemaReady = false
-let paymentLedgerSchemaPending: Promise<void> | undefined
+const paymentLedgerSchemaCheckCache = createSuccessfulAsyncCheckCache()
 const paymentLedgerLeaseHeartbeats = new Map<string, NodeJS.Timeout>()
 
 function ledgerHeartbeatKey(paymentRef: string, leaseToken: string): string { return `${paymentRef}:${leaseToken}` }
@@ -1651,7 +1651,7 @@ export function startPaymentLedgerLeaseHeartbeat(paymentRef: string, leaseToken:
 				const result = await db.query(PAYMENT_LEDGER_LEASE_HEARTBEAT_SQL, [paymentRef, leaseToken])
 				if (result.rowCount !== 1) stopPaymentLedgerLeaseHeartbeat(paymentRef, leaseToken)
 			} catch (error) {
-				console.error('PAYMENT_LEDGER_LEASE_HEARTBEAT_FAILED', { paymentRef, error: String(error).slice(0, 200) })
+				console.error('PAYMENT_LEDGER_LEASE_HEARTBEAT_FAILED', { paymentRef, error: sanitizeLockMintAuditText(error) })
 			} finally { await db.end().catch(() => {}) }
 		})()
 	}, 60_000)
@@ -1694,13 +1694,10 @@ async function ensurePaymentLedgerSchema(db: Client): Promise<void> {
 	await db.query(PAYMENT_LEDGER_BASE_TABLE_SQL)
 	await db.query(PAYMENT_LEDGER_PROVIDER_INDEX_SQL)
 	await db.query(PAYMENT_LEDGER_SOURCE_TX_INDEX_SQL)
-	if (paymentLedgerSchemaReady) return
-	if (!paymentLedgerSchemaPending) paymentLedgerSchemaPending = (async () => {
+	await paymentLedgerSchemaCheckCache(async () => {
 		const check = await checkPaymentLedgerSchema(async sql => db.query(sql))
 		if (!check.ok) throw new Error(`PAYMENT_LEDGER_SCHEMA_NOT_MIGRATED: missing columns=${[...check.missingColumns, ...(check.statusConstraintValid ? [] : ['beamio_payment_ledger_status_check'])].join(',')}`)
-	})()
-	await paymentLedgerSchemaPending
-	paymentLedgerSchemaReady = true
+	})
 }
 
 /**

@@ -558,17 +558,17 @@ export const treasuryBridgeFulfillProcess = async () => {
 		if (String(msg).includes('LOCKMINT_MANUAL_RECONCILIATION')) {
 			const safeReason = sanitizeLockMintAuditText(msg)
 			logger(Colors.yellow('[treasuryBridgeFulfill] manual LockMint reconciliation required'), { paymentRef, reason: safeReason })
-			if (paymentRef) await updatePaymentLedger(paymentRef, { status: lockMintBroadcasted ? 'broadcasted' : 'failed', lastError: safeReason, leaseToken: ledgerLeaseToken }).catch(() => {})
+			if (paymentRef && ledgerLeaseToken) await updatePaymentLedger(paymentRef, { status: lockMintBroadcasted ? 'broadcasted' : 'failed', lastError: safeReason, leaseToken: ledgerLeaseToken }).catch(() => {})
 			if (obj.res && !obj.res.headersSent) obj.res.status(409).json({ success: false, error: 'LockMint result requires manual reconciliation' }).end()
 			return
 		}
 		if (String(msg).includes('GENESIS_BRIDGE_INITIATOR_BASE_BUSY')) {
 			treasuryBridgeFulfillPool.unshift(obj)
-			if (paymentRef) await releasePaymentLedgerLeaseForRetry(paymentRef, ledgerLeaseToken).catch(() => {})
+			if (paymentRef && ledgerLeaseToken) await releasePaymentLedgerLeaseForRetry(paymentRef, ledgerLeaseToken).catch(() => {})
 			return
 		}
 		logger(Colors.red('[treasuryBridgeFulfillProcess] failed:'), msg)
-		if (paymentRef) {
+		if (paymentRef && ledgerLeaseToken) {
 			await updatePaymentLedger(paymentRef, {
 				status: lockMintBroadcasted ? 'broadcasted' : 'failed',
 				lastError: sanitizeLockMintAuditText(msg), leaseToken: ledgerLeaseToken,

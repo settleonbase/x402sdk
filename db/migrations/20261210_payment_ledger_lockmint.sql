@@ -1,4 +1,5 @@
 BEGIN;
+SET LOCAL lock_timeout = '5s';
 
 CREATE TABLE IF NOT EXISTS beamio_payment_ledger (
 	payment_ref TEXT PRIMARY KEY,

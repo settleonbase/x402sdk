@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
 	checkPaymentLedgerSchema,
+	createSuccessfulAsyncCheckCache,
 	PAYMENT_LEDGER_EXPECTED_COLUMNS,
 	PAYMENT_LEDGER_EXPECTED_STATUSES,
 } from './paymentLedgerSql.ts'
@@ -27,4 +28,22 @@ test('payment ledger schema check reports missing migration elements', async () 
 	assert.equal(result.ok, false)
 	assert.deepEqual(result.missingColumns, PAYMENT_LEDGER_EXPECTED_COLUMNS.filter(column => column !== 'operation_id'))
 	assert.equal(result.statusConstraintValid, false)
+})
+
+test('schema check cache retries failure, then caches success', async () => {
+	const cachedCheck = createSuccessfulAsyncCheckCache()
+	let queries = 0
+	await assert.rejects(cachedCheck(async () => { queries++; throw new Error('schema unavailable') }), /schema unavailable/)
+	assert.equal(queries, 1)
+	await cachedCheck(async () => { queries++ })
+	await cachedCheck(async () => { queries++ })
+	assert.equal(queries, 2)
+})
+
+test('schema check rejects a NOT status constraint', async () => {
+	const result = await checkPaymentLedgerSchema(async sql => sql.includes('information_schema.columns')
+		? { rows: PAYMENT_LEDGER_EXPECTED_COLUMNS.map(column_name => ({ column_name })) }
+		: { rows: [{ definition: "CHECK (status NOT IN ('claimed', 'processing', 'broadcasted', 'succeeded', 'failed'))" }] })
+	assert.equal(result.statusConstraintValid, false)
+	assert.equal(result.ok, false)
 })
