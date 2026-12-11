@@ -1774,31 +1774,33 @@ function mapPaymentLedgerResult(row: any): Omit<PaymentLedgerClaimResult, 'claim
 
 export async function markPaymentLedgerBroadcasted(
 	paymentRef: string,
-	input: { operationId: string; broadcastTxHash: string; broadcastTxNonce: number; stageMeta?: Record<string, unknown>; leaseToken?: string },
+	input: { operationId: string; broadcastTxHash: string; broadcastTxNonce: number; stageMeta?: Record<string, unknown>; leaseToken: string },
 ): Promise<void> {
+	if (typeof input.leaseToken !== 'string' || !input.leaseToken.trim()) throw new Error('Payment ledger leaseToken is required')
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
 		const result = await db.query(
 			PAYMENT_LEDGER_BROADCASTED_SQL,
-			[paymentRef, input.operationId, input.broadcastTxHash, input.broadcastTxNonce, JSON.stringify(input.stageMeta ?? {}), input.leaseToken ?? null],
+			[paymentRef, input.operationId, input.broadcastTxHash, input.broadcastTxNonce, JSON.stringify(input.stageMeta ?? {}), input.leaseToken],
 		)
-		if (input.leaseToken && result.rowCount !== 1) throw new Error('Payment ledger lease lost before broadcast persistence')
+		if (result.rowCount !== 1) throw new Error('Payment ledger lease lost before broadcast persistence')
 	} finally {
 		await db.end().catch(() => {})
 	}
 }
 
 /** Reserve the single permitted replay before sending; a crash cannot reset this budget. */
-export async function reservePaymentLedgerLockMintRetry(paymentRef: string, audit: Record<string, unknown>, leaseToken?: string): Promise<void> {
+export async function reservePaymentLedgerLockMintRetry(paymentRef: string, audit: Record<string, unknown>, leaseToken: string): Promise<void> {
+	if (typeof leaseToken !== 'string' || !leaseToken.trim()) throw new Error('Payment ledger leaseToken is required')
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
 		const result = await db.query(
 			PAYMENT_LEDGER_RESERVE_RETRY_SQL,
-			[paymentRef, JSON.stringify(audit), leaseToken ?? null],
+			[paymentRef, JSON.stringify(audit), leaseToken],
 		)
 		if (result.rowCount !== 1) throw new Error('LOCKMINT_MANUAL_RECONCILIATION: retry budget reservation failed')
 		console.info('LOCKMINT_AUTOMATIC_RETRY_RESERVED', { paymentRef, audit })
@@ -1807,31 +1809,33 @@ export async function reservePaymentLedgerLockMintRetry(paymentRef: string, audi
 	}
 }
 
-export async function updatePaymentLedgerStage(paymentRef: string, stageMeta: Record<string, unknown>, leaseToken?: string): Promise<void> {
+export async function updatePaymentLedgerStage(paymentRef: string, stageMeta: Record<string, unknown>, leaseToken: string): Promise<void> {
+	if (typeof leaseToken !== 'string' || !leaseToken.trim()) throw new Error('Payment ledger leaseToken is required')
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
 		const result = await db.query(
 			PAYMENT_LEDGER_UPDATE_STAGE_SQL,
-			[paymentRef, JSON.stringify(stageMeta), leaseToken ?? null],
+			[paymentRef, JSON.stringify(stageMeta), leaseToken],
 		)
-		if (leaseToken && result.rowCount !== 1) throw new Error('Payment ledger lease lost before stage persistence')
+		if (result.rowCount !== 1) throw new Error('Payment ledger lease lost before stage persistence')
 	} finally {
 		await db.end().catch(() => {})
 	}
 }
 
-export async function releasePaymentLedgerLeaseForRetry(paymentRef: string, leaseToken?: string): Promise<void> {
+export async function releasePaymentLedgerLeaseForRetry(paymentRef: string, leaseToken: string): Promise<void> {
+	if (typeof leaseToken !== 'string' || !leaseToken.trim()) throw new Error('Payment ledger leaseToken is required')
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
 		const result = await db.query(
 			PAYMENT_LEDGER_RELEASE_LEASE_SQL,
-			[paymentRef, leaseToken ?? null],
+			[paymentRef, leaseToken],
 		)
-		if (leaseToken && result.rowCount === 1) stopPaymentLedgerLeaseHeartbeat(paymentRef, leaseToken)
+		if (result.rowCount === 1) stopPaymentLedgerLeaseHeartbeat(paymentRef, leaseToken)
 	} finally {
 		await db.end().catch(() => {})
 	}
@@ -1844,21 +1848,49 @@ export async function updatePaymentLedger(
 		sourceTxHash?: string | null
 		fulfillmentTxHash?: string | null
 		lastError?: string | null
-		leaseToken?: string
+		leaseToken: string
 	},
 ): Promise<void> {
+	if (typeof update.leaseToken !== 'string' || !update.leaseToken.trim()) throw new Error('Payment ledger leaseToken is required')
 	const db = new Client({ connectionString: DB_URL })
 	try {
 		await db.connect()
 		await ensurePaymentLedgerSchema(db)
 		const result = await db.query(
 			PAYMENT_LEDGER_COMPLETE_SQL,
-			[paymentRef, update.status, update.sourceTxHash ?? null, update.fulfillmentTxHash ?? null, update.lastError ?? null, update.leaseToken ?? null],
+			[paymentRef, update.status, update.sourceTxHash ?? null, update.fulfillmentTxHash ?? null, update.lastError ?? null, update.leaseToken],
 		)
-		if (update.leaseToken) {
-			if (result.rowCount !== 1) throw new Error('Payment ledger lease lost before completion')
+		if (result.rowCount !== 1) {
 			stopPaymentLedgerLeaseHeartbeat(paymentRef, update.leaseToken)
+			throw new Error('Payment ledger lease lost before completion')
 		}
+		stopPaymentLedgerLeaseHeartbeat(paymentRef, update.leaseToken)
+	} finally {
+		await db.end().catch(() => {})
+	}
+}
+
+/** Temporary, explicitly named compatibility path removed when legacy callers migrate to leases. */
+export async function updatePaymentLedgerLegacyUnleased(
+	paymentRef: string,
+	update: {
+		status: 'claimed' | 'processing' | 'broadcasted' | 'succeeded' | 'failed'
+		sourceTxHash?: string | null
+		fulfillmentTxHash?: string | null
+		lastError?: string | null
+	},
+): Promise<void> {
+	const db = new Client({ connectionString: DB_URL })
+	try {
+		await db.connect()
+		await ensurePaymentLedgerSchema(db)
+		await db.query(
+			`UPDATE beamio_payment_ledger SET status=$2,
+				 source_tx_hash=COALESCE($3, source_tx_hash),
+				 fulfillment_tx_hash=COALESCE($4, fulfillment_tx_hash), last_error=$5,
+				 lease_until=NULL, lease_token=NULL, updated_at=NOW() WHERE payment_ref=$1`,
+			[paymentRef, update.status, update.sourceTxHash ?? null, update.fulfillmentTxHash ?? null, update.lastError ?? null],
+		)
 	} finally {
 		await db.end().catch(() => {})
 	}

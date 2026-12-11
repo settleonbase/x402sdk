@@ -20,7 +20,7 @@ import {
 	updateMerchantCardStripeAccountById,
 	updateMerchantCardStripeSession,
 	claimPaymentLedger,
-	updatePaymentLedger,
+	updatePaymentLedgerLegacyUnleased as updatePaymentLedger,
 	getCardByAddress,
 } from '../db'
 import {

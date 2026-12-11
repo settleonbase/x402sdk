@@ -3963,7 +3963,7 @@ export const genesisNodeSeatFulfillProcess = async () => {
 					gasLimit: 300_000,
 				})
 				bindTxHash = bindTx.hash as string
-				await updatePaymentLedgerStage(paymentRef!, { operationId, bindTxHash }, ledgerLeaseToken)
+				await updatePaymentLedgerStage(paymentRef!, { operationId, bindTxHash }, ledgerLeaseToken!)
 				await bindTx.wait()
 			} else {
 				const bindReceipt = await conetProvider().getTransactionReceipt(bindTxHash)
@@ -3987,7 +3987,7 @@ export const genesisNodeSeatFulfillProcess = async () => {
 			}
 
 			const treasuryWrite = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, sc.walletBase)
-			await reserveLockMintRetryAfterOperationIdCheck({ previousOperationId: ledgerClaim.operationId, candidateOperationId: operationId, audit: retryAudit ?? null, reserve: audit => reservePaymentLedgerLockMintRetry(paymentRef!, audit, ledgerLeaseToken) })
+			await reserveLockMintRetryAfterOperationIdCheck({ previousOperationId: ledgerClaim.operationId, candidateOperationId: operationId, audit: retryAudit ?? null, reserve: audit => reservePaymentLedgerLockMintRetry(paymentRef!, audit, ledgerLeaseToken!) })
 			const { transaction: mintTx, receipt: mintReceipt } = await sendAndPersistLockMintBeforeWait({
 				send: () => treasuryWrite.initiateLockMint!(
 					CONET_MAINNET_CHAIN_ID,
@@ -4007,7 +4007,7 @@ export const genesisNodeSeatFulfillProcess = async () => {
 						broadcastTxHash: tx.hash,
 						broadcastTxNonce: Number(tx.nonce),
 						stageMeta: { bindTxHash, ...(retryAudit ? { lockMintRetry: { ...retryAudit, newTxHash: tx.hash } } : {}) },
-					leaseToken: ledgerLeaseToken,
+						leaseToken: ledgerLeaseToken!,
 					})
 					if (retryAudit) console.info('LOCKMINT_AUTOMATIC_RETRY_BROADCAST', { paymentRef, operationId, originalTxHash: (retryAudit as any).originalTxHash, newTxHash: tx.hash, finalizedBlock: (retryAudit as any).finalizedBlock })
 				},
@@ -4090,7 +4090,7 @@ export const genesisNodeSeatFulfillProcess = async () => {
 				createSignature,
 				{ gasLimit: 1_800_000 },
 			)
-			await updatePaymentLedgerStage(paymentRef!, { createTxHash: tx.hash }, ledgerLeaseToken)
+			await updatePaymentLedgerStage(paymentRef!, { createTxHash: tx.hash }, ledgerLeaseToken!)
 			await tx.wait()
 			return tx.hash as string
 		})
@@ -4126,7 +4126,7 @@ export const genesisNodeSeatFulfillProcess = async () => {
 		const claimedHash = await withSettleWallet('genesisNodeSeatClaim', async (sc) => {
 			const c = new ethers.Contract(contract, VALIDATOR_DEPOSIT_REDEEM_ABI, sc.walletConet)
 			const tx = await c.claimRedeemFor!(admin, beneficiary, code, claimDeadline, claimSignature, { gasLimit })
-			await updatePaymentLedgerStage(paymentRef!, { claimTxHash: tx.hash }, ledgerLeaseToken)
+			await updatePaymentLedgerStage(paymentRef!, { claimTxHash: tx.hash }, ledgerLeaseToken!)
 			const receipt = await tx.wait()
 			if (receipt?.status !== 1) {
 				throw new Error(`claimRedeemFor reverted (gasLimit=${gasLimit}, gasUsed=${receipt?.gasUsed?.toString() ?? '?'})`)
@@ -4154,7 +4154,7 @@ export const genesisNodeSeatFulfillProcess = async () => {
 			fulfilledAt: new Date().toISOString(),
 		}
 		writeGenesisNodeSeatFulfillRecord(record)
-		await updatePaymentLedger(paymentRef!, { status: 'succeeded', sourceTxHash: record.lockMintTxHash, leaseToken: ledgerLeaseToken })
+		await updatePaymentLedger(paymentRef!, { status: 'succeeded', sourceTxHash: record.lockMintTxHash, leaseToken: ledgerLeaseToken! })
 		recordGenesisNodeReferralPurchaseIncomeInBackground({
 			usdcTxHash: record.USDC_tx,
 			operationId: record.operationId,
@@ -4448,7 +4448,7 @@ export const walletDepositFulfillProcess = async () => {
 			}
 
 			const treasuryWrite = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, sc.walletBase)
-			await reserveLockMintRetryAfterOperationIdCheck({ previousOperationId: ledgerClaim.operationId, candidateOperationId: operationId, audit: retryAudit ?? null, reserve: audit => reservePaymentLedgerLockMintRetry(paymentRef!, audit, ledgerLeaseToken) })
+			await reserveLockMintRetryAfterOperationIdCheck({ previousOperationId: ledgerClaim.operationId, candidateOperationId: operationId, audit: retryAudit ?? null, reserve: audit => reservePaymentLedgerLockMintRetry(paymentRef!, audit, ledgerLeaseToken!) })
 			const { transaction: mintTx, receipt: mintReceipt } = await sendAndPersistLockMintBeforeWait({
 				send: () => treasuryWrite.initiateLockMint!(
 					CONET_MAINNET_CHAIN_ID,
@@ -4468,7 +4468,7 @@ export const walletDepositFulfillProcess = async () => {
 						broadcastTxHash: tx.hash,
 						broadcastTxNonce: Number(tx.nonce),
 						stageMeta: retryAudit ? { lockMintRetry: { ...retryAudit, newTxHash: tx.hash } } : undefined,
-					leaseToken: ledgerLeaseToken,
+						leaseToken: ledgerLeaseToken!,
 					})
 					if (retryAudit) console.info('LOCKMINT_AUTOMATIC_RETRY_BROADCAST', { paymentRef, operationId, originalTxHash: (retryAudit as any).originalTxHash, newTxHash: tx.hash, finalizedBlock: (retryAudit as any).finalizedBlock })
 				},
@@ -4501,7 +4501,7 @@ export const walletDepositFulfillProcess = async () => {
 		await updatePaymentLedger(paymentRef, {
 			status: 'succeeded',
 			sourceTxHash: bridgeResult.lockMintTxHash,
-			leaseToken: ledgerLeaseToken,
+			leaseToken: ledgerLeaseToken!,
 		})
 		if (obj.res && !obj.res.headersSent) {
 			obj.res

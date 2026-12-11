@@ -51,18 +51,18 @@ export const PAYMENT_LEDGER_BROADCASTED_SQL = `UPDATE beamio_payment_ledger SET 
 			 broadcast_tx_hash=$3, broadcast_tx_nonce=$4,
 			 stage_meta=COALESCE(stage_meta, '{}'::jsonb) || $5::jsonb,
 			 source_tx_hash=$3, last_error=NULL, updated_at=NOW()
-			 WHERE payment_ref=$1 AND ($6::text IS NULL OR lease_token=$6)`
+			 WHERE payment_ref=$1 AND status IN ('processing','broadcasted') AND lease_token=$6`
 export const PAYMENT_LEDGER_RESERVE_RETRY_SQL = `UPDATE beamio_payment_ledger SET lockmint_retry_count=1,
 			 stage_meta=COALESCE(stage_meta, '{}'::jsonb) || jsonb_build_object('lockMintRetry', $2::jsonb),
-			 updated_at=NOW() WHERE payment_ref=$1 AND COALESCE(lockmint_retry_count, 0)=0 AND status='broadcasted' AND ($3::text IS NULL OR lease_token=$3) RETURNING payment_ref`
+			 updated_at=NOW() WHERE payment_ref=$1 AND COALESCE(lockmint_retry_count, 0)=0 AND status='broadcasted' AND lease_token=$3 RETURNING payment_ref`
 export const PAYMENT_LEDGER_UPDATE_STAGE_SQL = `UPDATE beamio_payment_ledger SET stage_meta=COALESCE(stage_meta, '{}'::jsonb) || $2::jsonb,
-			 updated_at=NOW() WHERE payment_ref=$1 AND ($3::text IS NULL OR lease_token=$3)`
+			 updated_at=NOW() WHERE payment_ref=$1 AND status IN ('processing','broadcasted') AND lease_token=$3`
 export const PAYMENT_LEDGER_RELEASE_LEASE_SQL = `UPDATE beamio_payment_ledger SET status='claimed', lease_until=NULL, lease_token=NULL, updated_at=NOW()
-			 WHERE payment_ref=$1 AND status='processing' AND broadcast_tx_hash IS NULL AND ($2::text IS NULL OR lease_token=$2)`
+			 WHERE payment_ref=$1 AND status='processing' AND broadcast_tx_hash IS NULL AND lease_token=$2`
 export const PAYMENT_LEDGER_COMPLETE_SQL = `UPDATE beamio_payment_ledger SET status=CASE WHEN status='broadcasted' AND $2='failed' THEN status ELSE $2 END,
 			 source_tx_hash=COALESCE($3, source_tx_hash),
 			 fulfillment_tx_hash=COALESCE($4, fulfillment_tx_hash), last_error=$5,
-			 lease_until=NULL, lease_token=NULL, updated_at=NOW() WHERE payment_ref=$1 AND ($6::text IS NULL OR lease_token=$6)`
+			 lease_until=NULL, lease_token=NULL, updated_at=NOW() WHERE payment_ref=$1 AND status IN ('processing','broadcasted') AND lease_token=$6`
 
 export const PAYMENT_LEDGER_EXPECTED_COLUMNS = [
 	'operation_id', 'broadcast_tx_hash', 'broadcast_tx_nonce', 'lockmint_retry_count', 'stage_meta', 'lease_token',

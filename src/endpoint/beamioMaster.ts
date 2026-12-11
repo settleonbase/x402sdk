@@ -11,7 +11,7 @@ import {addUser, addFollow, removeFollow, regiestChatRoute, ipfsDataPool, ipfsDa
 	registerBeamioTagForAddress,
 	normalizeBeamioAccountName,
 	isBeamioAccountNameAvailable} from '../db'
-import { claimPaymentLedger, updatePaymentLedger } from '../db'
+import { claimPaymentLedger, updatePaymentLedgerLegacyUnleased as updatePaymentLedger } from '../db'
 import { buildUsdcPaymentRef, confirmUsdcTransfer } from '../usdcPaymentRecord'
 import {coinbaseHooks, coinbaseToken, coinbaseOfframp} from '../coinbase'
 import { ethers } from 'ethers'

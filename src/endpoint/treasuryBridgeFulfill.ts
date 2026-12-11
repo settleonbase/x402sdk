@@ -256,7 +256,7 @@ export const treasuryBridgeFulfillProcess = async () => {
 
 		const existing = lookupFulfill(usdcTx)
 		if (existing?.mintTxHash) {
-			await updatePaymentLedger(paymentRef, { status: 'succeeded', sourceTxHash: existing.lockMintTxHash, fulfillmentTxHash: existing.mintTxHash, leaseToken: ledgerLeaseToken })
+			await updatePaymentLedger(paymentRef, { status: 'succeeded', sourceTxHash: existing.lockMintTxHash, fulfillmentTxHash: existing.mintTxHash, leaseToken: ledgerLeaseToken! })
 			logger(
 				Colors.cyan(
 					`[treasuryBridgeFulfill] idempotent hit USDC_tx=${usdcTx.slice(0, 12)}… mint=${existing.mintTxHash.slice(0, 12)}…`,
@@ -355,7 +355,7 @@ export const treasuryBridgeFulfillProcess = async () => {
 					await approveTx.wait()
 				}
 				const treasuryWrite = new ethers.Contract(treasury, TREASURY_LOCK_MINT_ABI, sc.walletBase)
-				await reserveLockMintRetryAfterOperationIdCheck({ previousOperationId: ledgerClaim.operationId, candidateOperationId: opId, audit: retryAudit ?? null, reserve: audit => reservePaymentLedgerLockMintRetry(paymentRef!, audit, ledgerLeaseToken) })
+				await reserveLockMintRetryAfterOperationIdCheck({ previousOperationId: ledgerClaim.operationId, candidateOperationId: opId, audit: retryAudit ?? null, reserve: audit => reservePaymentLedgerLockMintRetry(paymentRef!, audit, ledgerLeaseToken!) })
 				const { transaction: mintTx, receipt: mintReceipt } = await sendAndPersistLockMintBeforeWait({
 					send: () => treasuryWrite.initiateLockMint!(
 						CONET_MAINNET_CHAIN_ID,
@@ -375,7 +375,7 @@ export const treasuryBridgeFulfillProcess = async () => {
 							broadcastTxHash: tx.hash,
 							broadcastTxNonce: Number(tx.nonce),
 							stageMeta: retryAudit ? { lockMintRetry: { ...retryAudit, newTxHash: tx.hash } } : undefined,
-							leaseToken: ledgerLeaseToken,
+							leaseToken: ledgerLeaseToken!,
 						})
 						if (retryAudit) console.info('LOCKMINT_AUTOMATIC_RETRY_BROADCAST', { paymentRef, operationId: opId, originalTxHash: (retryAudit as any).originalTxHash, newTxHash: tx.hash, finalizedBlock: (retryAudit as any).finalizedBlock })
 					},
@@ -530,7 +530,7 @@ export const treasuryBridgeFulfillProcess = async () => {
 			status: 'succeeded',
 			sourceTxHash: lockMintTxHash,
 			fulfillmentTxHash: mintTxHash,
-			leaseToken: ledgerLeaseToken,
+			leaseToken: ledgerLeaseToken!,
 		})
 		if (obj.res && !obj.res.headersSent) {
 			obj.res

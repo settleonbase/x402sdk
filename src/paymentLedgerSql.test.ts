@@ -5,7 +5,36 @@ import {
 	createSuccessfulAsyncCheckCache,
 	PAYMENT_LEDGER_EXPECTED_COLUMNS,
 	PAYMENT_LEDGER_EXPECTED_STATUSES,
+	PAYMENT_LEDGER_BROADCASTED_SQL,
+	PAYMENT_LEDGER_COMPLETE_SQL,
+	PAYMENT_LEDGER_RELEASE_LEASE_SQL,
+	PAYMENT_LEDGER_RESERVE_RETRY_SQL,
+	PAYMENT_LEDGER_UPDATE_STAGE_SQL,
 } from './paymentLedgerSql.ts'
+
+test('r3d payment ledger writes require an exact lease token', () => {
+	const statements = [
+		[PAYMENT_LEDGER_BROADCASTED_SQL, '$6'],
+		[PAYMENT_LEDGER_RESERVE_RETRY_SQL, '$3'],
+		[PAYMENT_LEDGER_UPDATE_STAGE_SQL, '$3'],
+		[PAYMENT_LEDGER_RELEASE_LEASE_SQL, '$2'],
+		[PAYMENT_LEDGER_COMPLETE_SQL, '$6'],
+	] as const
+	for (const [sql, parameter] of statements) {
+		assert.ok(sql.includes(`lease_token=${parameter}`))
+		assert.doesNotMatch(sql, /IS\s+NULL\s+OR/i)
+	}
+})
+
+test('r3d SQL negative control detects the old nullable lease bypass', () => {
+	const degradedSql = PAYMENT_LEDGER_COMPLETE_SQL.replace(
+		'lease_token=$6',
+		'($6::text IS NULL OR lease_token=$6)',
+	)
+	assert.notEqual(degradedSql, PAYMENT_LEDGER_COMPLETE_SQL)
+	assert.match(degradedSql, /IS NULL OR/i)
+	assert.doesNotMatch(degradedSql, /WHERE payment_ref=\$1.*AND lease_token=\$6/)
+})
 
 test('payment ledger schema check is read-only and accepts complete schema', async () => {
 	const statements: string[] = []
