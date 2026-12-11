@@ -550,6 +550,11 @@ export const treasuryBridgeFulfillProcess = async () => {
 		}
 	} catch (e: any) {
 		const msg = e?.shortMessage ?? e?.message ?? String(e)
+		if (String(msg).includes('PAYMENT_LEDGER_SCHEMA_NOT_MIGRATED')) {
+			logger(Colors.yellow('[treasuryBridgeFulfill] payment ledger schema unavailable; request held'))
+			if (obj.res && !obj.res.headersSent) obj.res.status(503).json({ success: false, error: 'Payment ledger unavailable; retry later' }).end()
+			return
+		}
 		if (String(msg).includes('LOCKMINT_MANUAL_RECONCILIATION')) {
 			const safeReason = sanitizeLockMintAuditText(msg)
 			logger(Colors.yellow('[treasuryBridgeFulfill] manual LockMint reconciliation required'), { paymentRef, reason: safeReason })
