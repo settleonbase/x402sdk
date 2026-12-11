@@ -23,9 +23,10 @@ import {
 	updatePaymentLedger,
 	releasePaymentLedgerLeaseForRetry,
 	startPaymentLedgerLeaseHeartbeat,
+	stopPaymentLedgerLeaseHeartbeat,
 	getCardByAddress,
 } from '../db'
-import { canMarkPaymentLedgerFailed, hasStripeSessionFence, isCheckoutDerivedPaymentIntent } from './paymentLedgerGuards'
+import { canMarkPaymentLedgerFailed, createStripeLeaseEnqueueGuard, hasStripeSessionFence, isCheckoutDerivedPaymentIntent } from './paymentLedgerGuards'
 import {
     executeForAdminPool,
     executeForAdminProcess,
@@ -1432,6 +1433,7 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 	}
 	let claimedPaymentRef: string | undefined
 	let ledgerLeaseToken: string | undefined
+	let heartbeatGuard: ReturnType<typeof createStripeLeaseEnqueueGuard> | undefined
 	let sessionClaimStartedAt: string | null = null
     try {
         const tierIndex = meta.membership_tier_index == null ? undefined : Number(meta.membership_tier_index)
@@ -1472,6 +1474,7 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 		claimedPaymentRef = paymentRef
 		ledgerLeaseToken = ledgerClaim.leaseToken
 		if (!ledgerLeaseToken) throw new Error('Payment ledger claim did not return a lease token')
+		heartbeatGuard = createStripeLeaseEnqueueGuard(paymentRef, ledgerLeaseToken, stopPaymentLedgerLeaseHeartbeat)
 		startPaymentLedgerLeaseHeartbeat(paymentRef, ledgerLeaseToken)
 		// Claim only after all deterministic preflights pass. A failed preflight
 		// therefore remains retryable after the merchant repairs authorization.
@@ -1511,6 +1514,7 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 			stripeSessionClaimStartedAt: sessionClaimStartedAt,
             ...(membershipFeeStage ? { membershipFeeStage } : {}),
         })
+		heartbeatGuard.markEnqueued()
 		void executeForAdminProcess().catch((error) =>
 			logger(Colors.red(`[merchantCardStripe] worker failed: ${error?.message ?? error}`)),
 		)
@@ -1529,9 +1533,11 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 				fulfillmentStatus: 'fulfillment_failed',
 				lastError: error?.message ?? String(error),
 				expectedFulfillmentStartedAt: sessionClaimStartedAt,
-			})
+			}).catch((statusErr: any) => logger(Colors.yellow(`[merchantCardStripe] failed status update failed: ${statusErr?.message ?? statusErr}`)))
 		}
         throw error
+	} finally {
+		heartbeatGuard?.finish()
     }
 }
 
@@ -1578,6 +1584,7 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 	}
 	let claimedPaymentRef: string | undefined
 	let ledgerLeaseToken: string | undefined
+	let heartbeatGuard: ReturnType<typeof createStripeLeaseEnqueueGuard> | undefined
 	let sessionClaimStartedAt: string | null = null
 	try {
 		const tierIndex = meta.membership_tier_index == null ? undefined : Number(meta.membership_tier_index)
@@ -1617,6 +1624,7 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 		claimedPaymentRef = paymentRef
 		ledgerLeaseToken = ledgerClaim.leaseToken
 		if (!ledgerLeaseToken) throw new Error('Payment ledger claim did not return a lease token')
+		heartbeatGuard = createStripeLeaseEnqueueGuard(paymentRef, ledgerLeaseToken, stopPaymentLedgerLeaseHeartbeat)
 		startPaymentLedgerLeaseHeartbeat(paymentRef, ledgerLeaseToken)
 		sessionClaimStartedAt = await claimMerchantCardStripeSession(paymentIntentId)
 		if (!sessionClaimStartedAt) {
@@ -1654,6 +1662,7 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 			stripeSessionClaimStartedAt: sessionClaimStartedAt,
 			...(membershipFeeStage ? { membershipFeeStage } : {}),
 		})
+		heartbeatGuard.markEnqueued()
 		void executeForAdminProcess().catch((error) =>
 			logger(Colors.red(`[merchantCardStripe] worker failed: ${error?.message ?? error}`)),
 		)
@@ -1672,9 +1681,11 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 				fulfillmentStatus: 'fulfillment_failed',
 				lastError: error?.message ?? String(error),
 				expectedFulfillmentStartedAt: sessionClaimStartedAt,
-			})
+			}).catch((statusErr: any) => logger(Colors.yellow(`[merchantCardStripe] failed status update failed: ${statusErr?.message ?? statusErr}`)))
 		}
 		throw error
+	} finally {
+		heartbeatGuard?.finish()
 	}
 }
 

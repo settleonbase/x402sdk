@@ -215,8 +215,9 @@ import {
 	type NfcLinkAppSessionDb,
 	updateMerchantCardStripeSession,
 	updatePaymentLedger,
+	stopPaymentLedgerLeaseHeartbeat,
 } from './db'
-import { canMarkPaymentLedgerFailed, hasStripeSessionFence } from './endpoint/paymentLedgerGuards'
+import { canMarkPaymentLedgerFailed, createStripeLeaseEnqueueGuard, hasStripeSessionFence, persistStripeReceiptIndependently } from './endpoint/paymentLedgerGuards'
 import { invalidateIssuedCouponSeriesQueryCachesForCard } from './endpoint/issuedCouponSeriesQueryCache'
 import { syncAllIssuedCouponSocialPromotionFromShareMetadata } from './endpoint/issuedCouponSocialPromotionMetadataSync'
 import { fetchUIDAssetsForEOA, scheduleEnsureNfcBeamioTagForEoa } from './endpoint/getUIDAssetsLogic'
@@ -4070,8 +4071,10 @@ export async function pickBUnitFeeConsumerPreferMerchantCardThenOwner(
 export const executeForAdminProcess = async () => {
 	const obj = executeForAdminPool.shift()
 	if (!obj) return
+	const heartbeatGuard = createStripeLeaseEnqueueGuard(obj.stripePaymentRef, obj.stripeLedgerLeaseToken, stopPaymentLedgerLeaseHeartbeat)
 	const SC = shiftSettleConet()
 	if (!SC) {
+		heartbeatGuard.markEnqueued()
 		executeForAdminPool.unshift(obj)
 		return setTimeout(() => executeForAdminProcess(), 3000)
 	}
@@ -4084,6 +4087,7 @@ export const executeForAdminProcess = async () => {
 			stripeSigner = acquireStripeCardFulfillmentSigner()
 			if (!stripeSigner) {
 				// Keep the task queued until another parallel worker releases a signer.
+				heartbeatGuard.markEnqueued()
 				executeForAdminPool.unshift(obj)
 				return
 			}
@@ -4319,22 +4323,21 @@ export const executeForAdminProcess = async () => {
 					`executeForAdmin transaction failed on-chain: ${tx.hash} (${adminRelayCheck.reason}) userOpHash=${adminRelayCheck.userOpHash ?? 'n/a'}`
 				)
 			}
-			if (obj.stripeSessionId) {
-				await updateMerchantCardStripeSession({
+			await persistStripeReceiptIndependently({
+				updateSession: () => obj.stripeSessionId ? updateMerchantCardStripeSession({
 					sessionId: obj.stripeSessionId,
 					status: 'succeeded',
 					fulfillmentStatus: 'fulfillment_succeeded',
 					txHash: tx.hash,
 					expectedFulfillmentStartedAt: obj.stripeSessionClaimStartedAt,
-				})
-			}
-			if (obj.stripePaymentRef && obj.stripeLedgerLeaseToken) {
-				await updatePaymentLedger(obj.stripePaymentRef, {
+				}) : Promise.resolve(),
+				updateLedger: () => obj.stripePaymentRef && obj.stripeLedgerLeaseToken ? updatePaymentLedger(obj.stripePaymentRef, {
 					status: 'succeeded',
 					fulfillmentTxHash: tx.hash,
 					leaseToken: obj.stripeLedgerLeaseToken,
-				})
-			}
+				}) : Promise.resolve(),
+				warn: (stage, error: any) => logger(Colors.yellow(`[merchantCardStripe] receipt ${stage} update failed: ${error?.message ?? error}`)),
+			})
 		}
 		void syncPosTerminalAdminBindingAfterTx(tx, obj.cardAddr, obj.data).catch(() => {})
 		// Base 交易已提交即可回复 UI；BUint / indexer / metadata 见 executeForAdminPostBaseProcess（不阻塞本 worker 归还 SC）
@@ -4393,6 +4396,7 @@ export const executeForAdminProcess = async () => {
 			obj.res.status(400).json({ success: false, error: e?.shortMessage ?? e?.message ?? 'executeForAdmin failed' }).end()
 		}
 	} finally {
+		heartbeatGuard.finish()
 		if (stripeSigner) releaseStripeCardFulfillmentSigner(stripeSigner)
 		unshiftSettleConet(SC)
 		setTimeout(() => executeForAdminProcess(), 1000)
