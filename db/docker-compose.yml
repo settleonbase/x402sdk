@@ -27,4 +27,3 @@ services:
       - huge_pages=try
       - -c
       - shared_buffers=512MB
-
