@@ -928,6 +928,19 @@ test('the offer is marked after its generation is read and before its POST, on t
 	assert.equal(offerMarkedLeaving('withdraw', stopped.key), false, 'a stopped scope, no mark')
 })
 
+test('a stale generation fails the synchronous POST fence before the offer is marked leaving', async () => {
+	const record: WithdrawIntentRecord = { ...RECORD, key: 'generation-fence-before-leaving-key' }
+	let posts = 0
+	const outcome = await offerClWithdrawVia(async (body, beforePost) => {
+		beforePost()
+		posts += 1
+		return withdrawAccepted(bodyOf(body).id)
+	}, 'test-key-array', VDR, record, () => { throw new Error('stale generation') })
+	assert.equal(outcome.kind, 'unknown')
+	assert.equal(posts, 0)
+	assert.equal(offerMarkedLeaving('withdraw', record.key), false)
+})
+
 test('withdraw engine outcomes keep their kinds and reasons; the refusals that send the batch back are returned', () => {
 	// Each reply keeps the outcome the withdraw engine had before the shared table. Only the log carries the class.
 	const error = (code: number, message: string, data?: unknown): string => reply({ error: data === undefined ? { code, message } : { code, message, data } })
@@ -1141,4 +1154,61 @@ test('the status table never returns rows: a refused status request of any reaso
 	for (const [code, data] of [[-32602, undefined], [-32700, undefined], [-32600, undefined], [-32003, { reason: 'key_conflict' }], [-32003, { reason: 'format' }]] as const) {
 		assert.notEqual(classifyStatusRequestError(code, 'm', data).category, 'return_rows', String(code) + ' ' + JSON.stringify(data))
 	}
+})
+
+test('an aborted generation GET cannot proceed to a stale POST', async () => {
+	const payment = routeKeys()
+	const controller = new AbortController()
+	let releaseGeneration!: () => void
+	let generationRead!: () => void
+	const generationStarted = new Promise<void>((resolve) => { generationRead = resolve })
+	const delayedGeneration = new Promise<void>((resolve) => { releaseGeneration = resolve })
+	let posts = 0
+	const exchange: ClPaymentExchange = async (method) => {
+		if (method === 'GET') {
+			generationRead()
+			await delayedGeneration // Deliberately ignore abort, then return as a late socket implementation might.
+			return JSON.stringify({ generation: GEN_A })
+		}
+		posts += 1
+		return settleAccepted(ID)
+	}
+	const send = sendClJobPaymentVia(
+		(body, beforePost, signal) => sendAuthenticatedClPaymentVia(exchange, payment, body, beforePost, signal),
+		SETTLE_PAYMENT,
+		undefined,
+		controller.signal,
+	)
+	await generationStarted
+	controller.abort()
+	releaseGeneration()
+	await assert.rejects(send, /aborted/)
+	assert.equal(posts, 0, 'the old generation never crosses the POST fence')
+})
+
+test('a POST already handed off is aborted once and is never resent under the same run', async () => {
+	const payment = routeKeys()
+	const controller = new AbortController()
+	let posts = 0
+	let postStarted!: () => void
+	const posted = new Promise<void>((resolve) => { postStarted = resolve })
+	const exchange: ClPaymentExchange = async (method, _key, _body, _headers, signal) => {
+		if (method === 'GET') return JSON.stringify({ generation: GEN_A })
+		posts += 1
+		postStarted()
+		await new Promise<void>((_resolve, reject) => {
+			signal?.addEventListener('abort', () => reject(new Error('CL payment request aborted')), { once: true })
+		})
+		return settleAccepted(ID)
+	}
+	const send = sendClJobPaymentVia(
+		(body, beforePost, signal) => sendAuthenticatedClPaymentVia(exchange, payment, body, beforePost, signal),
+		SETTLE_PAYMENT,
+		undefined,
+		controller.signal,
+	)
+	await posted
+	controller.abort()
+	await assert.rejects(send, /aborted/)
+	assert.equal(posts, 1, 'an unknown POST stays observing for proof reconciliation')
 })

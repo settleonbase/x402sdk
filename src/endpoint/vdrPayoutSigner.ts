@@ -388,7 +388,7 @@ export function offerMarkedLeaving(lane: SignerLane, key: string): boolean {
 }
 
 /** Sends one signed offer body and returns the raw answer. `beforePost` is called once the request is about to leave. */
-export type ClOfferSend = (body: Buffer, beforePost: () => void) => Promise<string>
+export type ClOfferSend = (body: Buffer, beforePost: () => void, signal?: AbortSignal) => Promise<string>
 export type ClOfferReply = { raw: string; id: string; retried: boolean }
 
 function isGenerationConflict(raw: string, id: string): boolean {
@@ -407,17 +407,19 @@ function isGenerationConflict(raw: string, id: string): boolean {
  * Posts one offer. A generation conflict (-32002) is retried once under a new id: the body is rebuilt with the new id, and the business key is
  * unchanged. A second conflict is returned as it is, and the caller classes it as counted.
  */
-export async function postClOffer(send: ClOfferSend, lane: SignerLane, key: string, body: (id: string) => Buffer, onLeave?: () => void): Promise<ClOfferReply> {
+export async function postClOffer(send: ClOfferSend, lane: SignerLane, key: string, body: (id: string) => Buffer, onLeave?: () => void, signal?: AbortSignal): Promise<ClOfferReply> {
 	const beforePost = (): void => {
-		markOfferLeaving(lane, key)
 		onLeave?.()
+		markOfferLeaving(lane, key)
 	}
 	const firstId = randomUUID()
-	const first = await send(body(firstId), beforePost)
+	if (signal?.aborted) throw new Error('CL signer request aborted')
+	const first = await send(body(firstId), beforePost, signal)
 	if (!isGenerationConflict(first, firstId)) return { raw: first, id: firstId, retried: false }
 	const retryId = randomUUID()
 	// The first offer has left: a second attempt refused by the standby gate leaves the result unknown, never not-sent.
-	const second = await send(body(retryId), beforePost).catch((error: unknown) => {
+	if (signal?.aborted) throw new SignerOutcomeUnknownError('generation retry cancelled after the first offer left')
+	const second = await send(body(retryId), beforePost, signal).catch((error: unknown) => {
 		if (error instanceof SignerStandbyRefused) throw new SignerOutcomeUnknownError('generation retry refused in standby after the first offer left')
 		throw error
 	})
@@ -627,12 +629,12 @@ export function callClJobRpc<T>(socketPath: string, method: string, params: obje
 	})
 }
 
-export async function sendClJobPayment(config: VdrSignerConfig, payment: ClJobPayment, standby: () => boolean, onLeave?: () => void): Promise<void> {
+export async function sendClJobPayment(config: VdrSignerConfig, payment: ClJobPayment, standby: () => boolean, onLeave?: () => void, signal?: AbortSignal): Promise<void> {
 	const guarded = config.guardedPayment
 	if (!guarded || !isGuardedSettlement(payment.data)) throw new Error('authenticated guarded CL payment is unavailable')
 	// Every non-probe offer leaves through the gate: in a signer fault standby it is refused before the request is written.
-	const io = gatedSignerIo((body, beforePost) => sendAuthenticatedClPayment(guarded, body, beforePost), standby)
-	await sendClJobPaymentVia(io.send, payment, onLeave)
+	const io = gatedSignerIo((body, beforePost, requestSignal) => sendAuthenticatedClPayment(guarded, body, beforePost, requestSignal), standby)
+	await sendClJobPaymentVia(io.send, payment, onLeave, signal)
 }
 
 /** The probe port of the settlement route: exempt from the standby gate, used only by the standby driver's probes. */
@@ -673,10 +675,10 @@ function clJobBody(payment: ClJobPayment, id: string): Buffer {
  * Sends one settlement offer over the given send function. The public sendClJobPayment passes the real CL payment route.
  * `onLeave` runs once the request is about to leave, on each attempt; the caller keeps the first call only.
  */
-export async function sendClJobPaymentVia(send: ClOfferSend, payment: ClJobPayment, onLeave?: () => void): Promise<void> {
+export async function sendClJobPaymentVia(send: ClOfferSend, payment: ClJobPayment, onLeave?: () => void, signal?: AbortSignal): Promise<void> {
 	if (!isGuardedSettlement(payment.data)) throw new Error('authenticated guarded CL payment is unavailable')
 	const identity = clJobIdentity(payment)
-	const offer = await postClOffer(send, 'settlement', payment.idempotencyKey, (id) => clJobBody(payment, id), onLeave)
+	const offer = await postClOffer(send, 'settlement', payment.idempotencyKey, (id) => clJobBody(payment, id), onLeave, signal)
 	parseClJobAcceptance(offer.raw, offer.id, identity, offer.retried)
 }
 

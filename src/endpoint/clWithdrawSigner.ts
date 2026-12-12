@@ -231,10 +231,11 @@ export async function offerClWithdrawVia(
 	record: WithdrawIntentRecord,
 	onLeave?: () => void,
 	observe?: (cls: OfferReplyClass) => Promise<void> | void,
+	signal?: AbortSignal,
 ): Promise<WithdrawOfferOutcome> {
 	let offer: ClOfferReply
 	try {
-		offer = await postClOffer(send, 'withdraw', record.key, (id) => clWithdrawAdmissionBody(record, keyArray, vdr, id), onLeave)
+		offer = await postClOffer(send, 'withdraw', record.key, (id) => clWithdrawAdmissionBody(record, keyArray, vdr, id), onLeave, signal)
 	} catch (e) {
 		// A standby refusal is no signer answer: nothing left, so nothing is observed or counted. It reaches the caller as it is.
 		if (e instanceof SignerStandbyRefused) throw e
@@ -260,12 +261,13 @@ export async function offerClWithdraw(
 	standby: () => boolean,
 	onLeave?: () => void,
 	observe?: (cls: OfferReplyClass) => Promise<void> | void,
+	signal?: AbortSignal,
 ): Promise<WithdrawOfferOutcome> {
 	if (!payment) return { kind: 'unknown', reason: 'guarded_payment_unavailable' }
 	const guarded: ClPaymentHttps = payment
 	// Every non-probe admission leaves through the gate: in a signer fault standby it is refused before the request is written.
-	const io = gatedSignerIo((body, beforePost) => sendAuthenticatedClPayment(guarded, body, beforePost), standby)
-	return offerClWithdrawVia(io.send, keyArray, vdr, record, onLeave, observe)
+	const io = gatedSignerIo((body, beforePost, requestSignal) => sendAuthenticatedClPayment(guarded, body, beforePost, requestSignal), standby)
+	return offerClWithdrawVia(io.send, keyArray, vdr, record, onLeave, observe, signal)
 }
 
 /** The probe port of the withdraw route: exempt from the standby gate, used only by the standby driver's probes. */

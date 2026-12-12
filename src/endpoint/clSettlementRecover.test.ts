@@ -282,6 +282,11 @@ test('the reporter wires the gas-limit shrink into its entry points, and its new
 		"return 'gas_shrunk'",
 		'pendingShrinkChildren.push(...shrunk.children)',
 		"if (completeProof && committed?.status === 'confirmed') {",
+		'const OPEN_INTENT_RECOVERY_CONCURRENCY = 8',
+	'selectCursorBatch(open, openIntentRecoveryCursor, OPEN_INTENT_RECOVERY_BATCH_SIZE)',
+	'runWithConcurrency(batch.items, OPEN_INTENT_RECOVERY_CONCURRENCY',
+	'signerFactCanEnableFlush(event.type)',
+	'const budget: FlushRoundBudget = { batchesOffered: 0 }',
 	]) {
 		assert.ok(source.includes(anchor), `reporter wiring is missing: ${anchor}`)
 	}

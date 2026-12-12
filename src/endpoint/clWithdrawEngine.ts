@@ -113,6 +113,8 @@ export function newWithdrawEngineMemo(): WithdrawEngineMemo {
 
 export type WithdrawEngineDeps = {
 	sidecar: WithdrawIntentSidecar
+	/** Stops work owned by an expired reporter generation before it applies a late answer. */
+	isCurrent?: () => boolean
 	/** Offers the record's batch under its key. Only called for OPEN records. */
 	offer: (record: WithdrawIntentRecord) => Promise<WithdrawOfferOutcome>
 	/** The signer's status of one key. */
@@ -154,6 +156,7 @@ export function withdrawEventKeysOf(rows: readonly WithdrawBatchRow[]): string[]
 
 /** appendOpen, then offer, for a newly assembled batch. Throws, before any offer, when the record cannot be made durable. */
 export async function startWithdrawIntent(deps: WithdrawEngineDeps, rows: readonly WithdrawBatchRow[]): Promise<WithdrawIntentRecord> {
+	if (deps.isCurrent?.() === false) throw new Error('CL_WORKER_GENERATION_STALE')
 	const record = deps.sidecar.appendOpen(rows)
 	await offerRecord(deps, record)
 	return deps.sidecar.get(record.key) ?? record
@@ -186,6 +189,7 @@ async function reportParentCommitted(deps: WithdrawEngineDeps, key: string): Pro
 
 /** One offer under the record's key, and the answer's effect. Nothing is sent again from here. Returns the outcome. */
 async function offerRecord(deps: WithdrawEngineDeps, record: WithdrawIntentRecord): Promise<WithdrawOfferOutcome> {
+	if (deps.isCurrent?.() === false) return { kind: 'waiting' }
 	const key = record.key
 	let outcome: WithdrawOfferOutcome
 	try {
@@ -193,6 +197,7 @@ async function offerRecord(deps: WithdrawEngineDeps, record: WithdrawIntentRecor
 	} catch {
 		outcome = { kind: 'unknown', reason: 'offer_threw' }
 	}
+	if (deps.isCurrent?.() === false) return { kind: 'waiting' }
 	switch (outcome.kind) {
 		case 'accepted':
 			deps.memo.noReasonRefusals.delete(key)
@@ -248,6 +253,7 @@ async function returnRecord(deps: WithdrawEngineDeps, record: WithdrawIntentReco
 		alertOnce(deps, key, 'return_failed', 'critical: withdraw batch could not be returned to the lane (' + (e as Error).message + '); the record stays OPEN and is returned again key=' + key)
 		return false
 	}
+	if (deps.isCurrent?.() === false) return false
 	deps.sidecar.setStatus(key, 'CLOSED')
 	deps.memo.noReasonRefusals.delete(key)
 	deps.memo.resent.delete(key)
@@ -295,6 +301,7 @@ function clearStatusUnreadable(deps: WithdrawEngineDeps, key: string): void {
  * holds write leaves the record CONFIRMED; the next pass writes the holds again. Nothing is offered again on this path.
  */
 export async function settleConfirmed(deps: WithdrawEngineDeps, record: WithdrawIntentRecord): Promise<WithdrawIntentRecord> {
+	if (deps.isCurrent?.() === false) return deps.sidecar.get(record.key) ?? record
 	const keys = withdrawEventKeysOf(record.rows)
 	if (!deps.holdsContain(keys)) {
 		try {
@@ -304,6 +311,7 @@ export async function settleConfirmed(deps: WithdrawEngineDeps, record: Withdraw
 			return deps.sidecar.get(record.key) ?? record
 		}
 	}
+	if (deps.isCurrent?.() === false) return deps.sidecar.get(record.key) ?? record
 	const closed = deps.sidecar.setStatus(record.key, 'CLOSED')
 	// The unreadable-status streak of a closed key ends with it.
 	clearStatusUnreadable(deps, record.key)
@@ -350,6 +358,7 @@ async function advanceReverted(deps: WithdrawEngineDeps, record: WithdrawIntentR
 	}
 	if (!allowSend || memo.resent.has(key)) return null
 	const outcome = await offerRecord(deps, current)
+	if (deps.isCurrent?.() === false) return null
 	if (outcome.kind === 'accepted') memo.resent.add(key)
 	return 'offered'
 }
@@ -375,6 +384,7 @@ async function advanceUnknown(deps: WithdrawEngineDeps, record: WithdrawIntentRe
 	observe(deps, key, 'unknown')
 	deps.alert('signer reports UNKNOWN (nothing queued, nothing recorded): resent under the same key, run ' + run + ' refusal=' + refusalText(refusal) + ' key=' + key)
 	const outcome = await offerRecord(deps, counted)
+	if (deps.isCurrent?.() === false) return null
 	// QUEUE_FULL, an intake refusal and a return are not an UNKNOWN answer to our resend: the count is given back, while the record is still OPEN.
 	if ((outcome.kind === 'waiting' || outcome.kind === 'refused' || outcome.kind === 'returned') && deps.sidecar.get(key)?.status === 'OPEN') {
 		deps.sidecar.setStatus(key, 'OPEN', { unknownRun: record.unknownRun })
@@ -396,6 +406,7 @@ async function advanceOpen(deps: WithdrawEngineDeps, record: WithdrawIntentRecor
 		return 'settled'
 	}
 	const answer = await readStatus(deps, key)
+	if (deps.isCurrent?.() === false) return null
 	if (answer.kind === 'unavailable') {
 		noteStatusUnreadable(deps, key, answer.reason)
 		return null
@@ -444,6 +455,7 @@ export async function settleWithdrawHolds(deps: WithdrawEngineDeps): Promise<num
 	const records = deps.sidecar.unfinished()
 	let settled = 0
 	for (const record of records) {
+		if (deps.isCurrent?.() === false) break
 		if (record.status !== 'CONFIRMED') continue
 		settled += 1
 		await settleConfirmed(deps, record)
@@ -457,9 +469,12 @@ export async function settleWithdrawHolds(deps: WithdrawEngineDeps): Promise<num
  */
 export async function advanceWithdrawIntents(deps: WithdrawEngineDeps, allowSend: boolean): Promise<WithdrawAdvanceReport> {
 	const report: WithdrawAdvanceReport = { offered: 0, settled: 0, held: 0, returned: 0 }
+	if (deps.isCurrent?.() === false) return report
 	report.settled = await settleWithdrawHolds(deps)
+	if (deps.isCurrent?.() === false) return report
 	// Only OPEN records are offered or read here, and each is unfinished.
 	for (const record of deps.sidecar.unfinished()) {
+		if (deps.isCurrent?.() === false) break
 		if (record.status !== 'OPEN') continue
 		const result = await advanceOpen(deps, record, allowSend)
 		if (result === 'offered') report.offered += 1

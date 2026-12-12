@@ -26,7 +26,18 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { ethers } from 'ethers'
 import Colors from 'colors/safe'
-import { resolveClFlushTickMs, resolveClSteadyTickMs, resolveClWorkerDelayMs, shouldAdvanceClPass } from './clWorkerSchedule.js'
+import {
+	canApplyLeaseCompletion,
+	createClFlushRunGate,
+	finishTimedOutLease,
+	resolveClFlushTickMs,
+	resolveClSteadyTickMs,
+	resolveClWorkerDelayMs,
+	runWithConcurrency,
+	selectCursorBatch,
+	shouldAdvanceClPass,
+	signerFactCanEnableFlush,
+} from './clWorkerSchedule.js'
 import { logger } from '../logger'
 import { CONET_VALIDATOR_NODE_ONCHAIN_LANE, enqueueOnchainTxWork } from '../onchainTxSerialQueue'
 import {
@@ -1150,12 +1161,12 @@ async function releaseWithdrawRows(rows: readonly WithdrawBatchRow[]): Promise<v
  * The signer transport of the withdraw engine. The offer is one signed admission on the CL payment
  * route; the status is the signer's local socket status. Each has a test seam.
  */
-async function offerWithdrawBatch(record: WithdrawIntentRecord, onLeave?: () => void): Promise<WithdrawOfferOutcome> {
+async function offerWithdrawBatch(record: WithdrawIntentRecord, onLeave?: () => void, signal?: AbortSignal): Promise<WithdrawOfferOutcome> {
 	const config = readVdrSignerConfig()
 	if (!config) return { kind: 'unknown', reason: 'signer_not_configured' }
 	try {
 		return await offerClWithdraw(config.guardedPayment, config.keyArray, CONET_VALIDATOR_DEPOSIT_REDEEM, record, signerFaultPauseNow, onLeave,
-			(cls) => reportSignerFact(offerReplyEvent({ lane: 'withdraw', key: record.key }, cls)))
+			(cls) => reportSignerFact(offerReplyEvent({ lane: 'withdraw', key: record.key }, cls)), signal)
 	} catch (error) {
 		// A standby refusal: nothing left, so the record stays OPEN and waits. It is no signer answer and is not reported.
 		if (error instanceof SignerStandbyRefused) return { kind: 'waiting' }
@@ -1169,8 +1180,10 @@ async function offerWithdrawBatch(record: WithdrawIntentRecord, onLeave?: () => 
  * leaving at the moment it is about to be sent, and is finished with the outcome mapped below. An offer that did not leave is never
  * handed to the signer.
  */
+type FlushRunContext = { isCurrent(): boolean; signal?: AbortSignal }
+type FlushRoundBudget = { batchesOffered: number }
 type WithdrawTicket = { lease: OfferLease<ClPoolDatum>; leaving: boolean; finished: boolean }
-type WithdrawWaiter = { record: WithdrawIntentRecord; resolve: (outcome: WithdrawOfferOutcome) => void }
+type WithdrawWaiter = { record: WithdrawIntentRecord; context?: FlushRunContext; resolve: (outcome: WithdrawOfferOutcome) => void }
 
 /** Withdraw offers waiting for their lease, in arrival order. A lease resolves the first waiter of its record. */
 const withdrawWaiters: WithdrawWaiter[] = []
@@ -1240,17 +1253,24 @@ function reconcileWithdrawPool(sidecar: WithdrawIntentSidecar): void {
 }
 
 /** One offer under its lease. The record is posted only while it is still OPEN at grant time. */
-async function runWithdrawLease(record: WithdrawIntentRecord, ticket: WithdrawTicket): Promise<WithdrawOfferOutcome> {
+async function runWithdrawLease(record: WithdrawIntentRecord, ticket: WithdrawTicket, context?: FlushRunContext): Promise<WithdrawOfferOutcome> {
+	if (context && !canApplyLeaseCompletion(ticket.finished, context.isCurrent() && !context.signal?.aborted)) return { kind: 'waiting' }
 	const live = withdrawSidecarRef?.get(record.key)
 	if (live === undefined || live.status !== 'OPEN' || stateWriteUncertain) return { kind: 'waiting' }
-	return offerWithdrawBatch(live, () => leaveWithdrawTicket(ticket))
+	const outcome = await offerWithdrawBatch(live, () => {
+		if (context && !context.isCurrent()) throw new Error('CL_WORKER_GENERATION_STALE')
+		if (context?.signal?.aborted) throw new Error('CL_WORKER_GENERATION_ABORTED')
+		leaveWithdrawTicket(ticket)
+	}, context?.signal)
+	if (context && !canApplyLeaseCompletion(ticket.finished, context.isCurrent() && !context.signal?.aborted)) return { kind: 'waiting' }
+	return outcome
 }
 
 /**
  * One granted lease of a withdraw slot. The first waiter of the record takes the outcome. A lease without a waiter is never posted. A lease
  * that is busy or failed before the POST gives its key back, so the engine offers the record again on its next pass.
  */
-async function runWithdrawSlotLease(lease: OfferLease<ClPoolDatum>): Promise<void> {
+async function runWithdrawSlotLease(lease: OfferLease<ClPoolDatum>, fallbackContext?: FlushRunContext): Promise<void> {
 	const datum = lease.draft?.data
 	if (datum?.kind !== 'withdraw') {
 		clPool.finish(lease, 'failed_before_post', Date.now())
@@ -1260,22 +1280,25 @@ async function runWithdrawSlotLease(lease: OfferLease<ClPoolDatum>): Promise<voi
 	const key = withdrawKeyOf(record)
 	const index = withdrawWaiters.findIndex((w) => w.record.key === record.key)
 	const waiter = index >= 0 ? withdrawWaiters.splice(index, 1)[0] : undefined
+	const context = waiter?.context ?? fallbackContext
 	const ticket: WithdrawTicket = { lease, leaving: false, finished: false }
 	activePoolLeaseRelease = () => {
 		if (ticket.finished) return
-		clPool.finish(lease, 'uncertain', Date.now())
-		ticket.finished = true
-		waiter?.resolve({ kind: 'waiting' })
+		finishTimedOutLease((outcome) => clPool.finish(lease, outcome, Date.now()), ticket.leaving, () => {
+			ticket.finished = true
+			waiter?.resolve({ kind: 'waiting' })
+		})
 	}
 	let outcome: WithdrawOfferOutcome = { kind: 'waiting' }
 	try {
 		// Bound even without a waiter, so the finish below removes this slot by its own key and no other slot.
 		clPool.bind(lease, key)
 		withdrawBoundKeys.set(record.key, key)
-		if (waiter !== undefined) outcome = await runWithdrawLease(waiter.record, ticket)
+		if (waiter !== undefined) outcome = await runWithdrawLease(waiter.record, ticket, context)
 	} catch (error) {
 		outcome = { kind: 'unknown', reason: 'offer_threw: ' + (error as Error).message }
 	}
+	if (!canApplyLeaseCompletion(ticket.finished, context ? context.isCurrent() && !context.signal?.aborted : true)) return
 	const finalOutcome = mapWithdrawFinish(ticket, outcome)
 	if (!ticket.finished) {
 		clPool.finish(lease, finalOutcome, Date.now())
@@ -1311,7 +1334,8 @@ function abandonWithdrawWaiters(recordKey?: string): void {
  * The offer of one record through the unified pool. A record not yet bound gets a slot; a bound record is reoffered under its key. The
  * caller gets the signer's outcome once its own lease has finished.
  */
-async function offerWithdrawThroughPool(record: WithdrawIntentRecord): Promise<WithdrawOfferOutcome> {
+async function offerWithdrawThroughPool(record: WithdrawIntentRecord, context?: FlushRunContext): Promise<WithdrawOfferOutcome> {
+	if (context && !context.isCurrent()) return { kind: 'waiting' }
 	if (withdrawBoundKeys.has(record.key)) {
 		// A bound record is reoffered under its key. While its lease is out, the request waits for that lease to finish (see runWithdrawSlotLease).
 		clPool.requestReoffer(withdrawKeyOf(record), 'trusted_missing', Date.now())
@@ -1324,10 +1348,10 @@ async function offerWithdrawThroughPool(record: WithdrawIntentRecord): Promise<W
 	const outcome = new Promise<WithdrawOfferOutcome>((resolve) => {
 		resolveOutcome = resolve
 	})
-	withdrawWaiters.push({ record, resolve: resolveOutcome })
+	withdrawWaiters.push({ record, context, resolve: resolveOutcome })
 	// A pump already running on the pool takes this waiter in its next round; otherwise this call runs the pump. Waiters the pump does not grant are answered 'waiting' when it ends.
 	settlementRerunRequested = true
-	await pumpSettlementPool(() => signerFaultPauseNow())
+	await pumpSettlementPool(() => signerFaultPauseNow(), context)
 	return outcome
 }
 
@@ -1389,11 +1413,12 @@ function raiseWithdrawGasStandby(active: boolean): void {
 /**
  * The withdraw engine's dependencies for this flush. The holds are read from the ledger, the same holds the lanes and the watermark read.
  */
-function withdrawEngineFor(sidecar: WithdrawIntentSidecar): WithdrawEngineDeps {
+function withdrawEngineFor(sidecar: WithdrawIntentSidecar, context?: FlushRunContext): WithdrawEngineDeps {
 	withdrawSidecarRef = sidecar
 	return {
 		sidecar,
-		offer: offerWithdrawThroughPool,
+		isCurrent: () => !context || context.isCurrent() && !context.signal?.aborted,
+		offer: (record) => offerWithdrawThroughPool(record, context),
 		status: statusWithdrawBatch,
 		writeHolds: writeWithdrawHolds,
 		holdsContain: (keys) => {
@@ -1579,12 +1604,13 @@ const invalidRecipientAlerted = new Set<string>()
  * lane and counts in Q (fail closed). the batch is persisted (OPEN) before it is offered, and its holds are written once the signer reports the batch mined
  * (withdraw engine, clWithdrawEngine.ts).
  */
-async function flushLaneQueues(provider: ethers.JsonRpcProvider, contractAddr: string, readContract: ethers.Contract, isCurrent: () => boolean = () => true): Promise<boolean> {
+async function flushLaneQueues(provider: ethers.JsonRpcProvider, contractAddr: string, readContract: ethers.Contract, budget: FlushRoundBudget,
+	isCurrent: () => boolean = () => true, signal?: AbortSignal): Promise<boolean> {
 	// Reports whether this pass read the cluster readiness (the withdraw lane's read), so the settlement pass need not read it again.
 	let readinessRead = false
 	await flushLaneQueuesPass(provider, contractAddr, readContract, () => {
 		readinessRead = true
-	}, undefined, isCurrent)
+	}, budget, undefined, isCurrent, signal)
 	return readinessRead
 }
 
@@ -1593,15 +1619,17 @@ async function flushLaneQueuesPass(
 	contractAddr: string,
 	readContract: ethers.Contract,
 	onReadinessRead: () => void,
-	batchesLeft = Math.max(0, resolveMaxBatchesPerFlush() - batchesOfferedThisFlush),
-	isCurrent: () => boolean = () => true
+	budget: FlushRoundBudget,
+	batchesLeft = Math.max(0, resolveMaxBatchesPerFlush() - budget.batchesOffered),
+	isCurrent: () => boolean = () => true,
+	signal?: AbortSignal
 ): Promise<void> {
 	if (!isCurrent()) return
 	// A confirmed batch's holds are written first, whatever the gates say: a write never broadcasts.
 	const sidecar = await bindWithdrawIntentSidecar()
 	// Keys whose record is closed are released while no lease is out.
 	if (sidecar && !settlementLeaseActive) reconcileWithdrawPool(sidecar)
-	if (sidecar) await settleWithdrawHolds(withdrawEngineFor(sidecar))
+	if (sidecar) await settleWithdrawHolds(withdrawEngineFor(sidecar, { isCurrent, signal }))
 	if (!paymentLaneOpen(peekLatestState())) return
 	const offerPending = sidecar !== null && sidecar.unfinished().some((r) => r.status === 'OPEN')
 	if (batchesLeft < 1 || (!poolLaneQueue.size && !projectLaneQueue.size && !offerPending)) return
@@ -1629,7 +1657,7 @@ async function flushLaneQueuesPass(
 	onReadinessRead()
 	// A signer fault standby closes the lane for sends: the pass only reads status until the standby ends.
 	const allowSend = laneMaySend(readiness, signerFaultPauseNow())
-	const engine = withdrawEngineFor(sidecar)
+	const engine = withdrawEngineFor(sidecar, { isCurrent, signal })
 	try {
 		await advanceWithdrawIntents(engine, allowSend)
 	} catch (e) {
@@ -1778,6 +1806,7 @@ async function flushLaneQueuesPass(
 	}
 	try {
 		await startWithdrawIntent(engine, batchRows)
+		if (!isCurrent() || signal?.aborted) return
 	} catch (e) {
 		// Once appendOpen has returned the OPEN record is durable, and the batch belongs to the intent engine. The forced slot then stays used.
 		if (sidecar.get(key)) {
@@ -1791,7 +1820,7 @@ async function flushLaneQueuesPass(
 	// The intent is durable: its rows leave the lanes now. From here the intent keeps them blocked (laneBlockedKeySet).
 	consumeSkipped()
 	if (sidecar.get(key)) {
-		batchesOfferedThisFlush += 1
+		budget.batchesOffered += 1
 		for (const r of batchRows) {
 			const k = withdrawalEventKey(r.block, r.idx).toLowerCase()
 			poolLaneQueue.delete(k)
@@ -1799,8 +1828,9 @@ async function flushLaneQueuesPass(
 		}
 	}
 	logger(Colors.green(`[validatorClRewardPayout] withdraw batch n=${batchRows.length} total=${batchTotal} key=${key}`))
-	if (isCurrent() && batchesLeft > 1 && batchesOfferedThisFlush < resolveMaxBatchesPerFlush()) {
-		await flushLaneQueuesPass(provider, contractAddr, readContract, onReadinessRead, resolveMaxBatchesPerFlush() - batchesOfferedThisFlush, isCurrent)
+	if (isCurrent() && !signal?.aborted && batchesLeft > 1 && budget.batchesOffered < resolveMaxBatchesPerFlush()) {
+		await flushLaneQueuesPass(provider, contractAddr, readContract, onReadinessRead, budget,
+			resolveMaxBatchesPerFlush() - budget.batchesOffered, isCurrent, signal)
 	}
 }
 /**
@@ -4766,11 +4796,15 @@ function rebuildClJobPayment(config: VdrSignerConfig, intent: SettleIntent): ClJ
 	return payment
 }
 
-async function postAutonomousPayment(config: VdrSignerConfig, payment: ClJobPayment, onLeave?: () => void): Promise<void> {
+async function postAutonomousPayment(config: VdrSignerConfig, payment: ClJobPayment, onLeave?: () => void, context?: FlushRunContext): Promise<void> {
 	if (!realTransportAllowed()) throw new SyntheticSignerDispatchBlocked('CLAIM_DISPATCH_ONLY_FROM_RELEASED_RESIDENT')
 	const target: Target = { lane: 'settlement', key: payment.idempotencyKey }
+	const beforePost = (): void => {
+		if (context && !canApplyLeaseCompletion(false, context.isCurrent() && !context.signal?.aborted)) throw new Error('CL_WORKER_GENERATION_STALE')
+		onLeave?.()
+	}
 	try {
-		await sendClJobPayment(config, payment, signerFaultPauseNow, onLeave)
+		await sendClJobPayment(config, payment, signerFaultPauseNow, beforePost, context?.signal)
 	} catch (error) {
 		// A standby refusal is no signer answer: nothing left, so nothing is reported. The caller takes it as not handed.
 		if (error instanceof SignerStandbyRefused) throw error
@@ -4847,7 +4881,7 @@ type SettlementDatum =
 type WithdrawSlotDatum = { kind: 'withdraw'; record: WithdrawIntentRecord }
 type ClPoolDatum = SettlementDatum | WithdrawSlotDatum
 
-type SettlementTicket = { lease: OfferLease<ClPoolDatum>; leaving: boolean; finished: boolean }
+type SettlementTicket = { lease: OfferLease<ClPoolDatum>; leaving: boolean; finished: boolean; context?: FlushRunContext }
 
 /**
  * The unified CL submission pool: settlement offers and withdraw offers share it, one lease at a time, first in first out (C2b).
@@ -4860,7 +4894,6 @@ const settlementReofferRequests = new Map<string, SettleIntent>()
 let settlementLeaseActive = false
 let settlementPumpId = 0
 let activePoolLeaseRelease: (() => void) | null = null
-let batchesOfferedThisFlush = 0
 /** Set when a refused batch enqueued its re-batched rows; the pump then starts a fresh round for them. */
 let settlementRerunRequested = false
 /** Successor intents of a gas-limit shrink, offered once the lease that produced them has finished: left before right, each in its own slot. */
@@ -4928,14 +4961,14 @@ function requestSettlementReoffer(intent: SettleIntent, contractAddr: string): v
 }
 
 /** Hands out leases one at a time. A second pump while one is out does nothing; the first pump keeps going. */
-async function pumpSettlementPool(stopped: () => boolean): Promise<void> {
+async function pumpSettlementPool(stopped: () => boolean, context?: FlushRunContext): Promise<void> {
 	if (settlementLeaseActive) return
 	const pumpId = ++settlementPumpId
 	settlementLeaseActive = true
 	try {
 		reconcileSettlementPool()
 		let round = clPool.beginRound()
-		while (pumpId === settlementPumpId && !stopped() && !signerFaultPauseNow()) {
+		while (pumpId === settlementPumpId && !stopped() && !signerFaultPauseNow() && (!context || context.isCurrent() && !context.signal?.aborted)) {
 			const lease = clPool.pumpOne(round)
 			if (lease === null) {
 				// Rows re-batched after a refusal are new slots that the finished round does not list: they get a fresh round.
@@ -4944,7 +4977,7 @@ async function pumpSettlementPool(stopped: () => boolean): Promise<void> {
 				round = clPool.beginRound()
 				continue
 			}
-			await runSettlementLease(lease)
+			await runSettlementLease(lease, context)
 			if (pumpId !== settlementPumpId) break
 		}
 	} finally {
@@ -4957,15 +4990,14 @@ async function pumpSettlementPool(stopped: () => boolean): Promise<void> {
 	}
 }
 
-async function runSettlementLease(lease: OfferLease<ClPoolDatum>): Promise<void> {
+async function runSettlementLease(lease: OfferLease<ClPoolDatum>, context?: FlushRunContext): Promise<void> {
 	// A withdraw slot of the unified pool runs its own lease (C2b).
-	if (lease.draft?.data.kind === 'withdraw') return runWithdrawSlotLease(lease)
+	if (lease.draft?.data.kind === 'withdraw') return runWithdrawSlotLease(lease, context)
 	const datum = lease.draft?.data
-	const ticket: SettlementTicket = { lease, leaving: false, finished: false }
+	const ticket: SettlementTicket = { lease, leaving: false, finished: false, context }
 	activePoolLeaseRelease = () => {
 		if (ticket.finished) return
-		clPool.finish(lease, 'uncertain', Date.now())
-		ticket.finished = true
+		finishTimedOutLease((outcome) => clPool.finish(lease, outcome, Date.now()), ticket.leaving, () => { ticket.finished = true })
 	}
 	// A same-key reoffer requested for a slot that already carries its batch goes to the reoffer runner, never to the batch runner.
 	const reofferIntent = lease.key === null ? undefined : settlementReofferRequests.get(lease.key.paymentKey)
@@ -4973,13 +5005,14 @@ async function runSettlementLease(lease: OfferLease<ClPoolDatum>): Promise<void>
 	let outcome: PoolOfferOutcome = 'failed_before_post'
 	let failure: { error: unknown } | null = null
 	try {
-		if (reofferIntent !== undefined) outcome = await runSettlementReoffer(reofferIntent, ticket)
+		if (reofferIntent !== undefined) outcome = await runSettlementReoffer(reofferIntent, ticket, context)
 		else if (datum?.kind === 'batch') outcome = await datum.run(datum.entries, ticket, datum.afterReturned)
-		else if (datum?.kind === 'reoffer') outcome = await runSettlementReoffer(datum.intent, ticket)
+		else if (datum?.kind === 'reoffer') outcome = await runSettlementReoffer(datum.intent, ticket, context)
 	} catch (error) {
 		failure = { error }
 	}
 	// The pool accepts a result only for a POST that left. Anything else that did not finish the POST is failed before it.
+	if (!canApplyLeaseCompletion(ticket.finished, context ? context.isCurrent() && !context.signal?.aborted : true)) return
 	const finalOutcome: PoolOfferOutcome = !ticket.leaving ? 'failed_before_post' : outcome === 'failed_before_post' ? 'uncertain' : outcome
 	const wasReleasedByTimeout = ticket.finished
 	if (!ticket.finished) {
@@ -5006,7 +5039,8 @@ async function runSettlementLease(lease: OfferLease<ClPoolDatum>): Promise<void>
 	if (failure !== null && !wasReleasedByTimeout) throw failure.error
 }
 
-async function runSettlementReoffer(intent: SettleIntent, ticket: SettlementTicket): Promise<PoolOfferOutcome> {
+async function runSettlementReoffer(intent: SettleIntent, ticket: SettlementTicket, context?: FlushRunContext): Promise<PoolOfferOutcome> {
+	if (context && !canApplyLeaseCompletion(ticket.finished, context.isCurrent() && !context.signal?.aborted)) return 'failed_before_post'
 	const config = resolveSignerConfig()
 	if (!config || !intent.clJob) return 'failed_before_post'
 	// Checked again at grant time: the intent may have closed, or a freeze or STOP may have landed, while this offer waited.
@@ -5018,9 +5052,11 @@ async function runSettlementReoffer(intent: SettleIntent, ticket: SettlementTick
 	bindSettlementTicket(ticket, intent)
 	try {
 		const payment = rebuildClJobPayment(config, intent)
-		await postAutonomousPayment(config, payment, () => leaveSettlementTicket(ticket))
+		await postAutonomousPayment(config, payment, () => leaveSettlementTicket(ticket), context)
+		if (context && !canApplyLeaseCompletion(ticket.finished, context.isCurrent() && !context.signal?.aborted)) return 'failed_before_post'
 		settlementReturnRun = 0
 	} catch (error) {
+		if (context && !canApplyLeaseCompletion(ticket.finished, context.isCurrent() && !context.signal?.aborted)) return 'failed_before_post'
 		if (error instanceof SignerStandbyRefused) return 'failed_before_post'
 		if (await handleExplicitSettlementReturn(intent, error)) return ticket.leaving ? 'busy' : 'failed_before_post'
 		if (error instanceof ClSignerReplyError && error.category === 'restructure') {
@@ -5055,13 +5091,17 @@ async function dispatchAutonomousPayment(
 			if (!isCurrent()) return 'state_conflict'
 			assertReporterStopProjectionOpen()
 			if (!isCurrent()) return 'state_conflict'
-			await postAutonomousPayment(config, payment, () => leaveSettlementTicket(ticket))
+			await postAutonomousPayment(config, payment, () => leaveSettlementTicket(ticket), ticket.context)
+			if (ticket.context && !canApplyLeaseCompletion(ticket.finished, ticket.context.isCurrent() && !ticket.context.signal?.aborted)) return 'uncertain'
 			posted = true
 		}
 		await mutatePaymentState((latest) => markIntentBroadcast(latest, intent.idempotencyKey, undefined), intent, true)
 		if (posted) settlementReturnRun = 0
 		return 'accepted'
 	} catch (error) {
+		if (ticket.context && !canApplyLeaseCompletion(ticket.finished, ticket.context.isCurrent() && !ticket.context.signal?.aborted)) {
+			return ticket.leaving ? 'uncertain' : 'state_conflict'
+		}
 		if (error instanceof SignerStandbyRefused) return 'standby_refused'
 		if (await handleExplicitSettlementReturn(intent, error)) return 'signer_refused_retry'
 		// A gas-limit refusal of the whole batch: its rows are split into successor intents. It is not a signer failure: no standby count.
@@ -5364,12 +5404,18 @@ async function recoverAutonomousPayment(intent: SettleIntent): Promise<'settled'
 	return 'pending'
 }
 
+const OPEN_INTENT_RECOVERY_BATCH_SIZE = 32
+const OPEN_INTENT_RECOVERY_CONCURRENCY = 8
+let openIntentRecoveryCursor = 0
+
 async function recoverOpenIntents(): Promise<boolean> {
 	if (!paymentLaneOpen(peekLatestState())) return false
 	const queuedReoffersBefore = settlementReofferRequests.size
 	const open = peekLatestState().settleIntents.filter((intent) => OPEN_INTENT_STATUSES.has(intent.status))
+	const batch = selectCursorBatch(open, openIntentRecoveryCursor, OPEN_INTENT_RECOVERY_BATCH_SIZE)
+	openIntentRecoveryCursor = batch.nextCursor
 	const startedAt = Date.now()
-	await Promise.all(open.map(async (snapshot) => {
+	await runWithConcurrency(batch.items, OPEN_INTENT_RECOVERY_CONCURRENCY, async (snapshot) => {
 		const latest = peekLatestState()
 		const intent = latest.settleIntents.find((item) => item.idempotencyKey === snapshot.idempotencyKey)
 		if (!intent || !OPEN_INTENT_STATUSES.has(intent.status) || !paymentLaneOpen(latest)) return
@@ -5377,8 +5423,8 @@ async function recoverOpenIntents(): Promise<boolean> {
 		if (explicitHoldSets(latest).frozen && intent.eventKeys.some((key) => explicitHoldSets(latest).frozen.has(key.toLowerCase()))) return
 		if (!intent.clJob) return
 		await recoverAutonomousPayment(intent)
-	}))
-	logger(Colors.cyan(`[validatorClRewardPayout] read-only reconciliation complete intents=${open.length} elapsedMs=${Date.now() - startedAt}`))
+	})
+	logger(Colors.cyan(`[validatorClRewardPayout] read-only reconciliation complete intents=${batch.items.length}/${open.length} concurrency=${OPEN_INTENT_RECOVERY_CONCURRENCY} elapsedMs=${Date.now() - startedAt}`))
 	return settlementReofferRequests.size > queuedReoffersBefore
 }
 
@@ -5653,9 +5699,10 @@ async function flushPendingBatches(
 	provider: ethers.JsonRpcProvider,
 	readContract: ethers.Contract,
 	contractAddr: string,
-	isCurrent: () => boolean = () => true
+	context: FlushRunContext
 ): Promise<void> {
-	batchesOfferedThisFlush = 0
+	const budget: FlushRoundBudget = { batchesOffered: 0 }
+	const isCurrent = () => context.isCurrent() && !context.signal?.aborted
 	// Guardian sync + promote always run (even while STOP), so parked rows can enter lanes / payment array.
 	if (!paymentLaneOpen(peekLatestState())) {
 		await syncAndPromoteWhileStopped(provider, readContract, contractAddr, isCurrent)
@@ -5675,7 +5722,7 @@ async function flushPendingBatches(
 	if (!isCurrent()) return
 	await rejudgeLaneRows(readContract, chainPass)
 	if (!isCurrent()) return
-	const readinessRefreshed = await flushLaneQueues(provider, contractAddr, readContract, isCurrent)
+	const readinessRefreshed = await flushLaneQueues(provider, contractAddr, readContract, budget, isCurrent, context.signal)
 	if (!isCurrent()) return
 	flushRoundStopped = false
 	noteSidecarStopped(peekLatestState())
@@ -5717,7 +5764,7 @@ async function flushPendingBatches(
 
 	const autonomous = usesAutonomousSigner()
 	const maxEntries = resolveMaxEntriesPerTx()
-	const batchBudget = Math.max(0, resolveMaxBatchesPerFlush() - batchesOfferedThisFlush)
+	const batchBudget = Math.max(0, resolveMaxBatchesPerFlush() - budget.batchesOffered)
 	if (batchBudget < 1 || !isCurrent()) return
 	const flushPlan = planFlushOrder(stateForFlushPlan(peekLatestState()), {
 		maxEntriesPerTx: autonomous ? Math.min(maxEntries, SETTLE_ENTRY_MAX) : maxEntries,
@@ -5797,11 +5844,11 @@ async function flushPendingBatches(
 	refreshSettlementPool()
 	for (const sub of work) {
 		if (sub.length === 0) continue
-		if (enqueueSettlementBatch(contractAddr, sub, false, runBatch)) batchesOfferedThisFlush += 1
+		if (enqueueSettlementBatch(contractAddr, sub, false, runBatch)) budget.batchesOffered += 1
 	}
 	if (!isCurrent()) return
 	await regroupSettlementForGas(readContract, runBatch, () => (autonomous ? Math.min(maxEntries, SETTLE_ENTRY_MAX) : maxEntries))
-	await pumpSettlementPool(() => flushRoundStopped || signerFaultPauseNow())
+	await pumpSettlementPool(() => flushRoundStopped || signerFaultPauseNow() || !isCurrent(), context)
 
 }
 
@@ -5854,6 +5901,7 @@ const WORKER_KINDS: readonly WorkerKind[] = ['historical', 'realtime', 'flush']
 /** Independent workers: historical scan line, realtime scan line, and one flush (signing) lane. */
 const workerBusy: Record<WorkerKind, boolean> = { historical: false, realtime: false, flush: false }
 const workerRun: Record<WorkerKind, number> = { historical: 0, realtime: 0, flush: 0 }
+const flushRunGate = createClFlushRunGate()
 const workerTimers: Partial<Record<WorkerKind, ReturnType<typeof setTimeout>>> = {}
 let immediateFlushTimer: ReturnType<typeof setTimeout> | null = null
 let intentReconciliationInFlight: Promise<void> | null = null
@@ -5861,10 +5909,14 @@ let intentReconciliationInFlight: Promise<void> | null = null
 function releaseTimedOutPoolLease(): void {
 	const release = activePoolLeaseRelease
 	activePoolLeaseRelease = null
-	if (release) release()
-	settlementPumpId += 1
-	settlementLeaseActive = false
+	try {
+		if (release) release()
+	} finally {
+		settlementPumpId += 1
+		settlementLeaseActive = false
 	settlementRerunRequested = false
+		abandonWithdrawWaiters()
+	}
 }
 
 /** Coalesce signer replies and new lane rows into an immediate pass; the interval is only a recovery backstop. */
@@ -6216,7 +6268,7 @@ async function reportSignerFact(...events: Array<SignerEvent | null | undefined>
 			logger(Colors.red(`[validatorClRewardPayout] signer fact not reported: ${(error as Error).message}`))
 		}
 	}
-	if (events.some(Boolean)) requestImmediateFlush()
+	if (events.some((event) => event !== null && event !== undefined && signerFactCanEnableFlush(event.type))) requestImmediateFlush()
 }
 
 // The signer fault standby driver of this process. Wired once by the resident start, and its state is the fault source above.
@@ -6465,14 +6517,23 @@ async function scanLineStep(
  */
 async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeout'> {
 	if (reporterStopping) return 'busy'
-	if (workerBusy[kind]) return 'busy'
+	if (kind === 'flush' && !flushRunGate.tryStart()) return 'busy'
+	if (workerBusy[kind]) {
+		if (kind === 'flush') flushRunGate.finish()
+		return 'busy'
+	}
 	if (kind === 'flush') {
 		const state = peekLatestState()
 		scheduleRetainedBatchObservation(state)
-		if (!paymentLaneOpen(state)) return 'done'
+		if (!paymentLaneOpen(state)) {
+			flushRunGate.finish()
+			return 'done'
+		}
 	}
 	workerBusy[kind] = true
 	const run = ++workerRun[kind]
+	const flushController = kind === 'flush' ? new AbortController() : null
+	const flushContext: FlushRunContext = { isCurrent: () => workerRun[kind] === run, signal: flushController?.signal }
 	// The flush job is watched from its start. The watchdog observes only (see armFlushJobWatch).
 	const watch: FlushJobWatch | null =
 		kind === 'flush' ? { startedAt: Date.now(), capMs: resolveFlushJobWatchdogMs(), alerts: 0, settled: false } : null
@@ -6498,7 +6559,7 @@ async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeo
 		const readContract = makeReadContract(proxyAddr, provider)
 		if (kind === 'flush') {
 			const flushStartedAt = Date.now()
-			await flushPendingBatches(provider, readContract, proxyAddr, () => workerRun[kind] === run)
+			await flushPendingBatches(provider, readContract, proxyAddr, flushContext)
 			logger(Colors.cyan(`[validatorClRewardPayout] flush phase batch-plan+offers elapsedMs=${Date.now() - flushStartedAt}`))
 		} else {
 			await scanLineStep(kind, provider, readContract, proxyAddr)
@@ -6534,6 +6595,7 @@ async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeo
 	if (outcome === 'timeout' && kind === 'flush') {
 		// Persisted intents own their deterministic idempotency keys. Detach the hung read/offer; the next pass reconciles
 		// signer state first, and an unknown result stays outstanding without a new key or an automatic duplicate.
+		flushController?.abort()
 		workerRun[kind]++
 		workerBusy[kind] = false
 		releaseTimedOutPoolLease()
@@ -6553,6 +6615,7 @@ async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeo
 	} else if (workerRun[kind] === run) {
 		workerBusy[kind] = false
 	}
+	if (kind === 'flush' && flushRunGate.finish()) requestImmediateFlush()
 	return outcome
 }
 

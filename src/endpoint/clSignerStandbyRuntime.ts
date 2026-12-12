@@ -16,7 +16,7 @@ export class SignerStandbyRefused extends Error {
 }
 
 // The raw signer send, with the same shape as the signer's offer send. beforePost runs once the request is about to leave.
-export type RawSend = (body: Buffer, beforePost: () => void) => Promise<string>
+export type RawSend = (body: Buffer, beforePost: () => void, signal?: AbortSignal) => Promise<string>
 
 export type GatedSignerIo = {
 	// Every non-probe send. In standby it is refused before the raw io is reached, so beforePost never runs and nothing leaves.
@@ -28,11 +28,12 @@ export type GatedSignerIo = {
 // Wraps the raw io. Only the resident wiring constructs the raw io and hands the gated pair to the reporter.
 export function gatedSignerIo(raw: RawSend, standby: () => boolean): GatedSignerIo {
 	return {
-		send: async (body, beforePost) => {
+		send: async (body, beforePost, signal) => {
 			if (standby()) throw new SignerStandbyRefused()
-			return raw(body, beforePost)
+			if (signal?.aborted) throw new Error('CL signer request aborted')
+			return raw(body, beforePost, signal)
 		},
-		probe: (body, beforePost) => raw(body, beforePost),
+		probe: (body, beforePost, signal) => raw(body, beforePost, signal),
 	}
 }
 
