@@ -5,7 +5,7 @@ import { appendFileSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readdirS
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { Interface, Transaction, Wallet, getAddress, zeroPadValue } from 'ethers'
+import { FeeData, Interface, Transaction, Wallet, getAddress, zeroPadValue } from 'ethers'
 import { AUDIT_SEGMENT_VERSION, AuditLog, verifyAuditFile } from '../src/audit'
 import { canonicalHash } from '../src/canonical'
 import { assertAuditDir, loadConfig, mountSourceFromMountinfo, paths, type AuditDirFs, type Config } from '../src/config'
@@ -1046,7 +1046,7 @@ test('TxManager checks new signatures regardless of client name, marks internal 
 	const internals = txm as unknown as { chains: Map<number, { provider: unknown; cfg: { resendAfterMs: number; maxResends: number } }>; track: (row: TxRecord) => Promise<void> }
 	const ctx = internals.chains.get(224422)!
 	ctx.provider = {
-		async getFeeData() { return { gasPrice: price, maxFeePerGas: null, maxPriorityFeePerGas: null } },
+		async getFeeData() { return new FeeData(price, null, null) },
 		async getBalance() { return 1_000_000_000_000_000_000n },
 		async getTransactionCount() { return 0 },
 		async getTransactionReceipt() { return null },
@@ -2158,7 +2158,7 @@ function gasFixture(fee: { gasPrice: bigint | null; maxFeePerGas: bigint | null 
 					return balances.get(getAddress(who)) ?? 0n
 				},
 				async getFeeData() {
-					return fee
+					return new FeeData(fee.gasPrice, fee.maxFeePerGas, null)
 				},
 				async getCode(who: string) {
 					return codes.get(getAddress(who).toLowerCase()) ?? '0x'

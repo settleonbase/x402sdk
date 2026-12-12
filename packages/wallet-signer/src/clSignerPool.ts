@@ -370,7 +370,7 @@ export class ClSignerPool {
 	private readonly known = new Map<string, { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }>()
 	private qualificationVersionValue = 0
 	/** Failed required reads are distinct from a confirmed missing role or a known low balance. */
-	private readonly readFailures = new Map<string,{ stage:'redeem-role-read'|'admission-balance-read' }>()
+	private readonly readFailures = new Map<string,Set<'redeem-role-read'|'admin-role-read'|'admission-balance-read'>>()
 	private readonly redeemReads = new Map<string, Promise<boolean>>()
 	private readonly enrollments = new Map<number, Enrollment>()
 	private managing = false
@@ -477,10 +477,10 @@ export class ClSignerPool {
 			const prior = this.known.get(key)
 			this.known.set(key, { ...prior, redeemAdmin })
 			if (prior?.redeemAdmin !== redeemAdmin) this.qualificationVersionValue++
-			if (this.readFailures.get(key)?.stage === 'redeem-role-read') this.readFailures.delete(key)
+			this.clearReadFailure(key, 'redeem-role-read')
 			return redeemAdmin
 		} catch (error) {
-			this.readFailures.set(key,{ stage:'redeem-role-read' })
+			this.noteReadFailure(key, 'redeem-role-read')
 			this.forgetRole(address, 'redeemAdmin')
 			throw error
 		}
@@ -491,8 +491,8 @@ export class ClSignerPool {
 	}
 
 	/** Records a confirmed required-read failure; never use this for a missing role or a known low balance. */
-	noteRequiredReadFailure(address:string,stage:'redeem-role-read'|'admission-balance-read'):void {
-		this.readFailures.set(address.toLowerCase(),{ stage })
+	noteRequiredReadFailure(address:string,stage:'redeem-role-read'|'admin-role-read'|'admission-balance-read'):void {
+		this.noteReadFailure(address.toLowerCase(), stage)
 	}
 
 	/** Records a successful balance read. The gas keeper reports each such read here; this reads nothing. */
@@ -501,7 +501,7 @@ export class ClSignerPool {
 		const prior = this.known.get(key)
 		this.known.set(key, { ...prior, balance: balanceWei })
 		if (prior?.balance !== balanceWei) this.qualificationVersionValue++
-		if (this.readFailures.get(key)?.stage === 'admission-balance-read') this.readFailures.delete(key)
+		this.clearReadFailure(key, 'admission-balance-read')
 	}
 
 	/**
@@ -534,29 +534,44 @@ export class ClSignerPool {
 	}
 
 	/** WithdrawNativeBatch requires the admin role, not the settlement redeem role. The read-free assessment is re-evaluated by FIFO predicates. */
-	async assessWithdrawWallets(): Promise<{ wallets: string[]; complete: boolean; version: number }> {
+	async assessWithdrawWallets(): Promise<{ wallets: string[]; complete: boolean; version: number; readFailures?: { wallet: string; stage: 'admin-role-read'|'admission-balance-read' }[] }> {
 		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
 		if (!this.deps.canManage()) throw denied('CL wallet pool is not available for signing')
-		return this.withdrawWalletAssessment()
+		const assessment = this.withdrawWalletAssessment()
+		if (!assessment.wallets.length) {
+			const failedRead = assessment.readFailures?.[0]
+			if (failedRead) {
+				throw new SignerError(ErrorCode.UPSTREAM, `CL required wallet ${failedRead.stage} failed`, {
+					clLastFailure: true, clFailureKind: 'O1', clFailureStage: failedRead.stage, wallet: failedRead.wallet,
+				})
+			}
+			if (!assessment.complete) throw new SignerError(ErrorCode.UPSTREAM, 'CL withdrawal wallet readiness unavailable')
+			throw new SignerError(ErrorCode.NO_IDLE_KEY, 'no authorized CL withdrawal wallet with configured Gas')
+		}
+		return assessment
 	}
 
-	withdrawWalletAssessment(): { wallets: string[]; complete: boolean; version: number } {
+	withdrawWalletAssessment(): { wallets: string[]; complete: boolean; version: number; readFailures?: { wallet: string; stage: 'admin-role-read'|'admission-balance-read' }[] } {
 		const minimum = BigInt(this.config.minGasBalanceWei)
-		const members = this.activeAddresses().map((address) => ({ address, known: this.known.get(address.toLowerCase()) }))
-		const complete = members.every(({ known }) => known?.admin === false || (known?.admin === true && known.balance !== undefined))
-		const wallets = members.filter(({ known }) => known?.admin === true && known.balance !== undefined && known.balance >= minimum).map(({ address }) => address)
-		return { wallets, complete, version: this.qualificationVersionValue }
+		const members = this.activeAddresses().map((address) => ({ address, known: this.known.get(address.toLowerCase()), failures: this.readFailures.get(address.toLowerCase()) }))
+		const failed = (failures: Set<'redeem-role-read'|'admin-role-read'|'admission-balance-read'> | undefined) => failures?.has('admin-role-read') || failures?.has('admission-balance-read')
+		const complete = members.every(({ known, failures }) => !failed(failures) && (known?.admin === false || (known?.admin === true && known.balance !== undefined)))
+		const wallets = members.filter(({ known, failures }) => !failed(failures) && known?.admin === true && known.balance !== undefined && known.balance >= minimum).map(({ address }) => address)
+		const readFailures = members.flatMap(({ address, failures }) => (['admin-role-read','admission-balance-read'] as const)
+			.filter((stage) => failures?.has(stage)).map((stage) => ({ wallet: address, stage })))
+		return { wallets, complete, version: this.qualificationVersionValue, ...(readFailures.length ? { readFailures } : {}) }
 	}
 
 	private settlementWalletAssessment(): { wallets: string[]; complete: boolean; version: number; readFailures?: { wallet: string; stage: 'redeem-role-read' | 'admission-balance-read' }[] } {
 		const minimum = BigInt(this.config.minGasBalanceWei)
 		const members = this.activeAddresses().map((address) => ({ address, known: this.known.get(address.toLowerCase()), readFailure: this.readFailures.get(address.toLowerCase()) }))
 		// A failed required read keeps its member out of completeness and eligibility; a member with the redeem role also needs its recorded Gas.
-		const complete = members.every(({ known, readFailure }) => readFailure === undefined &&
+		const complete = members.every(({ known, readFailure }) => !readFailure?.has('redeem-role-read') && !readFailure?.has('admission-balance-read') &&
 			(known?.redeemAdmin === false || (known?.redeemAdmin === true && known.balance !== undefined)))
-		const wallets = members.filter(({ known, readFailure }) => readFailure === undefined && known?.redeemAdmin === true &&
+		const wallets = members.filter(({ known, readFailure }) => !readFailure?.has('redeem-role-read') && !readFailure?.has('admission-balance-read') && known?.redeemAdmin === true &&
 			known.balance !== undefined && known.balance >= minimum).map(({ address }) => address)
-		const readFailures = members.flatMap(({ address, readFailure }) => readFailure ? [{ wallet: address, stage: readFailure.stage }] : [])
+		const readFailures = members.flatMap(({ address, readFailure }) => (['redeem-role-read','admission-balance-read'] as const)
+			.filter((stage) => readFailure?.has(stage)).map((stage) => ({ wallet: address, stage })))
 		return { wallets, complete, version: this.qualificationVersionValue, ...(readFailures.length ? { readFailures } : {}) }
 	}
 
@@ -566,13 +581,16 @@ export class ClSignerPool {
 	 * each signing read and the admission read record it.
 	 */
 	async readAdmin(address: string): Promise<boolean> {
+		const key = address.toLowerCase()
 		try {
 			await this.checkChain()
 			const admin = await this.adminRole(address, 'latest')
 			this.noteFacts(address, { admin })
+			this.clearReadFailure(key, 'admin-role-read')
 			return admin
 		} catch (error) {
 			// A failed RPC read invalidates the stale role fact but is not evidence that this member lacks the admin role.
+			this.noteReadFailure(key, 'admin-role-read')
 			this.forgetRole(address, 'admin')
 			throw error
 		}
@@ -593,7 +611,21 @@ export class ClSignerPool {
 		const prior = this.known.get(lower)
 		const changed = Object.entries(facts).some(([key, value]) => prior?.[key as 'admin' | 'redeemAdmin' | 'balance'] !== value)
 		this.known.set(lower, { ...prior, ...facts })
+		if (facts.admin !== undefined) this.clearReadFailure(lower, 'admin-role-read')
+		if (facts.redeemAdmin !== undefined) this.clearReadFailure(lower, 'redeem-role-read')
 		if (changed) this.qualificationVersionValue++
+	}
+
+	private noteReadFailure(address: string, stage: 'redeem-role-read'|'admin-role-read'|'admission-balance-read'): void {
+		const stages = this.readFailures.get(address) ?? new Set<'redeem-role-read'|'admin-role-read'|'admission-balance-read'>()
+		stages.add(stage)
+		this.readFailures.set(address, stages)
+	}
+
+	private clearReadFailure(address: string, stage: 'redeem-role-read'|'admin-role-read'|'admission-balance-read'): void {
+		const stages = this.readFailures.get(address)
+		stages?.delete(stage)
+		if (stages?.size === 0) this.readFailures.delete(address)
 	}
 
 	/**
@@ -631,7 +663,8 @@ export class ClSignerPool {
 		for (const address of this.activeAddresses()) {
 			const key = address.toLowerCase()
 			const known = this.known.get(key)
-			if (!this.readFailures.has(key) && known?.admin === true && known?.redeemAdmin === true && (known.balance ?? 0n) >= minimum) count += 1
+			const failures = this.readFailures.get(key)
+			if (!failures?.has('redeem-role-read') && !failures?.has('admission-balance-read') && known?.admin === true && known?.redeemAdmin === true && (known.balance ?? 0n) >= minimum) count += 1
 		}
 		return count
 	}
@@ -651,11 +684,11 @@ export class ClSignerPool {
 			const key = address.toLowerCase()
 			const known = this.known.get(key)
 			const failed = this.readFailures.get(key)
-			if (failed?.stage === 'redeem-role-read' || known?.redeemAdmin === undefined) {
+			if (failed?.has('redeem-role-read') || known?.redeemAdmin === undefined) {
 				await this.isRedeemAdmin(address)
 			}
 			const current = this.known.get(key)
-			if (failed?.stage === 'admission-balance-read' ||
+			if (failed?.has('admission-balance-read') ||
 				((current?.redeemAdmin === true || current?.admin === true) && current.balance === undefined)) {
 				try {
 					const balance = await this.balance(address)

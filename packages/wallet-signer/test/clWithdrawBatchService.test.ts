@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, chownSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createSocketServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -269,6 +269,10 @@ async function fixture(t: TestContext, opts: { wallets?: boolean; realFence?: bo
 	internals.clCluster = internals.createClCluster(internals.clPool)
 	const members = internals.activeAddresses(ARRAY)
 	assert.equal(members.length, 2)
+	if (wallets) {
+		const pool = internals.clPool as unknown as { noteFacts(address:string, facts:{admin?:boolean;redeemAdmin?:boolean;balance?:bigint}):void }
+		for (const member of members) pool.noteFacts(member, { admin:true, redeemAdmin:true, balance:10n ** 20n })
+	}
 	if (wallets) for (const member of members) internals.clCluster.addWallet(member)
 	worker = setInterval(() => internals.dispatchClJobs(), 500)
 	worker.unref()
@@ -374,6 +378,8 @@ function requestFor(rows: readonly ClWithdrawRow[]) {
 /** Accepts one batch: the first three observations are open, the fourth (the broadcast check) is the real STOP. Returns the parked state. */
 async function parkedBatch(t: TestContext, opts: { realFence?: boolean } = {}) {
 	const f = await fixture(t, opts)
+	const pool = f.internals.clPool as unknown as { noteFacts(address:string, facts:{admin?:boolean;redeemAdmin?:boolean;balance?:bigint}):void }
+	for (const member of f.members) pool.noteFacts(member, { admin:true, redeemAdmin:true, balance:10n ** 20n })
 	const observed = stopAfter(f.internals, 3)
 	const request = requestFor([rowAt(1), rowAt(2)])
 	await f.svc.acceptClPayment(CLIENT, request as never, AUTH, {} as ScopeWork)
@@ -393,7 +399,7 @@ test('a batch that meets STOP after it is queued and signed is never broadcast (
 
 // Linux only: the real CL fence needs /usr/bin/flock, which darwin lacks. Evidence stays pending on a Linux host.
 test('on Linux the real CL fence refuses the broadcast and the replay of a batch while STOP holds',
-	{ skip: process.platform === 'linux' ? false : 'needs /usr/bin/flock; pending Linux evidence' }, async (t) => {
+	{ skip: process.platform === 'linux' && existsSync('/usr/bin/flock') ? false : 'needs /usr/bin/flock; pending Linux evidence' }, async (t) => {
 	const { svc, raws, signatures, request } = await parkedBatch(t, { realFence: true })
 	const tx = svc.txm as unknown as Internals['txm']
 	const record = svc.txm.clWithdrawRecord(CLIENT, request.idempotencyKey).record!

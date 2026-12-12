@@ -1803,6 +1803,7 @@ export class SignerService {
 		}).catch((error: unknown) => {
 			this.clCluster?.wake()
 			this.audit.write({ event: 'cl.pool.admin_read_failed', reason: (error as Error).message } as never)
+			this.reportQueuedWithdrawReadFault()
 			this.clReplenisher?.kick(kickSource)
 		})
 	}
@@ -1830,7 +1831,7 @@ export class SignerService {
 		if (!pool || !cluster) return
 		for (const entry of this.clWithdrawQueued.values()) {
 			if (entry.phase !== 'queued') continue
-			void pool.assessWallets().then(() => undefined).catch((error: unknown) => {
+			void pool.assessWithdrawWallets().then(() => undefined).catch((error: unknown) => {
 				if (!(error instanceof SignerError)) return
 				const data = error.data && typeof error.data === 'object' ? error.data as Record<string,unknown> : {}
 				if (data.clLastFailure !== true || data.clFailureKind !== 'O1') return
@@ -1884,6 +1885,7 @@ export class SignerService {
 				if (admin && !cluster.hasMember(wallet)) await this.admitClusterWallet(pool, cluster, wallet)
 			}).catch((error: unknown) => {
 				this.audit.write({ event: 'cl.pool.admin_read_failed', reason: (error as Error).message } as never)
+				this.reportQueuedWithdrawReadFault()
 			}).finally(() => {
 				this.clWithdrawAdminReads.delete(key)
 				cluster.wake()
@@ -1979,6 +1981,7 @@ export class SignerService {
 		try { balance = await this.gasKeeper.readClusterBalance(wallet) }
 		catch (error) {
 			pool.noteRequiredReadFailure(wallet,'admission-balance-read')
+			this.reportQueuedWithdrawReadFault()
 			throw error
 		}
 		if (clusterTopUpNeeded(balance)) {

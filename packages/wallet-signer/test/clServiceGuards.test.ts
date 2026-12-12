@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { connect } from 'node:net'
 import { join } from 'node:path'
@@ -320,7 +320,7 @@ test('a batch withdraw that becomes STUCK keeps the cluster completion waiting o
 })
 
 test('a batch withdraw whose nonce was taken, with a receipt of its own hash visible, is not STUCK and is settled by the mined path',
-	{ skip: process.platform === 'linux' ? false : 'requires Linux and /usr/bin/flock' }, async (t) => {
+	{ skip: process.platform === 'linux' && existsSync('/usr/bin/flock') ? false : 'requires Linux and /usr/bin/flock' }, async (t) => {
 	const { svc } = await service(t, { pool: false })
 	const internals = internalsOf(svc)
 	const from = internals.activeAddresses(ARRAY)[0]!
@@ -617,13 +617,13 @@ test('real TxManager and FIFO cluster refresh a stale cancelled-wallet plan acro
  * old Map reaches the key-use gate with a stale gasLimit. The only wallet stays the same, so only the gas snapshot changes.
  */
 async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options: {
-	prior?: boolean; priorStatus?: 'cancelled' | 'reverted'; controlled?: boolean; twoWallets?: boolean; atCeiling?: boolean; captureOnly?: boolean
+	prior?: boolean; priorStatus?: 'cancelled' | 'reverted'; controlled?: boolean; twoWallets?: boolean; atCeiling?: boolean; captureOnly?: boolean; eligiblePrior?: boolean
 } = {}) {
 	const { svc } = await service(t, { pool: false })
 	const internal = internalsOf(svc)
 	const [wallet, alternate] = internal.activeAddresses(ARRAY)
 	assert.ok(wallet && alternate)
-	const eligibleWallets = options.twoWallets ? [wallet, alternate] : [wallet]
+	const eligibleWallets = options.eligiblePrior === false ? [] : options.twoWallets ? [wallet, alternate] : [wallet]
 	const paymentKey = `vdr-settle:0x${'31'.repeat(32)}`
 	const fingerprint = `0x${'42'.repeat(32)}`
 	const childId = `child:${'53'.repeat(16)}`
@@ -778,6 +778,14 @@ test('3-N2: a single qualified wallet is reused at the ceiling after cancellatio
 	assert.deepEqual(run.signedGas, [200_000n], 'the retry is signed at the maxGas ceiling')
 	assert.equal(run.alerts.mock.calls.filter((call) => String(call.arguments[1]).startsWith('cl-cancel-wallet-reuse:')).length, 1,
 		'the only-wallet reuse emits exactly one cl-cancel-wallet-reuse warning')
+})
+
+test('3-N2 negative: an ineligible cancelled prior wallet is not reused at the ceiling', async (t) => {
+	const run = await replacedGasRun(t, 'child', { controlled: true, atCeiling: true, priorStatus: 'cancelled', eligiblePrior: false })
+	assert.equal(await run.completed, true)
+	assert.deepEqual(run.fifoAccepted(), [], 'the cancelled prior wallet is absent from eligibility, so FIFO accepts no replacement')
+	assert.deepEqual(run.signedGas, [], 'no transaction is signed without an eligible wallet')
+	assert.deepEqual(run.broadcasts, [])
 })
 
 test('R8: a legacy parent send that spans a FIFO refresh signs the live leased limit and never reports NO_IDLE_KEY', async (t) => {

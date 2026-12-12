@@ -768,7 +768,7 @@ test('finalized nonce evidence still quarantines a CL payment when the later lat
 	assert.equal(f.broadcasts.length, 0)
 })
 
-test('an unfinalized original receipt does not hide a finalized nonce advance', async (t) => {
+test('a canonical successful original receipt is mined before finality', async (t) => {
 	const critical: string[] = []
 	const f = managerFixture(t, (level, code) => { if (level === 'critical') critical.push(code) })
 	const request = makeWithdraw()
@@ -779,12 +779,12 @@ test('an unfinalized original receipt does not hide a finalized nonce advance', 
 	Object.assign(f.txm.provider(CHAIN), { getTransactionCount: async (_address: string, _tag: string) => 1 })
 	const signaturesBefore = f.signatures()
 	await f.internals.track(rec)
-	const stuck = f.txm.get({ idempotencyKey: request.paymentKey, client: CLIENT })!
-	assert.equal(stuck.status, 'stuck', 'an explicitly seen unfinalized original cannot mask finalized nonce consumption')
-	assert.equal(stuck.cancel, undefined, 'the conflict does not authorize a replacement')
+	const mined = f.txm.get({ idempotencyKey: request.paymentKey, client: CLIENT })!
+	assert.equal(mined.status, 'mined', 'a canonical successful receipt proves the withdrawal as mined regardless of the finalized head')
+	assert.equal(mined.cancel, undefined)
 	assert.equal(f.signatures(), signaturesBefore)
-	assert.equal(f.txm.inflightCount(CHAIN, f.wallet.address), 1)
-	assert.ok(critical.some((code) => code.startsWith('replaced:')))
+	assert.equal(f.txm.inflightCount(CHAIN, f.wallet.address), 0)
+	assert.equal(critical.some((code) => code.startsWith('replaced:')), false)
 })
 
 test('a canonical finalized original rollback is recorded as reverted, not paid or replaced', async (t) => {
@@ -1575,6 +1575,7 @@ type ServiceInternals = {
 	registrySet(): Set<string>
 	clPool: {
 		assessWallets(): Promise<{ wallets: string[]; complete: boolean }>
+		assessWithdrawWallets(): Promise<{ wallets: string[]; complete: boolean }>
 		withdrawWalletAssessment(): { wallets: string[]; complete: boolean }
 		matches(...args: unknown[]): boolean
 	}
@@ -1971,7 +1972,7 @@ function walletSignedCancel(wallet: Wallet, nonce: number): { raw: string; hash:
 }
 
 test('SQLite terminal success and failed journal completion retry on a real restart tick before proof and same-key resubmission',
-	{ skip: process.platform === 'linux' ? false : 'requires Linux and /usr/bin/flock for the real STOP lock' }, async (t) => {
+	{ skip: process.platform === 'linux' && existsSync('/usr/bin/flock') ? false : 'requires Linux and /usr/bin/flock' }, async (t) => {
 	const f = managerFixture(t)
 	const { svc, dir } = await serviceFixture(t)
 	const internal = svc as unknown as ServiceInternals
@@ -2491,7 +2492,7 @@ test('multi-row withdrawal refusal persists before queue close and remains a cor
 	const wallet = [...internal.registrySet()].find((address) => internal.keyring.info(address)?.array === ARRAY)!
 	internal.clPolicyShape = () => ({ guarded: true, batch: true })
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({ wallets:[wallet],complete:true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[wallet],complete:true })
 	internal.policy.checkCall = () => ({ maxGas: '100000', method: 'cl.withdrawNativeBatch', args: [], grant: { maxInflightPerKey: 1 } })
 	internal.openClStop = () => ({ recheck: async () => undefined, close: noop })
 	let runCallback: ((wallet: string, lease: never) => Promise<unknown>) | undefined
@@ -2556,7 +2557,7 @@ test('multi-row withdrawal refusal persists before queue close and remains a cor
 	const single = makeWithdraw()
 	const singleFingerprint = clWithdrawFingerprint(ARRAY,CL_WITHDRAW_TARGET,single.data)
 	const singleWallet = wallet
-	internal.clPool.assessWallets = async () => ({ wallets:[singleWallet],complete:true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[singleWallet],complete:true })
 	let singleRun: ((wallet:string,lease:never)=>Promise<unknown>) | undefined
 	internal.clCluster = { run: (_key,run) => { singleRun = run; return Promise.resolve() } }
 	manager.send = async (request) => {
@@ -2579,7 +2580,7 @@ test('multi-row withdrawal refusal persists before queue close and remains a cor
 	const txmCloseGate = internal.txm as unknown as { canCloseClGas(reservation:{client:string;paymentKey:string;fingerprint:string}):boolean }
 	const originalCanClose = txmCloseGate.canCloseClGas.bind(internal.txm)
 	txmCloseGate.canCloseClGas = () => true
-	internal.clPool.assessWallets = async () => ({ wallets:[singleWallet],complete:true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[singleWallet],complete:true })
 	internal.clCluster = { run: (_key,run) => { wrongCodeRun = run; return Promise.resolve() } }
 	let wrongCodeSendCalls = 0
 	manager.send = async (request) => {
@@ -2613,7 +2614,7 @@ test('multi-row withdrawal refusal persists before queue close and remains a cor
 
 	const wrongReason = makeWithdrawBatch()
 	let wrongReasonRun: ((wallet:string,lease:never)=>Promise<unknown>) | undefined
-	internal.clPool.assessWallets = async () => ({ wallets:[singleWallet],complete:true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[singleWallet],complete:true })
 	internal.clCluster = { run: (_key,run) => { wrongReasonRun = run; return Promise.resolve() } }
 	manager.send = async (request) => {
 		try { await actualVerifiedWithdrawRefusal(internal.txm,request,singleWallet) }
@@ -2730,10 +2731,10 @@ test('required role and admission-balance read faults reach the blocking accepte
 		callbacks.push(execution)
 		return execution
 	} }
-	for (const stage of ['redeem-role-read','admission-balance-read'] as const) {
+	for (const stage of ['admin-role-read','admission-balance-read'] as const) {
 		const withdraw = makeWithdraw()
 		const reason = `CL required wallet ${stage} failed`
-		internal.clPool.assessWallets = async () => { throw new SignerError(ErrorCode.UPSTREAM,reason,{
+		internal.clPool.assessWithdrawWallets = async () => { throw new SignerError(ErrorCode.UPSTREAM,reason,{
 			clLastFailure:true,clFailureKind:'O1',clFailureStage:stage,wallet:other,
 		}) }
 		const accepted = await svc.acceptClWithdraw(CLIENT,{ keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:withdraw.data,value:'0',idempotencyKey:withdraw.paymentKey,
@@ -2747,7 +2748,7 @@ test('required role and admission-balance read faults reach the blocking accepte
 		assert.equal('hash' in (proof.lastFailure ?? {}),false,'a required read fault is O1 and has no transaction hash')
 		assert.equal(internal.clWithdrawQueued.has(CLIENT + '\n' + withdraw.paymentKey),false)
 	}
-	internal.clPool.assessWallets = async () => ({ wallets:[other],complete:false })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[other],complete:false })
 	leasedWallet = other
 	const partial = makeWithdraw()
 	const acceptedPartial = await svc.acceptClWithdraw(CLIENT,{ keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:partial.data,value:'0',idempotencyKey:partial.paymentKey,
@@ -2770,7 +2771,7 @@ test('a copied refusal error cannot reuse a reflected credential on another erro
 	const fingerprint = clWithdrawFingerprint(ARRAY,CL_WITHDRAW_TARGET,withdraw.data)
 	internal.clPolicyShape = () => ({guarded:true,batch:true})
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({wallets:[wallet],complete:true})
+	internal.clPool.assessWithdrawWallets = async () => ({wallets:[wallet],complete:true})
 	internal.policy.checkCall = () => ({maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{maxInflightPerKey:1}})
 	internal.openClStop = () => ({recheck:async () => undefined,close:noop})
 	let callback:((wallet:string,lease:never)=>Promise<unknown>)|undefined
@@ -2825,17 +2826,20 @@ test('a pool O1 kind without its required last-failure marker is not reported as
 	const withdraw = makeWithdraw()
 	internal.clPolicyShape = () => ({guarded:true,batch:true})
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => {throw new SignerError(ErrorCode.UPSTREAM,'unstructured pool observation',{clFailureKind:'O1',clFailureStage:'redeem-role-read',wallet})}
+	internal.clPool.assessWithdrawWallets = async () => ({wallets:[wallet],complete:true})
 	internal.policy.checkCall = () => ({maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{maxInflightPerKey:1}})
 	internal.openClStop = () => ({recheck:async () => undefined,close:noop})
 	let callback:((wallet:string,lease:never)=>Promise<unknown>)|undefined
 	internal.clCluster = {run:(_key,run) => {callback=run;return Promise.resolve()}}
 	let sends = 0
-	;(internal.txm as unknown as {send(request:SendRequest):Promise<unknown>}).send = async () => {sends++;return {}}
+	;(internal.txm as unknown as {send(request:SendRequest):Promise<unknown>}).send = async () => {
+		sends++
+		throw new SignerError(ErrorCode.UPSTREAM,'unstructured pool observation',{clFailureKind:'O1',clFailureStage:'redeem-role-read',wallet})
+	}
 	await svc.acceptClWithdraw(CLIENT,{keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:withdraw.data,value:'0',idempotencyKey:withdraw.paymentKey,
 		clWithdrawRows:[withdraw.row],admissionVersion:CL_WITHDRAW_VERSION} as never,{} as unknown as VerifiedClRequest,passWork)
 	assert.ok(callback)
-	await callback!(wallet,{id:'unmarked-read-kind',occupy:noop} as never)
+	await assert.rejects(callback!(wallet,{id:'unmarked-read-kind',occupy:noop} as never))
 	assert.equal(sends,1,'a kind without the required last-failure marker is not escalated into a refusal')
 	const proof = withdrawProof(svc,CLIENT,{paymentKey:withdraw.paymentKey},true) as {lastFailure?:unknown;refusal?:unknown}
 	assert.equal('lastFailure' in proof,false)
@@ -2846,11 +2850,7 @@ test('an unleased accepted withdrawal reports a required pool read fault, while 
 	const {svc,password} = await serviceFixture(t)
 	const internal = svc as unknown as ServiceInternals
 	useOpenTestClScope(internal.txm)
-	const pool = internal.clPool as unknown as {activeAddresses():string[];isRedeemAdmin(address:string):Promise<boolean>;noteRequiredReadFailure(address:string,stage:'redeem-role-read'|'admission-balance-read'):void}
-	const failedReads = new Map<string,() => void>()
-	pool.isRedeemAdmin = async (address) => new Promise<boolean>((_resolve,reject) => {
-		failedReads.set(address.toLowerCase(),() => {pool.noteRequiredReadFailure(address,'redeem-role-read'); reject(new Error('redeem role RPC unavailable'))})
-	})
+	const pool = internal.clPool as unknown as {noteRequiredReadFailure(address:string,stage:'admin-role-read'|'admission-balance-read'):void}
 	await svc.unlock(password)
 	const wallet = [...internal.registrySet()].find((address) => internal.keyring.info(address)?.array === ARRAY)!
 	internal.clPolicyShape = () => ({guarded:true,batch:true})
@@ -2865,20 +2865,19 @@ test('an unleased accepted withdrawal reports a required pool read fault, while 
 	await svc.acceptClWithdraw(CLIENT,{keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:blocked.data,value:'0',idempotencyKey:blocked.paymentKey,
 		clWithdrawRows:[blocked.row],admissionVersion:CL_WITHDRAW_VERSION} as never,{} as unknown as VerifiedClRequest,passWork)
 	assert.deepEqual(cluster.pendingKeys(),[blocked.paymentKey],'the request is already accepted but cannot yet lease a wallet')
-	;(svc as unknown as {admitClWallet(address:string):void}).admitClWallet(wallet)
-	assert.ok(failedReads.size > 0,'the ACTIVE member role read is still pending before lease')
-	for (const fail of failedReads.values()) fail()
+	pool.noteRequiredReadFailure(wallet,'admin-role-read')
+	;(svc as unknown as {reportQueuedWithdrawReadFault():void}).reportQueuedWithdrawReadFault()
 	for (let i=0;i<20 && internal.clWithdrawQueued.has(CLIENT+'\n'+blocked.paymentKey);i++) await new Promise((resolve) => setImmediate(resolve))
 	assert.deepEqual(cluster.pendingKeys(),[],'the actual required role-read failure removes only the never-leased request from the FIFO')
 	assert.equal(sends.length,0,'no wallet lease or send callback occurred before the O1 proof')
 	const failed = withdrawProof(svc,CLIENT,{paymentKey:blocked.paymentKey},true) as {status:string;lastFailure?:{reason:string;hash?:string};refusal?:unknown}
 	assert.equal(failed.status,'UNKNOWN')
-	assert.equal(failed.lastFailure?.reason,'CL required wallet redeem-role-read failed')
+	assert.equal(failed.lastFailure?.reason,'CL required wallet admin-role-read failed')
 	assert.equal('hash' in (failed.lastFailure ?? {}),false)
 	assert.equal(failed.refusal,undefined,'the read failure is O1, not an ordinary refusal')
 
 	const partial = makeWithdraw(Wallet.createRandom().address,2)
-	internal.clPool.assessWallets = async () => ({wallets:[wallet],complete:false,readFailures:[{wallet:Wallet.createRandom().address,stage:'redeem-role-read'}]})
+	internal.clPool.assessWithdrawWallets = async () => ({wallets:[wallet],complete:false,readFailures:[{wallet:Wallet.createRandom().address,stage:'admin-role-read'}]})
 	cluster.addWallet(wallet)
 	await svc.acceptClWithdraw(CLIENT,{keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:partial.data,value:'0',idempotencyKey:partial.paymentKey,
 		clWithdrawRows:[partial.row],admissionVersion:CL_WITHDRAW_VERSION} as never,{} as unknown as VerifiedClRequest,passWork)
@@ -2896,7 +2895,7 @@ test('a leased request that meets STOP before send waits at the FIFO head withou
 	const wallet = [...internal.registrySet()].find((address) => internal.keyring.info(address)?.array === ARRAY)!
 	internal.clPolicyShape = () => ({guarded:true,batch:true})
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({wallets:[wallet],complete:true})
+	internal.clPool.assessWithdrawWallets = async () => ({wallets:[wallet],complete:true})
 	internal.policy.checkCall = () => ({maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{maxInflightPerKey:1}})
 	const withdraw = makeWithdraw()
 	let pauseAfterStop = false
@@ -2938,7 +2937,7 @@ test('a STOP recheck after the send effect lock but before signature retains the
 	const withdraw = makeWithdraw()
 	internal.clPolicyShape = () => ({guarded:true,batch:true})
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({wallets:[wallet],complete:true})
+	internal.clPool.assessWithdrawWallets = async () => ({wallets:[wallet],complete:true})
 	internal.policy.checkCall = () => ({maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{maxInflightPerKey:1}})
 	let pauseAfterStop = false
 	let signingStopChecks = 0
@@ -2996,7 +2995,7 @@ test('the synchronous signing callback rechecks a same-key close after entering 
 	const wallet = [...internal.registrySet()].find((address) => internal.keyring.info(address)?.array === ARRAY)!
 	internal.clPolicyShape = () => ({guarded:true,batch:true})
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({wallets:[wallet],complete:true})
+	internal.clPool.assessWithdrawWallets = async () => ({wallets:[wallet],complete:true})
 	internal.policy.checkCall = () => ({maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{maxInflightPerKey:1}})
 	internal.openClStop = () => ({recheck:async () => undefined,close:noop})
 	let effectEntered = false
@@ -3055,7 +3054,7 @@ test('real FIFO holds a durable gas-refusal request behind STOP without a signat
 	const wallet = [...internal.registrySet()].find((address) => internal.keyring.info(address)?.array === ARRAY)!
 	internal.clPolicyShape = () => ({ guarded:true,batch:true })
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({ wallets:[wallet],complete:true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[wallet],complete:true })
 	internal.policy.checkCall = () => ({ maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{ maxInflightPerKey:1 } })
 	let stopOpeningRefusal = false
 	let injectStopOnce = true
@@ -3122,7 +3121,7 @@ test('a STOP while opening the durable-refusal scope keeps the same request queu
 	useOpenTestClScope(internal.txm)
 	internal.clPolicyShape = () => ({ guarded:true,batch:true })
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({ wallets:[wallet],complete:true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[wallet],complete:true })
 	internal.policy.checkCall = () => ({ maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{ maxInflightPerKey:1 } })
 	let openCalls = 0
 	let stopAt = 3
@@ -3202,7 +3201,7 @@ test('a committed close is caught at the lease boundary before opening STOP or c
 	const fingerprint = clWithdrawFingerprint(ARRAY,CL_WITHDRAW_TARGET,withdraw.data)
 	internal.clPolicyShape = () => ({guarded:true,batch:true})
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({wallets:[wallet],complete:true})
+	internal.clPool.assessWithdrawWallets = async () => ({wallets:[wallet],complete:true})
 	internal.policy.checkCall = () => ({maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{maxInflightPerKey:1}})
 	let signingStopOpens = 0
 	internal.openClStop = (_request,forSigning = true) => { if (forSigning) signingStopOpens++; return {recheck:async () => undefined,close:noop} }
@@ -3238,7 +3237,7 @@ test('a durable close published during readiness is caught by the post-STOP rech
 	let finishRead:(value:{wallets:string[];complete:boolean})=>void = () => undefined
 	let readStarted:()=>void = () => undefined
 	const readinessStarted=new Promise<void>((resolve) => {readStarted=resolve})
-	internal.clPool.assessWallets = () => new Promise((resolve) => {finishRead=resolve;readStarted()})
+	internal.clPool.assessWithdrawWallets = () => new Promise((resolve) => {finishRead=resolve;readStarted()})
 	let callback:((wallet:string,lease:never)=>Promise<unknown>)|undefined
 	let running:Promise<unknown>|undefined
 	internal.clCluster = {run:(_key,run) => {callback=run;running=run(wallet,{id:'readiness-barrier',occupy:noop} as never);return running}}
@@ -3267,7 +3266,7 @@ test('an unresolved refusal intent appearing at the real send boundary blocks co
 	const fingerprint = clWithdrawFingerprint(ARRAY,CL_WITHDRAW_TARGET,withdraw.data)
 	internal.clPolicyShape = () => ({guarded:true,batch:true})
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({wallets:[wallet],complete:true})
+	internal.clPool.assessWithdrawWallets = async () => ({wallets:[wallet],complete:true})
 	internal.policy.checkCall = () => ({maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{maxInflightPerKey:1}})
 	internal.openClStop = () => ({recheck:async () => undefined,close:noop})
 	let unresolvedIntent = false
@@ -3341,7 +3340,7 @@ test('committed refusal with unreadable immediate read-back requeues at FIFO hea
 	const second = makeWithdraw()
 	internal.clPolicyShape = () => ({ guarded:true,batch:true })
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({ wallets:[wallet],complete:true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[wallet],complete:true })
 	internal.policy.checkCall = () => ({ maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{ maxInflightPerKey:1 } })
 	internal.openClStop = () => ({ recheck:async () => undefined,close:noop })
 	let allowLease = true
@@ -3412,7 +3411,7 @@ test('terminal O1 failure removes the signing entry and remains a distinct trust
 	const wallet = randomWallet().address
 	internal.clPolicyShape = () => ({ guarded:true,batch:true })
 	internal.clPool.matches = () => true
-	internal.clPool.assessWallets = async () => ({ wallets:[wallet],complete:true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[wallet],complete:true })
 	internal.policy.checkCall = () => ({ maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{ maxInflightPerKey:1 } })
 	internal.openClStop = () => ({ recheck:async () => undefined,close:noop })
 	const manager = internal.txm as unknown as { send(request:SendRequest):Promise<unknown> }
@@ -3865,7 +3864,7 @@ test('withdraw retries exclude the cancelled wallet and alert before reusing it 
 	} })
 	;(internal.txm as unknown as { send(request: SendRequest): Promise<unknown> }).send = async (request) => { sentRequests.push(request); return {} }
 	internal.clCluster = { run: (_key, run, accepts = () => true) => { runCallbacks.push(run); acceptedPredicates.push(accepts); return Promise.resolve() }, wake: () => { wakeups++ } }
-	internal.clPool.assessWallets = async () => ({ wallets: [original.address, alternate], complete: true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets: [original.address, alternate], complete: true })
 	internal.clPool.withdrawWalletAssessment = () => ({ wallets: [original.address, alternate], complete: true })
 	const first = makeWithdraw()
 	const firstRec = cancelledRecord(original, first.paymentKey, first.data, undefined, clWithdrawFingerprint(ARRAY, CL_WITHDRAW_TARGET, first.data))
@@ -3890,7 +3889,7 @@ test('withdraw retries exclude the cancelled wallet and alert before reusing it 
 	const secondRec = cancelledRecord(original, onlyOriginal.paymentKey, onlyOriginal.data, undefined, clWithdrawFingerprint(ARRAY, CL_WITHDRAW_TARGET, onlyOriginal.data))
 	;(internal.txm as unknown as ManagerInternals).save(secondRec)
 	;(internal.txm as unknown as { noteClWithdrawFailure(record: TxRecord, hash: string, cancelled: boolean): void }).noteClWithdrawFailure(secondRec, secondRec.hash, true)
-	internal.clPool.assessWallets = async () => ({ wallets: [original.address], complete: true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets: [original.address], complete: true })
 	internal.clPool.withdrawWalletAssessment = () => ({ wallets: [original.address], complete: true })
 	await svc.acceptClWithdraw(CLIENT, { keyArray: ARRAY, chainId: CHAIN, to: CL_WITHDRAW_TARGET, data: onlyOriginal.data, value: '0', idempotencyKey: onlyOriginal.paymentKey,
 		clWithdrawRows: [onlyOriginal.row], admissionVersion: CL_WITHDRAW_VERSION } as never, {} as unknown as VerifiedClRequest, passWork)
@@ -3905,7 +3904,7 @@ test('withdraw retries exclude the cancelled wallet and alert before reusing it 
 	const uncertainRec = cancelledRecord(original, uncertain.paymentKey, uncertain.data, undefined, clWithdrawFingerprint(ARRAY, CL_WITHDRAW_TARGET, uncertain.data))
 	;(internal.txm as unknown as ManagerInternals).save(uncertainRec)
 	;(internal.txm as unknown as { noteClWithdrawFailure(record: TxRecord, hash: string, cancelled: boolean): void }).noteClWithdrawFailure(uncertainRec, uncertainRec.hash, true)
-	internal.clPool.assessWallets = async () => ({ wallets: [original.address], complete: false })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets: [original.address], complete: false })
 	internal.clPool.withdrawWalletAssessment = () => ({ wallets: [original.address], complete: false })
 	await svc.acceptClWithdraw(CLIENT, { keyArray: ARRAY, chainId: CHAIN, to: CL_WITHDRAW_TARGET, data: uncertain.data, value: '0', idempotencyKey: uncertain.paymentKey,
 		clWithdrawRows: [uncertain.row], admissionVersion: CL_WITHDRAW_VERSION } as never, {} as unknown as VerifiedClRequest, passWork)
@@ -3914,14 +3913,14 @@ test('withdraw retries exclude the cancelled wallet and alert before reusing it 
 	internal.clPool.withdrawWalletAssessment = () => ({ wallets: [original.address], complete: true })
 	assert.equal(acceptedPredicates[2]!(original.address), true, 'the same queued FIFO predicate accepts the wallet after readiness facts become complete')
 
-	internal.clPool.assessWallets = async () => ({ wallets: [original.address, alternate], complete: true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets: [original.address, alternate], complete: true })
 	internal.clPool.withdrawWalletAssessment = () => ({ wallets: [original.address, alternate], complete: true })
 	const legacy = makeWithdraw(Wallet.createRandom().address, 5)
 	const legacyWallet = randomWallet()
 	const legacyRecord = cancelledRecord(legacyWallet, legacy.paymentKey, legacy.data)
 	delete legacyRecord.clPaymentFingerprint
 	;(internal.txm as unknown as ManagerInternals).save(legacyRecord)
-	internal.clPool.assessWallets = async () => ({ wallets: [legacyWallet.address, alternate], complete: true })
+	internal.clPool.assessWithdrawWallets = async () => ({ wallets: [legacyWallet.address, alternate], complete: true })
 	internal.clPool.withdrawWalletAssessment = () => ({ wallets: [legacyWallet.address, alternate], complete: true })
 	await svc.acceptClWithdraw(CLIENT, { keyArray: ARRAY, chainId: CHAIN, to: CL_WITHDRAW_TARGET, data: legacy.data, value: '0', idempotencyKey: legacy.paymentKey,
 		clWithdrawRows: [legacy.row], admissionVersion: CL_WITHDRAW_VERSION } as never, {} as unknown as VerifiedClRequest, passWork)

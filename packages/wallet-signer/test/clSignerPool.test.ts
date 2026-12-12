@@ -43,6 +43,7 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 	const adminFinal = new Set(active)
 	const balances = new Map<string, bigint>([...active.map((address) => [address, 100n] as const), [PM, 10n ** 30n]])
 	const failReads = new Set<string>()
+	const failAdminReads = new Set<string>()
 	const grants: SendRequest[] = []
 	const adminGrants: string[] = []
 	const funds: string[] = []
@@ -84,7 +85,7 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 						case 'eth_call': {
 							const parsed = VDR.parseTransaction({ data: params[0].data })!
 							const address = getAddress(parsed.args[0] as string)
-							if (parsed.name === 'redeemAdmins' && failReads.has(address)) throw new Error('mock read failed')
+							if ((parsed.name === 'redeemAdmins' && failReads.has(address)) || (parsed.name === 'admins' && failAdminReads.has(address))) throw new Error('mock read failed')
 							if (params[1] !== 'latest') assert.deepEqual(params[1], { blockHash: BLOCK, requireCanonical: true })
 							const atFinal = params[1] !== 'latest'
 							const set = parsed.name === 'redeemAdmins' ? (atFinal ? finalized : latest) : (atFinal ? adminFinal : adminLatest)
@@ -134,7 +135,7 @@ function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 	}
 	t.after(() => rmSync(directory, { recursive: true, force: true }))
 	return {
-		create, path, grants, adminGrants, funds, activated, audit, active, latest, finalized, adminLatest, adminFinal, balances, failReads, calls,
+		create, path, grants, adminGrants, funds, activated, audit, active, latest, finalized, adminLatest, adminFinal, balances, failReads, failAdminReads, calls,
 		setSign(value: number) { sign = value },
 			advance(ms: number) { clock += ms },
 		setStop(value: boolean) { stopped = value },
@@ -212,6 +213,48 @@ test('a required role or admission-balance read fault is O1, while known no-role
 		assert.equal((error.data as { clLastFailure?:unknown } | undefined)?.clLastFailure,undefined,'known insufficient balance is not O1')
 		return true
 	})
+})
+
+test('withdrawal admin read faults reject stale eligibility without changing settlement eligibility', async (t) => {
+	const f = fixture(t)
+	const pool = f.create()
+	await seed(pool)
+	await pool.readAdmin(FIRST)
+	await pool.readAdmin(SECOND)
+	f.failAdminReads.add(FIRST)
+	await assert.rejects(pool.readAdmin(FIRST), /mock read failed/)
+	const settlement = await pool.assessWallets()
+	assert.deepEqual(settlement.wallets, [FIRST, SECOND], 'admin read failure must not remove a wallet from settlement')
+	const partial = await pool.assessWithdrawWallets()
+	assert.deepEqual(partial.wallets, [SECOND], 'partial withdrawal readiness must exclude the failed wallet and preserve the healthy one')
+	assert.deepEqual(partial.readFailures, [{ wallet: FIRST, stage: 'admin-role-read' }])
+	assert.deepEqual(pool.withdrawWalletAssessment().wallets, [SECOND], 'the read-free withdrawal snapshot excludes the failed wallet')
+	f.failAdminReads.add(SECOND)
+	await assert.rejects(pool.readAdmin(SECOND), /mock read failed/)
+	await assert.rejects(pool.assessWithdrawWallets(), (error: unknown) => {
+		assert.ok(error instanceof SignerError)
+		assert.equal(error.code, ErrorCode.UPSTREAM)
+		assert.deepEqual(error.data, { clLastFailure: true, clFailureKind: 'O1', clFailureStage: 'admin-role-read', wallet: FIRST })
+		return true
+	})
+})
+
+test('withdrawal assessments exclude stale balance facts after a failed read and restore on recovery', async (t) => {
+	const f = fixture(t)
+	const pool = f.create()
+	await seed(pool)
+	await pool.readAdmin(FIRST)
+	await pool.readAdmin(SECOND)
+	pool.noteRequiredReadFailure(FIRST, 'admission-balance-read')
+	const partial = await pool.assessWithdrawWallets()
+	assert.deepEqual(partial.wallets, [SECOND])
+	assert.deepEqual(partial.readFailures, [{ wallet:FIRST, stage:'admission-balance-read' }])
+	pool.noteRequiredReadFailure(SECOND, 'admission-balance-read')
+	await assert.rejects(pool.assessWithdrawWallets(), (error:unknown) =>
+		error instanceof SignerError && error.code === ErrorCode.UPSTREAM &&
+		(error.data as {clFailureStage?:unknown}).clFailureStage === 'admission-balance-read')
+	pool.noteBalance(FIRST, 100n)
+	assert.deepEqual((await pool.assessWithdrawWallets()).wallets, [FIRST], 'a later valid balance read clears only that wallet failure')
 })
 
 test('CL pool stages one grant, reconciles a lost response after restart, and admits only after exact chain proof and Gas', async (t) => {
