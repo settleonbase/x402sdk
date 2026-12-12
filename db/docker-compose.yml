@@ -4,7 +4,7 @@ services:
     container_name: beamio-postgres
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: your_password
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
       POSTGRES_DB: beamio
     volumes:
       # Existing library from the previous Docker data-root
@@ -27,3 +27,4 @@ services:
       - huge_pages=try
       - -c
       - shared_buffers=512MB
+
