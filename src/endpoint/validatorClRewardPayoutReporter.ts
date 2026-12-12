@@ -26,6 +26,7 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { ethers } from 'ethers'
 import Colors from 'colors/safe'
+import { resolveClFlushTickMs, resolveClSteadyTickMs, resolveClWorkerDelayMs, shouldAdvanceClPass } from './clWorkerSchedule.js'
 import { logger } from '../logger'
 import { CONET_VALIDATOR_NODE_ONCHAIN_LANE, enqueueOnchainTxWork } from '../onchainTxSerialQueue'
 import {
@@ -1888,7 +1889,7 @@ function stopFlushRound(reason: string): void {
 }
 
 function extendSignerBackoff(what: string): void {
-	signerBackoffMs = Math.min(SIGNER_BACKOFF_MAX_MS, Math.max(resolveTickMs(), signerBackoffMs * 2))
+	signerBackoffMs = Math.min(SIGNER_BACKOFF_MAX_MS, Math.max(resolveSteadyTickMs(), signerBackoffMs * 2))
 	signerBackoffUntil = Date.now() + signerBackoffMs
 	logger(Colors.yellow(`[validatorClRewardPayout] ${what}; next attempt in ${Math.round(signerBackoffMs / 1000)}s`))
 }
@@ -2855,10 +2856,13 @@ function resolveBeaconRestUrl(): string {
 	return (process.env.CONET_VALIDATOR_BEACON_REST_URL?.trim() || 'http://127.0.0.1:4100').replace(/\/$/, '')
 }
 
-function resolveTickMs(): number {
-	// The timer is a recovery backstop; new pending rows and signer replies also request an immediate flush.
-	const n = Number(process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_TICK_MS || 1_000)
-	return Number.isFinite(n) && n >= 1_000 ? Math.min(60_000, Math.floor(n)) : 1_000
+function resolveSteadyTickMs(): number {
+	return resolveClSteadyTickMs(process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_TICK_MS)
+}
+
+function resolveFlushTickMs(): number {
+	// The fast timer only applies while there is work. New rows and signer replies also request an immediate flush.
+	return resolveClFlushTickMs(process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_TICK_MS)
 }
 
 /** Four batches matches the four-wallet, one-block target; operators can bound each pass through config. */
@@ -4183,8 +4187,9 @@ async function moveLegacyOvercapRows(): Promise<void> {
 	await mutateState((s) => ({ ...s, exceptions: (s.exceptions ?? []).filter((e) => e.reason !== 'overcap') }))
 }
 
-/** Judging passes so far (one per flush tick). A held row is asked again once the pass counter reaches its mark. */
+/** Judging passes so far (one per steady tick). A held row is asked again once the pass counter reaches its mark. */
 let judgingPass = 0
+let nextJudgingPassAtMs = 0
 const UNDECIDED_RETRY_PASSES = 20
 /** Unknown-class parked rows at or above this count raise an ALERT on every tick (data problem). Rows are never dropped. */
 const UNRESOLVED_ALERT_ROWS = 1000
@@ -4197,6 +4202,13 @@ let unresolvedSummary: { total: number; unknown: number; validUnbound: number; b
 	validUnbound: 0,
 	bytes: 0,
 	reasons: {},
+}
+
+function advanceJudgingPass(): void {
+	const nowMs = Date.now()
+	if (!shouldAdvanceClPass(nowMs, nextJudgingPassAtMs)) return
+	judgingPass += 1
+	nextJudgingPassAtMs = nowMs + resolveSteadyTickMs()
 }
 
 /** Keys that already have a home in the ledger: pending, any settle intent, and explicit holds. A parked row with a home is never parked. */
@@ -4414,7 +4426,7 @@ async function unconfirmedUnboundFor(
 }
 
 async function promoteUnresolved(readContract: ethers.Contract, provider: ethers.JsonRpcProvider, chainPass: ChainReadPass = new Map()): Promise<void> {
-	judgingPass++
+	advanceJudgingPass()
 	await moveLegacyOvercapRows()
 	const sidecar = sidecarForState()
 	reportUnresolvedMetrics(sidecar)
@@ -6545,12 +6557,23 @@ async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeo
 }
 
 
+function flushHasImmediateWork(): boolean {
+	const state = peekLatestState()
+	if (!paymentLaneOpen(state) || signerFaultPauseNow()) return false
+	if (signableKeySet(state).size > 0 || state.settleIntents.some((intent) => OPEN_INTENT_STATUSES.has(intent.status))) return true
+	if (poolLaneQueue.size > 0 || projectLaneQueue.size > 0 || clPool.depth() > 0 || withdrawWaiters.length > 0) return true
+	return withdrawSidecarRef?.unfinished().some((record) => record.status === 'OPEN') === true
+}
+
 function scheduleWorker(kind: WorkerKind): void {
 	if (!payoutStarted) return
 	workerTimers[kind] = setTimeout(async () => {
 		await runWorkerStep(kind)
 		scheduleWorker(kind)
-	}, resolveTickMs())
+	}, Math.max(
+		resolveClWorkerDelayMs(kind, kind === 'flush' && flushHasImmediateWork(), process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_TICK_MS),
+		kind === 'flush' ? Math.max(0, signerBackoffUntil - Date.now()) : 0,
+	))
 }
 
 
@@ -6634,7 +6657,7 @@ const MAX_BATCH_OBSERVATION_SCAN = 64
 function scheduleRetainedBatchObservation(state: DualCursorState): void {
 	// Observation has the same owner-only access prerequisite as targeted ops status, including during STOP.
 	if (!stopControlServer?.isReady() || stateWriteUncertain || batchObservationInFlight || Date.now() < nextBatchObservationAt) return
-	nextBatchObservationAt = Date.now() + resolveTickMs()
+	nextBatchObservationAt = Date.now() + resolveSteadyTickMs()
 	const intents = state.settleIntents
 	let paymentKey: string | undefined
 	for (let count = 0; count < Math.min(MAX_BATCH_OBSERVATION_SCAN, intents.length); count++) {
@@ -6909,7 +6932,7 @@ export function startValidatorClRewardPayoutReporter(): void {
 			}
 		} else logger(Colors.yellow('[validatorClRewardPayout] no ops entry configured; STOP cannot be released'))
 		const proxy = resolveValidatorDepositRedeemAddress() || CONET_VALIDATOR_DEPOSIT_REDEEM
-		logger(Colors.cyan(`[validatorClRewardPayout] starting dual-cursor proxy=${proxy || 'unset'} floor=${resolveDeployBlockFloor()} tick=${resolveTickMs()}ms maxBatches=${resolveMaxBatchesPerFlush()} ` +
+		logger(Colors.cyan(`[validatorClRewardPayout] starting dual-cursor proxy=${proxy || 'unset'} floor=${resolveDeployBlockFloor()} flushTick=${resolveFlushTickMs()}ms scanTick=${resolveSteadyTickMs()}ms maxBatches=${resolveMaxBatchesPerFlush()} ` +
 			`maxEntries=${resolveMaxEntriesPerTx()} rtQuota=${resolveRealtimeFlushQuota()} histFloor=${resolveHistoricalFlushFloor()} ` +
 			`confirmDepth=${resolveConfirmationDepth()} pendingPool=on rpcSource=${claimRpcSourceLabel}`))
 		for (const kind of WORKER_KINDS) void runWorkerStep(kind).finally(() => scheduleWorker(kind))
