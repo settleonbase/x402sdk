@@ -9176,7 +9176,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 		}
 		const preview = await usdcTopupPreview(cardAddress, from, 'auto', usdcAmount)
 		if (!preview.success) {
-			return res.status(400).json({ success: false, error: preview.error }).end()
+			return res.status(preview.statusCode ?? 400).json({ success: false, error: preview.error, ...(preview.errorCode ? { errorCode: preview.errorCode } : {}) }).end()
 		}
 		return res.status(200).json(preview).end()
 	})

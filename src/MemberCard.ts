@@ -23168,21 +23168,28 @@ export const usdcTopupPreview = async (
 	usdcAmount?: string
 ): Promise<
 	| { success: true; preview: UsdcTopupPreview; maxUsdc6: string; amountCheck?: { ok: boolean; requiredMinUsdc6: string; providedUsdc6: string } }
-	| { success: false; error: string }
+	| { success: false; statusCode?: number; errorCode?: 'ORACLE_RATE_UNAVAILABLE'; error: string }
 > => {
 	const CENT_USDC6 = 10_000n
 	const ROUND_HALF_USDC6 = 5_000n // 0.005 USDC
 	const roundUsdc6ToCents = (val: bigint) => ((val + ROUND_HALF_USDC6) / CENT_USDC6) * CENT_USDC6
 	const rules = await resolveUsdcTopupRules(cardAddress, from, 'auto')
 	if (!rules.success) return rules
-	const cardChain = await resolveUserCardChain(cardAddress)
-	const card = new ethers.Contract(cardAddress, ['function currency() view returns (uint8)'], providerForUserCardChain(cardChain))
-	const currencyMap: Record<number, string> = { 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' }
-	const currency = currencyMap[Number(await card.currency())]
-	if (!currency) return { success: false, error: 'Card top-up limit could not be confirmed, please retry shortly.' }
-	const cardLimit = await readCardTopupLimit(cardAddress, currency)
+	let currency = ''
+	let cardLimit: Awaited<ReturnType<typeof readCardTopupLimit>>
+	try {
+		const cardChain = await resolveUserCardChain(cardAddress)
+		const card = new ethers.Contract(cardAddress, ['function currency() view returns (uint8)'], providerForUserCardChain(cardChain))
+		const currencyMap: Record<number, string> = { 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' }
+		currency = currencyMap[Number(await card.currency())] ?? ''
+		if (!currency) throw new Error('Unsupported card currency')
+		cardLimit = await readCardTopupLimit(cardAddress, currency)
+	} catch (e: any) {
+		logger(Colors.red(`[topupLimit][UNAVAILABLE] path=usdcTopupPreview reason=${e?.name ?? 'unknown'}`))
+		return { success: false, statusCode: 503, errorCode: 'ORACLE_RATE_UNAVAILABLE', error: 'Card top-up limit could not be confirmed, please retry shortly.' }
+	}
 	const maxUsdc = usdcCapFromCardTopupLimit({ currency, snapshot: getOracleRequest(), ...cardLimit })
-	if (!maxUsdc.ok) return { success: false, error: 'Oracle rate unavailable or expired, please retry shortly.' }
+	if (!maxUsdc.ok) return { success: false, statusCode: 503, errorCode: 'ORACLE_RATE_UNAVAILABLE', error: 'Card top-up limit could not be confirmed, please retry shortly.' }
 	const ret: { success: true; preview: UsdcTopupPreview; maxUsdc6: string; amountCheck?: { ok: boolean; requiredMinUsdc6: string; providedUsdc6: string } } = {
 		success: true,
 		preview: rules.preview,
@@ -23190,10 +23197,11 @@ export const usdcTopupPreview = async (
 	}
 	if (typeof usdcAmount === 'string' && usdcAmount.trim() !== '') {
 		try {
-			const provided = roundUsdc6ToCents(BigInt(usdcAmount))
+			const rawProvided = BigInt(usdcAmount)
+			const provided = roundUsdc6ToCents(rawProvided)
 			const required = roundUsdc6ToCents(BigInt(rules.preview.requiredMinUsdc6))
 			ret.amountCheck = {
-			ok: provided >= required && provided <= maxUsdc.capE6,
+				ok: provided >= required && rawProvided <= maxUsdc.capE6,
 				requiredMinUsdc6: required.toString(),
 				providedUsdc6: provided.toString(),
 			}
