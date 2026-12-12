@@ -49,7 +49,7 @@ test('CL estimate uses the effective cap strictly: equal is eligible, only compl
 	const txm = manager(dir)
 	const provider = txm.provider(CHAIN)
 	const estimateClGas: EstimateClGas = txm.estimateClGas.bind(txm)
-	provider.getFeeData = async () => ({ gasPrice: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n })
+	provider.getFeeData = async () => ({ gasPrice: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n } as Awaited<ReturnType<typeof provider.getFeeData>>)
 	provider.getBalance = async () => 10n ** 30n
 	const a = Wallet.createRandom().address
 	const b = Wallet.createRandom().address
@@ -88,7 +88,7 @@ test('CL wallet selection reserves every unmined gas upper bound plus the next t
 	const dir = dirFor(t)
 	const txm = manager(dir)
 	const provider = txm.provider(CHAIN)
-	provider.getFeeData = async () => ({ gasPrice: 2n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n })
+	provider.getFeeData = async () => ({ gasPrice: 2n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n } as Awaited<ReturnType<typeof provider.getFeeData>>)
 	provider.estimateGas = async () => 100_000n
 	let balance = 500_000n
 	provider.getBalance = async () => balance
@@ -101,7 +101,7 @@ test('CL wallet selection reserves every unmined gas upper bound plus the next t
 	}
 	const internals = txm as unknown as { records: Map<string, TxRecord> }
 	internals.records.set(record.id, record)
-	const request = { ...comparisonRequest(wallet.address, 1), maxGasPriceWei: 2n }
+	const request = { ...comparisonRequest(wallet.address, 1), gasLimit: 170_000n, maxGas: 170_000n, maxGasPriceWei: 2n }
 	const estimate = txm.estimateClGas.bind(txm)
 	const insufficient = await estimate(request, [wallet.address])
 	assert.equal(insufficient.limits.has(wallet.address), false, 'existing 100,000×3 and next 170,000×2 exceed the 500,000 balance')

@@ -13,7 +13,7 @@ import { createServer as createSocketServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { Interface, keccak256 } from 'ethers'
+import { Interface, keccak256, Transaction } from 'ethers'
 import { initializeClAdmission } from '../src/clAdmission'
 import { clWithdrawKey, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
 import { CL_SCOPE, type ScopeWork } from '../src/clScopeStop'
@@ -25,6 +25,7 @@ import { Keyring } from '../src/keyring'
 import { addArray, emptyRegistry, saveRegistry, signRegistry } from '../src/registry'
 import { SignerService } from '../src/service'
 import { createVaultJson } from '../src/vault'
+import { WalletCluster } from '../src/walletCluster'
 
 const CLIENT = 'vdr-payout'
 const ARRAY = 'beamio_vdr_payout'
@@ -37,6 +38,7 @@ const PASSWORD = 'withdraw-batch-service-password-123'
 const RECEIPT_BLOCK = 16
 const batch = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
 const AUTH = {} as VerifiedClRequest
+const WORK = {} as ScopeWork
 
 type Cluster = { addWallet(address: string): boolean; pendingRequests(): number }
 type Internals = {
@@ -293,6 +295,32 @@ function stopAfter(internals: Internals, open: number): { calls: () => number } 
 	}
 	return { calls: () => calls }
 }
+
+test('withdraw send-time readiness accepts a funded admin wallet without redeemAdmin and does not park it', async (t) => {
+	const { svc, internals, members, raws, signatures } = await fixture(t, { wallets: false })
+	openStopForTest(internals)
+	const target = members[0]!
+	const settlementOnly = members[1]!
+	const pool = internals.clPool as unknown as {
+		noteFacts(address: string, facts: { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }): void
+		assessWallets(): Promise<{ wallets: string[]; complete: boolean; version: number }>
+		withdrawWalletAssessment(): { wallets: string[]; complete: boolean; version: number }
+	}
+	const enoughGas = 10n ** 20n
+	pool.noteFacts(target, { admin: true, redeemAdmin: false, balance: enoughGas })
+	pool.noteFacts(settlementOnly, { admin: false, redeemAdmin: true, balance: enoughGas })
+	assert.deepEqual((await pool.assessWallets()).wallets, [settlementOnly], 'the settlement assessment excludes the admin-only wallet')
+	assert.deepEqual(pool.withdrawWalletAssessment().wallets, [target], 'the withdrawal assessment admits admin plus sufficient balance')
+	const cluster = new WalletCluster({ completion: async () => undefined })
+	cluster.addWallet(target)
+	internals.clCluster = cluster
+	const request = requestFor([rowAt(17), rowAt(18)])
+	await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
+	await waitUntil(() => raws.length === 1, 5000)
+	assert.equal(signatures.count, 1, 'the eligible withdrawal wallet reaches signing')
+	assert.equal(Transaction.from(raws[0]!).from, target, 'the transaction uses the wallet with admin, not the settlement-only wallet')
+	assert.equal(cluster.status().parked, 0, 'the pre-sign readiness check does not park an eligible withdrawal wallet')
+})
 
 function rowAt(i: number): ClWithdrawRow {
 	return { blockNumber: 500, withdrawalIndex: i, to: i % 2 === 0 ? POOL : PROJECT, amountWei: BigInt(i + 1) }

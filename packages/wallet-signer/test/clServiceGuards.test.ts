@@ -763,3 +763,85 @@ test('the legacy parent rechecks a replaced gas map at key use', async (t) => {
 	assert.equal(Transaction.from(run.broadcasts[0]!).gasLimit, 150_000n)
 	assert.equal(Transaction.from(run.broadcasts[0]!).nonce, 0, 'a refused attempt does not advance the wallet nonce')
 })
+
+test('eight queued settlement children receive FIFO leases after two qualified wallets are hot-added; an admin-pending wallet stays excluded', async (t) => {
+	const { svc } = await service(t, { pool: false })
+	const internal = internalsOf(svc)
+	const originals = internal.activeAddresses(ARRAY)
+	assert.equal(originals.length, 2)
+	const newWallets = [
+		'0x00000000000000000000000000000000000000a3',
+		'0x00000000000000000000000000000000000000a4',
+	]
+	const adminPending = '0x00000000000000000000000000000000000000a5'
+	let qualified = [...originals]
+	let version = 0
+	const pool = {
+		assessWallets: async () => ({ wallets: [...qualified], complete: true, version }),
+		qualificationVersion: () => version,
+		stop: () => undefined,
+	}
+	const cluster = new WalletCluster({ completion: async () => undefined })
+	cluster.addWallet(originals[0]!)
+	cluster.addWallet(originals[1]!)
+	cluster.addWallet(adminPending)
+	const mutable = svc as unknown as {
+		clCluster: WalletCluster
+		clPool: unknown
+		clSettlementGasRefusalState(job: unknown): 'open' | 'closed'
+		openClStop(): { recheck(): Promise<void>; close(): void }
+	}
+	mutable.clCluster = cluster
+	mutable.clPool = pool
+	mutable.clSettlementGasRefusalState = () => 'open'
+	mutable.openClStop = () => ({ recheck: async () => undefined, close: () => undefined })
+	const txm = svc.txm as unknown as {
+		estimateClGas(request: unknown, candidates: readonly string[]): Promise<{ limits: ReadonlyMap<string, bigint>; allOverCap: boolean; complete: boolean }>
+		send(request: { idempotencyKey?: string; candidates?: string[] }): Promise<unknown>
+	}
+	txm.estimateClGas = async (_request, candidates) => ({ limits: new Map(candidates.map((wallet) => [wallet, 100_000n])), allOverCap: false, complete: true })
+	let releaseSends!: () => void
+	const sendGate = new Promise<void>((resolve) => { releaseSends = resolve })
+	const assigned: Array<{ key: string; wallet: string }> = []
+	txm.send = async (request) => {
+		assigned.push({ key: request.idempotencyKey!, wallet: request.candidates![0]! })
+		await sendGate
+		return { status: 'sent' }
+	}
+	const paymentKey = `vdr-settle:0x${'71'.repeat(32)}`
+	const fingerprint = `0x${'72'.repeat(32)}`
+	const data = guarded.encodeFunctionData('settleNodeRewardsGuarded', [[1n], [1n], [`0x${'73'.repeat(32)}`], [RECIPIENT]])
+	const sender = internal as unknown as {
+		sendClChild(job: unknown, plan: { request: unknown; limits: ReadonlyMap<string, bigint>; qualificationVersion: number }): Promise<void>
+	}
+	const tasks = Array.from({ length: 8 }, (_, index) => {
+		const childId = `child:${index}`
+		const request = {
+			client: CLIENT, array: ARRAY, chainId: CHAIN, candidates: [], to: CONTRACT, data, value: 0n,
+			gasLimit: 200_000n, maxGas: 200_000n, idempotencyKey: childId, maxInflightPerKey: 8,
+			method: 'settleNodeRewardsGuarded', clReservation: { client: CLIENT, paymentKey, fingerprint, childId }, skipSimulation: true,
+		}
+		const plan = { request, limits: new Map(originals.map((wallet) => [wallet, 100_000n])), qualificationVersion: version }
+		return sender.sendClChild({ client: CLIENT, paymentKey, fingerprint, childId }, plan)
+	})
+	const waitFor = async (condition: () => boolean) => {
+		const until = Date.now() + 2_000
+		while (!condition() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5))
+		assert.equal(condition(), true, 'timed out waiting for the FIFO cluster transition')
+	}
+	try {
+		await waitFor(() => assigned.length === 2 && cluster.status().queued === 6)
+		assert.deepEqual(assigned.map((row) => row.wallet).sort(), [...originals].sort(), 'the original two wallets are busy on the first pair')
+		qualified = [...originals, ...newWallets]
+		version++
+		cluster.addWallet(newWallets[0]!)
+		cluster.addWallet(newWallets[1]!)
+		await waitFor(() => assigned.length === 4)
+		assert.deepEqual(assigned.slice(2).map((row) => row.key), ['child:2', 'child:3'], 'the FIFO head pair receives the next leases')
+		assert.deepEqual(new Set(assigned.slice(2).map((row) => row.wallet)), new Set(newWallets), 'both newly qualified wallets accept the queue head')
+		assert.equal(assigned.some((row) => row.wallet === adminPending), false, 'admin-grant-pending is absent from the qualification snapshot and is never leased')
+	} finally {
+		releaseSends()
+		await Promise.all(tasks)
+	}
+})

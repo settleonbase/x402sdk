@@ -247,8 +247,9 @@ test('CL status=0 is not handed off before the reverted receipt reaches finalize
 	f.internals.records.set(rec.id, rec)
 	f.receipts.set(rec.hash.toLowerCase(), unfinalizedRevert)
 	await f.internals.trackClCancellation(f.internals.chains.get(CHAIN), rec, passWork)
-	assert.equal(f.txm.get({ idempotencyKey: request.paymentKey, client: CLIENT })?.status, 'sent', 'a status=0 receipt is not a paid result')
-	assert.equal(f.txm.get({ idempotencyKey: request.paymentKey, client: CLIENT })?.clHandoffComplete, undefined)
+	const persisted = f.internals.records.get(rec.id)!
+	assert.equal(persisted.status, 'sent', 'an unfinalized status=0 receipt remains pending, never paid')
+	assert.notEqual(persisted.clHandoffComplete, true, 'an unfinalized failure is not handed off')
 })
 
 test('CL reserve caps unmined wallet slots at one regardless of policy max and preserves the advanced nonce cursor', async (t) => {

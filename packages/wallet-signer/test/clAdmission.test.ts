@@ -163,7 +163,7 @@ test('estimation isolates one failed wallet and enforces the caller and policy c
 		const tooExpensive = '0x' + '15'.repeat(20)
 		const provider = txm.provider(224422)
 		const seen: string[] = []
-		provider.getFeeData = async () => ({ gasPrice: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n })
+		provider.getFeeData = async () => ({ gasPrice: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n } as Awaited<ReturnType<typeof provider.getFeeData>>)
 		provider.getBalance = async () => 10n ** 30n
 		provider.estimateGas = async ({ from }) => {
 			seen.push(String(from))

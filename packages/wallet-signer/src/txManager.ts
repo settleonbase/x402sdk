@@ -2492,6 +2492,12 @@ export class TxManager {
 			return
 		}
 		if (rec.status === 'cancelled' || rec.status === 'reverted' || rec.status === 'mined') {
+			// A CL payment that has been durably handed off is complete. Do not poll for a post-mined
+			// reorg or undo its nonce/idempotency result; the receipt was checked before handoff.
+			if (this.isClCancellationCandidate(rec) && rec.clHandoffComplete === true) {
+				await this.reconcileTerminalRecord(ctx, rec)
+				return
+			}
 			let terminalEvidence: TransactionReceipt | undefined
 			if (this.isClCancellationCandidate(rec)) {
 				if (rec.status === 'cancelled') {
@@ -2503,8 +2509,8 @@ export class TxManager {
 					terminalEvidence = await this.verifyFinalizedClCancellation(ctx, rec) ?? undefined
 					if (!terminalEvidence) return
 				} else {
-					const observed = await this.observeClOriginal(ctx, rec)
-					if (observed.kind !== 'finalized' || !observed.receipt ||
+					const observed = await this.observeClOriginalRead(ctx, rec, false)
+					if (observed.kind !== 'included' || !observed.receipt ||
 						(rec.status === 'mined' && observed.receipt.status !== 1) || (rec.status === 'reverted' && observed.receipt.status !== 0)) return
 					terminalEvidence = observed.receipt
 					if (rec.cancel && this.clStop && typeof this.clStop.reconcileEffects === 'function') {
@@ -2547,7 +2553,7 @@ export class TxManager {
 			let r: TransactionReceipt | null
 			let signedCandidate: {identity:ClObservedTransactionIdentity;matches:boolean}|undefined
 			if (withdrawCandidate) {
-				const observed = await this.observeClOriginal(ctx, rec)
+				const observed = await this.observeClOriginalRead(ctx, rec, false)
 				if (observed.kind === 'error') return
 				if (observed.kind === 'wait') {
 					await this.markStuckIfNonceTaken(ctx, rec)
@@ -2559,6 +2565,11 @@ export class TxManager {
 				}
 				if (observed.kind === 'none') continue
 				r = observed.receipt!
+				// A failed receipt is never a paid result and retains the finalized failure gate.
+				if (r.status === 0) {
+					const finalized = await ctx.provider.getBlock('finalized').catch(() => null)
+					if (!finalized || r.blockNumber > finalized.number) return
+				}
 			} else {
 				r = await ctx.provider.getTransactionReceipt(h)
 				if (!r) {
@@ -2881,8 +2892,8 @@ export class TxManager {
 
 	private async recoverStoppedClPayment(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
 		if (!this.clStop || !this.isClCancellationCandidate(rec)) return false
-		const observed = await this.observeClOriginal(ctx, rec)
-		if (observed.kind !== 'finalized' || !observed.receipt) return false
+		const observed = await this.observeClOriginalRead(ctx, rec, false)
+		if (observed.kind !== 'included' || !observed.receipt || (observed.receipt.status === 0 && !await this.isFinalizedClReceipt(ctx, observed.receipt))) return false
 		const result = await this.clStop.reconcileEffects([`tx:${rec.id}`, `cl-payment-replay:${rec.id}`], async () => observed)
 		if (result.kind === 'unknown') return false
 		if (rec.status === 'mined' || rec.status === 'reverted') await this.reconcileTerminalRecord(ctx, rec, observed.receipt)
@@ -2902,8 +2913,8 @@ export class TxManager {
 		]
 		// Prefer the original payment if its exact signed transaction is now finalized. The
 		// same validated receipt is used both to reconcile old STOP intents and finish SQLite.
-		const original = await this.observeClOriginal(ctx, current)
-		if (original.kind === 'finalized' && original.receipt) {
+		const original = await this.observeClOriginalRead(ctx, current, false)
+		if (original.kind === 'included' && original.receipt && (original.receipt.status === 1 || await this.isFinalizedClReceipt(ctx, original.receipt))) {
 			const terminalStatus = original.receipt.status === 1 ? 'mined' : 'reverted'
 			if (TERMINAL_TX_STATUSES.has(current.status) && current.status !== terminalStatus) return false
 			const result = await this.clStop.reconcileEffects(keys, async () => original)
@@ -2922,6 +2933,13 @@ export class TxManager {
 		if (current.status === 'cancelled') await this.reconcileTerminalRecord(ctx, current, receipt)
 		else await this.finishClCancellation(current, receipt)
 		return true
+	}
+
+	private async isFinalizedClReceipt(ctx: ChainCtx, receipt: TransactionReceipt): Promise<boolean> {
+		try {
+			const finalized = await ctx.provider.getBlock('finalized')
+			return Boolean(finalized && receipt.blockNumber <= finalized.number)
+		} catch { return false }
 	}
 
 	private async finishObservedClOriginal(ctx: ChainCtx, rec: TxRecord, receipt: TransactionReceipt): Promise<void> {
@@ -2966,8 +2984,9 @@ export class TxManager {
 				this.alerter.send('critical', `cl-cancel-journal:${rec.id}`, 'CL cancellation does not match its wallet, nonce, or zero-value self-transfer; the record remains reserved')
 				return
 			}
-			const original = await this.observeClOriginal(ctx, rec)
-			if (original.kind === 'finalized' && original.receipt) {
+			const original = await this.observeClOriginalRead(ctx, rec, false)
+			if (original.kind === 'included' && original.receipt?.status === 0 && !await this.isFinalizedClReceipt(ctx, original.receipt)) return
+			if (original.kind === 'included' && original.receipt) {
 				await this.finishObservedClOriginal(ctx, rec, original.receipt)
 				return
 			}

@@ -1287,7 +1287,7 @@ export class SignerService {
 					}
 					let readiness: { wallets:string[]; complete:boolean; readFailures?: { wallet:string; stage:string }[] } | undefined
 					let readinessError: unknown
-					try { readiness = await this.clPool!.assessWallets() }
+					try { readiness = this.clPool!.withdrawWalletAssessment() }
 					catch (error) { readinessError = error }
 					try { await this.recheckStop(sendStop) }
 					catch (error) {
@@ -1443,8 +1443,8 @@ export class SignerService {
 	}
 
 	/**
-	 * Local status of one cl-withdraw-v1 key. Read-only; a local Unix socket caller only. MINED is reported only
-	 * after the receipt is finalized, because the transaction manager saves a batch receipt as terminal only at that point.
+	 * Local status of one cl-withdraw-v1 key. Read-only; a local Unix socket caller only. MINED is reported after
+	 * the successful receipt is checked against its canonical block and the terminal journal entry is saved.
 	 */
 	getClWithdraw(client: string, p: { paymentKey: unknown }, trustedUnix: boolean) {
 		if (!trustedUnix || this.config.clSignerPool?.client !== client) throw denied('CL withdraw observation is unavailable', { reason: 'route' })
@@ -2235,7 +2235,7 @@ export class SignerService {
 						clRetryLease: lease } : {}) })
 			} finally { stop.close() }
 			lease.occupy()
-		}, (wallet) => currentLimits.has(wallet), guard ? refreshPlan : undefined, undefined,
+		}, (wallet) => currentLimits.has(wallet), refreshPlan, undefined,
 			this.clRunGas(clGasRequestIdOf({ client: reservation.client, paymentKey: reservation.paymentKey }), prior))
 	}
 
@@ -2411,7 +2411,7 @@ export class SignerService {
 				}
 			} finally { stop.close() }
 			lease.occupy()
-		}, (wallet) => currentLimits.has(wallet), guard ? refreshPlan : undefined, undefined,
+		}, (wallet) => currentLimits.has(wallet), refreshPlan, undefined,
 			this.clRunGas(clGasRequestIdOf({ client: job.client, paymentKey: job.paymentKey, childId: job.childId }), prior))
 	}
 
