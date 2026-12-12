@@ -1244,7 +1244,7 @@ test('a genuine STOP reconciles both original tx and replay intents with one fin
 	assert.equal(signedOriginal.to?.toLowerCase(), original.to.toLowerCase())
 	assert.equal(signedOriginal.data.toLowerCase(), original.data.toLowerCase())
 	const manager = later.txm as unknown as { chains: Map<number, unknown>; observeClOriginal(ctx: unknown, record: TxRecord): Promise<{ kind: string }> }
-	assert.equal((await manager.observeClOriginal(manager.chains.get(CHAIN), original)).kind, 'finalized', 'the original receipt is independently verified before STOP')
+	assert.equal((await manager.observeClOriginal(manager.chains.get(CHAIN), original)).kind, 'included', 'the original receipt is independently verified before STOP')
 	await later.internals.track(original)
 	assert.equal(later.txm.get({ idempotencyKey: laterRequest.paymentKey, client: CLIENT })?.status, 'mined')
 	assert.equal((await laterScope!.request(async () => ({ pending: 0, unknown: 0 }))).phase, 'unknown', 'the exact original-payment intent remains until STOP reconciliation')
@@ -1305,7 +1305,7 @@ test('a genuine scope STOP read-only reconciles the same cancellation intent acr
 			const manager = restartedManager as unknown as { chains: Map<number, unknown>; observeClOriginal(ctx: unknown, record: TxRecord): Promise<{ kind: string }> }
 			const current = restartedManager!.get({ idempotencyKey: request.paymentKey, client: CLIENT })!
 			const observed = await manager.observeClOriginal(manager.chains.get(CHAIN), current)
-			assert.equal(observed.kind, 'finalized', 'the restarted observer must accept this correctly bound finalized receipt')
+			assert.equal(observed.kind, 'included', 'the restarted observer must accept this correctly bound included receipt')
 		}
 		await active.tick()
 		assert.equal(active.get({ idempotencyKey: request.paymentKey, client: CLIENT })?.status, 'mined', `${order}: original payment should become terminal from the journaled receipt`)
