@@ -7,7 +7,8 @@ import {
 	type SubmissionDraft,
 	type SubmissionKey,
 	type SubmissionLane
-} from './clSubmissionPool'
+	} from './clSubmissionPool.js'
+import { planFlushOrder, type DualCursorState, type PendingEntryJson } from './vdrDualCursor'
 
 function draft(lane: SubmissionLane, id: string, rowKeys = [id]): SubmissionDraft<string> {
 	return { lane, route: 'route-1', rowKeys, data: id, contentFingerprint: `fp-${id}` } as SubmissionDraft<string>
@@ -68,6 +69,58 @@ test('mixed lanes post in one FIFO without waiting for finality', () => {
 	assert.equal(pool.depth(), 3, 'accepted offers remain held until terminal evidence is committed')
 	assert.equal(pool.observeTerminal(key('withdraw', 'W1'), 4), true)
 	assert.equal(pool.depth(), 2)
+})
+
+test('one fixed round hands out multiple batches in FIFO order and never overlaps POSTs', () => {
+	const pool = new ClSubmissionPool<string>()
+	for (const id of ['S1', 'S2', 'S3', 'S4']) enqueue(pool, 'settlement', id)
+	const round = pool.beginRound()
+	for (const id of ['S1', 'S2', 'S3', 'S4']) {
+		const lease = pool.pumpOne(round)!
+		assert.equal(lease.draft?.data, id)
+		pool.bind(lease, key('settlement', id))
+		pool.markPostLeaving(lease)
+		assert.equal(pool.pumpOne(round), null, 'the next batch waits for the prior POST result')
+		pool.finish(lease, 'accepted', Date.now())
+	}
+	assert.equal(pool.pumpOne(round), null, 'the fixed round has handed out every queued batch')
+})
+
+test('four-batch flush planning expands the default two realtime plus one historical plan', () => {
+	const pending = (scanLine: 'realtime' | 'historical', prefix: string): PendingEntryJson[] =>
+		[0, 1, 2, 3].map((n) => ({
+			guardianId: String(n), amount: '1', eventKey: `${prefix}-${n}`, blockNumber: n + 1, withdrawalIndex: n, scanLine,
+		}))
+	const state = {
+		version: 3, boundaryH: null, historicalCursor: 0, realtimeCursor: 0,
+		pending: [...pending('realtime', 'r'), ...pending('historical', 'h')], settleIntents: [],
+		metrics: {
+			realtimeLatencyMsSamples: [], historicalBlocksScannedTotal: 0, realtimeBlocksScannedTotal: 0,
+			historicalPendingFlushed: 0, realtimePendingFlushed: 0, lastHistoryCursor: 0, lastRealtimeCursor: 0,
+			updatedAt: new Date(0).toISOString(),
+		}, updatedAt: new Date(0).toISOString(),
+	} satisfies DualCursorState
+	const plan = planFlushOrder(state, { maxEntriesPerTx: 1, realtimeQuota: 2, historicalFloor: 1, minBatches: 4 })
+	assert.equal(plan.batches.length, 4)
+	assert.equal(plan.realtimeBatchCount + plan.historicalBatchCount, 4)
+})
+
+test('a timeout uncertainty can only reoffer the same idempotency key', () => {
+	const pool = new ClSubmissionPool<string>()
+	enqueue(pool, 'settlement', 'batch-a')
+	const batchKey = key('settlement', 'batch-a')
+	const first = pool.pumpOne(pool.beginRound())!
+	pool.bind(first, batchKey)
+	pool.markPostLeaving(first)
+	pool.finish(first, 'uncertain', 1)
+	assert.equal(pool.requestReoffer(key('settlement', 'different-key'), 'trusted_missing', 2), false)
+	assert.equal(pool.requestReoffer(batchKey, 'trusted_missing', 2), true)
+	const retry = pool.pumpOne(pool.beginRound())!
+	assert.equal(retry.draft?.data, 'batch-a')
+	assert.deepEqual(retry.key, batchKey)
+	pool.markPostLeaving(retry)
+	pool.finish(retry, 'accepted', 3)
+	assert.equal(pool.observeTerminal(batchKey, 4), true)
 })
 
 test('pool counts offers rather than source rows', () => {

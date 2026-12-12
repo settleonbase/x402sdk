@@ -146,6 +146,15 @@ test('a signer on standby still reads an untrusted proof as a fault and credits 
 	assert.deepEqual(plan.skips, [])
 })
 
+test('a mined execution failure remains an exception and is never credited as paid', () => {
+	const failed = proof('HELD', [{ eventKey: 'KEY-A', status: 'HELD', txHash: HASH_A, reason: 'reverted' }])
+	const plan = settlementRecoveryPlan(failed, ctx())
+	assert.equal(plan.kind, 'wait')
+	assert.equal(plan.complete, false)
+	assert.deepEqual(plan.evidence, [])
+	assert.deepEqual(plan.skips, [])
+})
+
 test('an unknown or untrusted proof is a fault and never credits a row, even a row that reads paid', () => {
 	const paid = [row('KEY-A', 'PAID', HASH_A)]
 	const plans = [
