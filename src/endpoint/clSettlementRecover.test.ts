@@ -275,6 +275,11 @@ test('credit comes before any gas-limit shrink: a row the proof pays is credited
 
 test('the reporter wires the gas-limit shrink into its entry points, and its new helpers stay module-private', () => {
 	const source = readFileSync(path.join(__dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
+	const immediateFlush = source.match(/function requestImmediateFlush\(\): void \{[\s\S]*?\n\}/)?.[0] ?? ''
+	const immediateWork = source.match(/function flushHasImmediateWork\(\): boolean \{[\s\S]*?\n\}/)?.[0] ?? ''
+	assert.match(immediateFlush, /flushRerunDelayMs\(signerBackoffUntil, Date\.now\(\)\)/)
+	assert.match(immediateWork, /intent\.status !== 'review_hold'/)
+	assert.match(immediateWork, /record\.status === 'OPEN' \|\| record\.status === 'CONFIRMED'/)
 	for (const anchor of [
 		"case 'shrink_gas_batch': {",
 		'handedOffKeys: job.handedOffKeys,',

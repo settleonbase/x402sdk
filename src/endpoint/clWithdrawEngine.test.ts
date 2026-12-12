@@ -189,6 +189,28 @@ test('happy path: accepted, queued, then mined and matching; holds are one write
 	assert.deepEqual(f.offered, [record.key])
 })
 
+test('generation invalidated during a status read cannot offer, write holds, or change sidecar status', async () => {
+	const sidecar = sidecarAt(newDir())
+	const f = newFake()
+	const base = depsFor(f, sidecar, newWithdrawEngineMemo())
+	const record = await startWithdrawIntent(base, rowsAt(2_240_000))
+	let current = true
+	const deps: WithdrawEngineDeps = {
+		...base,
+		isCurrent: () => current,
+		status: async () => {
+			current = false
+			return { kind: 'status', status: 'MINED', epoch: EPOCH, hash: hashOf(77) }
+		},
+	}
+	const report = await advanceWithdrawIntents(deps, true)
+	assert.deepEqual(report, { offered: 0, settled: 0, held: 0, returned: 0 })
+	assert.deepEqual(f.offered, [record.key], 'no new offer after invalidation')
+	assert.deepEqual(f.holdWrites, [], 'no holds are written')
+	assert.deepEqual(f.parentCommitted, [], 'no parent commit is reported')
+	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'sidecar status remains unchanged')
+})
+
 /** One signer reply for a key, as the wire carries it: the parser reads it, and a reply the parser refuses is unavailable, as statusClWithdraw reads it. */
 function statusFromReply(key: string, result: Record<string, unknown>): WithdrawStatusAnswer {
 	const raw = JSON.stringify({ jsonrpc: '2.0', id: 'r1', result: { admissionVersion: CL_WITHDRAW_ADMISSION_VERSION, paymentKey: key, epoch: EPOCH, ...result } })

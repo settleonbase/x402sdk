@@ -30,6 +30,7 @@ import {
 	canApplyLeaseCompletion,
 	createClFlushRunGate,
 	finishTimedOutLease,
+	flushRerunDelayMs,
 	resolveClFlushTickMs,
 	resolveClSteadyTickMs,
 	resolveClWorkerDelayMs,
@@ -656,7 +657,7 @@ let ignoredSidecarCache: { file: string; sidecar: IgnoredSidecar } | null = null
  * the flushes still to skip after a shortfall (the two lanes together above the VDR balance). Counted per flush, with no timer,
  * so the next flushes read neither gas nor balance.
  */
-let shortfallBackoffFlushes = 0
+let shortfallBackoffUntil = 0
 const WITHDRAW_SHORTFALL_BACKOFF_FLUSHES = 3
 /**
  * The blocks at or below the finalized head, keyed by chain id and block number (planBatchFromLanes). A finalized block does not change, so
@@ -1161,12 +1162,12 @@ async function releaseWithdrawRows(rows: readonly WithdrawBatchRow[]): Promise<v
  * The signer transport of the withdraw engine. The offer is one signed admission on the CL payment
  * route; the status is the signer's local socket status. Each has a test seam.
  */
-async function offerWithdrawBatch(record: WithdrawIntentRecord, onLeave?: () => void, signal?: AbortSignal): Promise<WithdrawOfferOutcome> {
+async function offerWithdrawBatch(record: WithdrawIntentRecord, onLeave?: () => void, signal?: AbortSignal, context?: FlushRunContext): Promise<WithdrawOfferOutcome> {
 	const config = readVdrSignerConfig()
 	if (!config) return { kind: 'unknown', reason: 'signer_not_configured' }
 	try {
 		return await offerClWithdraw(config.guardedPayment, config.keyArray, CONET_VALIDATOR_DEPOSIT_REDEEM, record, signerFaultPauseNow, onLeave,
-			(cls) => reportSignerFact(offerReplyEvent({ lane: 'withdraw', key: record.key }, cls)), signal)
+			(cls) => context && (!context.isCurrent() || context.signal?.aborted) ? undefined : reportSignerFact(offerReplyEvent({ lane: 'withdraw', key: record.key }, cls)), signal)
 	} catch (error) {
 		// A standby refusal: nothing left, so the record stays OPEN and waits. It is no signer answer and is not reported.
 		if (error instanceof SignerStandbyRefused) return { kind: 'waiting' }
@@ -1261,7 +1262,7 @@ async function runWithdrawLease(record: WithdrawIntentRecord, ticket: WithdrawTi
 		if (context && !context.isCurrent()) throw new Error('CL_WORKER_GENERATION_STALE')
 		if (context?.signal?.aborted) throw new Error('CL_WORKER_GENERATION_ABORTED')
 		leaveWithdrawTicket(ticket)
-	}, context?.signal)
+	}, context?.signal, context)
 	if (context && !canApplyLeaseCompletion(ticket.finished, context.isCurrent() && !context.signal?.aborted)) return { kind: 'waiting' }
 	return outcome
 }
@@ -1284,7 +1285,13 @@ async function runWithdrawSlotLease(lease: OfferLease<ClPoolDatum>, fallbackCont
 	const ticket: WithdrawTicket = { lease, leaving: false, finished: false }
 	activePoolLeaseRelease = () => {
 		if (ticket.finished) return
-		finishTimedOutLease((outcome) => clPool.finish(lease, outcome, Date.now()), ticket.leaving, () => {
+		finishTimedOutLease((outcome) => {
+			clPool.finish(lease, outcome, Date.now())
+			if (!ticket.leaving && outcome === 'failed_before_post') {
+				clPool.observeTerminal(key, Date.now())
+				withdrawBoundKeys.delete(record.key)
+			}
+		}, ticket.leaving, () => {
 			ticket.finished = true
 			waiter?.resolve({ kind: 'waiting' })
 		})
@@ -1338,7 +1345,12 @@ async function offerWithdrawThroughPool(record: WithdrawIntentRecord, context?: 
 	if (context && !context.isCurrent()) return { kind: 'waiting' }
 	if (withdrawBoundKeys.has(record.key)) {
 		// A bound record is reoffered under its key. While its lease is out, the request waits for that lease to finish (see runWithdrawSlotLease).
-		clPool.requestReoffer(withdrawKeyOf(record), 'trusted_missing', Date.now())
+		const requested = clPool.requestReoffer(withdrawKeyOf(record), 'trusted_missing', Date.now())
+		if (!requested && clPool.depth() === 0) withdrawBoundKeys.delete(record.key)
+		if (!requested && !withdrawBoundKeys.has(record.key)) {
+			const id = clPool.enqueue({ lane: 'withdraw', route: CONET_VALIDATOR_DEPOSIT_REDEEM, rowKeys: withdrawEventKeysOf(record.rows), data: { kind: 'withdraw', record }, regroupable: false }, Date.now())
+			if (id === null) return { kind: 'waiting' }
+		}
 	} else {
 		const id = clPool.enqueue({ lane: 'withdraw', route: CONET_VALIDATOR_DEPOSIT_REDEEM, rowKeys: withdrawEventKeysOf(record.rows), data: { kind: 'withdraw', record }, regroupable: false }, Date.now())
 		// The rows are owned by a slot still in the pool. Nothing has been posted, so the engine offers again on its next pass.
@@ -1709,9 +1721,8 @@ async function flushLaneQueuesPass(
 		return
 	}
 	// after a shortfall, the flushes of the backoff read neither gas nor balance (counted per flush, no timer).
-	if (shortfallBackoffFlushes > 0) {
-		shortfallBackoffFlushes -= 1
-		logger(Colors.yellow(`[validatorClRewardPayout] lane flush waits after a shortfall: flushes left=${shortfallBackoffFlushes}; no gas or balance is read`))
+	if (Date.now() < shortfallBackoffUntil) {
+		logger(Colors.yellow(`[validatorClRewardPayout] lane flush waits after a shortfall: until=${shortfallBackoffUntil}; no gas or balance is read`))
 		return
 	}
 
@@ -1793,7 +1804,7 @@ async function flushLaneQueuesPass(
 	// Only the final fresh-key prefix is offered, so only that exact batch is compared with the available balance.
 	if (batchTotal > balance) {
 		// the next flushes wait before they read the balance again (the backoff above).
-		shortfallBackoffFlushes = WITHDRAW_SHORTFALL_BACKOFF_FLUSHES
+		shortfallBackoffUntil = Date.now() + WITHDRAW_SHORTFALL_BACKOFF_FLUSHES * resolveClSteadyTickMs(process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_TICK_MS)
 		logger(
 			Colors.yellow(
 				`[validatorClRewardPayout] lanes combined shortfall total=${batchTotal} balance=${balance}; no batch offered, holds not written; next flushes wait ${WITHDRAW_SHORTFALL_BACKOFF_FLUSHES}`
@@ -4808,6 +4819,7 @@ async function postAutonomousPayment(config: VdrSignerConfig, payment: ClJobPaym
 	} catch (error) {
 		// A standby refusal is no signer answer: nothing left, so nothing is reported. The caller takes it as not handed.
 		if (error instanceof SignerStandbyRefused) throw error
+		if (context && (!context.isCurrent() || context.signal?.aborted)) throw error
 		// The signer's answer is reported before the caller's own handling runs: report, then the original error goes on.
 		await reportSignerFact(offerReplyEvent(target, settlementReplyOf(error)))
 		throw error
@@ -4997,7 +5009,14 @@ async function runSettlementLease(lease: OfferLease<ClPoolDatum>, context?: Flus
 	const ticket: SettlementTicket = { lease, leaving: false, finished: false, context }
 	activePoolLeaseRelease = () => {
 		if (ticket.finished) return
-		finishTimedOutLease((outcome) => clPool.finish(lease, outcome, Date.now()), ticket.leaving, () => { ticket.finished = true })
+		finishTimedOutLease((outcome) => {
+			clPool.finish(lease, outcome, Date.now())
+			if (!ticket.leaving && outcome === 'failed_before_post' && lease.key !== null) {
+				clPool.observeTerminal(lease.key, Date.now())
+				settlementBoundKeys.delete(lease.key.paymentKey)
+				settlementReofferRequests.delete(lease.key.paymentKey)
+			}
+		}, ticket.leaving, () => { ticket.finished = true })
 	}
 	// A same-key reoffer requested for a slot that already carries its batch goes to the reoffer runner, never to the batch runner.
 	const reofferIntent = lease.key === null ? undefined : settlementReofferRequests.get(lease.key.paymentKey)
@@ -5727,12 +5746,9 @@ async function flushPendingBatches(
 	flushRoundStopped = false
 	noteSidecarStopped(peekLatestState())
 	if (Date.now() < signerBackoffUntil) return
-	if (!peekLatestState().pending.length) {
-		return
-	}
 
 	// The settlement lane's readiness is read here, unless this pass already read the cluster readiness above.
-	if (!readinessRefreshed) await refreshLaneReadiness('settlement')
+	if (peekLatestState().pending.length > 0 && !readinessRefreshed) await refreshLaneReadiness('settlement')
 	if (signerFaultPauseNow()) return
 
 	// Pack-hash allowlist: out-of-list keys stay in pending unchanged (not issued).
@@ -5765,12 +5781,12 @@ async function flushPendingBatches(
 	const autonomous = usesAutonomousSigner()
 	const maxEntries = resolveMaxEntriesPerTx()
 	const batchBudget = Math.max(0, resolveMaxBatchesPerFlush() - budget.batchesOffered)
-	if (batchBudget < 1 || !isCurrent()) return
+	if (!isCurrent()) return
 	const flushPlan = planFlushOrder(stateForFlushPlan(peekLatestState()), {
 		maxEntriesPerTx: autonomous ? Math.min(maxEntries, SETTLE_ENTRY_MAX) : maxEntries,
 		realtimeQuota: resolveRealtimeFlushQuota(),
 		historicalFloor: resolveHistoricalFlushFloor(),
-		minBatches: batchBudget,
+		minBatches: Math.max(1, batchBudget),
 	})
 	const recorded = peekLatestState()
 
@@ -5787,8 +5803,7 @@ async function flushPendingBatches(
 	)
 
 	alertRowsAboveSingleLimit(recorded)
-	if (!flushPlan.batches.length) return
-	const work = flushPlan.batches.flatMap((batchJson) => {
+	const work = (batchBudget > 0 ? flushPlan.batches : []).flatMap((batchJson) => {
 		const live = signableKeySet(peekLatestState())
 		const batch = batchJson.flatMap((row) => {
 			const entry = entryFromJson(row)
@@ -5847,7 +5862,7 @@ async function flushPendingBatches(
 		if (enqueueSettlementBatch(contractAddr, sub, false, runBatch)) budget.batchesOffered += 1
 	}
 	if (!isCurrent()) return
-	await regroupSettlementForGas(readContract, runBatch, () => (autonomous ? Math.min(maxEntries, SETTLE_ENTRY_MAX) : maxEntries))
+	if (work.length > 0) await regroupSettlementForGas(readContract, runBatch, () => (autonomous ? Math.min(maxEntries, SETTLE_ENTRY_MAX) : maxEntries))
 	await pumpSettlementPool(() => flushRoundStopped || signerFaultPauseNow() || !isCurrent(), context)
 
 }
@@ -5925,7 +5940,7 @@ function requestImmediateFlush(): void {
 	immediateFlushTimer = setTimeout(() => {
 		immediateFlushTimer = null
 		void runWorkerStep('flush')
-	}, 0)
+	}, flushRerunDelayMs(signerBackoffUntil, Date.now()))
 	immediateFlushTimer.unref()
 }
 
@@ -6518,15 +6533,14 @@ async function scanLineStep(
 async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeout'> {
 	if (reporterStopping) return 'busy'
 	if (kind === 'flush' && !flushRunGate.tryStart()) return 'busy'
+	try {
 	if (workerBusy[kind]) {
-		if (kind === 'flush') flushRunGate.finish()
 		return 'busy'
 	}
 	if (kind === 'flush') {
 		const state = peekLatestState()
 		scheduleRetainedBatchObservation(state)
 		if (!paymentLaneOpen(state)) {
-			flushRunGate.finish()
 			return 'done'
 		}
 	}
@@ -6615,17 +6629,19 @@ async function runWorkerStep(kind: WorkerKind): Promise<'done' | 'busy' | 'timeo
 	} else if (workerRun[kind] === run) {
 		workerBusy[kind] = false
 	}
-	if (kind === 'flush' && flushRunGate.finish()) requestImmediateFlush()
 	return outcome
+	} finally {
+		if (kind === 'flush' && flushRunGate.finish() && paymentLaneOpen(peekLatestState())) requestImmediateFlush()
+	}
 }
 
 
 function flushHasImmediateWork(): boolean {
 	const state = peekLatestState()
 	if (!paymentLaneOpen(state) || signerFaultPauseNow()) return false
-	if (signableKeySet(state).size > 0 || state.settleIntents.some((intent) => OPEN_INTENT_STATUSES.has(intent.status))) return true
+	if (signableKeySet(state).size > 0 || state.settleIntents.some((intent) => intent.status !== 'review_hold' && OPEN_INTENT_STATUSES.has(intent.status))) return true
 	if (poolLaneQueue.size > 0 || projectLaneQueue.size > 0 || clPool.depth() > 0 || withdrawWaiters.length > 0) return true
-	return withdrawSidecarRef?.unfinished().some((record) => record.status === 'OPEN') === true
+	return withdrawSidecarRef?.unfinished().some((record) => record.status === 'OPEN' || record.status === 'CONFIRMED') === true
 }
 
 function scheduleWorker(kind: WorkerKind): void {

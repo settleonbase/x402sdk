@@ -12,6 +12,9 @@ import path from 'node:path'
 import test, { after } from 'node:test'
 import { ethers } from 'ethers'
 import { CL_WITHDRAW_CHAIN_ID, withdrawBusinessKey, type WithdrawBatchRow } from './clWithdrawBatch'
+import { ClSubmissionPool, type SubmissionDraft, type SubmissionKey } from './clSubmissionPool'
+import { finishTimedOutLease } from './clWorkerSchedule'
+import { settlementRecoveryPlan } from './clSettlementRecover'
 import type { WithdrawIntentRecord } from './clWithdrawIntents'
 import { statusReadEvents } from './clSignerReplyMap'
 import { classifyLaneReadiness, parseClLaneReadiness, readClLaneReadiness, CL_READINESS_METHOD, type ClLaneReadinessRead } from './clLaneReadiness'
@@ -1221,4 +1224,69 @@ test('a POST already handed off is aborted once and is never resent under the sa
 	controller.abort()
 	await assert.rejects(send, /aborted/)
 	assert.equal(posts, 1, 'an unknown POST stays observing for proof reconciliation')
+})
+
+test('settlement POST timeout stays observing across proof rounds and only UNKNOWN reoffers the original key', async () => {
+	const payment = routeKeys()
+	const dir = mkdtempSync(path.join(tmpdir(), 'cl-proof-cross-round'))
+	dirs.push(dir)
+	const socket = path.join(dir, 'proof.sock')
+	let proofStatus = 'PENDING'
+	const proofServer = await listenFake(socket, () => {
+		const rows = proofStatus === 'SETTLED'
+			? [{ eventKey: hashOf(7), status: 'PAID', txHash: hashOf(42) }]
+			: proofStatus === 'PENDING' ? [{ eventKey: hashOf(7), status: 'SIGNED', txHash: hashOf(41) }] : []
+		return { result: JSON.parse(settleProof({ status: proofStatus, rows })).result }
+	})
+	const pool = new ClSubmissionPool<string>()
+	const submissionKey: SubmissionKey = { lane: 'settlement', paymentKey: SETTLE_IDENTITY.paymentKey, fingerprint: SETTLE_IDENTITY.requestFingerprint }
+	const draft: SubmissionDraft<string> = { lane: 'settlement', route: 'cl', rowKeys: [hashOf(7)], data: 'intent', contentFingerprint: SETTLE_IDENTITY.requestFingerprint }
+	assert.notEqual(pool.enqueue(draft, 0), null)
+	const lease = pool.pumpOne(pool.beginRound())!
+	pool.bind(lease, submissionKey)
+	const controller = new AbortController()
+	let leaving = false
+	let posts = 0
+	let postStarted!: () => void
+	const posted = new Promise<void>((resolve) => { postStarted = resolve })
+	const exchange: ClPaymentExchange = async (method, _key, _body, _headers, signal) => {
+		if (method === 'GET') return JSON.stringify({ generation: GEN_A })
+		posts += 1
+		postStarted()
+		await new Promise<void>((_resolve, reject) => signal?.addEventListener('abort', () => reject(new Error('CL payment request aborted')), { once: true }))
+		return settleAccepted(bodyOf(_body!).id)
+	}
+	const send = sendClJobPaymentVia((body, beforePost, signal) => sendAuthenticatedClPaymentVia(exchange, payment, body, () => {
+		beforePost?.()
+		pool.markPostLeaving(lease)
+		leaving = true
+	}, signal), SETTLE_PAYMENT, undefined, controller.signal)
+	try {
+		await posted
+		controller.abort()
+		await assert.rejects(send, /aborted/)
+		finishTimedOutLease((outcome) => pool.finish(lease, outcome, 1), leaving, () => undefined)
+		assert.equal(pool.pumpOne(pool.beginRound()), null, 'an uncertain POST remains observing')
+		const ctx = { eventKeys: [hashOf(7)], paidKeys: [], standby: false }
+		const pending = settlementRecoveryPlan(await readClPaymentProof(socket, SETTLE_IDENTITY, ctx.eventKeys), ctx)
+		assert.equal(pending.kind, 'wait')
+		assert.equal(posts, 1, 'PENDING proof does not duplicate the POST')
+		proofStatus = 'SETTLED'
+		const settled = settlementRecoveryPlan(await readClPaymentProof(socket, SETTLE_IDENTITY, ctx.eventKeys), ctx)
+		assert.equal(settled.kind, 'credit')
+		assert.equal(settled.complete, true)
+		assert.equal(pool.observeTerminal(submissionKey, 2), true)
+		assert.equal(posts, 1, 'SETTLED proof closes the original request without another POST')
+		proofStatus = 'UNKNOWN'
+		const unknown = settlementRecoveryPlan(await readClPaymentProof(socket, SETTLE_IDENTITY, ctx.eventKeys), ctx)
+		assert.equal(unknown.kind, 'reoffer')
+		const secondPool = new ClSubmissionPool<string>()
+		secondPool.trackOutstanding(submissionKey, 3)
+		assert.equal(secondPool.hydrateOutstanding(submissionKey, { ...draft, data: 'intent' }, 3), true)
+		assert.equal(secondPool.requestReoffer(submissionKey, 'trusted_missing', 4), true)
+		const retry = secondPool.pumpOne(secondPool.beginRound())!
+		assert.deepEqual(retry.key, submissionKey, 'UNKNOWN reoffers the same paymentKey and request fingerprint')
+	} finally {
+		proofServer.close()
+	}
 })

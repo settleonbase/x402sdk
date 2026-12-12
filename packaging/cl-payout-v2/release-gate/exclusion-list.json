@@ -41,7 +41,8 @@
     "endpoint/clSignerStandbyRuntime.ts",
     "endpoint/clSubmissionPool.ts",
     "endpoint/clUnsentRegroup.ts",
-    "endpoint/clWithdrawProofStatus.ts"
+    "endpoint/clWithdrawProofStatus.ts",
+    "endpoint/clWorkerSchedule.ts"
   ],
   "surfaces": {
     "endpoint/validatorClRewardPayoutReporter.ts": [

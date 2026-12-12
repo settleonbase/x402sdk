@@ -90,6 +90,81 @@ test('open intent recovery cursor selects fixed pages and caps 200 concurrent pr
 	assert.equal(peak, 8)
 })
 
+test('worker failure stops claiming and waits for every active worker before rejecting', async () => {
+	const values = Array.from({ length: 200 }, (_, i) => i)
+	let active = 0
+	let peak = 0
+	let started = 0
+	let activeAtReject = -1
+	await assert.rejects(runWithConcurrency(values, 8, async (value) => {
+		started += 1
+		active += 1
+		peak = Math.max(peak, active)
+		await new Promise((resolve) => setTimeout(resolve, value === 0 ? 0 : 10))
+		active -= 1
+		if (value === 0) throw new Error('first worker failed')
+	}).catch((error) => {
+		activeAtReject = active
+		throw error
+	}), /first worker failed/)
+	assert.equal(activeAtReject, 0)
+	assert.equal(active, 0)
+	assert.equal(started, 8, 'no work is claimed after the first failure')
+	assert.ok(peak <= 8)
+})
+
+test('single-flight stays held until a slow worker settles after a sibling fails', async () => {
+	let active = 0
+	let inFlight = false
+	let releaseSlow!: () => void
+	const slow = new Promise<void>((resolve) => { releaseSlow = resolve })
+	const run = (items: readonly number[]) => {
+		inFlight = true
+	return runWithConcurrency(items, 8, async (value) => {
+			active += 1
+			try {
+				if (value === 0) throw new Error('fast failure')
+				await slow
+			} finally {
+				active -= 1
+			}
+		}).finally(() => { inFlight = false })
+	}
+	const first = run(Array.from({ length: 8 }, (_, i) => i))
+	await new Promise((resolve) => setImmediate(resolve))
+	assert.equal(active, 7)
+	assert.equal(inFlight, true)
+	releaseSlow()
+	await assert.rejects(first, /fast failure/)
+	assert.equal(active, 0)
+	assert.equal(inFlight, false)
+})
+
+test('a next recovery round cannot overlap workers left behind by the failed round', async () => {
+	let active = 0
+	let peak = 0
+	let releaseOld!: () => void
+	const old = new Promise<void>((resolve) => { releaseOld = resolve })
+	const work = async (value: number, wait: Promise<void>, failFirst = false) => {
+		active += 1
+		peak = Math.max(peak, active)
+		try {
+			if (failFirst && value === 0) throw new Error('round failed')
+			await wait
+		} finally {
+			active -= 1
+		}
+	}
+	const first = runWithConcurrency(Array.from({ length: 200 }, (_, i) => i), 8, (value) => work(value, old, true))
+	await new Promise((resolve) => setImmediate(resolve))
+	assert.equal(active, 7, 'slow workers remain part of the first round')
+	releaseOld()
+	await assert.rejects(first, /round failed/)
+	await runWithConcurrency(Array.from({ length: 200 }, (_, i) => i), 8, (value) => work(value, Promise.resolve()))
+	assert.equal(active, 0)
+	assert.ok(peak <= 8, `combined overlapping rounds reached ${peak}`)
+})
+
 test('timed out lease release uses the pre-POST outcome and always invalidates pump ownership', () => {
 	let outcome: string | undefined
 	let invalidated = false

@@ -54,13 +54,21 @@ export function signerFactCanEnableFlush(type: string): boolean {
 export async function runWithConcurrency<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
 	if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('concurrency limit must be a positive integer')
 	let next = 0
+	let failed = false
+	let firstError: unknown
 	const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-		while (next < items.length) {
+		while (!failed && next < items.length) {
 			const index = next++
-			await work(items[index]!)
+			try {
+				await work(items[index]!)
+			} catch (error) {
+				if (!failed) firstError = error
+				failed = true
+			}
 		}
 	})
 	await Promise.all(workers)
+	if (failed) throw firstError
 }
 
 export function selectCursorBatch<T>(items: readonly T[], cursor: number, batchSize: number): { items: T[]; nextCursor: number } {

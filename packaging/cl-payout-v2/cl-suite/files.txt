@@ -46,6 +46,7 @@ src/endpoint/clWithdrawProof.test.ts
 src/endpoint/clWithdrawProbeIdentity.test.ts
 src/endpoint/clWithdrawProofStatus.test.ts
 src/endpoint/clSettlementRecover.test.ts
+src/endpoint/clWorkerSchedule.test.ts
 src/endpoint/clSignerProbe.test.ts
 src/endpoint/clSignerStandbyRuntime.test.ts
 src/endpoint/clRegroupWiring.test.ts
