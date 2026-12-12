@@ -48,9 +48,7 @@ const SETTLEMENT_CONFLICT_CAUSE: Readonly<Record<string, SettlementCause | undef
 }
 
 /** The original payment's observation result. `cause` is set only for a chain-evidence conflict of a withdrawal (protocol 43, withdraw list). */
-type ClOriginalObservation = {
-	kind: 'finalized' | 'included' | 'none' | 'wait' | 'conflict' | 'error'; hash?: string; receipt?: TransactionReceipt; cause?: WithdrawCause
-}
+type ClOriginalObservation = { kind: 'included' | 'none' | 'wait' | 'conflict' | 'error'; hash?: string; receipt?: TransactionReceipt; cause?: WithdrawCause }
 
 function receiptConflictCause(signed: Transaction, receipt: TransactionReceipt): WithdrawCause {
 	if (receipt.hash.toLowerCase() !== signed.hash!.toLowerCase()) return 'hash_mismatch'
@@ -624,22 +622,23 @@ export class TxManager {
 		try {
 			const observed = await this.observeClOriginal(ctx, rec)
 			if (observed.kind === 'conflict') return 'evidence_conflict'
-			if (observed.kind !== 'finalized' || !observed.receipt) return 'pending'
+			if (observed.kind !== 'included' || !observed.receipt) return 'pending'
 			await this.reconcileTerminalRecord(ctx, rec, observed.receipt)
 		} finally {
 			this.clObservationListeners.delete(capture)
 		}
 		if (seen.some((observation) => observation.status === 'evidence_conflict')) return 'evidence_conflict'
 		if (seen.some((observation) => observation.status === 'proven')) return 'proven'
+		if (seen.some((observation) => observation.status === 'reverted')) return 'reverted'
 		return 'pending'
 	}
 
-	/** Withdrawal: a finalized successful receipt that matches the record proves the payment; the terminal save is the durable proof. */
+	/** Withdrawal: a canonical included receipt that matches the record proves the payment; the terminal save is the durable proof. */
 	private async recheckClWithdrawFault(ctx: ChainCtx, rec: TxRecord): Promise<RecheckVerdict> {
 		const observed = await this.observeClOriginal(ctx, rec)
 		// Withdraw: a block mismatch is an unfinal wait, rechecked next minute; it does not trigger.
 		if (observed.kind === 'conflict' && observed.cause !== 'block_mismatch') return 'evidence_conflict'
-		if (observed.kind !== 'finalized' || !observed.receipt) return 'pending'
+		if (observed.kind !== 'included' || !observed.receipt) return 'pending'
 		const succeeded = observed.receipt.status === 1
 		await this.finishObservedClOriginal(ctx, rec, observed.receipt)
 		return succeeded ? 'proven' : 'reverted'
@@ -2180,7 +2179,7 @@ export class TxManager {
 	private async ownReceipt(ctx: ChainCtx, rec: TxRecord): Promise<'settles' | 'mismatch' | 'none' | 'wait' | 'error'> {
 		if (this.isClCancellationCandidate(rec)) {
 			const observed = await this.observeClOriginal(ctx, rec)
-			return observed.kind === 'finalized' ? 'settles' : observed.kind === 'conflict' ? 'mismatch' :
+			return observed.kind === 'included' ? 'settles' : observed.kind === 'conflict' ? 'mismatch' :
 				observed.kind === 'error' ? 'error' : observed.kind === 'wait' ? 'wait' : 'none'
 		}
 		let found: 'mismatch' | 'none' = 'none'
@@ -2195,7 +2194,7 @@ export class TxManager {
 		return found
 	}
 
-	/** A CL original payment is trusted only when the signed journal raw binds every transaction field and its receipt is canonical and finalized. */
+	/** A CL original payment is trusted when the signed journal raw binds every transaction field and its receipt is canonical. */
 	private async observeClOriginal(ctx: ChainCtx, rec: TxRecord): Promise<ClOriginalObservation> {
 		const observed = await this.observeClOriginalRead(ctx, rec)
 		// Protocol 43 withdraw list: a chain-evidence conflict of our own withdrawal opens the line for a signed record only.
@@ -2205,7 +2204,7 @@ export class TxManager {
 		return observed
 	}
 
-	private async observeClOriginalRead(ctx: ChainCtx, rec: TxRecord, requireFinality = true): Promise<ClOriginalObservation> {
+	private async observeClOriginalRead(ctx: ChainCtx, rec: TxRecord): Promise<ClOriginalObservation> {
 		let signed: Transaction
 		try { signed = Transaction.from(rec.raw) } catch { return { kind: 'conflict' } }
 		if (signed.hash?.toLowerCase() !== rec.hash.toLowerCase() || !rec.hashes.some((hash) => hash.toLowerCase() === rec.hash.toLowerCase()) ||
@@ -2223,8 +2222,8 @@ export class TxManager {
 			return { kind: 'conflict', cause: receiptConflictCause(signed, receipt) }
 		}
 		try {
-			const [chainTx, finalized, canonical] = await Promise.all([
-				ctx.provider.getTransaction(rec.hash), requireFinality ? ctx.provider.getBlock('finalized') : Promise.resolve(null), ctx.provider.getBlock(receipt.blockNumber),
+			const [chainTx, canonical] = await Promise.all([
+				ctx.provider.getTransaction(rec.hash), ctx.provider.getBlock(receipt.blockNumber),
 			])
 			if (chainTx && (chainTx.hash.toLowerCase() !== signed.hash!.toLowerCase() ||
 				chainTx.from.toLowerCase() !== signed.from!.toLowerCase() || chainTx.chainId !== signed.chainId ||
@@ -2232,10 +2231,7 @@ export class TxManager {
 				chainTx.value !== signed.value || chainTx.data.toLowerCase() !== signed.data.toLowerCase())) return { kind: 'conflict', cause: chainConflictCause(signed, chainTx) }
 			if (!canonical) return { kind: 'wait' }
 			if (canonical.number !== receipt.blockNumber || typeof canonical.hash !== 'string' || canonical.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return { kind: 'conflict', cause: 'block_mismatch' }
-			if (!requireFinality) return { kind: 'included', hash: rec.hash, receipt }
-			if (!finalized || !Number.isSafeInteger(finalized.number)) return { kind: 'wait' }
-			if (receipt.blockNumber > finalized.number) return { kind: 'wait' }
-			return { kind: 'finalized', hash: rec.hash, receipt }
+			return { kind: 'included', hash: rec.hash, receipt }
 		} catch { return { kind: 'error' } }
 	}
 
@@ -2509,7 +2505,7 @@ export class TxManager {
 					terminalEvidence = await this.verifyFinalizedClCancellation(ctx, rec) ?? undefined
 					if (!terminalEvidence) return
 				} else {
-					const observed = await this.observeClOriginalRead(ctx, rec, false)
+					const observed = await this.observeClOriginalRead(ctx, rec)
 					if (observed.kind !== 'included' || !observed.receipt ||
 						(rec.status === 'mined' && observed.receipt.status !== 1) || (rec.status === 'reverted' && observed.receipt.status !== 0)) return
 					terminalEvidence = observed.receipt
@@ -2553,7 +2549,7 @@ export class TxManager {
 			let r: TransactionReceipt | null
 			let signedCandidate: {identity:ClObservedTransactionIdentity;matches:boolean}|undefined
 			if (withdrawCandidate) {
-				const observed = await this.observeClOriginalRead(ctx, rec, false)
+				const observed = await this.observeClOriginalRead(ctx, rec)
 				if (observed.kind === 'error') return
 				if (observed.kind === 'wait') {
 					await this.markStuckIfNonceTaken(ctx, rec)
@@ -2565,11 +2561,6 @@ export class TxManager {
 				}
 				if (observed.kind === 'none') continue
 				r = observed.receipt!
-				// A failed receipt is never a paid result and retains the finalized failure gate.
-				if (r.status === 0) {
-					const finalized = await ctx.provider.getBlock('finalized').catch(() => null)
-					if (!finalized || r.blockNumber > finalized.number) return
-				}
 			} else {
 				r = await ctx.provider.getTransactionReceipt(h)
 				if (!r) {
@@ -2617,39 +2608,14 @@ export class TxManager {
 			}
 			if (!r) continue
 			if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
-				if (r.status === 0) {
-					const finalized = await ctx.provider.getBlock('finalized')
-					if (!finalized || r.blockNumber > finalized.number) return
-				}
 				const canonical = await ctx.provider.getBlock(r.blockNumber)
 				if (canonical === null || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
 			}
 			if (rec.clReservation && r.status === 0 && !rec.clReservation.childId) {
-				const finalized = await ctx.provider.getBlock('finalized')
-				if (!finalized || r.blockNumber > finalized.number) return
 				const canonical = await ctx.provider.getBlock(r.blockNumber)
 				if (!canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
 			}
 			if (rec.clReservation && (r.status === 1 || rec.clReservation.childId)) {
-				if (r.status === 0) {
-					let finalized
-					try { finalized = await ctx.provider.getBlock('finalized') }
-					catch {
-						await stuckIfCandidate()
-						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','finalized_block_read_failed',null))
-						return
-					}
-					if (!finalized) {
-						await stuckIfCandidate()
-						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','finalized_block_unavailable',null))
-						return
-					}
-					if (r.blockNumber > finalized.number) {
-						await stuckIfCandidate()
-						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','receipt_not_finalized',null))
-						return
-					}
-				}
 				let canonical
 				try { canonical = await ctx.provider.getBlock(r.blockNumber) }
 				catch {
@@ -2892,8 +2858,8 @@ export class TxManager {
 
 	private async recoverStoppedClPayment(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
 		if (!this.clStop || !this.isClCancellationCandidate(rec)) return false
-		const observed = await this.observeClOriginalRead(ctx, rec, false)
-		if (observed.kind !== 'included' || !observed.receipt || (observed.receipt.status === 0 && !await this.isFinalizedClReceipt(ctx, observed.receipt))) return false
+		const observed = await this.observeClOriginalRead(ctx, rec)
+		if (observed.kind !== 'included' || !observed.receipt) return false
 		const result = await this.clStop.reconcileEffects([`tx:${rec.id}`, `cl-payment-replay:${rec.id}`], async () => observed)
 		if (result.kind === 'unknown') return false
 		if (rec.status === 'mined' || rec.status === 'reverted') await this.reconcileTerminalRecord(ctx, rec, observed.receipt)
@@ -2911,10 +2877,10 @@ export class TxManager {
 			`cl-cancel-sign:${rec.id}`,
 			`cl-cancel-broadcast:${rec.id}:${current.cancel.hash.toLowerCase()}`,
 		]
-		// Prefer the original payment if its exact signed transaction is now finalized. The
+		// Prefer the original payment if its exact signed transaction is now included. The
 		// same validated receipt is used both to reconcile old STOP intents and finish SQLite.
-		const original = await this.observeClOriginalRead(ctx, current, false)
-		if (original.kind === 'included' && original.receipt && (original.receipt.status === 1 || await this.isFinalizedClReceipt(ctx, original.receipt))) {
+		const original = await this.observeClOriginalRead(ctx, current)
+		if (original.kind === 'included' && original.receipt) {
 			const terminalStatus = original.receipt.status === 1 ? 'mined' : 'reverted'
 			if (TERMINAL_TX_STATUSES.has(current.status) && current.status !== terminalStatus) return false
 			const result = await this.clStop.reconcileEffects(keys, async () => original)
@@ -2933,13 +2899,6 @@ export class TxManager {
 		if (current.status === 'cancelled') await this.reconcileTerminalRecord(ctx, current, receipt)
 		else await this.finishClCancellation(current, receipt)
 		return true
-	}
-
-	private async isFinalizedClReceipt(ctx: ChainCtx, receipt: TransactionReceipt): Promise<boolean> {
-		try {
-			const finalized = await ctx.provider.getBlock('finalized')
-			return Boolean(finalized && receipt.blockNumber <= finalized.number)
-		} catch { return false }
 	}
 
 	private async finishObservedClOriginal(ctx: ChainCtx, rec: TxRecord, receipt: TransactionReceipt): Promise<void> {
@@ -2969,8 +2928,8 @@ export class TxManager {
 		if (rec.clReservation && (!this.clAdmission || !isGuardedClSettlement(rec.data))) return
 		if (this.records.get(rec.id) !== rec) return
 		this.verifyPreviousTransaction(rec)
-		const included = await this.observeClOriginalRead(ctx, rec, false)
-		if (included.kind === 'included' && included.receipt?.status === 1) {
+		const included = await this.observeClOriginalRead(ctx, rec)
+		if (included.kind === 'included' && included.receipt) {
 			await this.finishObservedClOriginal(ctx, rec, included.receipt)
 			return
 		}
@@ -2984,8 +2943,7 @@ export class TxManager {
 				this.alerter.send('critical', `cl-cancel-journal:${rec.id}`, 'CL cancellation does not match its wallet, nonce, or zero-value self-transfer; the record remains reserved')
 				return
 			}
-			const original = await this.observeClOriginalRead(ctx, rec, false)
-			if (original.kind === 'included' && original.receipt?.status === 0 && !await this.isFinalizedClReceipt(ctx, original.receipt)) return
+			const original = await this.observeClOriginalRead(ctx, rec)
 			if (original.kind === 'included' && original.receipt) {
 				await this.finishObservedClOriginal(ctx, rec, original.receipt)
 				return
@@ -3249,9 +3207,13 @@ export class TxManager {
 						receipt.status === (rec.status === 'reverted' ? 0 : 1)) {
 						let finalizedAndCanonical = observedReceipt !== undefined
 						if (!observedReceipt) {
-							const finalized = await ctx.provider.getBlock('finalized')
 							const canonical = await ctx.provider.getBlock(receipt.blockNumber)
-							finalizedAndCanonical = Boolean(finalized && receipt.blockNumber <= finalized.number && canonical?.number === receipt.blockNumber && canonical.hash === receipt.blockHash)
+							if ((rec.clReservation || this.isClCancellationCandidate(rec)) && rec.status !== 'cancelled') {
+								finalizedAndCanonical = Boolean(canonical?.number === receipt.blockNumber && canonical.hash === receipt.blockHash)
+							} else {
+								const finalized = await ctx.provider.getBlock('finalized')
+								finalizedAndCanonical = Boolean(finalized && receipt.blockNumber <= finalized.number && canonical?.number === receipt.blockNumber && canonical.hash === receipt.blockHash)
+							}
 						}
 						if (finalizedAndCanonical) {
 							const actualFee = receipt.gasUsed * receipt.gasPrice
@@ -3296,9 +3258,8 @@ export class TxManager {
 				const receipt = observedReceipt ?? await ctx.provider.getTransactionReceipt(rec.hash)
 				if (!receipt || !receiptPassesChecks(rec, rec.hash, receipt)) return
 				if (!observedReceipt) {
-					const finalized = await ctx.provider.getBlock('finalized')
 					const canonical = await ctx.provider.getBlock(receipt.blockNumber)
-					if (!finalized || receipt.blockNumber > finalized.number || canonical?.number !== receipt.blockNumber || canonical.hash !== receipt.blockHash) return
+					if (canonical?.number !== receipt.blockNumber || canonical.hash !== receipt.blockHash) return
 				}
 				if (rec.clReservation.childId) {
 					// The child's result goes only through the S4 row model (cl_request_rows), with the signed transaction as its evidence.

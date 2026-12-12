@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
-import { Transaction, Wallet } from 'ethers'
+import { FeeData, Transaction, Wallet } from 'ethers'
 import { AuditLog } from '../src/audit'
 import { ClAdmission, initializeClAdmission } from '../src/clAdmission'
 import { CL_SCOPE, ClScopeStop, type ScopeWork } from '../src/clScopeStop'
@@ -49,7 +49,7 @@ test('CL estimate uses the effective cap strictly: equal is eligible, only compl
 	const txm = manager(dir)
 	const provider = txm.provider(CHAIN)
 	const estimateClGas: EstimateClGas = txm.estimateClGas.bind(txm)
-	provider.getFeeData = async () => ({ gasPrice: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n } as Awaited<ReturnType<typeof provider.getFeeData>>)
+	provider.getFeeData = async () => new FeeData(1n, 1n, 1n)
 	provider.getBalance = async () => 10n ** 30n
 	const a = Wallet.createRandom().address
 	const b = Wallet.createRandom().address
@@ -88,7 +88,7 @@ test('CL wallet selection reserves every unmined gas upper bound plus the next t
 	const dir = dirFor(t)
 	const txm = manager(dir)
 	const provider = txm.provider(CHAIN)
-	provider.getFeeData = async () => ({ gasPrice: 2n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n } as Awaited<ReturnType<typeof provider.getFeeData>>)
+	provider.getFeeData = async () => new FeeData(2n, 2n, 1n)
 	provider.estimateGas = async () => 100_000n
 	let balance = 500_000n
 	provider.getBalance = async () => balance

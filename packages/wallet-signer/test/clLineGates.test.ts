@@ -37,6 +37,9 @@ type Internals = {
 	trackClCancellation(ctx: unknown, rec: TxRecord, work?: ScopeWork): Promise<void>
 	finishClCancellation(rec: TxRecord, receipt: unknown): Promise<void>
 	observeClOriginal(ctx: unknown, rec: TxRecord): Promise<{ kind: string; cause?: string }>
+	recheckClSettlementFault(ctx: unknown, rec: TxRecord): Promise<string>
+	recheckClWithdrawFault(ctx: unknown, rec: TxRecord): Promise<string>
+	recoverStoppedClPayment(ctx: unknown, rec: TxRecord): Promise<boolean>
 	openClS3Fault(rec: TxRecord): void
 	tick(): Promise<void>
 	trackAfterReceipt(ctx: unknown, rec: TxRecord, work?: ScopeWork): Promise<void>
@@ -107,6 +110,7 @@ function managerFixture(t: TestContext) {
 	const transactions = new Map<string, unknown>()
 	const broadcasts: string[] = []
 	let finalized = 100
+	let finalizedReads = 0
 	const fallbackFence = { withWork: async (_scope: unknown, run: (work: ScopeWork) => unknown) => run(passWork) }
 	const txm = new TxManager(chainConfig, keyring, audit as never, alerter as never, join(dir, 'journal'), 0, fallbackFence as never)
 	txm.setClAdmission(undefined, () => ({ recheck: async () => undefined, close: noop }), true)
@@ -117,7 +121,10 @@ function managerFixture(t: TestContext) {
 		getTransactionCount: async (_address: string, _tag: string) => 0,
 		getTransactionReceipt: async (hash: string) => receipts.get(hash.toLowerCase()) ?? null,
 		getTransaction: async (hash: string) => transactions.get(hash.toLowerCase()) ?? null,
-		getBlock: async (tag: string | number) => tag === 'finalized' ? { number: finalized, hash: BLOCK_HASH } : { number: Number(tag), hash: BLOCK_HASH },
+		getBlock: async (tag: string | number) => {
+			if (tag === 'finalized') { finalizedReads++; return { number: finalized, hash: BLOCK_HASH } }
+			return { number: Number(tag), hash: BLOCK_HASH }
+		},
 		broadcastTransaction: async (raw: string) => {
 			broadcasts.push(raw)
 			return { hash: Transaction.from(raw).hash! }
@@ -130,6 +137,8 @@ function managerFixture(t: TestContext) {
 		txm, wallet, receipts, broadcasts, gate, reopenedCount: () => reopened,
 		internals: txm as unknown as Internals,
 		signatures: () => signatures,
+		finalizedReads: () => finalizedReads,
+		setFinalized: (block: number) => { finalized = block },
 	}
 }
 
@@ -238,18 +247,64 @@ test('recheck: tick keeps a standing withdrawal conflict held, then releases it 
 	assert.equal(f.reopenedCount(), 1)
 })
 
-test('CL status=0 is not handed off before the reverted receipt reaches finalized', async (t) => {
+test('CL status=0 canonical inclusion is immediately recorded as reverted without finalized polling', async (t) => {
 	const f = managerFixture(t)
 	useOpenTestClScope(f.txm)
 	const request = makeWithdraw()
 	const rec = withdrawRecord(f.wallet, request.paymentKey, request.data)
-	const unfinalizedRevert = receipt(rec.hash, rec.from, rec.to, { status: 0, blockNumber: 200 })
+	f.setFinalized(100)
+	const includedRevert = receipt(rec.hash, rec.from, rec.to, { status: 0, blockNumber: 200 })
 	f.internals.records.set(rec.id, rec)
-	f.receipts.set(rec.hash.toLowerCase(), unfinalizedRevert)
+	f.receipts.set(rec.hash.toLowerCase(), includedRevert)
 	await f.internals.trackClCancellation(f.internals.chains.get(CHAIN), rec, passWork)
 	const persisted = f.internals.records.get(rec.id)!
-	assert.equal(persisted.status, 'sent', 'an unfinalized status=0 receipt remains pending, never paid')
-	assert.notEqual(persisted.clHandoffComplete, true, 'an unfinalized failure is not handed off')
+	assert.equal(persisted.status, 'reverted', 'an included status=0 receipt is terminal failure, never payment success')
+	assert.equal(persisted.clHandoffComplete, true)
+	assert.equal(f.finalizedReads(), 0)
+})
+
+test('CL settlement recheck proves canonical inclusion above finalized immediately', async (t) => {
+	const f = managerFixture(t)
+	const rec = withdrawRecord(f.wallet, 'k-recheck-included', makeWithdraw().data, {
+		clReservation: { client: CLIENT, paymentKey: 'k-recheck-included', fingerprint: 'fp' } as never,
+	})
+	const included = receipt(rec.hash, rec.from, rec.to, { blockNumber: 200 })
+	f.setFinalized(100)
+	f.internals.records.set(rec.id, rec)
+	f.receipts.set(rec.hash.toLowerCase(), included)
+	const internals = f.internals as unknown as {
+		reconcileTerminalRecord(ctx: unknown, saved: TxRecord, receipt?: ReceiptShape): Promise<void>
+		emitClObservation(observation: unknown): void
+	}
+	internals.reconcileTerminalRecord = async (_ctx, saved) => {
+		internals.emitClObservation({ status: 'proven', recordId: saved.id, originalHash: saved.hash, signedByProcess: true, transaction: { hash: saved.hash } })
+	}
+	assert.equal(await f.internals.recheckClSettlementFault(f.internals.chains.get(CHAIN), rec), 'proven')
+	assert.equal(f.finalizedReads(), 0)
+})
+
+test('CL withdrawal recheck proves canonical inclusion above finalized and releases the wallet', async (t) => {
+	const f = managerFixture(t)
+	const rec = withdrawRecord(f.wallet, 'k-withdraw-recheck-included', makeWithdraw().data)
+	f.setFinalized(100)
+	f.internals.records.set(rec.id, rec)
+	f.receipts.set(rec.hash.toLowerCase(), receipt(rec.hash, rec.from, rec.to, { blockNumber: 200 }))
+	assert.equal(await f.internals.recheckClWithdrawFault(f.internals.chains.get(CHAIN), rec), 'proven')
+	assert.equal(f.internals.records.get(rec.id)?.status, 'mined')
+	assert.equal(f.finalizedReads(), 0)
+})
+
+test('CL restart recovery finishes an included receipt above finalized immediately', async (t) => {
+	const f = managerFixture(t)
+	const rec = withdrawRecord(f.wallet, 'k-restart-recovery-included', makeWithdraw().data)
+	f.setFinalized(100)
+	f.internals.records.set(rec.id, rec)
+	f.receipts.set(rec.hash.toLowerCase(), receipt(rec.hash, rec.from, rec.to, { blockNumber: 200 }))
+	const internal = f.txm as unknown as { clStop: { reconcileEffects(keys: string[], observe: () => Promise<unknown>): Promise<{ kind: string }> } }
+	internal.clStop = { reconcileEffects: async (_keys, observe) => { await observe(); return { kind: 'reconciled' } } }
+	assert.equal(await f.internals.recoverStoppedClPayment(f.internals.chains.get(CHAIN), rec), true)
+	assert.equal(f.internals.records.get(rec.id)?.status, 'mined')
+	assert.equal(f.finalizedReads(), 0)
 })
 
 test('CL reserve caps unmined wallet slots at one regardless of policy max and preserves the advanced nonce cursor', async (t) => {
@@ -341,7 +396,7 @@ test('recheck: a settlement that stands keeps the line held, and a proven S4 obs
 	t.mock.timers.tick(61_000)
 	await f.internals.tick()
 	assert.equal(f.gate.isHeld(CL_PAYMENT_LINE), true, 'a settlement check that still conflicts keeps the line held')
-	stub.observeClOriginal = async () => ({ kind: 'finalized', receipt: receipt(rec.hash, rec.from, rec.to) })
+	stub.observeClOriginal = async () => ({ kind: 'included', receipt: receipt(rec.hash, rec.from, rec.to) })
 	stub.reconcileTerminalRecord = async (_ctx, saved) => {
 		stub.save({ ...saved, status: 'mined', updatedAt: new Date().toISOString() })
 		stub.emitClObservation({ status: 'proven', recordId: saved.id, originalHash: saved.hash, signedByProcess: true, transaction: { hash: saved.hash } })

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
-import { Interface, keccak256, AbiCoder, Transaction, Wallet } from 'ethers'
+import { Interface, keccak256, AbiCoder, FeeData, Transaction, Wallet } from 'ethers'
 import { ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, clSourceRows, initializeClAdmission } from '../src/clAdmission'
 
 const iface = new Interface([
@@ -163,7 +163,7 @@ test('estimation isolates one failed wallet and enforces the caller and policy c
 		const tooExpensive = '0x' + '15'.repeat(20)
 		const provider = txm.provider(224422)
 		const seen: string[] = []
-		provider.getFeeData = async () => ({ gasPrice: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n } as Awaited<ReturnType<typeof provider.getFeeData>>)
+		provider.getFeeData = async () => new FeeData(1n, 1n, 1n)
 		provider.getBalance = async () => 10n ** 30n
 		provider.estimateGas = async ({ from }) => {
 			seen.push(String(from))
