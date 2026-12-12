@@ -322,6 +322,41 @@ test('withdraw send-time readiness accepts a funded admin wallet without redeemA
 	assert.equal(cluster.status().parked, 0, 'the pre-sign readiness check does not park an eligible withdrawal wallet')
 })
 
+async function refuseWithdrawReadiness(t: TestContext, reason: 'journal' | 'canManage') {
+	const { svc, internals, members, raws, signatures } = await fixture(t, { wallets: true })
+	openStopForTest(internals)
+	const target = members[0]!
+	const pool = internals.clPool as unknown as {
+		journalAvailable: boolean
+		deps: { canManage(): boolean }
+		assessWithdrawWallets(): Promise<{ wallets: string[]; complete: boolean; version: number }>
+		noteFacts(address: string, facts: { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }): void
+	}
+	pool.noteFacts(target, { admin: true, redeemAdmin: false, balance: 10n ** 20n })
+	if (reason === 'journal') pool.journalAvailable = false
+	else pool.deps.canManage = () => false
+	let assessments = 0
+	const assess = pool.assessWithdrawWallets.bind(pool)
+	pool.assessWithdrawWallets = async () => { assessments++; return assess() }
+	const request = requestFor([rowAt(29), rowAt(30)])
+	await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
+	await sleep(500)
+	assert.equal(signatures.count, 0, 'a readiness refusal remains an unsent fault and opens no signature')
+	assert.equal(raws.length, 0, 'a readiness refusal never broadcasts')
+	assert.ok(assessments > 0, 'the withdraw send path evaluated the protected readiness gate')
+	return { assessments, signatures: signatures.count, broadcasts: raws.length }
+}
+
+test('3C: withdraw refuses without signing or broadcasting when the pool journal is unavailable', async (t) => {
+	const outcome = await refuseWithdrawReadiness(t, 'journal')
+	assert.deepEqual(outcome, { assessments: outcome.assessments, signatures: 0, broadcasts: 0 })
+})
+
+test('3C: withdraw refuses without signing or broadcasting when canManage is false', async (t) => {
+	const outcome = await refuseWithdrawReadiness(t, 'canManage')
+	assert.deepEqual(outcome, { assessments: outcome.assessments, signatures: 0, broadcasts: 0 })
+})
+
 function rowAt(i: number): ClWithdrawRow {
 	return { blockNumber: 500, withdrawalIndex: i, to: i % 2 === 0 ? POOL : PROJECT, amountWei: BigInt(i + 1) }
 }

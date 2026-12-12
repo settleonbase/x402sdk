@@ -615,11 +615,14 @@ test('real TxManager and FIFO cluster refresh a stale cancelled-wallet plan acro
  * lease and 150,000 from the first refresh inside the send. Each refresh replaces the live limits Map, so the lease that carried the
  * old Map reaches the key-use gate with a stale gasLimit. The only wallet stays the same, so only the gas snapshot changes.
  */
-async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options: { prior?: boolean } = {}) {
+async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options: {
+	prior?: boolean; priorStatus?: 'cancelled' | 'reverted'; controlled?: boolean; twoWallets?: boolean; atCeiling?: boolean
+} = {}) {
 	const { svc } = await service(t, { pool: false })
 	const internal = internalsOf(svc)
-	const [wallet] = internal.activeAddresses(ARRAY)
-	assert.ok(wallet)
+	const [wallet, alternate] = internal.activeAddresses(ARRAY)
+	assert.ok(wallet && alternate)
+	const eligibleWallets = options.twoWallets ? [wallet, alternate] : [wallet]
 	const paymentKey = `vdr-settle:0x${'31'.repeat(32)}`
 	const fingerprint = `0x${'42'.repeat(32)}`
 	const childId = `child:${'53'.repeat(16)}`
@@ -639,7 +642,7 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options:
 		id: `${CHAIN}:${wallet.toLowerCase()}:0`, client: CLIENT, array: ARRAY, chainId: CHAIN, from: wallet, to: CONTRACT, data,
 		value: '0', gasLimit: '200000', type: 2, maxFeePerGas: '4', maxPriorityFeePerGas: '1', nonce: 0,
 		hash: originalTx.hash!, hashes: [originalTx.hash!], raw: originalRaw, idempotencyKey: key,
-		status: 'cancelled', resends: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastSentAt: Date.now(),
+		status: options.priorStatus ?? 'cancelled', resends: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), lastSentAt: Date.now(),
 		clHandoffComplete: true, clReservation: reservation,
 		cancel: { hash: cancellation.hash!, raw: cancellationRaw, createdAt: new Date().toISOString(), lastSentAt: Date.now(),
 			gasLimit: '21000', type: 2, maxFeePerGas: '5', maxPriorityFeePerGas: '1' },
@@ -647,9 +650,9 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options:
 	if (options.prior !== false) (internal.txm as unknown as { save(record: unknown): void }).save(terminal)
 
 	const pool = {
-		assessWallets: async () => ({ wallets: [wallet], complete: true, version: 0 }),
+		assessWallets: async () => ({ wallets: eligibleWallets, complete: true, version: 0 }),
 		qualificationVersion: () => 0,
-		isEligibleAtVersion: (candidate: string, _lane: string, version: number) => version === 0 && candidate === wallet,
+		isEligibleAtVersion: (candidate: string, _lane: string, version: number) => version === 0 && eligibleWallets.includes(candidate),
 		stop: () => undefined,
 	}
 	let stopChecks = 0
@@ -658,6 +661,7 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options:
 		setClAdmission(ledger: unknown, open: (request: unknown) => unknown, protectedSettlements: boolean): void
 		provider(chain: number): Record<string, unknown>
 		estimateClGas(request: unknown, wallets: readonly string[]): Promise<unknown>
+		send(request: unknown): Promise<unknown>
 		clStop: { withWork(scope: unknown, run: (work: unknown) => unknown): Promise<unknown> }
 	}
 	const effectWork = { effect: (_key: string, run: () => unknown) => run() }
@@ -681,17 +685,31 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options:
 	let estimateCalls = 0
 	manager.estimateClGas = async (_request, wallets) => {
 		estimateCalls++
+		if (options.atCeiling) return { limits: new Map(), allOverCap: true, complete: true }
 		const value = estimateCalls === 1 ? 100_000n : 150_000n
-		return { limits: new Map(wallets.filter((candidate) => candidate === wallet).map((candidate) => [candidate, value])), allOverCap: false, complete: true }
+		return { limits: new Map(wallets.map((candidate) => [candidate, value])), allOverCap: false, complete: true }
 	}
 	const signedGas: bigint[] = []
+	let sentClGasLimits: ReadonlyMap<string, bigint> | undefined
+	if (options.controlled) manager.send = async (request) => {
+		sentClGasLimits = (request as { clGasLimits?: ReadonlyMap<string, bigint> }).clGasLimits
+		return { status: 'sent' }
+	}
 	const sign = internal.keyring.signTransaction.bind(internal.keyring)
 	internal.keyring.signTransaction = ((from: string, tx: Transaction) => {
 		signedGas.push(tx.gasLimit)
 		return sign(from, tx)
 	}) as Keyring['signTransaction']
-	const cluster = new WalletCluster({ completion: async () => undefined, parkMs: 0 })
-	cluster.addWallet(wallet)
+	const cluster = options.controlled
+		? ({ run: async (_key: string, callback: (wallet: string, lease: { occupy(): void }) => Promise<unknown>, accepts: (wallet: string) => boolean,
+			refresh: () => Promise<void>) => {
+			await refresh()
+			fifoAccepted = eligibleWallets.filter(accepts)
+			if (fifoAccepted.length) await callback(fifoAccepted[0]!, { occupy() {} })
+		} } as unknown as WalletCluster)
+		: new WalletCluster({ completion: async () => undefined, parkMs: 0 })
+	if (!options.controlled) cluster.addWallet(wallet)
+	let fifoAccepted: string[] = []
 	const mutable = svc as unknown as { clCluster: WalletCluster; clPool: unknown; openClStop: typeof openStop }
 	mutable.clCluster = cluster
 	mutable.clPool = pool
@@ -701,7 +719,8 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options:
 		gasLimit: 200_000n, maxGas: 200_000n, idempotencyKey: key, maxInflightPerKey: 1,
 		method: 'settleNodeRewardsGuarded', clReservation: reservation, skipSimulation: true,
 	}
-	const plan = { request, limits: new Map([[wallet, 100_000n]]), qualificationVersion: 0 }
+	const plan = { request, limits: new Map([[wallet, options.atCeiling ? 200_000n : 100_000n]]), qualificationVersion: 0,
+		...(options.atCeiling ? { atCeiling: true } : {}) }
 	const sender = internal as unknown as {
 		sendClChild(job: unknown, plan: { request: unknown; limits: ReadonlyMap<string, bigint>; qualificationVersion: number }): Promise<void>
 		sendClLegacyParent(reservation: unknown, plan: { request: unknown; limits: ReadonlyMap<string, bigint>; qualificationVersion: number }): Promise<void>
@@ -713,7 +732,8 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options:
 	const completed = Promise.race([sending.then(() => true, (error: unknown) => `rejected: ${(error as Error).message}`),
 		new Promise<string | boolean>((resolve) => setTimeout(() => resolve('timed out'), 1_000))])
 	const failure = sending.then(() => undefined, (error: unknown) => error)
-	return { completed, failure, signedGas, broadcasts, stopChecks: () => stopChecks, signingIntents: () => signingIntents }
+	return { completed, failure, signedGas, broadcasts, fifoAccepted: () => fifoAccepted, sentClGasLimits: () => sentClGasLimits,
+		wallet, alternate, stopChecks: () => stopChecks, signingIntents: () => signingIntents }
 }
 
 test('R8: a child send that spans a FIFO refresh signs the live leased limit and never reports NO_IDLE_KEY', async (t) => {
@@ -723,6 +743,23 @@ test('R8: a child send that spans a FIFO refresh signs the live leased limit and
 	assert.equal(outcome, true, 'R8: the FIFO child completes once the live leased limit is used')
 	assert.deepEqual(run.signedGas, [150_000n], 'R8: the signed gasLimit is the live leasedLimits value (150,000), not the lease-time plan.limits value (100,000)')
 	assert.equal(run.broadcasts.length, 1)
+})
+
+test('3A: legacy parent FIFO refresh keeps the prior wallet for reverted and excludes it for cancelled', async (t) => {
+	const reverted = await replacedGasRun(t, 'parent', { controlled: true, twoWallets: true, priorStatus: 'reverted' })
+	assert.equal(await reverted.completed, true)
+	assert.ok(reverted.fifoAccepted().includes(reverted.wallet), 'a reverted prior wallet remains eligible after refresh')
+	const cancelled = await replacedGasRun(t, 'parent', { controlled: true, twoWallets: true, priorStatus: 'cancelled' })
+	assert.equal(await cancelled.completed, true)
+	assert.equal(cancelled.fifoAccepted().includes(cancelled.wallet), false, 'a cancelled prior wallet stays excluded after refresh')
+	assert.ok(cancelled.fifoAccepted().includes(cancelled.alternate), 'the other eligible wallet remains available')
+})
+
+test('3B: single-row atCeiling FIFO refresh retains the ceiling and excludes a cancelled prior wallet', async (t) => {
+	const cancelled = await replacedGasRun(t, 'child', { controlled: true, twoWallets: true, atCeiling: true, priorStatus: 'cancelled' })
+	assert.equal(await cancelled.completed, true)
+	assert.deepEqual(cancelled.fifoAccepted(), [cancelled.alternate], 'the cancelled wallet is removed from the refreshed atCeiling plan')
+	assert.deepEqual([...cancelled.sentClGasLimits() ?? []], [[cancelled.alternate, 200_000n]])
 })
 
 test('R8: a legacy parent send that spans a FIFO refresh signs the live leased limit and never reports NO_IDLE_KEY', async (t) => {
