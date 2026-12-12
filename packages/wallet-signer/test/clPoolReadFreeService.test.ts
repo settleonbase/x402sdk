@@ -27,6 +27,7 @@ const CLIENT = 'vdr-payout'
 const PASSWORD = 'pool-read-service-password-123'
 const FULL = '0x3635c9adc5dea00000' // 1000 CNET: synthetic, no top-up for any wallet
 const redeemAdmins = new Interface(['function redeemAdmins(address) view returns (bool)'])
+const admins = new Interface(['function admins(address) view returns (bool)'])
 
 type Call = { method: string; params: unknown[] }
 type Pool = {
@@ -66,6 +67,7 @@ function answer(method: string, params: unknown[], redeemable: Set<string>): unk
 				const who = '0x' + data.slice(-40)
 				return redeemable.has(who.toLowerCase()) ? '0x' + '0'.repeat(63) + '1' : '0x' + '0'.repeat(64)
 			}
+			if (data.startsWith(admins.getFunction('admins')!.selector)) return '0x' + '0'.repeat(63) + '1'
 			return '0x'
 		}
 		case 'eth_getBlockByNumber':
@@ -223,8 +225,8 @@ async function fixture(t: TestContext) {
 function touches(calls: Call[], wallet: string) {
 	const lower = wallet.toLowerCase()
 	const balance = calls.filter((c) => c.method === 'eth_getBalance' && String(c.params[0]).toLowerCase() === lower).length
-	const role = calls.filter((c) => c.method === 'eth_call' && String((c.params[0] as { data?: string }).data ?? '').toLowerCase().endsWith(lower.slice(2))).length
-	return { balance, role }
+	const roleCalls = calls.filter((c) => c.method === 'eth_call' && String((c.params[0] as { data?: string }).data ?? '').toLowerCase().endsWith(lower.slice(2)))
+	return { balance, role:roleCalls.length, selectors:roleCalls.map((c) => String((c.params[0] as {data?:string}).data).slice(0,10)) }
 }
 
 test('service: after unlock records the role and Gas of each member, the eligible set is read-free', async (t) => {
@@ -232,7 +234,7 @@ test('service: after unlock records the role and Gas of each member, the eligibl
 	const [w1, w2, w3] = f.members as [string, string, string]
 	// Unlock is the event: wait until both redeemable members are admitted and the third member's role was read once.
 	assert.ok(await waitUntil(() => f.internals.clCluster!.hasMember(w1) && f.internals.clCluster!.hasMember(w2) && touches(f.calls, w3).role === 1, 5_000),
-		'unlock admits the redeemable members and reads the third role once')
+		`unlock admits the redeemable members and reads the third role once; observed ${JSON.stringify(touches(f.calls,w3))}`)
 	const pool = f.internals.clPool
 	const before = f.calls.length
 	const first = await pool.assessWallets()

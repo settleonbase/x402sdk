@@ -35,6 +35,7 @@ const PROJECT = '0x12621b7b90d2a8b1911eEA9B1755C78D7D213464'
 const OUTSIDE = '0x000000000000000000000000000000000000dead'
 const PASSWORD = 'withdraw-intake-service-password-123'
 const batch = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
+const poolRoles = new Interface(['function admins(address) view returns (bool)','function redeemAdmins(address) view returns (bool)'])
 const AUTH = {} as VerifiedClRequest
 const WORK = {} as ScopeWork
 
@@ -74,8 +75,13 @@ function answer(method: string, params: unknown[]): unknown {
 			return '0x3635c9adc5dea00000'
 		case 'eth_getTransactionCount':
 			return '0x0'
-		case 'eth_call':
+		case 'eth_call': {
+			const data = String((params[0] as {data?:string}).data ?? '')
+			if (data.slice(0,10) === poolRoles.getFunction('admins')!.selector || data.slice(0,10) === poolRoles.getFunction('redeemAdmins')!.selector) {
+				return `0x${'0'.repeat(63)}1`
+			}
 			return '0x'
+		}
 		case 'eth_estimateGas':
 			return '0x7a120'
 		case 'eth_sendRawTransaction':
@@ -248,6 +254,11 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 	internals.clCluster = internals.createClCluster(internals.clPool)
 	const members = internals.activeAddresses(ARRAY)
 	assert.equal(members.length, 2)
+	const pool = internals.clPool as unknown as {readAdmin(address:string):Promise<boolean>;noteBalance(address:string,balance:bigint):void}
+	for (const member of members) {
+		await pool.readAdmin(member)
+		pool.noteBalance(member,100n)
+	}
 	if (wallets) for (const member of members) internals.clCluster.addWallet(member)
 	worker = setInterval(() => internals.dispatchClJobs(), 500)
 	worker.unref()

@@ -207,8 +207,13 @@ export class ClReplenisher {
 				return
 			}
 			this.lastHydrationAt = this.now()
-			try { await this.deps.pool.rehydratePendingFacts?.() }
+			try { await this.deps.pool.rehydratePendingFacts?.(() => this.tryOpenIngress()) }
 			catch (error) { this.setState('waiting', `admin-read:${errorMessage(error)}`); return }
+			this.tryOpenIngress()
+			if (this.deps.pool.usableCount() >= this.deps.pool.config.minWallets) {
+				this.finishIfComplete()
+				return
+			}
 		}
 
 		if (this.deps.pmLockActive()) {

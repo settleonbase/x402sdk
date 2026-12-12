@@ -1172,6 +1172,7 @@ export class SignerService {
 		}
 		const known = this.clWithdrawQueued.get(seen)
 		if (known) {
+			if (this.state === 'unlocked' && !pool.withdrawWalletAssessment().complete) this.ensureClWithdrawAdminFacts(pool, cluster)
 			this.reassessCancelledWithdraws()
 			return sameRequest(known)
 		}
@@ -1182,7 +1183,10 @@ export class SignerService {
 		checkPersistentGasRefusal()
 		// The STOP check awaited, so duplicate and capacity are decided again on the synchronous path that queues the request.
 		const again = this.clWithdrawQueued.get(seen)
-		if (again) return sameRequest(again)
+		if (again) {
+			if (this.state === 'unlocked' && !pool.withdrawWalletAssessment().complete) this.ensureClWithdrawAdminFacts(pool, cluster)
+			return sameRequest(again)
+		}
 		// Protocol 49, reject_intake: a new withdrawal is refused while the payment line is held. The replays above were answered before this point.
 		if (!this.clLineGate.decide(CL_PAYMENT_LINE, 'intake').allow) throw denied('CL payment line is held; new intake is refused', { reason: 'line' })
 		if (this.clWithdrawPending >= CL_WITHDRAW_PENDING_MAX) throw new SignerError(ErrorCode.QUEUE_FULL, 'CL withdraw queue is full; retry the same key later')
@@ -1215,12 +1219,11 @@ export class SignerService {
 		let withdrawQualificationVersion: number | undefined
 		const acceptsWallet = (wallet: string): boolean => {
 			try {
-				// A first send or a pure revert retry keeps the pre-S3 cluster eligibility path; the stricter admin/balance completeness test
-				// is needed only before excluding or reusing the wallet after a terminal top-up cancellation.
-				if (!retryableTerminal || priorRecord?.status !== 'cancelled') return true
 				const eligible = pool.withdrawWalletAssessment()
 				withdrawQualificationVersion = eligible.version ?? pool.qualificationVersion()
 				if (!eligible.wallets.some((candidate) => candidate.toLowerCase() === wallet.toLowerCase())) return false
+				// Terminal cancellation keeps its existing alternative-wallet and same-wallet reuse rules.
+				if (!retryableTerminal || priorRecord?.status !== 'cancelled') return true
 				const alternatives = eligible.wallets.filter((candidate) => candidate.toLowerCase() !== priorRecord!.from.toLowerCase())
 				if (alternatives.length > 0) return wallet.toLowerCase() !== priorRecord!.from.toLowerCase()
 				if (eligible.complete && eligible.wallets.some((candidate) => candidate.toLowerCase() === priorRecord!.from.toLowerCase())) {
@@ -1433,7 +1436,7 @@ export class SignerService {
 			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: message } as never)
 		})
 		// An accepted withdrawal is an event: when unlocked, resolve unknown admin facts once so FIFO predicates distinguish false from unknown.
-		if (this.state === 'unlocked' && retryableTerminal && priorRecord?.status === 'cancelled') this.ensureClWithdrawAdminFacts(pool, cluster)
+		if (this.state === 'unlocked' && !pool.withdrawWalletAssessment().complete) this.ensureClWithdrawAdminFacts(pool, cluster)
 		this.reportQueuedWithdrawReadFault()
 		// A new signing request arriving is an event: held top-ups get one retry each. No timer is involved.
 		this.gasKeeper.retryClusterHolds()
@@ -1808,13 +1811,14 @@ export class SignerService {
 		})
 	}
 
-	/** Reassesses only already queued S3 cancellation retries on explicit readiness events; this is not a periodic sweep. */
+	/** Reassesses queued cancellation retries and hydrates unknown withdrawal facts only on explicit readiness events. */
 	private reassessCancelledWithdraws(): void {
 		const pool = this.clPool
 		const cluster = this.clCluster
 		if (!pool || !cluster || this.state !== 'unlocked') return
 		for (const [seen, entry] of this.clWithdrawQueued) {
 			if (entry.phase !== 'queued') continue
+			if (!pool.withdrawWalletAssessment().complete) this.ensureClWithdrawAdminFacts(pool, cluster)
 			const split = seen.indexOf('\n')
 			if (split < 0) continue
 			const client = seen.slice(0, split)
@@ -1829,6 +1833,7 @@ export class SignerService {
 		const pool = this.clPool
 		const cluster = this.clCluster
 		if (!pool || !cluster) return
+		if (pool.hasInFlightAdminRead()) return
 		for (const entry of this.clWithdrawQueued.values()) {
 			if (entry.phase !== 'queued') continue
 			void pool.assessWithdrawWallets().then(() => undefined).catch((error: unknown) => {
@@ -1836,7 +1841,7 @@ export class SignerService {
 				const data = error.data && typeof error.data === 'object' ? error.data as Record<string,unknown> : {}
 				if (data.clLastFailure !== true || data.clFailureKind !== 'O1') return
 				const delivered = new SignerError(error.code,error.message,{ ...data,clPreLeaseReadFailure:true })
-				cluster.failQueued(entry.paymentKey,delivered)
+				cluster.failQueued?.(entry.paymentKey,delivered)
 			})
 		}
 	}
@@ -1889,6 +1894,7 @@ export class SignerService {
 			}).finally(() => {
 				this.clWithdrawAdminReads.delete(key)
 				cluster.wake()
+				this.reportQueuedWithdrawReadFault()
 			})
 		}
 	}

@@ -1561,6 +1561,31 @@ async function serviceFixture(t: TestContext, onAlert: (level: string, code: str
 	const ingress = { isListening: () => true }
 	const alerter = { send: (level: string, code: string, message: string) => onAlert(level, code, message) } as unknown as Alerter
 	svc = new SignerService(loadConfig(join(dir, 'config.json')), alerter, ingress as never)
+	const testPoolRoles = new Interface(['function admins(address) view returns (bool)','function redeemAdmins(address) view returns (bool)'])
+	const provider = (svc as unknown as ServiceInternals).txm.provider(CHAIN) as unknown as { send(method:string,params:unknown[]):Promise<unknown> }
+	provider.send = async (method,params) => {
+		if (method === 'eth_chainId') return `0x${CHAIN.toString(16)}`
+		if (method === 'eth_getBalance') return '0x100'
+		if (method === 'eth_call') {
+			const call = testPoolRoles.parseTransaction({data:String((params[0] as {data:string}).data)})
+			if (call) return `0x${'0'.repeat(63)}1`
+			return '0x'
+		}
+		throw new Error(`unexpected RPC method ${method}`)
+	}
+	const originalUnlock = svc.unlock.bind(svc)
+	;(svc as unknown as {unlock(password:string):Promise<void>}).unlock = async (unlockPassword) => {
+		await originalUnlock(unlockPassword)
+		const pool = (svc as unknown as ServiceInternals).clPool
+		for (const address of pool.activeAddresses()) {
+			try {
+				const redeem = await pool.isRedeemAdmin(address)
+				if (!redeem) continue
+				pool.noteBalance(address, await (svc as unknown as ServiceInternals).txm.provider(CHAIN).getBalance(address))
+				await pool.readAdmin(address)
+			} catch { /* fixture read errors remain unknown for the test under construction */ }
+		}
+	}
 	return { svc, dir, password }
 }
 
@@ -1577,12 +1602,21 @@ type ServiceInternals = {
 		assessWallets(): Promise<{ wallets: string[]; complete: boolean }>
 		assessWithdrawWallets(): Promise<{ wallets: string[]; complete: boolean }>
 		withdrawWalletAssessment(): { wallets: string[]; complete: boolean }
+		qualificationVersion(): number
+		activeAddresses(): string[]
+		isRedeemAdmin(address:string):Promise<boolean>
+		readAdmin(address:string):Promise<boolean>
+		noteBalance(address:string,balance:bigint):void
+	clearQualificationCache():void
+		hasInFlightAdminRead(): boolean
+		walletFactDiagnostics(): { address: string; unknown: string[]; failures: string[] }[]
 		matches(...args: unknown[]): boolean
 	}
 	gasKeeper: { readClusterBalance(address:string):Promise<bigint> }
 	clWalletCompletion(wallet:string):Promise<void>
 	admitClusterWallet(pool:unknown,cluster:unknown,wallet:string):Promise<void>
-	clCluster: { run(key: string, run: (wallet: string, lease: never) => Promise<unknown>, accepts?: (wallet: string) => boolean): Promise<unknown>; wake?(): void }
+	clCluster: { run(key: string, run: (wallet: string, lease: never) => Promise<unknown>, accepts?: (wallet: string) => boolean): Promise<unknown>; wake?(): void; addWallet?(wallet:string):boolean; hasMember?(wallet:string):boolean; failQueued?(key:string,error:unknown):boolean }
+	clWithdrawPending: number
 	clStop: { withWork(scope: unknown, run: (work: ScopeWork | null) => Promise<unknown>): Promise<unknown>; hasIntent(key: string): boolean }
 	ensureClWithdrawAdminFacts(pool: unknown, cluster: unknown): void
 	sendClChild(job: unknown, plan: { request: SendRequest; limits: ReadonlyMap<string, bigint> }): Promise<void>
@@ -2737,6 +2771,7 @@ test('required role and admission-balance read faults reach the blocking accepte
 		internal.clPool.assessWithdrawWallets = async () => { throw new SignerError(ErrorCode.UPSTREAM,reason,{
 			clLastFailure:true,clFailureKind:'O1',clFailureStage:stage,wallet:other,
 		}) }
+		internal.clPool.withdrawWalletAssessment = () => ({ wallets:[leased],complete:false,version:internal.clPool.qualificationVersion() })
 		const accepted = await svc.acceptClWithdraw(CLIENT,{ keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:withdraw.data,value:'0',idempotencyKey:withdraw.paymentKey,
 			clWithdrawRows:[withdraw.row],admissionVersion:CL_WITHDRAW_VERSION } as never,{} as unknown as VerifiedClRequest,passWork)
 		assert.equal(accepted.status,'ACCEPTED')
@@ -2749,6 +2784,7 @@ test('required role and admission-balance read faults reach the blocking accepte
 		assert.equal(internal.clWithdrawQueued.has(CLIENT + '\n' + withdraw.paymentKey),false)
 	}
 	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[other],complete:false })
+	internal.clPool.withdrawWalletAssessment = () => ({ wallets:[other],complete:false,version:internal.clPool.qualificationVersion() })
 	leasedWallet = other
 	const partial = makeWithdraw()
 	const acceptedPartial = await svc.acceptClWithdraw(CLIENT,{ keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:partial.data,value:'0',idempotencyKey:partial.paymentKey,
@@ -2846,11 +2882,23 @@ test('a pool O1 kind without its required last-failure marker is not reported as
 	assert.equal('refusal' in proof,false)
 })
 
-test('an unleased accepted withdrawal reports a required pool read fault, while a usable partial pool still sends', async (t) => {
+test('P3: bounded RPC admin-read failure reports O1 while a usable partial pool still sends', async (t) => {
 	const {svc,password} = await serviceFixture(t)
 	const internal = svc as unknown as ServiceInternals
 	useOpenTestClScope(internal.txm)
-	const pool = internal.clPool as unknown as {noteRequiredReadFailure(address:string,stage:'admin-role-read'|'admission-balance-read'):void}
+	const provider = internal.txm.provider(CHAIN) as unknown as { send(method:string,params:unknown[]):Promise<unknown> }
+	const roles = new Interface(['function redeemAdmins(address) view returns (bool)','function admins(address) view returns (bool)'])
+	let adminReadSucceeds = false
+	provider.send = async (method,params) => {
+		if (method === 'eth_chainId') return `0x${CHAIN.toString(16)}`
+		if (method === 'eth_getBalance') return '0x100'
+		if (method === 'eth_call') {
+			const data = String((params[0] as {data:string}).data)
+			if (data.slice(0,10) === roles.getFunction('redeemAdmins')!.selector) return `0x${'0'.repeat(63)}1`
+			return adminReadSucceeds ? `0x${'0'.repeat(63)}1` : '0x' // real admins(address) RPC response fails canonical-boolean decoding
+		}
+		throw new Error(`unexpected RPC method ${method}`)
+	}
 	await svc.unlock(password)
 	const wallet = [...internal.registrySet()].find((address) => internal.keyring.info(address)?.array === ARRAY)!
 	internal.clPolicyShape = () => ({guarded:true,batch:true})
@@ -2859,14 +2907,15 @@ test('an unleased accepted withdrawal reports a required pool read fault, while 
 	internal.openClStop = () => ({recheck:async () => undefined,close:noop})
 	const cluster = new WalletCluster({completion:async () => undefined,priceBackoffMs:0,random:() => 0})
 	internal.clCluster = cluster as unknown as ServiceInternals['clCluster']
+	for (let i=0;i<30 && (internal.clPool.hasInFlightAdminRead() || !internal.clPool.walletFactDiagnostics().some((row) => row.failures.includes('admin-role-read')));i++) await new Promise((resolve) => setImmediate(resolve))
 	const sends:string[] = []
 	;(internal.txm as unknown as {send(request:SendRequest):Promise<unknown>}).send = async (request) => { sends.push(request.idempotencyKey!); return {} }
 	const blocked = makeWithdraw()
+	const started = performance.now()
 	await svc.acceptClWithdraw(CLIENT,{keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:blocked.data,value:'0',idempotencyKey:blocked.paymentKey,
 		clWithdrawRows:[blocked.row],admissionVersion:CL_WITHDRAW_VERSION} as never,{} as unknown as VerifiedClRequest,passWork)
+	assert.ok(performance.now() - started <= 5_000,'bounded admin read failures resolve the queued O1 outcome within the five-second per-read deadline')
 	assert.deepEqual(cluster.pendingKeys(),[blocked.paymentKey],'the request is already accepted but cannot yet lease a wallet')
-	pool.noteRequiredReadFailure(wallet,'admin-role-read')
-	;(svc as unknown as {reportQueuedWithdrawReadFault():void}).reportQueuedWithdrawReadFault()
 	for (let i=0;i<20 && internal.clWithdrawQueued.has(CLIENT+'\n'+blocked.paymentKey);i++) await new Promise((resolve) => setImmediate(resolve))
 	assert.deepEqual(cluster.pendingKeys(),[],'the actual required role-read failure removes only the never-leased request from the FIFO')
 	assert.equal(sends.length,0,'no wallet lease or send callback occurred before the O1 proof')
@@ -2876,6 +2925,7 @@ test('an unleased accepted withdrawal reports a required pool read fault, while 
 	assert.equal('hash' in (failed.lastFailure ?? {}),false)
 	assert.equal(failed.refusal,undefined,'the read failure is O1, not an ordinary refusal')
 
+	adminReadSucceeds = true
 	const partial = makeWithdraw(Wallet.createRandom().address,2)
 	internal.clPool.assessWithdrawWallets = async () => ({wallets:[wallet],complete:false,readFailures:[{wallet:Wallet.createRandom().address,stage:'admin-role-read'}]})
 	cluster.addWallet(wallet)
@@ -2885,6 +2935,115 @@ test('an unleased accepted withdrawal reports a required pool read fault, while 
 	assert.deepEqual(sends,[partial.paymentKey],'a usable wallet is sent even when another candidate read failed')
 	assert.equal('lastFailure' in (withdrawProof(svc,CLIENT,{paymentKey:partial.paymentKey},true) as object),false,
 		'a partial candidate read does not become O1 when a usable wallet sends')
+})
+
+test('P1: an eligible wallet leases immediately while an unknown wallet stays excluded', async (t) => {
+	const {svc,password} = await serviceFixture(t)
+	await svc.unlock(password)
+	const internal = svc as unknown as ServiceInternals
+	useOpenTestClScope(internal.txm)
+	const [eligible,unknown] = internal.activeAddresses(ARRAY)
+	assert.ok(eligible && unknown)
+	internal.clPolicyShape = () => ({guarded:true,batch:true})
+	internal.clPool.matches = () => true
+	internal.clPool.withdrawWalletAssessment = () => ({wallets:[eligible],complete:true})
+	internal.clPool.assessWithdrawWallets = async () => ({wallets:[eligible],complete:true})
+	internal.policy.checkCall = () => ({maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{maxInflightPerKey:1}})
+	internal.openClStop = () => ({recheck:async () => undefined,close:noop})
+	let accepts:((wallet:string)=>boolean)|undefined
+	internal.clCluster = {run:(_key:string,_run:(wallet:string,lease:never)=>Promise<unknown>,predicate?:(wallet:string)=>boolean) => { accepts=predicate; return new Promise(() => undefined) },wake:noop} as unknown as ServiceInternals['clCluster']
+	const withdraw = makeWithdraw()
+	const started = performance.now()
+	await svc.acceptClWithdraw(CLIENT,{keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:withdraw.data,value:'0',idempotencyKey:withdraw.paymentKey,
+		clWithdrawRows:[withdraw.row],admissionVersion:CL_WITHDRAW_VERSION} as never,{} as unknown as VerifiedClRequest,passWork)
+	assert.ok(performance.now() - started < 1_000,'known eligible capacity does not wait for unknown pool facts')
+	assert.equal(accepts?.(eligible),true)
+	assert.equal(accepts?.(unknown),false,'an unknown wallet cannot be leased')
+})
+
+test('P2: one successful on-demand admin read sends while another read remains hung', async (t) => {
+	const {svc,password} = await serviceFixture(t)
+	useOpenTestClScope((svc as unknown as ServiceInternals).txm)
+	await svc.unlock(password)
+	const internal = svc as unknown as ServiceInternals
+	for (let i=0;i<30 && internal.clPool.hasInFlightAdminRead();i++) await new Promise((resolve) => setImmediate(resolve))
+	const [first,second] = internal.clPool.activeAddresses()
+	assert.ok(first && second)
+	internal.clPool.clearQualificationCache()
+	const provider = internal.txm.provider(CHAIN) as unknown as { send(method:string,params:unknown[]):Promise<unknown> }
+	const roles = new Interface(['function admins(address) view returns (bool)'])
+	provider.send = async (method,params) => {
+		if (method === 'eth_chainId') return `0x${CHAIN.toString(16)}`
+		if (method === 'eth_call') {
+			const decoded = roles.parseTransaction({data:String((params[0] as {data:string}).data)})!
+			return String(decoded.args[0]).toLowerCase() === first.toLowerCase() ? `0x${'0'.repeat(63)}1` : new Promise(() => undefined)
+		}
+		throw new Error(`unexpected RPC method ${method}`)
+	}
+	internal.clPolicyShape = () => ({guarded:true,batch:true})
+	internal.clPool.matches = () => true
+	internal.policy.checkCall = () => ({maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{maxInflightPerKey:1}})
+	internal.openClStop = () => ({recheck:async () => undefined,close:noop})
+	const cluster = new WalletCluster({completion:async () => undefined,priceBackoffMs:0,random:() => 0})
+	internal.clCluster = cluster as unknown as ServiceInternals['clCluster']
+	internal.admitClusterWallet = async (_pool,_cluster,wallet) => { internal.clPool.noteBalance(wallet,100n); cluster.addWallet(wallet) }
+	const sent:string[] = []
+	;(internal.txm as unknown as {send(request:SendRequest):Promise<unknown>}).send = async (request) => { sent.push(request.idempotencyKey!); return {} }
+	const withdraw = makeWithdraw()
+	await svc.acceptClWithdraw(CLIENT,{keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:withdraw.data,value:'0',idempotencyKey:withdraw.paymentKey,
+		clWithdrawRows:[withdraw.row],admissionVersion:CL_WITHDRAW_VERSION} as never,{} as unknown as VerifiedClRequest,passWork)
+	for (let i=0;i<30 && !sent.includes(withdraw.paymentKey);i++) await new Promise((resolve) => setImmediate(resolve))
+	assert.deepEqual(sent,[withdraw.paymentKey],'the first successful read admits and sends without waiting for the hung wallet')
+	assert.equal(internal.clPool.hasInFlightAdminRead(),true,'the second physical read remains tracked after the send')
+})
+
+test('P4: same-key queued replay counts once and failQueued releases exactly one pending slot', async (t) => {
+	const {svc,password} = await serviceFixture(t)
+	const internal = svc as unknown as ServiceInternals
+	useOpenTestClScope(internal.txm)
+	await svc.unlock(password)
+	for (let i=0;i<30 && internal.clPool.hasInFlightAdminRead();i++) await new Promise((resolve) => setImmediate(resolve))
+	internal.clPool.clearQualificationCache()
+	const provider = internal.txm.provider(CHAIN) as unknown as { send(method:string,params:unknown[]):Promise<unknown> }
+	provider.send = async (method) => {
+		if (method === 'eth_chainId') return `0x${CHAIN.toString(16)}`
+		if (method === 'eth_call') return new Promise(() => undefined)
+		throw new Error(`unexpected RPC method ${method}`)
+	}
+	internal.clPolicyShape = () => ({guarded:true,batch:true})
+	internal.clPool.matches = () => true
+	internal.policy.checkCall = () => ({maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{maxInflightPerKey:1}})
+	internal.openClStop = () => ({recheck:async () => undefined,close:noop})
+	const cluster = new WalletCluster({completion:async () => undefined,priceBackoffMs:0,random:() => 0})
+	internal.clCluster = cluster as unknown as ServiceInternals['clCluster']
+	const withdraw = makeWithdraw()
+	const request = {keyArray:ARRAY,chainId:CHAIN,to:CL_WITHDRAW_TARGET,data:withdraw.data,value:'0',idempotencyKey:withdraw.paymentKey,
+		clWithdrawRows:[withdraw.row],admissionVersion:CL_WITHDRAW_VERSION} as never
+	const auth = {} as unknown as VerifiedClRequest
+	await svc.acceptClWithdraw(CLIENT,request,auth,passWork)
+	assert.equal(internal.clWithdrawPending,1)
+	await svc.acceptClWithdraw(CLIENT,request,auth,passWork)
+	assert.equal(internal.clWithdrawPending,1,'same-key replay did not increment the pending count')
+	assert.equal(cluster.failQueued(withdraw.paymentKey,new SignerError(ErrorCode.UPSTREAM,'synthetic queue close')),true)
+	for (let i=0;i<30 && Number((internal as unknown as {clWithdrawPending:number}).clWithdrawPending) !== 0;i++) await new Promise((resolve) => setImmediate(resolve))
+	assert.equal(Number((internal as unknown as {clWithdrawPending:number}).clWithdrawPending),0,'failQueued decremented the one pending slot')
+})
+
+test('乙-纯 compatibility: pool and local service readiness preserve legacy key sets when facts are known', async (t) => {
+	const {svc,password} = await serviceFixture(t)
+	await svc.unlock(password)
+	const internal = svc as unknown as ServiceInternals & {clPool:ServiceInternals['clPool'] & {readiness():unknown;walletFactDiagnostics():{unknown:string[]}[]}}
+	const pool = internal.clPool.readiness() as {wallets:{address:string;balance:string;roles:{admin:boolean;redeemAdmin:boolean}}[]}
+	const service = svc.clReadinessStatus() as {wallets:{address:string;balance:string;roles:{admin:boolean;redeemAdmin:boolean}}[];[key:string]:unknown}
+	assert.ok(internal.clPool.walletFactDiagnostics().every((row) => row.unknown.length === 0),'fixture read events establish all facts')
+	for (const row of pool.wallets) assert.deepEqual(Object.keys(row).sort(),['address','balance','roles'])
+	for (const row of service.wallets) assert.deepEqual(Object.keys(row).sort(),['address','balance','roles'])
+	const output = { pool, service, poolTopLevelKeys:Object.keys(pool).sort(), serviceTopLevelKeys:Object.keys(service).sort(),
+		poolWalletKeys:[...new Set(pool.wallets.map((row) => Object.keys(row).sort().join(',')))],
+		serviceWalletKeys:[...new Set(service.wallets.map((row) => Object.keys(row).sort().join(',')))],
+		pendingCompatibility:{poolWalletCount:pool.wallets.length,serviceWalletCount:service.wallets.length,serviceHasReplenish:Object.hasOwn(service,'replenish')} }
+	const outputPath = process.env.P155_READINESS_C3C_OUTPUT
+	if (outputPath) writeFileSync(outputPath,JSON.stringify(output,null,2)+'\n',{mode:0o600})
 })
 
 test('a leased request that meets STOP before send waits at the FIFO head without failure or shrink proof', async (t) => {
@@ -3055,6 +3214,7 @@ test('real FIFO holds a durable gas-refusal request behind STOP without a signat
 	internal.clPolicyShape = () => ({ guarded:true,batch:true })
 	internal.clPool.matches = () => true
 	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[wallet],complete:true })
+	internal.clPool.withdrawWalletAssessment = () => ({ wallets:[wallet],complete:true,version:internal.clPool.qualificationVersion() })
 	internal.policy.checkCall = () => ({ maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{ maxInflightPerKey:1 } })
 	let stopOpeningRefusal = false
 	let injectStopOnce = true
@@ -3412,6 +3572,7 @@ test('terminal O1 failure removes the signing entry and remains a distinct trust
 	internal.clPolicyShape = () => ({ guarded:true,batch:true })
 	internal.clPool.matches = () => true
 	internal.clPool.assessWithdrawWallets = async () => ({ wallets:[wallet],complete:true })
+	internal.clPool.withdrawWalletAssessment = () => ({ wallets:[wallet],complete:true,version:internal.clPool.qualificationVersion() })
 	internal.policy.checkCall = () => ({ maxGas:'100000',method:'cl.withdrawNativeBatch',args:[],grant:{ maxInflightPerKey:1 } })
 	internal.openClStop = () => ({ recheck:async () => undefined,close:noop })
 	const manager = internal.txm as unknown as { send(request:SendRequest):Promise<unknown> }
