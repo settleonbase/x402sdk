@@ -836,33 +836,41 @@ export class TxManager {
 		if (nextGasPrice === null || nextGasPrice === undefined || nextGasPrice <= 0n) {
 			throw new SignerError(ErrorCode.UPSTREAM, 'CL gas reserve cannot be assessed without a valid fee quote')
 		}
-		const observations = await Promise.allSettled(candidates.map(async (from) => {
+		const observations = await Promise.all(candidates.map(async (from) => {
+			try {
 			const estimate = await provider.estimateGas({ from, to: request.to, data: request.data, value: request.value, chainId: request.chainId })
 			if (estimate <= 0n) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet estimate is invalid')
 			const address = getAddress(from)
 			const limit = (estimate * 120n) / 100n + 50_000n
 			const balance = await provider.getBalance(address)
 			if (balance < this.unminedGasReserve(request.chainId, address) + limit * nextGasPrice + request.value) {
-				throw new SignerError(ErrorCode.RATE_LIMITED, 'CL wallet lacks cumulative gas reserve for unmined transactions and the next transaction')
+				return { kind: 'reserve-limited' as const }
 			}
-			return [address, limit] as const
+			return { kind: 'estimated' as const, address, limit }
+			} catch (error) { return { kind: 'failed' as const, error } }
 		}))
 		const eligible = new Map<string, bigint>()
 		const failures: string[] = []
 		let allSuccessful = candidates.length > 0
+		let reserveLimited = false
 		for (const observation of observations) {
-			if (observation.status !== 'fulfilled') {
+			if (observation.kind === 'failed') {
 				allSuccessful = false
-				failures.push(errorMessage(observation.reason))
+				failures.push(errorMessage(observation.error))
 				continue
 			}
-			const [from, limit] = observation.value
+			if (observation.kind === 'reserve-limited') {
+				allSuccessful = false
+				reserveLimited = true
+				continue
+			}
+			const { address: from, limit } = observation
 			if (limit <= ceiling) eligible.set(from, limit)
 		}
 		return {
 			limits: eligible,
-			allOverCap: allSuccessful && observations.length > 0 && observations.every((observation) => observation.status === 'fulfilled' && observation.value[1] > ceiling),
-			complete: observations.every((observation) => observation.status === 'fulfilled'),
+			allOverCap: allSuccessful && observations.length > 0 && observations.every((observation) => observation.kind === 'estimated' && observation.limit > ceiling),
+			complete: observations.every((observation) => observation.kind === 'estimated') && !reserveLimited,
 			allEstimateFailed: candidates.length > 0 && failures.length === candidates.length,
 			...(failures.length ? { failureReason: failures.join('; ').slice(0, 200), failedCandidates:failures.length } : {}),
 		}
@@ -3794,6 +3802,9 @@ export class TxManager {
 				const st = this.state(rec.chainId, rec.from)
 				// Preserve the pre-S3 non-CL rule: only sent rows occupy an in-flight slot.
 				if (rec.status === 'sent' || clRecord || rec.clHandoffComplete === false) st.inflight.add(rec.id)
+			}
+			if (rec.status === 'sent' || rec.status === 'stuck' || rec.status === 'mined' || rec.status === 'reverted' || rec.status === 'cancelled' || rec.clHandoffComplete === false) {
+				const st = this.state(rec.chainId, rec.from)
 				const floor = rec.nonce + 1
 				if (floor > st.floor) st.floor = floor
 			}

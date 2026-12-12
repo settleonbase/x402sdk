@@ -1287,7 +1287,7 @@ export class SignerService {
 					}
 					let readiness: { wallets:string[]; complete:boolean; readFailures?: { wallet:string; stage:string }[] } | undefined
 					let readinessError: unknown
-					try { readiness = this.clPool!.withdrawWalletAssessment() }
+					try { readiness = await this.clPool!.assessWithdrawWallets() }
 					catch (error) { readinessError = error }
 					try { await this.recheckStop(sendStop) }
 					catch (error) {
@@ -1298,11 +1298,9 @@ export class SignerService {
 					if (readinessError !== undefined) {
 						const data = readinessError instanceof SignerError && readinessError.data && typeof readinessError.data === 'object'
 							? readinessError.data as Record<string,unknown> : {}
-						if (data.clLastFailure === true && data.clFailureKind === 'O1') {
-							const delivered = new SignerError(readinessError instanceof SignerError ? readinessError.code : ErrorCode.UPSTREAM,
-								(readinessError as Error).message,{ ...data,wallet })
-							throw this.confirmedUnsentError(delivered,wallet,lease,'pre-sign-fault')
-						}
+						const delivered = new SignerError(readinessError instanceof SignerError ? readinessError.code : ErrorCode.UPSTREAM,
+							(readinessError as Error).message,{ ...data,clLastFailure:true,clFailureKind:'O1',wallet })
+						throw this.confirmedUnsentError(delivered,wallet,lease,'pre-sign-fault')
 					}
 					if (readiness && readiness.wallets.length > 0 && !readiness.wallets.some((candidate) => candidate.toLowerCase() === wallet.toLowerCase())) {
 						throw new SignerError(ErrorCode.NO_IDLE_KEY,'leased CL wallet is not currently eligible; wait on the original withdrawal key',{ preSignWallet:wallet })
@@ -2212,7 +2210,9 @@ export class SignerService {
 				currentVersion = eligible.version ?? this.clPool!.qualificationVersion()
 			}
 			qualificationVersion = currentVersion
-			const alternatives = new Map([...estimated.limits].filter(([wallet]) => wallet.toLowerCase() !== prior!.from.toLowerCase()))
+			const alternatives = new Map(prior?.status === 'cancelled'
+				? [...estimated.limits].filter(([wallet]) => wallet.toLowerCase() !== prior.from.toLowerCase())
+				: [...estimated.limits])
 			if (alternatives.size) currentLimits = alternatives
 			else if (eligible.complete && estimated.complete && estimated.limits.has(prior!.from)) currentLimits = new Map([[prior!.from,estimated.limits.get(prior!.from)!]])
 			else currentLimits = new Map()
@@ -2364,13 +2364,17 @@ export class SignerService {
 				currentVersion = eligible.version ?? this.clPool!.qualificationVersion()
 			}
 			qualificationVersion = currentVersion
-			if (prior?.status !== 'cancelled') {
-				currentLimits = new Map(estimated.limits)
-				return
-			}
-			const alternatives = new Map([...estimated.limits].filter(([candidate]) => candidate.toLowerCase() !== prior.from.toLowerCase()))
+			const alternatives = new Map(prior?.status === 'cancelled'
+				? [...estimated.limits].filter(([candidate]) => candidate.toLowerCase() !== prior.from.toLowerCase())
+				: [...estimated.limits])
+			const ceiling = plan.request.maxGas !== undefined && plan.request.maxGas < plan.request.gasLimit!
+				? plan.request.maxGas : plan.request.gasLimit!
 			if (alternatives.size > 0) currentLimits = alternatives
-			else if (eligible.complete && estimated.complete && estimated.limits.has(prior.from)) {
+			else if (plan.atCeiling && eligible.complete && eligible.wallets.length > 0 && estimated.allOverCap) {
+				const ceilingWallets = prior?.status === 'cancelled'
+					? eligible.wallets.filter((candidate) => candidate.toLowerCase() !== prior.from.toLowerCase()) : eligible.wallets
+				currentLimits = new Map(ceilingWallets.map((candidate) => [getAddress(candidate), ceiling]))
+			} else if (prior?.status === 'cancelled' && eligible.complete && estimated.complete && estimated.limits.has(prior.from)) {
 				currentLimits = new Map([[prior.from, estimated.limits.get(prior.from)!]])
 				this.alerter.send('warn', `cl-cancel-wallet-reuse:${job.childId}`, `no other eligible CL wallet is available; reusing ${prior.from} after terminal cancellation`)
 			} else currentLimits = new Map()

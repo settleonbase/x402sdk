@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -111,6 +111,68 @@ test('CL wallet selection reserves every unmined gas upper bound plus the next t
 	balance = 0n
 	const noBalance = await estimate(request, [wallet.address])
 	assert.equal(noBalance.limits.has(wallet.address), false, 'confirmed zero balance is not treated as usable')
+})
+
+test('temporary insufficient balance from an in-flight gas reservation is not classified as an RPC estimate failure', async (t) => {
+	const txm = manager(dirFor(t))
+	const provider = txm.provider(CHAIN)
+	provider.getFeeData = async () => new FeeData(2n, 2n, 1n)
+	provider.estimateGas = async () => 100_000n
+	provider.getBalance = async () => 1n
+	const wallet = Wallet.createRandom()
+	const record: TxRecord = {
+		id: `${CHAIN}:${wallet.address.toLowerCase()}:0`, client: CLIENT, array: 'cl', chainId: CHAIN, from: wallet.address,
+		to: TO, data: '0x12345678', value: '0', nonce: 0, gasLimit: '100000', type: 2, maxFeePerGas: '3',
+		hash: HASH, hashes: [HASH], raw: '0x', status: 'sent', resends: 0, createdAt: new Date().toISOString(),
+		updatedAt: new Date().toISOString(), lastSentAt: Date.now(), idempotencyKey: 'pending',
+	}
+	;(txm as unknown as { records: Map<string, TxRecord> }).records.set(record.id, record)
+	const result = await txm.estimateClGas({ ...comparisonRequest(wallet.address, 1), gasLimit: 170_000n, maxGas: 170_000n, maxGasPriceWei: 2n }, [wallet.address])
+	assert.equal(result.limits.size, 0)
+	assert.equal(result.failedCandidates ?? 0, 0, 'reserve contention is not an RPC candidate failure')
+	assert.equal(result.allEstimateFailed, false, 'the gas RPC succeeded even though the wallet cannot fund another transaction yet')
+	assert.equal(result.allOverCap, false, 'a temporary balance shortfall is never evidence that every wallet exceeds the cap')
+})
+
+test('restart floors every broadcast terminal nonce above RPC pending count before allocating a new nonce', async (t) => {
+	const dir = dirFor(t)
+	const wallets = [Wallet.createRandom(), Wallet.createRandom(), Wallet.createRandom()]
+	const signedNonces = new Map<string, number>()
+	const keyring = { info: () => ({ role: 'array', array: 'cl' }), signTransaction: (from: string, tx: Transaction) => {
+		const wallet = wallets.find((candidate) => candidate.address === from)!
+		signedNonces.set(from, tx.nonce)
+		tx.signature = wallet.signingKey.sign(tx.unsignedHash)
+		return tx.serialized
+	} } as unknown as Keyring
+	const now = new Date().toISOString()
+	const journal = join(dir, 'journal')
+	for (const [index, status] of (['mined', 'reverted', 'cancelled'] as const).entries()) {
+		const wallet = wallets[index]!
+		const record: TxRecord = {
+			id: `${CHAIN}:${wallet.address.toLowerCase()}:10`, client: CLIENT, array: 'cl', chainId: CHAIN, from: wallet.address,
+			to: TO, data: '0x12345678', value: '0', nonce: 10, gasLimit: '100000', type: 0,
+			hash: `0x${String(index + 1).repeat(64)}`, hashes: [`0x${String(index + 1).repeat(64)}`], raw: '0x', status, resends: 0,
+			createdAt: now, updatedAt: now, lastSentAt: Date.now(), clHandoffComplete: true,
+		}
+		writeFileSync(journal, JSON.stringify(record) + '\n', { flag: 'a', mode: 0o600 })
+	}
+	const txm = new TxManager({ [CHAIN]: { rpcUrls: ['http://127.0.0.1:1'] } }, keyring,
+		new AuditLog(join(dir, 'audit')), { send() {} }, journal, 0)
+	const provider = txm.provider(CHAIN) as unknown as {
+		call(tx: unknown): Promise<unknown>; getFeeData(): Promise<unknown>; getBalance(address: string): Promise<bigint>
+		getTransactionCount(address: string, tag: string): Promise<number>; broadcastTransaction(raw: string): Promise<{ hash: string }>
+	}
+	provider.call = async () => '0x'
+	provider.getFeeData = async () => ({ gasPrice: 2n })
+	provider.getBalance = async () => 10n ** 30n
+	provider.getTransactionCount = async (_address, tag) => { assert.equal(tag, 'pending'); return 10 }
+	provider.broadcastTransaction = async (raw) => ({ hash: Transaction.from(raw).hash! })
+	for (const [index, wallet] of wallets.entries()) {
+		await txm.send({ client: CLIENT, array: 'cl', chainId: CHAIN, candidates: [wallet.address], to: TO, data: '0x12345678', value: 0n,
+			gasLimit: 100_000n, maxInflightPerKey: 1, idempotencyKey: `after-restart-${index}` })
+		assert.equal(signedNonces.get(wallet.address), 11, `${['mined', 'reverted', 'cancelled'][index]} nonce 10 remains a floor when RPC pending still says 10`)
+	}
+	txm.stop()
 })
 
 test('multi-row withdrawal refuses only after a pinned successful estimate, empty-revert cap failure, and successful higher-gas simulation', async (t) => {
