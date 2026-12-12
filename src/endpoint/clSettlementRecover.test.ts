@@ -287,6 +287,8 @@ test('the reporter wires the gas-limit shrink into its entry points, and its new
 	'runWithConcurrency(batch.items, OPEN_INTENT_RECOVERY_CONCURRENCY',
 	'signerFactCanEnableFlush(event.type)',
 	'const budget: FlushRoundBudget = { batchesOffered: 0 }',
+	"if (context && !canApplyLeaseCompletion(ticket.finished, context.isCurrent() && !context.signal?.aborted)) return 'failed_before_post'",
+	'pumpSettlementPool(() => flushRoundStopped || signerFaultPauseNow() || !isCurrent(), context)',
 	]) {
 		assert.ok(source.includes(anchor), `reporter wiring is missing: ${anchor}`)
 	}
