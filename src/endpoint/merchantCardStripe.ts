@@ -39,6 +39,7 @@ import {
 } from '../MemberCard'
 import { providerForUserCardChain, resolveUserCardChain } from '../beamioUserCardChain'
 import { cardTopupFiatLimitCheck } from '../MemberCard'
+import { stripeTopupOrderCapDecision } from '../cardTopupLimit'
 import { stripeFulfillmentTopupDecision } from '../cardTopupLimit'
 import { CONET_RPC_URL } from '../chainAddresses'
 import {
@@ -174,33 +175,37 @@ function normalizeStripeCurrency(raw: string): string {
 	return currency
 }
 
+type StripeTopupGuardFailure = { success: false; error: string; errorCode: string; statusCode: number }
+type StripeCreateResult<T> = T | StripeTopupGuardFailure
+
 async function verifiedStripeTopupMetadata(params: {
 	cardAddress: string
 	amountFiat6: string
 	currency: string
 	kind: 'topup' | 'membership' | 'gift' | 'charge'
 	giftTopupPrincipalE6?: string
-}): Promise<Stripe.MetadataParam> {
-	if (params.kind === 'charge') return {}
+}): Promise<{ success: true; metadata: Stripe.MetadataParam } | StripeTopupGuardFailure> {
+	if (params.kind === 'charge') return { success: true, metadata: {} }
 	const verifiedAmount = params.kind === 'gift' ? params.giftTopupPrincipalE6 : params.amountFiat6
-	if (params.kind === 'gift' && !verifiedAmount) return {}
-	if (!verifiedAmount || !/^\d+$/.test(String(verifiedAmount))) throw new Error('Invalid top-up amount for limit verification')
+	if (params.kind === 'gift' && !verifiedAmount) return { success: true, metadata: {} }
+	if (!verifiedAmount || !/^\d+$/.test(String(verifiedAmount))) {
+		return { success: false, error: 'Invalid top-up amount for limit verification', errorCode: 'INVALID_TOPUP_AMOUNT', statusCode: 400 }
+	}
 	const result = await cardTopupFiatLimitCheck({
 		cardAddress: params.cardAddress,
 		amountFiat6: BigInt(verifiedAmount),
 		currency: params.currency,
 	})
 	if (!result.success) {
-		const error = new Error(result.error) as Error & { statusCode?: number; errorCode?: string }
-		error.statusCode = result.statusCode
-		error.errorCode = result.errorCode
-		throw error
+		return { success: false, error: result.error, errorCode: result.errorCode, statusCode: result.statusCode }
 	}
-	return {
+	const limitDecision = stripeTopupOrderCapDecision({ kind: params.kind, amountFiat6: BigInt(verifiedAmount), capE6: result.capE6 })
+	if (!limitDecision.ok) return { success: false, error: 'Stripe top-up amount exceeds the verified card limit', errorCode: limitDecision.errorCode, statusCode: limitDecision.statusCode }
+	return { success: true, metadata: {
 		topup_limit_verified_at: String(Math.floor(Date.now() / 1000)),
 		topup_limit_verified_amount_fiat6: String(verifiedAmount),
 		topup_limit_verified_currency: params.currency.toUpperCase(),
-	}
+	} }
 }
 
 const STRIPE_COUNTRY_CURRENCY: Record<string, string> = {
@@ -703,7 +708,7 @@ export async function createMerchantCardStripeCheckoutSession(params: {
 	ptSameStoreBurn13?: string
 	ptPeerLegs?: unknown
 	businessIdempotencyKey?: string
-}): Promise<{ sessionId: string; url: string; merchantName: string }> {
+}): Promise<StripeCreateResult<{ sessionId: string; url: string; merchantName: string }>> {
 	const cardAddress = normalizeCardAddress(params.cardAddress)
 	const buyerEoa = normalizeEoa(params.buyerEoa)
 	const local = await getMerchantCardStripeStatusFromDb(cardAddress)
@@ -739,7 +744,9 @@ export async function createMerchantCardStripeCheckoutSession(params: {
 	}
 	const stripe = stripeClient()
 	const giftMetadata = giftStripeMetadata(params)
-	const topupLimitMetadata = await verifiedStripeTopupMetadata(params)
+	const topupLimitGuard = await verifiedStripeTopupMetadata(params)
+	if (!topupLimitGuard.success) return topupLimitGuard
+	const topupLimitMetadata = topupLimitGuard.metadata
 	const display = buildMerchantCardStripeDisplayText({ kind: params.kind, merchantName, surface: 'checkout' })
 	const session = await stripe.checkout.sessions.create({
 		mode: 'payment',
@@ -844,7 +851,7 @@ export async function createMerchantCardStripePaymentIntent(params: {
 	ptSameStoreBurn13?: string
 	ptPeerLegs?: unknown
 	businessIdempotencyKey?: string
-}): Promise<{ paymentIntentId: string; clientSecret: string; publishableKey: string; merchantName: string }> {
+}): Promise<StripeCreateResult<{ paymentIntentId: string; clientSecret: string; publishableKey: string; merchantName: string }>> {
 	const cardAddress = normalizeCardAddress(params.cardAddress)
 	const buyerEoa = normalizeEoa(params.buyerEoa)
 	const local = await getMerchantCardStripeStatusFromDb(cardAddress)
@@ -880,7 +887,9 @@ export async function createMerchantCardStripePaymentIntent(params: {
 		if (!existingIntent.client_secret) throw new Error('Stripe PaymentIntent has no client secret')
 		return { paymentIntentId: existingIntent.id, clientSecret: existingIntent.client_secret, publishableKey, merchantName }
 	}
-	const topupLimitMetadata = await verifiedStripeTopupMetadata(params)
+	const topupLimitGuard = await verifiedStripeTopupMetadata(params)
+	if (!topupLimitGuard.success) return topupLimitGuard
+	const topupLimitMetadata = topupLimitGuard.metadata
 	const metadata: Stripe.MetadataParam = {
 		product: 'merchantCardStripe',
 		card_address: cardAddress,
@@ -1060,7 +1069,7 @@ export async function createMerchantCardStripeTerminalPaymentIntent(
 	clientSecret: string
 	publishableKey: string
 	locationId: string
-}> {
+} | StripeTopupGuardFailure> {
 	const cardAddress = normalizeCardAddress(params.cardAddress)
 	const buyerEoa = normalizeEoa(params.buyerEoa)
 	const local = await getMerchantCardStripeStatusFromDb(cardAddress)
@@ -1120,7 +1129,9 @@ export async function createMerchantCardStripeTerminalPaymentIntent(
 		}
 		return { paymentIntentId: existingIntent.id, clientSecret: existingIntent.client_secret, publishableKey, locationId }
 	}
-	const topupLimitMetadata = await verifiedStripeTopupMetadata(params)
+	const topupLimitGuard = await verifiedStripeTopupMetadata(params)
+	if (!topupLimitGuard.success) return topupLimitGuard
+	const topupLimitMetadata = topupLimitGuard.metadata
 	const metadata: Stripe.MetadataParam = {
 		product: 'merchantCardStripe',
 		payment_mode: 'terminal',

@@ -7182,7 +7182,9 @@ const initialize = async (reactBuildFolder: string, PORT: number) => {
 		try {
 			const body = req.body ?? {}
 			if (!['topup', 'membership', 'gift', 'charge'].includes(body.kind)) throw new Error('kind must be topup, membership, gift, or charge')
-			return res.json(await createMerchantCardStripeCheckoutSession(body)).end()
+			const result = await createMerchantCardStripeCheckoutSession(body)
+			if ('success' in result && !result.success) return res.status(result.statusCode).json(result).end()
+			return res.json(result).end()
 		} catch (e: any) {
 			logger(Colors.red('[merchantCardStripe] createCheckout failed'), e?.message ?? e)
 			return res.status(e?.statusCode ?? 400).json({ error: e?.message ?? String(e), ...(e?.errorCode ? { errorCode: e.errorCode } : {}) }).end()
@@ -7193,7 +7195,9 @@ const initialize = async (reactBuildFolder: string, PORT: number) => {
 		try {
 			const body = req.body ?? {}
 			if (!['topup', 'membership', 'gift', 'charge'].includes(body.kind)) throw new Error('kind must be topup, membership, gift, or charge')
-			return res.json(await createMerchantCardStripePaymentIntent(body)).end()
+			const result = await createMerchantCardStripePaymentIntent(body)
+			if ('success' in result && !result.success) return res.status(result.statusCode).json(result).end()
+			return res.json(result).end()
 		} catch (e: any) {
 			logger(Colors.red('[merchantCardStripe] createPaymentIntent failed'), e?.message ?? e)
 			return res.status(e?.statusCode ?? 400).json({ error: e?.message ?? String(e), ...(e?.errorCode ? { errorCode: e.errorCode } : {}) }).end()
@@ -7204,7 +7208,9 @@ const initialize = async (reactBuildFolder: string, PORT: number) => {
 		try {
 			const body = req.body ?? {}
 			if (!['topup', 'membership', 'charge'].includes(body.kind)) throw new Error('kind must be topup, membership, or charge')
-			return res.json(await createMerchantCardStripeTerminalPaymentIntent(body)).end()
+			const result = await createMerchantCardStripeTerminalPaymentIntent(body)
+			if ('success' in result && !result.success) return res.status(result.statusCode).json(result).end()
+			return res.json(result).end()
 		} catch (e: any) {
 			logger(Colors.red('[merchantCardStripe] createTerminalPaymentIntent failed'), e?.message ?? e)
 			return res.status(e?.statusCode ?? 400).json({ error: e?.message ?? String(e), ...(e?.errorCode ? { errorCode: e.errorCode } : {}) }).end()

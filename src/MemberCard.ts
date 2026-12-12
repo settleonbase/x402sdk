@@ -10,7 +10,7 @@ import fs from 'node:fs'
 import { homedir } from 'node:os'
 import cluster from 'cluster'
 import { logger } from './logger'
-import { CARD_TOPUP_USDC_CAP_E6, effectiveCardTopupCap, parseCardTopupAmountToE6, resolveCardTopupCapForCurrency, validateCardTopupAmount, usdcCapFromCardTopupLimit } from './cardTopupLimit'
+import { CARD_TOPUP_USDC_CAP_E6, cardTopupMetadataPolicy, effectiveCardTopupCap, nfcTopupLimitDecision, parseCardTopupAmountToE6, purchasingCardPrecheckError, resolveCardTopupCapForCurrency, usdcTopupLimitDecision, validateCardTopupAmount, validateCardTopupMetadataPolicy } from './cardTopupLimit'
 import {
 	acquireStripeCardFulfillmentSigner,
 	getStripeCardFulfillmentAdminAddresses as getStripePoolAdminAddresses,
@@ -3003,7 +3003,7 @@ export const nfcTopupPreparePayload = async (params: {
 				if (!currentCap.ok) return topupLimitFailure('ORACLE_RATE_UNAVAILABLE')
 			} else {
 				const cardLimit = await readCardTopupLimit(cardAddr, cardCurrency)
-				const validation = validateCardTopupAmount({
+				const validation = nfcTopupLimitDecision({
 					currency: cardCurrency,
 					amountFiat6: amountCurrency6,
 					snapshot: getOracleRequest(),
@@ -15050,7 +15050,7 @@ export async function nfcTopupValidateMintLimit(input: {
 		if (!currency || priceInCurrency6 <= 0n) return { success: false, ...topupLimitFailure('ORACLE_RATE_UNAVAILABLE') }
 		const amountFiat6 = (input.points6 * priceInCurrency6 + 999_999n) / 1_000_000n + (input.membershipFeeFiat6 ?? 0n)
 		const cardLimit = await readCardTopupLimit(input.cardAddress, currency)
-		const result = validateCardTopupAmount({ currency, amountFiat6, snapshot: getOracleRequest(), ...cardLimit })
+		const result = nfcTopupLimitDecision({ currency, amountFiat6, snapshot: getOracleRequest(), ...cardLimit })
 		if (!result.ok) return { success: false, ...topupLimitFailure(result.errorCode, result.capE6) }
 		return { success: true }
 	} catch (error: any) {
@@ -15105,25 +15105,14 @@ function createCardTopupCapForCurrency(currencyRaw: string | undefined | null) {
 
 export function validateCardTopupMetadata(currencyRaw: string, metadata: Record<string, unknown>) {
 	const currency = currencyRaw.trim().toUpperCase()
-	const hasMin = metadata.minimumTopup != null || metadata.minTopup != null
-	const hasMax = metadata.maximumTopup != null || metadata.maxTopup != null
-	if (!hasMin && !hasMax) return { success: true as const }
-	const cap = createCardTopupCapForCurrency(currency)
-	if (!cap.ok) return { success: false as const, statusCode: 503, errorCode: 'ORACLE_RATE_UNAVAILABLE', error: 'Oracle rate unavailable or expired, please retry shortly.' }
-	const minRaw = metadata.minimumTopup ?? metadata.minTopup
-	const maxRaw = metadata.maximumTopup ?? metadata.maxTopup
-	const minE6 = minRaw == null ? undefined : parseCardTopupAmountToE6(minRaw, currency)
-	const maxE6 = maxRaw == null ? undefined : parseCardTopupAmountToE6(maxRaw, currency)
-	if ((minRaw != null && minE6 == null) || (maxRaw != null && maxE6 == null)) {
-		return { success: false as const, statusCode: 400, errorCode: 'INVALID_TOPUP_LIMIT', error: `Top-up limits have invalid ${currency} precision or format.` }
-	}
-	if ((minE6 != null && minE6 > cap.capE6) || (maxE6 != null && maxE6 > cap.capE6)) {
-		return { success: false as const, statusCode: 400, errorCode: 'TOPUP_LIMIT_EXCEEDED', error: `Top-up limit exceeds ${Number(cap.capE6) / 1_000_000} ${currency} (100,000 USDC equivalent).` }
-	}
-	if (minE6 != null && maxE6 != null && minE6 > maxE6) {
-		return { success: false as const, statusCode: 400, errorCode: 'INVALID_TOPUP_LIMIT', error: 'minimumTopup cannot be greater than maximumTopup.' }
-	}
-	return { success: true as const }
+	const result = validateCardTopupMetadataPolicy({ currency, metadata, snapshot: getOracleRequest() })
+	if (result.ok) return { success: true as const }
+	const error = result.errorCode === 'ORACLE_RATE_UNAVAILABLE'
+		? 'Oracle rate unavailable or expired, please retry shortly.'
+		: result.errorCode === 'TOPUP_LIMIT_EXCEEDED'
+			? `Top-up limit exceeds the current ${currency} cap (100,000 USDC equivalent).`
+			: `Top-up limits have invalid ${currency} precision or format.`
+	return { success: false as const, statusCode: result.statusCode, errorCode: result.errorCode, error }
 }
 
 function parseCreateCardBonusAmount(v: unknown): number | null {
@@ -15339,19 +15328,19 @@ export const createCardPreCheck = (body: {
 				}
 			}
 		}
-		let minTopupE6 = parseCreateCardTopupE6(stm.minimumTopup ?? stm.minTopup, body.currency)
-		let maxTopupE6 = parseCreateCardTopupE6(stm.maximumTopup ?? stm.maxTopup, body.currency)
-		if ((stm.minimumTopup != null && minTopupE6 == null) || (stm.minTopup != null && minTopupE6 == null)) {
-			return { success: false, error: `shareTokenMetadata.minimumTopup has invalid ${body.currency} precision or format` }
+		const topupMetadataCheck = cardTopupMetadataPolicy({
+			currency: body.currency,
+			metadata: stm,
+			oracleCapE6: currencyCap.capE6,
+			membershipFeeMode: createCardIsMembershipFeeMode(body),
+			defaultMinimumE6: BigInt(CREATE_CARD_DEFAULT_NON_MEMBERSHIP_MIN_TOPUP) * 1_000_000n,
+		})
+		if (!topupMetadataCheck.ok) {
+			const field = topupMetadataCheck.errorCode === 'INVALID_TOPUP_LIMIT' ? 'maximumTopup/minimumTopup' : 'maximumTopup'
+			return { success: false, statusCode: topupMetadataCheck.statusCode, errorCode: topupMetadataCheck.errorCode, error: `shareTokenMetadata.${field} exceeds or has invalid ${body.currency} limit.` }
 		}
-		if ((stm.maximumTopup != null && maxTopupE6 == null) || (stm.maxTopup != null && maxTopupE6 == null)) {
-			return { success: false, error: `shareTokenMetadata.maximumTopup has invalid ${body.currency} precision or format` }
-		}
-		if (!createCardIsMembershipFeeMode(body)) {
-			minTopupE6 = BigInt(CREATE_CARD_DEFAULT_NON_MEMBERSHIP_MIN_TOPUP) * 1_000_000n
-			maxTopupE6 = currencyCap.capE6
-		}
-		const capHuman = Number(currencyCap.capE6) / 1_000_000
+		const minTopupE6 = topupMetadataCheck.minimumTopupE6
+		const maxTopupE6 = topupMetadataCheck.maximumTopupE6
 		if (minTopupE6 != null && minTopupE6 < BigInt(CREATE_CARD_TOPUP_MIN_USDC_UNITS) * 1_000_000n) {
 			return {
 				success: false,
@@ -15360,21 +15349,6 @@ export const createCardPreCheck = (body: {
 						? 'shareTokenMetadata.minimumTopup cannot be negative'
 						: `shareTokenMetadata.minimumTopup must be at least ${CREATE_CARD_TOPUP_MIN_USDC_UNITS} ${body.currency}`,
 			}
-		}
-		if (minTopupE6 != null && minTopupE6 > currencyCap.capE6) {
-			return {
-				success: false,
-				error: `shareTokenMetadata.minimumTopup must not exceed ${capHuman} ${body.currency} (100000 USDC equivalent)`,
-			}
-		}
-		if (maxTopupE6 != null && maxTopupE6 > currencyCap.capE6) {
-			return {
-				success: false,
-				error: `shareTokenMetadata.maximumTopup must not exceed ${capHuman} ${body.currency} (100000 USDC equivalent)`,
-			}
-		}
-		if (minTopupE6 != null && maxTopupE6 != null && minTopupE6 > maxTopupE6) {
-			return { success: false, error: 'shareTokenMetadata.minimumTopup cannot be greater than maximumTopup' }
 		}
 		if (stm.displayName != null) {
 			if (typeof stm.displayName !== 'string') {
@@ -22967,9 +22941,8 @@ export const purchasingCardPreCheck = async (
 		const cardCurrency = currencyMap[Number(_currency)]
 		if (!cardCurrency) return { success: false, ...topupLimitFailure('ORACLE_RATE_UNAVAILABLE') }
 		const cardLimit = await readCardTopupLimit(cardAddress, cardCurrency)
-		const usdcLimit = usdcCapFromCardTopupLimit({ currency: cardCurrency, snapshot: getOracleRequest(), ...cardLimit })
-		if (!usdcLimit.ok) return { success: false, ...topupLimitFailure('ORACLE_RATE_UNAVAILABLE') }
-		if (usdc6 > usdcLimit.capE6) return { success: false, ...topupLimitFailure('TOPUP_LIMIT_EXCEEDED', usdcLimit.capE6) }
+		const usdcLimit = usdcTopupLimitDecision({ amountUsdc6: usdc6, currency: cardCurrency, snapshot: getOracleRequest(), ...cardLimit })
+		if (!usdcLimit.ok) return { success: false, ...topupLimitFailure(usdcLimit.errorCode, usdcLimit.capE6) }
 		const isMember = (nfts?.length > 0) && (pointsBalance > 0n)
 		const preChecked: PurchasingCardPreChecked = {
 			owner: String(owner),
@@ -23017,7 +22990,7 @@ export const purchasingCardPreCheck = async (
 	} catch (e: any) {
 		const msg = e?.message ?? e?.shortMessage ?? String(e)
 		logger(Colors.red(`[purchasingCardPreCheck] ${msg}`))
-		return { success: false, error: msg }
+		return { success: false, error: msg, ...purchasingCardPrecheckError({ error: msg }) }
 	}
 }
 

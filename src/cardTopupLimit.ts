@@ -124,11 +124,17 @@ export function usdcCapFromCardTopupLimit(input: {
 	membershipFeeMode?: boolean
 	nowSec?: number
 }): CardTopupCap {
+	if (input.maximumTopupE6 == null || isLegacyNonMembershipTopupDefault({
+		maximumTopupE6: input.maximumTopupE6,
+		membershipFeeMode: input.membershipFeeMode === true,
+	})) {
+		const currency = input.currency.trim().toUpperCase()
+		const decimals = CARD_CURRENCY_DECIMALS[currency]
+		if (decimals == null) return { ok: false, currency, errorCode: 'ORACLE_RATE_UNAVAILABLE' }
+		return { ok: true, currency, decimals, rateE18: 10n ** 18n, capMinor: CARD_TOPUP_USDC_CAP_UNITS * 10n ** BigInt(decimals), capE6: CARD_TOPUP_USDC_CAP_E6 }
+	}
 	const cap = effectiveCardTopupCap({ ...input, maximumTopupE6: input.maximumTopupE6 })
 	if (!cap.ok) return cap
-	if (isLegacyNonMembershipTopupDefault({ maximumTopupE6: input.maximumTopupE6, membershipFeeMode: input.membershipFeeMode === true })) {
-		return { ...cap, capE6: CARD_TOPUP_USDC_CAP_E6 }
-	}
 	const usdcCapE6 = cap.capE6 * cap.rateE18 / (10n ** 18n)
 	return { ...cap, capE6: usdcCapE6 }
 }
@@ -156,4 +162,143 @@ export function stripeFulfillmentTopupDecision(input: {
 }): 'allow' | 'allow_with_drift_warning' | 'reject_without_refund' {
 	if (!isVerifiedStripeTopupSnapshot(input)) return 'reject_without_refund'
 	return input.dynamicCapExceeded ? 'allow_with_drift_warning' : 'allow'
+}
+
+export type CardTopupPolicyFailure = {
+	ok: false
+	errorCode: 'ORACLE_RATE_UNAVAILABLE' | 'TOPUP_LIMIT_EXCEEDED' | 'INVALID_TOPUP_LIMIT'
+	statusCode: 400 | 503
+}
+
+/** Shared create/update card metadata policy; callers provide the already-resolved Oracle cap. */
+export function cardTopupMetadataPolicy(input: {
+	currency: string
+	metadata: Record<string, unknown>
+	oracleCapE6: bigint
+	membershipFeeMode: boolean
+	defaultMinimumE6?: bigint
+}): { ok: true; minimumTopupE6?: bigint; maximumTopupE6?: bigint } | CardTopupPolicyFailure {
+	const currency = input.currency.trim().toUpperCase()
+	const minRaw = input.metadata.minimumTopup ?? input.metadata.minTopup
+	const maxRaw = input.metadata.maximumTopup ?? input.metadata.maxTopup
+	let minimumTopupE6 = minRaw == null ? undefined : parseCardTopupAmountToE6(minRaw, currency)
+	let maximumTopupE6 = maxRaw == null ? undefined : parseCardTopupAmountToE6(maxRaw, currency)
+	if ((minRaw != null && minimumTopupE6 == null) || (maxRaw != null && maximumTopupE6 == null)) {
+		return { ok: false, errorCode: 'INVALID_TOPUP_LIMIT', statusCode: 400 }
+	}
+	if (!input.membershipFeeMode) {
+		minimumTopupE6 = input.defaultMinimumE6
+		maximumTopupE6 = input.oracleCapE6
+	}
+	if ((minimumTopupE6 != null && minimumTopupE6 > input.oracleCapE6) ||
+		(maximumTopupE6 != null && maximumTopupE6 > input.oracleCapE6) ||
+		(minimumTopupE6 != null && maximumTopupE6 != null && minimumTopupE6 > maximumTopupE6)) {
+		return { ok: false, errorCode: 'TOPUP_LIMIT_EXCEEDED', statusCode: 400 }
+	}
+	return { ok: true, minimumTopupE6, maximumTopupE6 }
+}
+
+/** Update-card metadata policy using a live-format snapshot; stale Oracle is unavailable for non-USD/USDC. */
+export function validateCardTopupMetadataPolicy(input: {
+	currency: string
+	metadata: Record<string, unknown>
+	snapshot: CardTopupRateSnapshot
+	nowSec?: number
+}): CardTopupPolicyFailure | { ok: true; capE6: bigint } {
+	const hasLimit = ['minimumTopup', 'maximumTopup', 'minTopup', 'maxTopup'].some((key) => key in input.metadata)
+	if (!hasLimit) return { ok: true, capE6: CARD_TOPUP_USDC_CAP_E6 }
+	const cap = resolveCardTopupCapForCurrency(input.currency, input.snapshot, input.nowSec)
+	if (!cap.ok) return { ok: false, errorCode: 'ORACLE_RATE_UNAVAILABLE', statusCode: 503 }
+	const result = cardTopupMetadataPolicy({
+		currency: input.currency,
+		metadata: input.metadata,
+		oracleCapE6: cap.capE6,
+		membershipFeeMode: true,
+	})
+	return result.ok ? { ok: true, capE6: cap.capE6 } : result
+}
+
+/** nfcTopupPreparePayload and direct NFC mint use the same fiat amount and allow free claims. */
+export function nfcTopupLimitDecision(input: {
+	currency: string
+	amountFiat6: bigint
+	snapshot: CardTopupRateSnapshot
+	maximumTopupE6?: bigint
+	membershipFeeMode?: boolean
+	nowSec?: number
+}): CardTopupValidation {
+	if (input.amountFiat6 === 0n) return { ok: true, capE6: CARD_TOPUP_USDC_CAP_E6, capSource: 'usdc_100k' }
+	return validateCardTopupAmount(input)
+}
+
+/** Consumer purchase endpoints submit USDC6; apply both the global and per-card maximum. */
+export function usdcTopupLimitDecision(input: {
+	amountUsdc6: bigint | string
+	currency: string
+	snapshot: CardTopupRateSnapshot
+	maximumTopupE6?: bigint
+	membershipFeeMode?: boolean
+	nowSec?: number
+}): CardTopupValidation {
+	let amountUsdc6: bigint
+	try { amountUsdc6 = BigInt(input.amountUsdc6) } catch { return { ok: false, errorCode: 'TOPUP_LIMIT_EXCEEDED' } }
+	if (amountUsdc6 > CARD_TOPUP_USDC_CAP_E6) {
+		return { ok: false, errorCode: 'TOPUP_LIMIT_EXCEEDED', capE6: CARD_TOPUP_USDC_CAP_E6 }
+	}
+	const cardCap = usdcCapFromCardTopupLimit(input)
+	if (!cardCap.ok) return cardCap
+	if (amountUsdc6 > cardCap.capE6) {
+		return { ok: false, errorCode: 'TOPUP_LIMIT_EXCEEDED', capE6: cardCap.capE6 }
+	}
+	return { ok: true, capE6: cardCap.capE6, capSource: cardCap.capE6 < CARD_TOPUP_USDC_CAP_E6 ? 'card_meta' : 'usdc_100k' }
+}
+
+/** Preserve legacy fallback only for unrelated quote failures; never forward known cap/oracle denials. */
+export function shouldForwardPurchasingCardPrecheck(input: {
+	success: boolean
+	errorCode?: string
+	error?: string
+}): boolean {
+	if (input.success) return true
+	if (input.errorCode === 'TOPUP_LIMIT_EXCEEDED' || input.errorCode === 'ORACLE_RATE_UNAVAILABLE') return false
+	return /unitPriceUSDC6|oracle not configured|quotePointsForUSDC|QuoteHelper/i.test(input.error ?? '')
+}
+
+/** Convert recognized Oracle/quote failures into explicit unavailable states before route fallback logic. */
+export function purchasingCardPrecheckError(input: { error: string }): {
+	errorCode?: 'ORACLE_RATE_UNAVAILABLE'
+	statusCode?: 503
+} {
+	return /oracle|rate unavailable|quotePointsForUSDC|unitPriceUSDC6|QuoteHelper/i.test(input.error)
+		? { errorCode: 'ORACLE_RATE_UNAVAILABLE', statusCode: 503 }
+		: {}
+}
+
+/** Stripe top-up/membership creates must pass before create; charge is explicitly exempt. */
+export function stripeTopupOrderLimitDecision(input: {
+	kind: unknown
+	currency: string
+	amountFiat6: bigint
+	snapshot: CardTopupRateSnapshot
+	maximumTopupE6?: bigint
+	membershipFeeMode?: boolean
+	nowSec?: number
+}): CardTopupValidation | { ok: true; capE6: bigint; capSource: 'charge_exempt' } {
+	if (input.kind === 'charge') return { ok: true, capE6: CARD_TOPUP_USDC_CAP_E6, capSource: 'charge_exempt' }
+	return validateCardTopupAmount(input)
+}
+
+/** Validate Stripe's card-currency amount against a cap already resolved from the real card/Oracle read. */
+export function stripeTopupOrderCapDecision(input: {
+	kind: unknown
+	amountFiat6: bigint | string
+	capE6?: bigint
+}): { ok: true; capSource: 'charge_exempt' | 'card_limit' } | CardTopupPolicyFailure {
+	if (input.kind === 'charge') return { ok: true, capSource: 'charge_exempt' }
+	if (input.capE6 == null) return { ok: false, errorCode: 'ORACLE_RATE_UNAVAILABLE', statusCode: 503 }
+	let amountFiat6: bigint
+	try { amountFiat6 = BigInt(input.amountFiat6) } catch { return { ok: false, errorCode: 'TOPUP_LIMIT_EXCEEDED', statusCode: 400 } }
+	return amountFiat6 >= 0n && amountFiat6 <= input.capE6
+		? { ok: true, capSource: 'card_limit' }
+		: { ok: false, errorCode: 'TOPUP_LIMIT_EXCEEDED', statusCode: 400 }
 }

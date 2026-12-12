@@ -2,6 +2,7 @@ import express, { Request, Response, Router} from 'express'
 import { getClientIp, oracleBackoud, checkSign, BeamioTransfer, settleBeamioX402ToCardOwner, setOracleSnapshot, isOracleFresh, submitUsdcChargeSettleIndexer, resolveBeamioConetHttpRpcUrl, TX_CATEGORY_TERMINAL_RESET } from '../util'
 import { nfcTopupValidateMintLimit } from '../MemberCard'
 import { validateCardTopupMetadata } from '../MemberCard'
+import { shouldForwardPurchasingCardPrecheck } from '../cardTopupLimit'
 import { onboardingOpenAiClient } from './openAiClient'
 import { registerBeamioActionRoute } from './beamioActionRoute'
 import { checkSmartAccount } from '../MemberCard'
@@ -9072,12 +9073,12 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 			return res.status(400).json(ret).end()
 		}
 
-		// 集群侧数据预检：链上只读校验，通过后把 preChecked 带给 master。若预检失败（如 Oracle 未配置）则回退：不带 preChecked 转发，由 master 自行校验
+		// Cluster 只在未分类的旧报价失败时回退；明确的 Oracle/限额错误直接返回，避免转发 Master。
 		const preCheck = await purchasingCardPreCheck(cardAddress, usdcAmount, from)
-		const isOracleOrQuoteError = preCheck.success ? false : /unitPriceUSDC6|oracle not configured|quotePointsForUSDC|QuoteHelper/i.test(preCheck.error)
+		const mayForward = shouldForwardPurchasingCardPrecheck(preCheck)
 
 		if (!preCheck.success) {
-			if (isOracleOrQuoteError) {
+			if (mayForward) {
 				logger(Colors.yellow(`server /api/purchasingCard preCheck skipped (oracle/quote): ${preCheck.error} -> forward to master without preChecked`))
 				// 集群链上 Oracle/报价未配置时，仍转发给 master，master 用自身配置完成校验与发交易
 			} else {
