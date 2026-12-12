@@ -1,9 +1,10 @@
+import { resolveBeamioPgConnectionString } from './pgConfig.js'
 import { ethers } from 'ethers'
 import { Client } from 'pg'
 import Colors from 'colors/safe'
 import { logger } from './logger'
 
-const DB_URL = 'postgres://postgres:your_password@127.0.0.1:5432/postgres'
+const DB_URL = resolveBeamioPgConnectionString()
 
 const BEAMIO_CARD_PROGRAM_LIKES_TABLE = `
 CREATE TABLE IF NOT EXISTS beamio_card_program_likes (

@@ -1,3 +1,4 @@
+import { resolveBeamioPgConnectionString } from './pgConfig.js'
 import { ethers } from "ethers"
 import { Client } from "pg"
 import { randomBytes } from 'node:crypto'
@@ -1621,7 +1622,7 @@ export const regiestChatRoute = async (req: Request, res: Response) => {
 	})
 }
 
-const DB_URL = "postgres://postgres:your_password@127.0.0.1:5432/postgres"
+const DB_URL = resolveBeamioPgConnectionString()
 
 /**
  * Durable payment idempotency ledger.  A paymentRef is derived from the

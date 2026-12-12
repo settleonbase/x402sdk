@@ -1,3 +1,4 @@
+import { resolveBeamioPgConnectionString } from './pgConfig.js'
 /**
  * Personal invite referees (BeamioAgentReferrerRegistry RegisterReferrer).
  * Persist (introducer EOA → referee EOA) after successful offline-signed bind
@@ -8,7 +9,7 @@ import { Client } from 'pg'
 import Colors from 'colors/safe'
 import { logger } from './logger'
 
-const DB_URL = 'postgres://postgres:your_password@127.0.0.1:5432/postgres'
+const DB_URL = resolveBeamioPgConnectionString()
 
 const BEAMIO_AGENT_INVITE_REFEREES_TABLE = `
 CREATE TABLE IF NOT EXISTS beamio_agent_invite_referees (
