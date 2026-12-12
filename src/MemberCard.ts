@@ -15022,20 +15022,21 @@ function cardTopupMetadataFromRow(row: unknown): Record<string, unknown> {
 async function readCardTopupLimit(cardAddress: string, currency: string) {
 	const row = await getBeamioCardRowForMetadataSync(cardAddress)
 	const rowMetadata = cardTopupMetadataFromRow(row)
-	const metadata = Object.keys(rowMetadata).length > 0 ? rowMetadata : readShareTokenMetadataFromCard0File(cardAddress)
+	const seed = readCard0FileRegistrySeed(cardAddress)
+	const seedMetadata: Record<string, unknown> = { ...seed, ...(seed.shareTokenMetadata ?? {}) }
+	const metadata: Record<string, unknown> = Object.keys(rowMetadata).length > 0 ? rowMetadata : seedMetadata
 	const maximumTopupE6 = parseCardTopupAmountToE6(metadata.maximumTopup ?? metadata.maxTopup, currency)
 	const minimumTopupE6 = parseCardTopupAmountToE6(metadata.minimumTopup ?? metadata.minTopup, currency)
-	const metadataHasMode = Array.isArray(metadata.tiers) || (metadata.baseMembership != null && typeof metadata.baseMembership === 'object' && Object.keys(metadata.baseMembership as object).length > 0)
-	const metadataMembershipFeeMode = metadataHasMode ? shouldSkipFactoryTiersForCreate(Array.isArray(metadata.tiers) ? metadata.tiers as MembershipFeeMetadataTiers[] : undefined, {
-		...(metadata.baseMembership && typeof metadata.baseMembership === 'object'
-			? { baseMembership: metadata.baseMembership as Record<string, unknown> }
-			: {}),
-	}) : undefined
-	let chainMembershipFeeMode: boolean | undefined
+	const metadataMembershipFeeMode = resolveCardMembershipFeeMode({ metadata })
+	let chainMembershipFeeMode: boolean | null = null
 	if (metadataMembershipFeeMode == null) {
-		const chain = await resolveUserCardChain(cardAddress)
-		const card = new ethers.Contract(cardAddress, MEMBERSHIP_FEE_CARD_ABI, providerForUserCardChain(chain))
-		chainMembershipFeeMode = Boolean(await card.membershipFeeMode())
+		try {
+			const chain = await resolveUserCardChain(cardAddress)
+			const card = new ethers.Contract(cardAddress, MEMBERSHIP_FEE_CARD_ABI, providerForUserCardChain(chain))
+			chainMembershipFeeMode = Boolean(await card.membershipFeeMode())
+		} catch {
+			logger(Colors.yellow(`[topupLimit] membership fee mode read unavailable card=${ethers.getAddress(cardAddress)}`))
+		}
 	}
 	const membershipFeeMode = resolveCardMembershipFeeMode({ metadata, metadataMembershipFeeMode, chainMembershipFeeMode })
 	return { maximumTopupE6, minimumTopupE6, membershipFeeMode }
@@ -15057,7 +15058,7 @@ export async function nfcTopupValidateMintLimit(input: {
 		const [currencyRaw, priceInCurrency6] = await Promise.all([card.currency() as Promise<bigint>, card.pointsUnitPriceInCurrencyE6() as Promise<bigint>])
 		const currencyMap: Record<number, string> = { 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' }
 		const currency = currencyMap[Number(currencyRaw)]
-		if (!currency || priceInCurrency6 <= 0n) return { success: false, ...topupLimitFailure('ORACLE_RATE_UNAVAILABLE') }
+		if (!currency || priceInCurrency6 <= 0n) return { success: false, ...topupLimitFailure('ORACLE_RATE_UNAVAILABLE', undefined, currency ?? 'unknown', 'nfcTopupValidateMintLimit', input.cardAddress, 'unknown', 'oracle_100k') }
 		const amountFiat6 = (input.points6 * priceInCurrency6 + 999_999n) / 1_000_000n + (input.membershipFeeFiat6 ?? 0n)
 		const cardLimit = await readCardTopupLimit(input.cardAddress, currency)
 		const result = nfcTopupLimitDecision({ currency, amountFiat6, snapshot: getOracleRequest(), ...cardLimit })
@@ -15125,6 +15126,14 @@ export function validateCardTopupMetadata(currencyRaw: string, metadata: Record<
 	const currency = currencyRaw.trim().toUpperCase()
 	const result = validateCardTopupMetadataPolicy({ currency, metadata, snapshot: getOracleRequest() })
 	if (result.ok) return { success: true as const }
+	const rawAmount = metadata.maximumTopup ?? metadata.maxTopup ?? metadata.minimumTopup ?? metadata.minTopup
+	const amount6 = parseCardTopupAmountToE6(rawAmount, currency)?.toString() ?? 'unknown'
+	const cap = resolveCardTopupCapForCurrency(currency, getOracleRequest())
+	const effectiveCap6 = cap.ok ? cap.capE6.toString() : 'unknown'
+	const capSource = result.errorCode === 'ORACLE_RATE_UNAVAILABLE' ? 'oracle_100k' : 'card_meta'
+	const reason = result.errorCode === 'ORACLE_RATE_UNAVAILABLE' ? 'oracle_stale' : 'exceeded'
+	const logCurrency = /^[A-Z]{3,4}$/.test(currency) ? currency : 'unknown'
+	logger(Colors.yellow(`[topupLimit][REJECT] path=validateCardTopupMetadata card=unknown currency=${logCurrency} amount6=${amount6} effectiveCap6=${effectiveCap6} capSource=${capSource} reason=${reason}`))
 	const error = result.errorCode === 'ORACLE_RATE_UNAVAILABLE'
 		? 'Oracle rate unavailable or expired, please retry shortly.'
 		: result.errorCode === 'TOPUP_LIMIT_EXCEEDED'

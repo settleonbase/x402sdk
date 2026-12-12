@@ -73,21 +73,47 @@ export function resolveCardTopupCapForCurrency(
 /** The legacy exception is only for non-membership cards with the exact old default in card-currency units. */
 export function isLegacyNonMembershipTopupDefault(input: {
 	maximumTopupE6: bigint | undefined
-	membershipFeeMode: boolean
+	membershipFeeMode: boolean | null | undefined
 }): boolean {
-	return !input.membershipFeeMode && input.maximumTopupE6 === 50_000_000_000n
+	return (input.membershipFeeMode === false || input.membershipFeeMode === undefined) && input.maximumTopupE6 === 50_000_000_000n
 }
 
 /** Prefer a determinate metadata mode; use the chain read when metadata cannot decide. */
 export function resolveCardMembershipFeeMode(input: {
 	metadata?: Record<string, unknown>
-	metadataMembershipFeeMode?: boolean
-	chainMembershipFeeMode?: boolean
-}): boolean {
-	if (input.metadataMembershipFeeMode != null) return input.metadataMembershipFeeMode
-	if (input.metadata?.baseMembership && typeof input.metadata.baseMembership === 'object' && Object.keys(input.metadata.baseMembership as object).length > 0) return true
-	if (Array.isArray(input.metadata?.tiers)) return false
-	return input.chainMembershipFeeMode === true
+	metadataMembershipFeeMode?: boolean | null
+	chainMembershipFeeMode?: boolean | null
+}): boolean | null {
+	const metadata = input.metadata ?? {}
+	const tiers = Array.isArray(metadata.tiers) ? metadata.tiers as Array<Record<string, unknown>> : []
+	const base = metadata.baseMembership != null && typeof metadata.baseMembership === 'object' && !Array.isArray(metadata.baseMembership)
+		? metadata.baseMembership as Record<string, unknown>
+		: undefined
+	const parseFeeE6 = (row: Record<string, unknown>): bigint => {
+		const rawE6 = row.membershipFeeE6
+		if (rawE6 != null && String(rawE6).trim() !== '') {
+			try {
+				const feeE6 = BigInt(String(rawE6).replace(/,/g, '').trim())
+				if (feeE6 >= 0n) return feeE6
+			} catch { /* Match metadataTierMembershipFeeE6 by falling through to the human amount. */ }
+		}
+		const rawFee = row.membershipFee
+		if (rawFee == null || String(rawFee).trim() === '') return 0n
+		const amount = Number(String(rawFee).replace(/,/g, '').trim())
+		return Number.isFinite(amount) && amount > 0 ? BigInt(Math.round(amount * 1_000_000)) : 0n
+	}
+	const hasActiveMembershipSchedule = (row: Record<string, unknown>): boolean => {
+		const feeE6 = parseFeeE6(row)
+		const durationKind = Number(row.membershipDurationKind ?? 0)
+		return feeE6 > 0n || (feeE6 === 0n && Number.isInteger(durationKind) && durationKind >= 1 && durationKind <= 6)
+	}
+	const baseIsValid = base != null && hasActiveMembershipSchedule(base)
+	const metadataHasMode = tiers.length > 0 || baseIsValid
+	if (metadataHasMode) {
+		if (input.metadataMembershipFeeMode != null) return input.metadataMembershipFeeMode
+		return baseIsValid || tiers.some((tier) => tier != null && typeof tier === 'object' && hasActiveMembershipSchedule(tier))
+	}
+	return typeof input.chainMembershipFeeMode === 'boolean' ? input.chainMembershipFeeMode : null
 }
 
 /** Merge persisted metadata with the current request; request aliases override stale canonical keys. */
@@ -114,14 +140,14 @@ export function effectiveCardTopupCap(input: {
 	snapshot: CardTopupRateSnapshot
 	maximumTopupE6?: bigint
 	minimumTopupE6?: bigint
-	membershipFeeMode?: boolean
+	membershipFeeMode?: boolean | null
 	nowSec?: number
 }): CardTopupCap {
 	const cap = resolveCardTopupCapForCurrency(input.currency, input.snapshot, input.nowSec)
 	if (!cap.ok) return cap
 	if (isLegacyNonMembershipTopupDefault({
 		maximumTopupE6: input.maximumTopupE6,
-		membershipFeeMode: input.membershipFeeMode === true,
+		membershipFeeMode: input.membershipFeeMode,
 	})) return cap
 	return {
 		...cap,
@@ -135,14 +161,14 @@ export function validateCardTopupAmount(input: {
 	snapshot: CardTopupRateSnapshot
 	maximumTopupE6?: bigint
 	minimumTopupE6?: bigint
-	membershipFeeMode?: boolean
+	membershipFeeMode?: boolean | null
 	nowSec?: number
 }): CardTopupValidation {
 	const cap = effectiveCardTopupCap(input)
 	if (!cap.ok) return cap
 	const baseCap = resolveCardTopupCapForCurrency(input.currency, input.snapshot, input.nowSec)
 	if (!baseCap.ok) return baseCap
-	const legacyException = isLegacyNonMembershipTopupDefault({ maximumTopupE6: input.maximumTopupE6, membershipFeeMode: input.membershipFeeMode === true })
+	const legacyException = isLegacyNonMembershipTopupDefault({ maximumTopupE6: input.maximumTopupE6, membershipFeeMode: input.membershipFeeMode })
 	const capSource = !legacyException && input.maximumTopupE6 != null && cap.capE6 < baseCap.capE6
 		? 'card_meta'
 		: input.currency.toUpperCase() === 'USD' || input.currency.toUpperCase() === 'USDC' ? 'usdc_100k' : 'oracle_100k'
@@ -157,7 +183,7 @@ export function usdcCapFromCardTopupLimit(input: {
 	snapshot: CardTopupRateSnapshot
 	maximumTopupE6?: bigint
 	minimumTopupE6?: bigint
-	membershipFeeMode?: boolean
+	membershipFeeMode?: boolean | null
 	nowSec?: number
 }): CardTopupCap {
 	const currency = input.currency.trim().toUpperCase()
@@ -165,7 +191,7 @@ export function usdcCapFromCardTopupLimit(input: {
 	if (!cap.ok) return cap
 	if (input.maximumTopupE6 == null || isLegacyNonMembershipTopupDefault({
 		maximumTopupE6: input.maximumTopupE6,
-		membershipFeeMode: input.membershipFeeMode === true,
+		membershipFeeMode: input.membershipFeeMode,
 	})) {
 		return { ...cap, capE6: CARD_TOPUP_USDC_CAP_E6 }
 	}
@@ -222,8 +248,8 @@ export function cardTopupMetadataPolicy(input: {
 	const currency = input.currency.trim().toUpperCase()
 	const minRawCandidate = input.metadata.minimumTopup ?? input.metadata.minTopup
 	const maxRawCandidate = input.metadata.maximumTopup ?? input.metadata.maxTopup
-	const minRaw = typeof minRawCandidate === 'string' && minRawCandidate.trim() === '' ? undefined : minRawCandidate
-	const maxRaw = typeof maxRawCandidate === 'string' && maxRawCandidate.trim() === '' ? undefined : maxRawCandidate
+	const minRaw = !input.membershipFeeMode && typeof minRawCandidate === 'string' && minRawCandidate.trim() === '' ? undefined : minRawCandidate
+	const maxRaw = !input.membershipFeeMode && typeof maxRawCandidate === 'string' && maxRawCandidate.trim() === '' ? undefined : maxRawCandidate
 	let minimumTopupE6 = minRaw == null ? undefined : parseCardTopupAmountToE6(minRaw, currency)
 	let maximumTopupE6 = maxRaw == null ? undefined : parseCardTopupAmountToE6(maxRaw, currency)
 	if ((minRaw != null && minimumTopupE6 == null) || (maxRaw != null && maximumTopupE6 == null)) {
@@ -267,7 +293,7 @@ export function nfcTopupLimitDecision(input: {
 	amountFiat6: bigint
 	snapshot: CardTopupRateSnapshot
 	maximumTopupE6?: bigint
-	membershipFeeMode?: boolean
+	membershipFeeMode?: boolean | null
 	nowSec?: number
 	membershipFeeFiat6?: bigint
 }): CardTopupValidation {
@@ -285,7 +311,7 @@ export function usdcTopupLimitDecision(input: {
 	currency: string
 	snapshot: CardTopupRateSnapshot
 	maximumTopupE6?: bigint
-	membershipFeeMode?: boolean
+	membershipFeeMode?: boolean | null
 	nowSec?: number
 }): CardTopupValidation {
 	let amountUsdc6: bigint
@@ -323,19 +349,6 @@ export function purchasingCardPrecheckError(input: { error: string }): {
 }
 
 /** Stripe top-up/membership creates must pass before create; charge is explicitly exempt. */
-export function stripeTopupOrderLimitDecision(input: {
-	kind: unknown
-	currency: string
-	amountFiat6: bigint
-	snapshot: CardTopupRateSnapshot
-	maximumTopupE6?: bigint
-	membershipFeeMode?: boolean
-	nowSec?: number
-}): CardTopupValidation | { ok: true; capE6: bigint; capSource: 'charge_exempt' } {
-	if (input.kind === 'charge') return { ok: true, capE6: CARD_TOPUP_USDC_CAP_E6, capSource: 'charge_exempt' }
-	return validateCardTopupAmount(input)
-}
-
 /** Validate Stripe's card-currency amount against a cap already resolved from the real card/Oracle read. */
 export function stripeTopupOrderCapDecision(input: {
 	kind: unknown
