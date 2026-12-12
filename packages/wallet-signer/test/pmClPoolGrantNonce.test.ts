@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { Interface, Transaction, Wallet, getCreateAddress } from 'ethers'
+import { FeeData, Interface, Transaction, Wallet, getCreateAddress } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import { assertClaimStopActive } from '../src/claimStopObservation'
@@ -112,7 +112,7 @@ async function fixture(t: TestContext, setup = true, real = true) {
 		const provider = manager.provider(chainId)
 		Object.assign(provider, {
 			call: async () => '0x',
-			getFeeData: async () => ({ maxFeePerGas: 5n, maxPriorityFeePerGas: 1n, gasPrice: state.tooExpensive ? 100n : 4n }),
+			getFeeData: async () => new FeeData(state.tooExpensive ? 100n : 4n, 5n, 1n),
 			getBalance: async () => 10_000_000n,
 			getTransactionCount: async (_: string, tag: string) => tag === 'latest' ? state.latest : state.pending,
 			send: async (method: string, params: string[]) => {

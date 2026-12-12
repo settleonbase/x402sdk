@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { getAddress, zeroPadValue } from 'ethers'
+import { FeeData, getAddress, zeroPadValue } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import {
@@ -57,7 +57,7 @@ function fixture(members: string[] = [W1]) {
 	}
 	const provider = {
 		getBalance: async (a: string) => { reads.balance++; return balances.get(a.toLowerCase()) ?? 0n },
-		getFeeData: async () => ({ gasPrice: fee.price, maxFeePerGas: fee.price }),
+		getFeeData: async () => new FeeData(fee.price, fee.price, null),
 		getCode: async (a: string) => codes.get(a.toLowerCase()) ?? '0x',
 	}
 	const txm = {

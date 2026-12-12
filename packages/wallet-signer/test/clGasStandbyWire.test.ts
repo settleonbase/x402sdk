@@ -6,7 +6,7 @@ import { createServer as createSocketServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { Interface, keccak256, Transaction, Wallet } from 'ethers'
+import { FeeData, Interface, keccak256, Transaction, Wallet } from 'ethers'
 import { AuditLog } from '../src/audit'
 import { initializeClAdmission } from '../src/clAdmission'
 import { ClGasStandbyGate } from '../src/clGasStandby'
@@ -282,7 +282,7 @@ function chainFor(t: TestContext, gasPrice: bigint): Chain {
 	const provider = txm.provider(CHAIN) as unknown as ProviderStub
 	provider.call = async () => '0x'
 	provider.send = async () => '0x' + (21_000).toString(16)
-	provider.getFeeData = async () => ({ gasPrice: fee.gasPrice, maxFeePerGas: fee.gasPrice, maxPriorityFeePerGas: 1n })
+	provider.getFeeData = async () => new FeeData(fee.gasPrice, fee.gasPrice, 1n)
 	provider.getBalance = async () => 10n ** 30n
 	provider.getTransactionCount = async () => 0
 	provider.broadcastTransaction = async (raw: string) => { counts.broadcasts++; return { hash: Transaction.from(raw).hash! } }

@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { connect } from 'node:net'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { Interface, Transaction } from 'ethers'
+import { FeeData, Interface, Transaction } from 'ethers'
 import { ClCompletionWaiters } from '../src/clCompletionWaiters'
 import { initializeClAdmission } from '../src/clAdmission'
 import { loadConfig } from '../src/config'
@@ -319,7 +319,8 @@ test('a batch withdraw that becomes STUCK keeps the cluster completion waiting o
 	assert.equal(internals.txm.inflightCount(CHAIN, from), 1)
 })
 
-test('a batch withdraw whose nonce was taken, with a receipt of its own hash visible, is not STUCK and is settled by the mined path', async (t) => {
+test('a batch withdraw whose nonce was taken, with a receipt of its own hash visible, is not STUCK and is settled by the mined path',
+	{ skip: process.platform === 'linux' ? false : 'requires Linux and /usr/bin/flock' }, async (t) => {
 	const { svc } = await service(t, { pool: false })
 	const internals = internalsOf(svc)
 	const from = internals.activeAddresses(ARRAY)[0]!
@@ -564,7 +565,7 @@ test('real TxManager and FIFO cluster refresh a stale cancelled-wallet plan acro
 	const broadcasts: string[] = []
 	Object.assign(provider, {
 		getTransactionCount: async () => 0,
-		getFeeData: async () => ({ gasPrice: 4n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }),
+		getFeeData: async () => new FeeData(4n, 4n, 1n),
 		getBalance: async () => 10n ** 30n,
 		getTransaction: async () => null,
 		getTransactionReceipt: async () => null,
@@ -616,7 +617,7 @@ test('real TxManager and FIFO cluster refresh a stale cancelled-wallet plan acro
  * old Map reaches the key-use gate with a stale gasLimit. The only wallet stays the same, so only the gas snapshot changes.
  */
 async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options: {
-	prior?: boolean; priorStatus?: 'cancelled' | 'reverted'; controlled?: boolean; twoWallets?: boolean; atCeiling?: boolean
+	prior?: boolean; priorStatus?: 'cancelled' | 'reverted'; controlled?: boolean; twoWallets?: boolean; atCeiling?: boolean; captureOnly?: boolean
 } = {}) {
 	const { svc } = await service(t, { pool: false })
 	const internal = internalsOf(svc)
@@ -675,7 +676,7 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options:
 	const broadcasts: string[] = []
 	Object.assign(provider, {
 		getTransactionCount: async () => 0,
-		getFeeData: async () => ({ gasPrice: 4n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }),
+		getFeeData: async () => new FeeData(4n, 4n, 1n),
 		getBalance: async () => 10n ** 30n,
 		getTransaction: async () => null,
 		getTransactionReceipt: async () => null,
@@ -693,6 +694,12 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options:
 	let sentClGasLimits: ReadonlyMap<string, bigint> | undefined
 	if (options.controlled) manager.send = async (request) => {
 		sentClGasLimits = (request as { clGasLimits?: ReadonlyMap<string, bigint> }).clGasLimits
+		if (options.captureOnly === false) {
+			const gasLimit = sentClGasLimits?.get(wallet)
+			if (gasLimit === undefined) throw new Error('the retry did not receive its refreshed gas lease')
+			internal.keyring.signTransaction(wallet, Transaction.from({ chainId: CHAIN, nonce: 1, type: 2, to: CONTRACT,
+				data, value: 0n, gasLimit, maxFeePerGas: 5n, maxPriorityFeePerGas: 1n }))
+		}
 		return { status: 'sent' }
 	}
 	const sign = internal.keyring.signTransaction.bind(internal.keyring)
@@ -732,8 +739,10 @@ async function replacedGasRun(t: TestContext, kind: 'child' | 'parent', options:
 	const completed = Promise.race([sending.then(() => true, (error: unknown) => `rejected: ${(error as Error).message}`),
 		new Promise<string | boolean>((resolve) => setTimeout(() => resolve('timed out'), 1_000))])
 	const failure = sending.then(() => undefined, (error: unknown) => error)
+	const alerter = (internal.txm as unknown as { alerter: { send(...args: unknown[]): void } }).alerter
+	const alerts = t.mock.method(alerter, 'send')
 	return { completed, failure, signedGas, broadcasts, fifoAccepted: () => fifoAccepted, sentClGasLimits: () => sentClGasLimits,
-		wallet, alternate, stopChecks: () => stopChecks, signingIntents: () => signingIntents }
+		wallet, alternate, stopChecks: () => stopChecks, signingIntents: () => signingIntents, alerts }
 }
 
 test('R8: a child send that spans a FIFO refresh signs the live leased limit and never reports NO_IDLE_KEY', async (t) => {
@@ -760,6 +769,15 @@ test('3B: single-row atCeiling FIFO refresh retains the ceiling and excludes a c
 	assert.equal(await cancelled.completed, true)
 	assert.deepEqual(cancelled.fifoAccepted(), [cancelled.alternate], 'the cancelled wallet is removed from the refreshed atCeiling plan')
 	assert.deepEqual([...cancelled.sentClGasLimits() ?? []], [[cancelled.alternate, 200_000n]])
+})
+
+test('3-N2: a single qualified wallet is reused at the ceiling after cancellation', async (t) => {
+	const run = await replacedGasRun(t, 'child', { controlled: true, twoWallets: false, atCeiling: true, priorStatus: 'cancelled', captureOnly: false })
+	assert.equal(await run.completed, true, 'the cancelled child is sent after refresh reuses its still-qualified wallet at the ceiling')
+	assert.deepEqual(run.fifoAccepted(), [run.wallet])
+	assert.deepEqual(run.signedGas, [200_000n], 'the retry is signed at the maxGas ceiling')
+	assert.equal(run.alerts.mock.calls.filter((call) => String(call.arguments[1]).startsWith('cl-cancel-wallet-reuse:')).length, 1,
+		'the only-wallet reuse emits exactly one cl-cancel-wallet-reuse warning')
 })
 
 test('R8: a legacy parent send that spans a FIFO refresh signs the live leased limit and never reports NO_IDLE_KEY', async (t) => {

@@ -2373,7 +2373,11 @@ export class SignerService {
 			else if (plan.atCeiling && eligible.complete && eligible.wallets.length > 0 && estimated.allOverCap) {
 				const ceilingWallets = prior?.status === 'cancelled'
 					? eligible.wallets.filter((candidate) => candidate.toLowerCase() !== prior.from.toLowerCase()) : eligible.wallets
-				currentLimits = new Map(ceilingWallets.map((candidate) => [getAddress(candidate), ceiling]))
+				if (ceilingWallets.length === 0 && prior?.status === 'cancelled' &&
+					eligible.wallets.some((candidate) => candidate.toLowerCase() === prior.from.toLowerCase())) {
+					currentLimits = new Map([[getAddress(prior.from), ceiling]])
+					this.alerter.send('warn', `cl-cancel-wallet-reuse:${job.childId}`, `no other eligible CL wallet is available; reusing ${prior.from} after terminal cancellation`)
+				} else currentLimits = new Map(ceilingWallets.map((candidate) => [getAddress(candidate), ceiling]))
 			} else if (prior?.status === 'cancelled' && eligible.complete && estimated.complete && estimated.limits.has(prior.from)) {
 				currentLimits = new Map([[prior.from, estimated.limits.get(prior.from)!]])
 				this.alerter.send('warn', `cl-cancel-wallet-reuse:${job.childId}`, `no other eligible CL wallet is available; reusing ${prior.from} after terminal cancellation`)

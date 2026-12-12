@@ -163,7 +163,7 @@ test('restart floors every broadcast terminal nonce above RPC pending count befo
 		getTransactionCount(address: string, tag: string): Promise<number>; broadcastTransaction(raw: string): Promise<{ hash: string }>
 	}
 	provider.call = async () => '0x'
-	provider.getFeeData = async () => ({ gasPrice: 2n })
+	provider.getFeeData = async () => new FeeData(2n, null, null)
 	provider.getBalance = async () => 10n ** 30n
 	provider.getTransactionCount = async (_address, tag) => { assert.equal(tag, 'pending'); return 10 }
 	provider.broadcastTransaction = async (raw) => ({ hash: Transaction.from(raw).hash! })
@@ -315,7 +315,7 @@ test('single-row send omits the policy ceiling from simulation but signs exactly
 	}
 	let simulatedGas: bigint | undefined
 	provider.call = async (tx) => { simulatedGas = tx.gasLimit; return '0x' }
-	provider.getFeeData = async () => ({ gasPrice: 2n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n })
+	provider.getFeeData = async () => new FeeData(2n, 2n, 1n)
 	provider.getBalance = async () => 10n ** 30n
 	provider.getTransactionCount = async () => 0
 	provider.broadcastTransaction = async (raw) => { broadcasts++; return { hash: Transaction.from(raw).hash! } }
@@ -369,7 +369,7 @@ test('single-row send omits the policy ceiling from simulation but signs exactly
 	failed.setClAdmission(new ClAdmission(secondDir,{ ...failedLedgerOptions,ledgerInstanceId:failedLedgerInstanceId }),() => ({recheck:async () => undefined,close:() => undefined}),true)
 	const failedProvider = failed.provider(CHAIN) as unknown as typeof provider
 	failedProvider.call = async () => { throw { code: 'CALL_EXCEPTION', data: '0xdeadbeef', message: 'business revert' } }
-	failedProvider.getFeeData = async () => ({ gasPrice: 2n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n })
+	failedProvider.getFeeData = async () => new FeeData(2n, 2n, 1n)
 	failedProvider.getBalance = async () => 10n ** 30n
 	failedProvider.getTransactionCount = async () => 0
 	failedProvider.broadcastTransaction = async () => { failedBroadcasts++; return { hash: HASH } }
@@ -491,7 +491,7 @@ test('a durable close committed during original simulation blocks the final same
 		}
 		return '0x'
 	}
-	provider.getFeeData = async () => ({gasPrice:2n,maxFeePerGas:2n,maxPriorityFeePerGas:1n})
+	provider.getFeeData = async () => new FeeData(2n, 2n, 1n)
 	provider.getBalance = async () => 10n ** 30n
 	provider.getTransactionCount = async () => 0
 	provider.broadcastTransaction = async (raw) => {broadcasts++; return {hash:Transaction.from(raw).hash!}}
@@ -742,7 +742,7 @@ test('withdrawal gas probes that lack evidence resume the original simulation on
 	}
 	provider.getTransactionCount = async () => 0
 	provider.getBalance = async () => 10n ** 30n
-	provider.getFeeData = async () => ({gasPrice:2n,maxFeePerGas:2n,maxPriorityFeePerGas:1n})
+	provider.getFeeData = async () => new FeeData(2n, 2n, 1n)
 	provider.call = async (tx) => { originalSimulations++; simulatedGas = tx.gasLimit; return '0x' }
 	provider.broadcastTransaction = async (raw) => { broadcasts++; return {hash:Transaction.from(raw).hash!} }
 	provider.send = async (method,params) => {

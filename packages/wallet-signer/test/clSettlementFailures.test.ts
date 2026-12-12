@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
-import { AbiCoder, Interface, Transaction, Wallet, keccak256 } from 'ethers'
+import { AbiCoder, FeeData, Interface, Transaction, Wallet, keccak256 } from 'ethers'
 import { CL_JOB_VERSION, ClAdmission, clChildCalldata, clJobFingerprint, clJobSourceRows, clParentFailureReason, clSourceRows, initializeClAdmission,
 	type ClJobChild, type ClObservedTransactionIdentity, type ClReservation, type ClSettlementObservation } from '../src/clAdmission'
 import { loadConfig } from '../src/config'
@@ -272,7 +272,7 @@ async function prepareRealGuardedChild(t:TestContext,specs:readonly [number,numb
 	let uses = 0
 	Object.assign(provider,{
 		estimateGas:async () => { uses++; return 100_000n },call:async () => { uses++; return '0x' },
-		getFeeData:async () => { uses++; return {gasPrice:1n,maxFeePerGas:null,maxPriorityFeePerGas:null} },
+		getFeeData:async () => { uses++; return new FeeData(1n, null, null) },
 		getBalance:async () => { uses++; return 10n**22n },getTransactionCount:async () => { uses++; return 0 },
 		send:async (method:string) => { uses++; return method === 'eth_getTransactionCount' ? '0x0' : '0x36d66' },
 		getTransaction:async () => { uses++; return null },getTransactionReceipt:async (hash:string) => {

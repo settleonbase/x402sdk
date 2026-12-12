@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Transaction, Wallet, getCreateAddress } from 'ethers'
+import { FeeData, Transaction, Wallet, getCreateAddress } from 'ethers'
 import test from 'node:test'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
@@ -78,7 +78,7 @@ function setup(t: test.TestContext, actualSigner = FIXTURE.address) {
 			estimateGas: async () => 800_000n,
 			getBalance: async () => 10_000_000_000n,
 			getBlock: async () => ({ baseFeePerGas: 7n }),
-			getFeeData: async () => ({ gasPrice: 10n, maxFeePerGas: 10n, maxPriorityFeePerGas: 2n }),
+			getFeeData: async () => new FeeData(10n, 10n, 2n),
 			broadcastTransaction: async () => { context.broadcasts++; throw new Error('broadcast is prohibited in the fixture') },
 		})
 		return manager

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 import { test, type TestContext } from 'node:test'
-import { AbiCoder, getAddress, Interface, Transaction, Wallet, keccak256 } from 'ethers'
+import { AbiCoder, FeeData, getAddress, Interface, Transaction, Wallet, keccak256 } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import { CL_CHAIN_ID, CL_WITHDRAW_BATCH_SIGNATURE, CL_WITHDRAW_TARGET, ClAdmission, clJobFingerprint, clJobSourceRows, initializeClAdmission } from '../src/clAdmission'
@@ -183,7 +183,7 @@ function managerFixture(t: TestContext, onAlert: (level: string, code: string, m
 		manager.setClDailyBudgetResolver((record) => record.dailyBudgetWei === undefined ? null : BigInt(record.dailyBudgetWei))
 		Object.assign(manager.provider(CHAIN), {
 			getBalance: async () => 10n ** 30n,
-			getFeeData: async () => ({ gasPrice: 4n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }),
+			getFeeData: async () => new FeeData(4n, 4n, 1n),
 			getTransactionCount: async (_address: string, _tag: string) => 0,
 			getTransactionReceipt: async (hash: string) => receipts.get(hash.toLowerCase()) ?? null,
 			getTransaction: async (hash: string) => transactions.get(hash.toLowerCase()) ?? null,
@@ -1708,7 +1708,7 @@ function stubLegacyRoute(internal: ServiceInternals, wallets: string[], broadcas
 	})
 	Object.assign(internal.txm.provider(CHAIN), {
 		getBalance: async () => 10n ** 30n,
-		getFeeData: async () => ({ gasPrice: 4n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }),
+		getFeeData: async () => new FeeData(4n, 4n, 1n),
 		call: async () => undefined,
 		broadcastTransaction: async (raw: string) => { broadcasts.push(raw); return { hash: Transaction.from(raw).hash! } },
 	})
@@ -2142,7 +2142,7 @@ test('non-CL nonce read failure waits without replay, while a proven other occup
 test('non-CL terminal fees use the baseline current-day bucket after a cross-day receipt', async (t) => {
 	t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-01-02T23:59:00.000Z') })
 	const f = managerFixture(t)
-	Object.assign(f.txm.provider(CHAIN), { getFeeData: async () => ({ gasPrice: 5n, maxFeePerGas: 5n, maxPriorityFeePerGas: 1n }) })
+	Object.assign(f.txm.provider(CHAIN), { getFeeData: async () => new FeeData(5n, 5n, 1n) })
 	const destination = Wallet.createRandom().address
 	await f.txm.send({ client: 'unrelated-client', array: 'OTHER', chainId: CHAIN, candidates: [f.wallet.address], to: destination,
 		data: '0x', value: 0n, gasLimit: 10_000n, maxInflightPerKey: 2, dailyBudgetWei: 1_000_000n, skipSimulation: true })
@@ -2370,7 +2370,7 @@ test('settlement gas closure requires full evidence and real send simulates the 
 		if (failSimulation) { failSimulation = false; throw Object.assign(new Error('simulated rollback'),{ code:'CALL_EXCEPTION',data:'0xdeadbeef' }) }
 		return '0x'
 	}
-	provider.getFeeData = async () => ({ gasPrice:2n,maxFeePerGas:2n,maxPriorityFeePerGas:1n })
+	provider.getFeeData = async () => new FeeData(2n, 2n, 1n)
 	provider.getBalance = async () => 10n ** 30n
 	provider.getTransactionCount = async () => 0
 	provider.broadcastTransaction = async (raw) => { broadcasts++; return { hash:Transaction.from(raw).hash! } }
@@ -2965,7 +2965,7 @@ test('a STOP recheck after the send effect lock but before signature retains the
 	let broadcasts = 0
 	provider.getTransactionCount = async () => 0
 	provider.getBalance = async () => 10n ** 30n
-	provider.getFeeData = async () => ({gasPrice:2n,maxFeePerGas:2n,maxPriorityFeePerGas:1n})
+	provider.getFeeData = async () => new FeeData(2n, 2n, 1n)
 	provider.call = async () => {simulations++; return '0x'}
 	provider.broadcastTransaction = async (raw) => {broadcasts++; return {hash:Transaction.from(raw).hash!}}
 	const sign = internal.keyring.signTransaction.bind(internal.keyring)
@@ -3015,7 +3015,7 @@ test('the synchronous signing callback rechecks a same-key close after entering 
 	}
 	provider.getTransactionCount = async () => 0
 	provider.getBalance = async () => 10n ** 30n
-	provider.getFeeData = async () => ({gasPrice:2n,maxFeePerGas:2n,maxPriorityFeePerGas:1n})
+	provider.getFeeData = async () => new FeeData(2n, 2n, 1n)
 	provider.call = async () => '0x'
 	provider.broadcastTransaction = async (raw) => {broadcasts++; return {hash:Transaction.from(raw).hash!}}
 	const sign = internal.keyring.signTransaction.bind(internal.keyring)
@@ -3291,7 +3291,7 @@ test('an unresolved refusal intent appearing at the real send boundary blocks co
 	provider.send = async () => {comparisons++;return '0x186a1'}
 	provider.getTransactionCount = async () => 0
 	provider.getBalance = async () => 10n**30n
-	provider.getFeeData = async () => ({gasPrice:2n,maxFeePerGas:2n,maxPriorityFeePerGas:1n})
+	provider.getFeeData = async () => new FeeData(2n, 2n, 1n)
 	provider.call = async () => {simulations++;return '0x'}
 	provider.broadcastTransaction = async (raw) => {broadcasts++;return {hash:Transaction.from(raw).hash!}}
 	let signatures = 0
@@ -3764,6 +3764,7 @@ test('settlement retries exclude a cancelled wallet, permit it with an alert onl
 	const terminal = cancelledRecord(retry.wallet, retryKey, retryData, reservation)
 	terminal.requestHash = requestFingerprint({ array: ARRAY, chainId: CHAIN, to: CL_WITHDRAW_TARGET, data: retryData, value: 0n, gasLimit: 200_000n })
 	addRecord(retry.txm, terminal)
+	retry.txm.provider(CHAIN).getTransactionCount = async () => terminal.nonce + 1
 	retry.txm.setClAdmission({ isQueued: () => true, walletHasUncertainClaim: () => false, beginSigning: noop, recordSigned: noop, clearLastFailure: noop,
 		childPayees: () => [{ eventKey:HASH_A },{ eventKey:HASH_B }],gasLimitRefusalIntentOutcome: () => 'not-committed' } as never,
 		() => ({ recheck: async () => undefined, close: noop }), true)
@@ -3772,7 +3773,11 @@ test('settlement retries exclude a cancelled wallet, permit it with an alert onl
 		gasLimit: 200_000n, maxGas: 200_000n, idempotencyKey: retryKey, maxInflightPerKey: 1, method: 'settleNodeRewardsGuarded',
 		clReservation: reservation, clGasLimits: new Map([[retry.wallet.address, 200_000n]]), skipSimulation: true,
 	}
-	assert.equal((await retry.txm.send(retryRequest)).status, 'sent', 'a queued child may retry the same signed content after its terminal cancellation')
+	const beforeRetryBroadcasts = retry.broadcasts.length
+	const retryResult = await retry.txm.send(retryRequest)
+	assert.equal(retryResult.status, 'sent', 'a queued child may retry the same signed content after its terminal cancellation')
+	assert.equal(retry.broadcasts.length, beforeRetryBroadcasts + 1, 'the same business key produces one valid retry payment')
+	assert.ok(Transaction.from(retry.broadcasts[beforeRetryBroadcasts]!).nonce > terminal.nonce, 'the retry never reuses the cancelled payment nonce')
 
 	const blocked = managerFixture(t)
 	const blockedData = guarded.encodeFunctionData('settleNodeRewardsGuarded', [[5n], [1n], [HASH_A], [blocked.wallet.address]])

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { Interface, Transaction, Wallet, keccak256 } from 'ethers'
+import { FeeData, Interface, Transaction, Wallet, keccak256 } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import type { ClAdmission } from '../src/clAdmission'
@@ -45,7 +45,7 @@ function managerFor(dir: string, signer: Wallet, counters: Counters, funds: Fund
 			if (funds.balance instanceof Error) throw funds.balance
 			return funds.balance
 		},
-		getFeeData: async () => ({ maxFeePerGas: 4n, maxPriorityFeePerGas: 1n, gasPrice: 4n }),
+		getFeeData: async () => new FeeData(4n, 4n, 1n),
 		getTransactionCount: async () => 0,
 		broadcastTransaction: async (raw: string) => {
 			counters.broadcasts.push(raw)

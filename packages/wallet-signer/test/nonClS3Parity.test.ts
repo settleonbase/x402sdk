@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { Transaction, Wallet } from 'ethers'
+import { FeeData, Transaction, Wallet } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import { ErrorCode, SignerError } from '../src/errors'
@@ -46,7 +46,7 @@ function fixture(t: TestContext) {
 		const manager = new TxManager(config, keyring, audit, alerter, journal, 0)
 		Object.assign(manager.provider(CHAIN), {
 			getBalance: async () => 10n ** 30n,
-			getFeeData: async () => ({ gasPrice: 5n, maxFeePerGas: 5n, maxPriorityFeePerGas: 1n }),
+			getFeeData: async () => new FeeData(5n, 5n, 1n),
 			getTransactionCount: async () => 0,
 			getTransactionReceipt: async (hash: string) => receipts.get(hash.toLowerCase()) ?? null,
 			getTransaction: async () => null,

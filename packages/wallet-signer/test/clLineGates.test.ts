@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { Interface, Transaction, Wallet } from 'ethers'
+import { FeeData, Interface, Transaction, Wallet } from 'ethers'
 import { CL_CHAIN_ID, CL_WITHDRAW_BATCH_SIGNATURE, CL_WITHDRAW_TARGET } from '../src/clAdmission'
 import { clWithdrawKey } from '../src/clWithdrawAdmission'
 import { CL_SCOPE, type ScopeWork } from '../src/clScopeStop'
@@ -117,7 +117,7 @@ function managerFixture(t: TestContext) {
 	txm.setClDailyBudgetResolver((record) => record.dailyBudgetWei === undefined ? null : BigInt(record.dailyBudgetWei))
 	Object.assign(txm.provider(CHAIN), {
 		getBalance: async () => 10n ** 30n,
-		getFeeData: async () => ({ gasPrice: 4n, maxFeePerGas: 4n, maxPriorityFeePerGas: 1n }),
+		getFeeData: async () => new FeeData(4n, 4n, 1n),
 		getTransactionCount: async (_address: string, _tag: string) => 0,
 		getTransactionReceipt: async (hash: string) => receipts.get(hash.toLowerCase()) ?? null,
 		getTransaction: async (hash: string) => transactions.get(hash.toLowerCase()) ?? null,

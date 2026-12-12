@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { getAddress, zeroPadValue } from 'ethers'
+import { FeeData, getAddress, zeroPadValue } from 'ethers'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
 import {
@@ -53,7 +53,7 @@ function fixture() {
 			if (gate) await gate
 			return balances.get(key) ?? 0n
 		},
-		getFeeData: async () => ({ gasPrice: 10_000_000n, maxFeePerGas: 10_000_000n }),
+		getFeeData: async () => new FeeData(10_000_000n, 10_000_000n, null),
 		getCode: async () => '0x',
 	}
 	const txm = {
