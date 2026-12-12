@@ -288,7 +288,7 @@
       "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
       "id": "review-round",
       "literal": "planted review-round label",
-      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "sha256": "59f602740618468bdfd7c6417ec330d3a4996495686e55dd5bc2009821450c94",
       "count": 1,
       "reason": "Negative-control sample of check 5 (NC5a and NC5d). It is a string inside the checker, not a label in any shipped file."
     },
@@ -296,7 +296,7 @@
       "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
       "id": "finding",
       "literal": "planted finding label",
-      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "sha256": "59f602740618468bdfd7c6417ec330d3a4996495686e55dd5bc2009821450c94",
       "count": 1,
       "reason": "Negative-control sample of check 5 (NC5b). It is a string inside the checker, not a label in any shipped file."
     },
@@ -304,7 +304,7 @@
       "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
       "id": "ticket",
       "literal": "ticket: 'planted ticket ",
-      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "sha256": "59f602740618468bdfd7c6417ec330d3a4996495686e55dd5bc2009821450c94",
       "count": 1,
       "reason": "Negative-control sample of check 5 (NC5c). It is a string inside the checker, not a label in any shipped file."
     },
@@ -312,7 +312,7 @@
       "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
       "id": "ticket",
       "literal": "ticketNoHyphen: 'planted ticket ",
-      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "sha256": "59f602740618468bdfd7c6417ec330d3a4996495686e55dd5bc2009821450c94",
       "count": 1,
       "reason": "Negative-control sample of check 5 (NC5l). It is a string inside the checker, not a label in any shipped file."
     },
@@ -320,7 +320,7 @@
       "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
       "id": "k-label",
       "literal": "kLabel: 'planted k-label ",
-      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "sha256": "59f602740618468bdfd7c6417ec330d3a4996495686e55dd5bc2009821450c94",
       "count": 1,
       "reason": "Negative-control sample of check 5 (NC5m). It is a string inside the checker, not a label in any shipped file."
     },
@@ -328,7 +328,7 @@
       "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
       "id": "review-milestone",
       "literal": "milestone: 'planted review ",
-      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "sha256": "59f602740618468bdfd7c6417ec330d3a4996495686e55dd5bc2009821450c94",
       "count": 1,
       "reason": "Negative-control sample of check 5 (NC5n). It is a string inside the checker, not a label in any shipped file."
     },
@@ -368,7 +368,7 @@
       "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
       "id": "finding",
       "literal": "planted lowercase finding label",
-      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "sha256": "59f602740618468bdfd7c6417ec330d3a4996495686e55dd5bc2009821450c94",
       "count": 1,
       "reason": "Negative-control sample of check 5 (NC5o). It is a string inside the checker, not a label in any shipped file."
     },
@@ -376,7 +376,7 @@
       "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
       "id": "ticket",
       "literal": "ticketLower: 'planted ticket ",
-      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "sha256": "59f602740618468bdfd7c6417ec330d3a4996495686e55dd5bc2009821450c94",
       "count": 1,
       "reason": "Negative-control sample of check 5 (NC5p). It is a string inside the checker, not a label in any shipped file."
     },
@@ -384,7 +384,7 @@
       "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
       "id": "k-label",
       "literal": "kLabelLower: 'planted k-label ",
-      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "sha256": "59f602740618468bdfd7c6417ec330d3a4996495686e55dd5bc2009821450c94",
       "count": 1,
       "reason": "Negative-control sample of check 5 (NC5q). It is a string inside the checker, not a label in any shipped file."
     },
@@ -392,7 +392,7 @@
       "file": "packaging/cl-payout-v2/release-gate/frozen-source-check.cjs",
       "id": "batch",
       "literal": "hexAdjacent: '",
-      "sha256": "9da43799969f61cf23bb91d872527cd07f3b28ce68c0f38485220ca2a8f96a06",
+      "sha256": "59f602740618468bdfd7c6417ec330d3a4996495686e55dd5bc2009821450c94",
       "count": 1,
       "reason": "Negative-control sample of check 5 (NC5s): a label set off from a long hex run. It is a string inside the checker, not a label in any shipped file."
     }
