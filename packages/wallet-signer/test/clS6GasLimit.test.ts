@@ -401,7 +401,7 @@ test('single-row send omits the policy ceiling from simulation but signs exactly
 		rpc.call = async () => '0x'
 		rpc.getFeeData = async () => {
 			if (kind === 'fee') throw new Error('fee RPC unavailable')
-			return { gasPrice: 2n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n }
+			return new FeeData(2n, 2n, 1n)
 		}
 		rpc.getBalance = async () => {
 			if (kind === 'balance') throw new Error('balance RPC unavailable')
