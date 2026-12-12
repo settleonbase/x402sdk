@@ -1970,7 +1970,8 @@ function walletSignedCancel(wallet: Wallet, nonce: number): { raw: string; hash:
 		gasLimit: 21_000n, maxFeePerGas: 5n, maxPriorityFeePerGas: 1n }))
 }
 
-test('SQLite terminal success and failed journal completion retry on a real restart tick before proof and same-key resubmission', async (t) => {
+test('SQLite terminal success and failed journal completion retry on a real restart tick before proof and same-key resubmission',
+	{ skip: process.platform === 'linux' ? false : 'requires Linux and /usr/bin/flock for the real STOP lock' }, async (t) => {
 	const f = managerFixture(t)
 	const { svc, dir } = await serviceFixture(t)
 	const internal = svc as unknown as ServiceInternals
