@@ -1491,13 +1491,19 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 			verifiedAt: meta.topup_limit_verified_at,
 			verifiedAmountFiat6: meta.topup_limit_verified_amount_fiat6,
 			amountFiat6: meta.amount_fiat6,
+			verifiedCurrency: meta.topup_limit_verified_currency,
+			currency: meta.currency,
 		}
 		if (!['topup', 'membership'].includes(meta.kind ?? '') ||
 			stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: false }) === 'reject_without_refund') {
 			throw new Error('Stripe top-up has no valid verified checkout limit snapshot')
 		}
 		const currentLimit = await cardTopupFiatLimitCheck({ cardAddress: meta.card_address, amountFiat6: BigInt(meta.amount_fiat6), currency: meta.currency })
-		if (!currentLimit.success && currentLimit.errorCode !== 'TOPUP_LIMIT_EXCEEDED') throw new Error(currentLimit.error)
+		if (!currentLimit.success && currentLimit.errorCode !== 'TOPUP_LIMIT_EXCEEDED') {
+			const error: any = new Error(currentLimit.error)
+			error.errorCode = currentLimit.errorCode
+			throw error
+		}
 		const topupDecision = stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: !currentLimit.success })
 		if (topupDecision === 'reject_without_refund') throw new Error('Stripe top-up verification snapshot does not match the paid amount')
 		if (topupDecision === 'allow_with_drift_warning') {
@@ -1513,7 +1519,11 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
             ...(tierIndex == null ? {} : { membershipTierIndex: tierIndex }),
             ...(meta.membership_fee_fiat6 ? { membershipFeeFiat6: meta.membership_fee_fiat6 } : {}),
         })
-        if ('error' in prepared) throw new Error(prepared.error)
+        if ('error' in prepared) {
+			const error: any = new Error(prepared.error)
+			error.errorCode = prepared.errorCode
+			throw error
+		}
         let membershipFeeStage: NfcTopupMembershipFeeStage | undefined
         if (prepared.membershipNeedsFee && prepared.membershipTierIndex != null && prepared.membershipFeeFiat6) {
             const preparedFeeFiat6 = prepared.membershipFeeFiat6
@@ -1586,6 +1596,16 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 			logger(Colors.red(`[merchantCardStripe] worker failed: ${error?.message ?? error}`)),
 		)
     } catch (error: any) {
+		if (error?.errorCode === 'ORACLE_RATE_UNAVAILABLE') {
+			logger(Colors.yellow(`[topupLimit][RETRY] path=stripe_checkout currency=${meta.currency} reason=oracle_stale`))
+			throw error
+		}
+		const safeCard = /^0x[0-9a-fA-F]{40}$/.test(meta.card_address) ? ethers.getAddress(meta.card_address) : 'unknown'
+		logger(Colors.red(`[topupLimit][REJECT] path=stripe_checkout card=${safeCard} currency=${String(meta.currency).toUpperCase()} amount6=${meta.amount_fiat6 ?? 'unknown'} effectiveCap6=unknown capSource=card_meta reason=exceeded`))
+		if (!sessionClaimStartedAt) {
+			await updateMerchantCardStripeSession({ sessionId, status: 'failed', fulfillmentStatus: 'fulfillment_failed', lastError: 'Stripe top-up verification failed; manual review required' })
+				.catch((statusErr: any) => logger(Colors.yellow(`[merchantCardStripe] rejected status update failed: ${statusErr?.message ?? statusErr}`)))
+		}
 		if (canMarkPaymentLedgerFailed({ claimedPaymentRef, ledgerLeaseToken, onChainConfirmed: false })) {
 			await updatePaymentLedger(claimedPaymentRef!, {
 				status: 'failed',
@@ -1660,13 +1680,19 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 			verifiedAt: meta.topup_limit_verified_at,
 			verifiedAmountFiat6: meta.topup_limit_verified_amount_fiat6,
 			amountFiat6: meta.amount_fiat6,
+			verifiedCurrency: meta.topup_limit_verified_currency,
+			currency: meta.currency,
 		}
 		if (!['topup', 'membership'].includes(meta.kind ?? '') ||
 			stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: false }) === 'reject_without_refund') {
 			throw new Error('Stripe top-up has no valid verified checkout limit snapshot')
 		}
 		const currentLimit = await cardTopupFiatLimitCheck({ cardAddress: meta.card_address, amountFiat6: BigInt(meta.amount_fiat6), currency: meta.currency })
-		if (!currentLimit.success && currentLimit.errorCode !== 'TOPUP_LIMIT_EXCEEDED') throw new Error(currentLimit.error)
+		if (!currentLimit.success && currentLimit.errorCode !== 'TOPUP_LIMIT_EXCEEDED') {
+			const error: any = new Error(currentLimit.error)
+			error.errorCode = currentLimit.errorCode
+			throw error
+		}
 		const topupDecision = stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: !currentLimit.success })
 		if (topupDecision === 'reject_without_refund') throw new Error('Stripe top-up verification snapshot does not match the paid amount')
 		if (topupDecision === 'allow_with_drift_warning') {
@@ -1682,7 +1708,11 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 			...(tierIndex == null ? {} : { membershipTierIndex: tierIndex }),
 			...(meta.membership_fee_fiat6 ? { membershipFeeFiat6: meta.membership_fee_fiat6 } : {}),
 		})
-		if ('error' in prepared) throw new Error(prepared.error)
+		if ('error' in prepared) {
+			const error: any = new Error(prepared.error)
+			error.errorCode = prepared.errorCode
+			throw error
+		}
 		let membershipFeeStage: NfcTopupMembershipFeeStage | undefined
 		if (prepared.membershipNeedsFee && prepared.membershipTierIndex != null && prepared.membershipFeeFiat6) {
 			membershipFeeStage = {
@@ -1752,6 +1782,16 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 			logger(Colors.red(`[merchantCardStripe] worker failed: ${error?.message ?? error}`)),
 		)
 	} catch (error: any) {
+		if (error?.errorCode === 'ORACLE_RATE_UNAVAILABLE') {
+			logger(Colors.yellow(`[topupLimit][RETRY] path=stripe_payment_intent currency=${meta.currency} reason=oracle_stale`))
+			throw error
+		}
+		const safeCard = /^0x[0-9a-fA-F]{40}$/.test(meta.card_address) ? ethers.getAddress(meta.card_address) : 'unknown'
+		logger(Colors.red(`[topupLimit][REJECT] path=stripe_payment_intent card=${safeCard} currency=${String(meta.currency).toUpperCase()} amount6=${meta.amount_fiat6 ?? 'unknown'} effectiveCap6=unknown capSource=card_meta reason=exceeded`))
+		if (!sessionClaimStartedAt) {
+			await updateMerchantCardStripeSession({ sessionId: paymentIntentId, status: 'failed', fulfillmentStatus: 'fulfillment_failed', lastError: 'Stripe top-up verification failed; manual review required' })
+				.catch((statusErr: any) => logger(Colors.yellow(`[merchantCardStripe] rejected status update failed: ${statusErr?.message ?? statusErr}`)))
+		}
 		if (canMarkPaymentLedgerFailed({ claimedPaymentRef, ledgerLeaseToken, onChainConfirmed: false })) {
 			await updatePaymentLedger(claimedPaymentRef!, {
 				status: 'failed',

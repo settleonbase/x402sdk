@@ -2,7 +2,7 @@ import express, { Request, Response, Router} from 'express'
 import { getClientIp, oracleBackoud, checkSign, BeamioTransfer, settleBeamioX402ToCardOwner, setOracleSnapshot, isOracleFresh, submitUsdcChargeSettleIndexer, resolveBeamioConetHttpRpcUrl, TX_CATEGORY_TERMINAL_RESET } from '../util'
 import { nfcTopupValidateMintLimit } from '../MemberCard'
 import { validateCardTopupMetadata } from '../MemberCard'
-import { shouldForwardPurchasingCardPrecheck } from '../cardTopupLimit'
+import { mergeCardTopupMetadata, shouldForwardPurchasingCardPrecheck } from '../cardTopupLimit'
 import { onboardingOpenAiClient } from './openAiClient'
 import { registerBeamioActionRoute } from './beamioActionRoute'
 import { checkSmartAccount } from '../MemberCard'
@@ -1765,6 +1765,17 @@ const postLocalhostBuffer = (path: string, obj: any): Promise<{ statusCode: numb
 		req.write(jsonStringifyWithBigInt(obj))
 		req.end()
 	})
+
+/** Forward JSON response with the Master status code for explicitly opted-in routes. */
+const postLocalhostBufferResponse = async (path: string, obj: any, res: Response) => {
+	try {
+		const master = await postLocalhostBuffer(path, obj)
+		res.status(master.statusCode).type('application/json').send(master.body).end()
+	} catch (error: any) {
+		logger(Colors.red(`[DEBUG] postLocalhostBufferResponse ${path} FAIL: ${error?.message ?? error}`))
+		res.status(502).json({ success: false, error: 'Forward to master failed' }).end()
+	}
+}
 
 /** SUN 校验通过后 tag 未绑定时，同步转发 Master getUIDAssetsProvision（provision EOA + ensure AA）。 */
 const ensureNfcTagProvisionedViaMaster = async (params: {
@@ -5006,7 +5017,7 @@ const routing = ( router: Router ) => {
 				if (!mintAmt || mintAmt.points6 < 0n) {
 					return res.status(400).json({ success: false, error: 'Invalid mintPointsByAdmin amount' })
 				}
-				/** Fee mode: replace min-tier first-membership gate; metadata min/max top-up quotas are not applied on this path. */
+				/** Fee mode replaces the min-tier first-membership gate; top-up caps were validated above. */
 				const feeMembershipChk = await nfcTopupPreCheckMembershipFeeFirstIssue({
 					cardAddrRaw: cardAddress,
 					mintRecipientAddrRaw: recipientEOA,
@@ -5691,7 +5702,7 @@ const routing = ( router: Router ) => {
 					const omsg = fresh
 						? `Oracle rate not available for ${cur}, please retry shortly`
 						: `Oracle rate stale, please retry shortly`
-					return res.status(503).json({ success: false, error: omsg }).end()
+					return res.status(503).json({ success: false, error: omsg, errorCode: 'ORACLE_RATE_UNAVAILABLE' }).end()
 				}
 				const settlePayTo = GENESIS_NODE_BRIDGE_INITIATOR
 				const settleDesc = `Beamio USDC walletDeposit (${amt} USDC → initiator ${settlePayTo.slice(0, 10)}… beneficiary=${beneficiaryAddr.slice(0, 10)}…)`
@@ -5772,7 +5783,7 @@ const routing = ( router: Router ) => {
 					const omsg = fresh
 						? `Oracle rate not available for ${cur}, please retry shortly`
 						: `Oracle rate stale, please retry shortly`
-					return res.status(503).json({ success: false, error: omsg }).end()
+					return res.status(503).json({ success: false, error: omsg, errorCode: 'ORACLE_RATE_UNAVAILABLE' }).end()
 				}
 				if (catalogPack && quotedFuel !== fuelPackUsdc6(catalogPack)) {
 					return res.status(400).json({ success: false, error: `fuelPack amount must be ${catalogPack.usdcAmount} USDC` }).end()
@@ -6020,7 +6031,7 @@ const routing = ( router: Router ) => {
 					const omsg = fresh
 						? `Oracle rate not available for ${cur}, please retry shortly`
 						: `Oracle rate stale, please retry shortly`
-					return res.status(503).json({ success: false, error: omsg }).end()
+					return res.status(503).json({ success: false, error: omsg, errorCode: 'ORACLE_RATE_UNAVAILABLE' }).end()
 				}
 				const preparedTreasury = await nfcTopupPreparePayload({
 					wallet: recipientAaAddr,
@@ -6031,7 +6042,7 @@ const routing = ( router: Router ) => {
 					membershipFeeFiat6,
 				})
 				if ('error' in preparedTreasury) {
-					return res.status(400).json({ success: false, error: preparedTreasury.error }).end()
+					return res.status(preparedTreasury.statusCode ?? 400).json({ success: false, error: preparedTreasury.error, ...(preparedTreasury.errorCode ? { errorCode: preparedTreasury.errorCode } : {}) }).end()
 				}
 				const mintArgs = tryParseMintPointsByAdminArgs(preparedTreasury.data)
 				if (!mintArgs || mintArgs.points6 < 0n) {
@@ -6155,7 +6166,7 @@ const routing = ( router: Router ) => {
 					const omsg = fresh
 						? `Oracle rate not available for ${cur}, please retry shortly`
 						: `Oracle rate stale, please retry shortly`
-					return res.status(503).json({ success: false, error: omsg }).end()
+					return res.status(503).json({ success: false, error: omsg, errorCode: 'ORACLE_RATE_UNAVAILABLE' }).end()
 				}
 				const settledByRawSigClient = await settleWithRawSigIfNeeded(
 					quotedClient,
@@ -9129,7 +9140,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 		const preCheck = await usdcTopupPreCheck(cardAddress, usdcAmount, from, 'auto')
 		if (!preCheck.success) {
 			logger(Colors.red(`server /api/usdcTopup preCheck FAIL: ${preCheck.error}`))
-			return res.status(400).json({ success: false, error: preCheck.error }).end()
+			return res.status(preCheck.statusCode ?? 400).json({ success: false, error: preCheck.error, ...(preCheck.errorCode ? { errorCode: preCheck.errorCode } : {}) }).end()
 		}
 		logger(Colors.green(`server /api/usdcTopup preCheck OK intent=${preCheck.ruleCheck.intent}, forwarding to master`), inspect({
 			cardAddress,
@@ -10532,15 +10543,18 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 		if ('minimumTopup' in requestedLimits || 'maximumTopup' in requestedLimits || 'minTopup' in requestedLimits || 'maxTopup' in requestedLimits) {
 			let cardCurrency = String(existingRow?.currency ?? '').trim().toUpperCase()
 			if (!cardCurrency) {
-				const chain = await resolveUserCardChain(cardAddress)
-				const card = new ethers.Contract(cardAddress, ['function currency() view returns (uint8)'], providerForUserCardChain(chain))
-				const currencyId = Number(await card.currency())
-				cardCurrency = ({ 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' } as Record<number, string>)[currencyId] ?? ''
+				try {
+					const chain = await resolveUserCardChain(cardAddress)
+					const card = new ethers.Contract(cardAddress, ['function currency() view returns (uint8)'], providerForUserCardChain(chain))
+					const currencyId = Number(await card.currency())
+					cardCurrency = ({ 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' } as Record<number, string>)[currencyId] ?? ''
+				} catch (error: any) {
+					logger(Colors.red(`[topupLimit] update metadata currency read failed: ${error?.shortMessage ?? error?.message ?? 'read failed'}`))
+					return res.status(503).json({ success: false, error: 'Card currency could not be confirmed, please retry shortly.', errorCode: 'ORACLE_RATE_UNAVAILABLE' }).end()
+				}
 			}
-			const prior = existingRow?.metadata && typeof existingRow.metadata === 'object'
-				? ((existingRow.metadata as Record<string, unknown>).shareTokenMetadata as Record<string, unknown> | undefined) ?? existingRow.metadata as Record<string, unknown>
-				: {}
-			const limitCheck = validateCardTopupMetadata(cardCurrency, { ...prior, ...requestedLimits })
+			if (!cardCurrency) return res.status(503).json({ success: false, error: 'Card currency could not be confirmed, please retry shortly.', errorCode: 'ORACLE_RATE_UNAVAILABLE' }).end()
+			const limitCheck = validateCardTopupMetadata(cardCurrency, mergeCardTopupMetadata(existingRow?.metadata, requestedLimits))
 			if (!limitCheck.success) return res.status(limitCheck.statusCode).json({ success: false, error: limitCheck.error, errorCode: limitCheck.errorCode }).end()
 		}
 		logger(
@@ -10804,15 +10818,18 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 			const existingRow = await getBeamioCardRowForMetadataSync(cardAddress)
 			let cardCurrency = String(existingRow?.currency ?? '').trim().toUpperCase()
 			if (!cardCurrency) {
-				const chain = await resolveUserCardChain(cardAddress)
-				const card = new ethers.Contract(cardAddress, ['function currency() view returns (uint8)'], providerForUserCardChain(chain))
-				const currencyId = Number(await card.currency())
-				cardCurrency = ({ 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' } as Record<number, string>)[currencyId] ?? ''
+				try {
+					const chain = await resolveUserCardChain(cardAddress)
+					const card = new ethers.Contract(cardAddress, ['function currency() view returns (uint8)'], providerForUserCardChain(chain))
+					const currencyId = Number(await card.currency())
+					cardCurrency = ({ 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' } as Record<number, string>)[currencyId] ?? ''
+				} catch (error: any) {
+					logger(Colors.red(`[topupLimit] card tiers currency read failed: ${error?.shortMessage ?? error?.message ?? 'read failed'}`))
+					return res.status(503).json({ success: false, error: 'Card currency could not be confirmed, please retry shortly.', errorCode: 'ORACLE_RATE_UNAVAILABLE' }).end()
+				}
 			}
-			const prior = existingRow?.metadata && typeof existingRow.metadata === 'object'
-				? ((existingRow.metadata as Record<string, unknown>).shareTokenMetadata as Record<string, unknown> | undefined) ?? existingRow.metadata as Record<string, unknown>
-				: {}
-			const limitCheck = validateCardTopupMetadata(cardCurrency, { ...prior, ...requestedLimits })
+			if (!cardCurrency) return res.status(503).json({ success: false, error: 'Card currency could not be confirmed, please retry shortly.', errorCode: 'ORACLE_RATE_UNAVAILABLE' }).end()
+			const limitCheck = validateCardTopupMetadata(cardCurrency, mergeCardTopupMetadata(existingRow?.metadata, requestedLimits))
 			if (!limitCheck.success) return res.status(limitCheck.statusCode).json({ success: false, error: limitCheck.error, errorCode: limitCheck.errorCode }).end()
 		}
 		if (
@@ -14646,7 +14663,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 		if (!merchantCardStripeConfigured()) {
 			return res.status(503).json({ error: 'Stripe is not configured on server' }).end()
 		}
-		return postLocalhost('/api/merchantCardStripe/createCheckout', {
+		return postLocalhostBufferResponse('/api/merchantCardStripe/createCheckout', {
 			...body,
 			cardAddress: ethers.getAddress(body.cardAddress),
 			buyerEoa: ethers.getAddress(body.buyerEoa),
@@ -14685,7 +14702,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 		if (!getStripeBeamioPublishableKey()) {
 			return res.status(503).json({ error: 'Stripe publishable key is not configured on server' }).end()
 		}
-		return postLocalhost('/api/merchantCardStripe/createPaymentIntent', {
+		return postLocalhostBufferResponse('/api/merchantCardStripe/createPaymentIntent', {
 			...body,
 			cardAddress: ethers.getAddress(body.cardAddress),
 			buyerEoa: ethers.getAddress(body.buyerEoa),
@@ -14790,7 +14807,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 			logger(Colors.red('[merchantCardStripe] terminal currency precheck failed'), error?.message ?? error)
 			return res.status(400).json({ error: error?.message ?? 'Stripe Terminal currency is not supported for this merchant' }).end()
 		}
-		return postLocalhost('/api/merchantCardStripe/createTerminalPaymentIntent', {
+		return postLocalhostBufferResponse('/api/merchantCardStripe/createTerminalPaymentIntent', {
 			...body,
 			cardAddress: ethers.getAddress(body.cardAddress),
 			buyerEoa: ethers.getAddress(body.buyerEoa),

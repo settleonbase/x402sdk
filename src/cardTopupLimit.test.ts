@@ -5,10 +5,13 @@ import {
 	CARD_TOPUP_USDC_CAP_E6,
 	cardTopupMetadataPolicy,
 	effectiveCardTopupCap,
+	mergeCardTopupMetadata,
 	nfcTopupLimitDecision,
 	parseCardTopupAmountToE6,
 	purchasingCardPrecheckError,
 	resolveCardTopupCapForCurrency,
+	resolveCardMembershipFeeMode,
+	shouldBypassDirectNfcMintLimit,
 	shouldForwardPurchasingCardPrecheck,
 	stripeFulfillmentTopupDecision,
 	stripeTopupOrderCapDecision,
@@ -103,15 +106,44 @@ test('metadata parsing enforces currency precision and uses E6 integer values', 
 	assert.equal(parseCardTopupAmountToE6('143335.59', 'CAD'), 143_335_590_000n)
 	assert.equal(parseCardTopupAmountToE6('100.5', 'JPY'), undefined)
 	assert.equal(parseCardTopupAmountToE6('100.123', 'CAD'), undefined)
+	assert.equal(parseCardTopupAmountToE6('1000.00', 'JPY'), 1_000_000_000n)
+	assert.equal(parseCardTopupAmountToE6('1000.0', 'JPY'), 1_000_000_000n)
+	assert.equal(parseCardTopupAmountToE6('100.120', 'CAD'), 100_120_000n)
+	assert.equal(parseCardTopupAmountToE6('100.123', 'CAD'), undefined)
 	assert.equal(parseCardTopupAmountToE6('50,000', 'CAD'), 50_000_000_000n)
 })
 
+test('USDC card cap avoids a second truncation and metadata cap is the source when stricter', () => {
+	for (const currency of ['CAD', 'USD', 'USDC']) {
+		const exact = usdcTopupLimitDecision({ amountUsdc6: 100_000_000_000n, currency, snapshot: snapshot(), nowSec: 1_600 })
+		const above = usdcTopupLimitDecision({ amountUsdc6: 100_000_000_001n, currency, snapshot: snapshot(), nowSec: 1_600 })
+		assert.equal(exact.ok, true, `${currency} exact 100k USDC`)
+		assert.equal(above.ok, false, `${currency} 100k USDC plus one`)
+	}
+	const usd = validateCardTopupAmount({ currency: 'USD', amountFiat6: 1n, snapshot: snapshot({ timestamp: 0 }), maximumTopupE6: 80_000_000_000n })
+	assert.deepEqual(usd, { ok: true, capE6: 80_000_000_000n, capSource: 'card_meta' })
+	const cad = usdcCapFromCardTopupLimit({ currency: 'CAD', snapshot: snapshot(), nowSec: 1_600 })
+	assert.equal(cad.ok && cad.capE6, 100_000_000_000n)
+})
+
+test('membership-fee decision uses metadata when present and chain fallback when metadata is indeterminate', () => {
+	assert.equal(resolveCardMembershipFeeMode({ metadata: { baseMembership: { membershipFeeE6: '1000000' } } }), true)
+	assert.equal(resolveCardMembershipFeeMode({ metadata: {}, chainMembershipFeeMode: true }), true)
+	assert.equal(resolveCardMembershipFeeMode({ metadata: {}, chainMembershipFeeMode: false }), false)
+	assert.equal(resolveCardMembershipFeeMode({ metadata: { tiers: [] }, chainMembershipFeeMode: true }), false)
+	const legacy = effectiveCardTopupCap({ currency: 'CAD', snapshot: snapshot(), maximumTopupE6: 50_000_000_000n, membershipFeeMode: true, nowSec: 1_600 })
+	assert.equal(legacy.ok && legacy.capE6, 50_000_000_000n, 'baseMembership member card keeps the 50k cap')
+	assert.equal(mergeCardTopupMetadata('{"maximumTopup":50000}', { maxTopup: 90000 }).maximumTopup, 90000)
+	assert.equal(mergeCardTopupMetadata('{"shareTokenMetadata":{"maximumTopup":50000}}', { maxTopup: 90000 }).maximumTopup, 90000)
+})
+
 test('Stripe fulfillment allows a matching verified order with drift, but rejects missing or mismatched snapshots without refunds', () => {
-	const valid = { kind: 'topup', verifiedAt: '1700000000', verifiedAmountFiat6: '12500000', amountFiat6: '12500000' }
+	const valid = { kind: 'topup', verifiedAt: '1700000000', verifiedAmountFiat6: '12500000', amountFiat6: '12500000', verifiedCurrency: 'CAD', currency: 'CAD' }
 	assert.equal(stripeFulfillmentTopupDecision({ ...valid, dynamicCapExceeded: true }), 'allow_with_drift_warning')
 	assert.equal(stripeFulfillmentTopupDecision({ ...valid, dynamicCapExceeded: false }), 'allow')
 	assert.equal(stripeFulfillmentTopupDecision({ ...valid, verifiedAt: '', dynamicCapExceeded: true }), 'reject_without_refund')
 	assert.equal(stripeFulfillmentTopupDecision({ ...valid, verifiedAmountFiat6: '12500001', dynamicCapExceeded: false }), 'reject_without_refund')
+	assert.equal(stripeFulfillmentTopupDecision({ ...valid, verifiedCurrency: 'USD', dynamicCapExceeded: false }), 'reject_without_refund')
 	assert.equal(stripeFulfillmentTopupDecision({ ...valid, kind: 'charge', dynamicCapExceeded: false }), 'reject_without_refund')
 })
 
@@ -136,6 +168,7 @@ test('createCardPreCheck metadata policy sets non-member 10万折算 cap and str
 	}
 	assert.equal(cardTopupMetadataPolicy({ currency: 'CAD', metadata: { maximumTopup: '143335.59' }, oracleCapE6: cadCap.capE6, membershipFeeMode: true }).ok, true, 'membership exact cap')
 	assert.equal(cardTopupMetadataPolicy({ currency: 'CAD', metadata: { maximumTopup: '143335.60' }, oracleCapE6: cadCap.capE6, membershipFeeMode: true }).ok, false, 'membership + one minor unit')
+	assert.equal(cardTopupMetadataPolicy({ currency: 'CAD', metadata: { maximumTopup: '143335.61' }, oracleCapE6: cadCap.capE6, membershipFeeMode: true }).ok, false, 'membership + two minor units')
 	assert.equal(parseCardTopupAmountToE6('100.5', 'JPY'), undefined, 'JPY decimal input rejected')
 	const createSource = source('MemberCard.ts')
 	assert.match(createSource, /const topupMetadataCheck = cardTopupMetadataPolicy\(/)
@@ -164,7 +197,10 @@ test('NFC prepare and direct mint limits allow exact cap, reject +1 minor, and a
 	}
 	assert.match(source('MemberCard.ts'), /const validation = nfcTopupLimitDecision\(/)
 	assert.match(source('MemberCard.ts'), /const result = nfcTopupLimitDecision\(/)
-	assert.match(source('MemberCard.ts'), /if \(input\.points6 === 0n\) return \{ success: true \}/)
+	assert.equal(shouldBypassDirectNfcMintLimit({ points6: 0n, membershipFeeFiat6: 0n }), true)
+	assert.equal(shouldBypassDirectNfcMintLimit({ points6: 0n, membershipFeeFiat6: 5_000_000n }), false)
+	assert.match(source('MemberCard.ts'), /shouldBypassDirectNfcMintLimit\(input\)/)
+	assert.match(source('MemberCard.ts'), /metadata\.maximumTopup \?\? metadata\.maxTopup/)
 	assert.match(source('MemberCard.ts'), /if \(amountCurrency6 > 0n\)/)
 	assert.match(source('endpoint/beamioServer.ts'), /nfcTopupValidateMintLimit\(/)
 })
@@ -243,8 +279,38 @@ test('both Stripe fulfillment paths warn on verified drift, reject invalid recor
 		assert.match(block, /WARN_FULFILL_DRIFT/)
 		assert.doesNotMatch(block, /refunds\.create/)
 		assert.match(block, /reject_without_refund/)
+		assert.match(block, /fulfillment_failed/)
+		assert.match(block, /\[topupLimit\]\[REJECT\]/)
 		assert.ok(block.length > 0, `${name} fulfillment source read`)
 	}
+})
+
+test('HTTP routes preserve Oracle errors and Stripe Master status without changing generic postLocalhost behavior', () => {
+	const server = source('endpoint/beamioServer.ts')
+	const usdcRoute = section(server, "router.post('/usdcTopup'", "router.post('/merchantCardStripe/")
+	assert.match(usdcRoute, /res\.status\(preCheck\.statusCode \?\? 400\)/)
+	assert.match(usdcRoute, /preCheck\.errorCode/)
+	const treasury = section(server, 'if (treasuryBridgeOnly && recipientAaAddr)', 'if (clientTopupOnly &&')
+	assert.match(treasury, /preparedTreasury\.statusCode \?\? 400/)
+	assert.match(treasury, /preparedTreasury\.errorCode/)
+	assert.match(treasury, /ORACLE_RATE_UNAVAILABLE/)
+	for (const route of ['createCheckout', 'createPaymentIntent', 'createTerminalPaymentIntent']) {
+		assert.match(server, new RegExp(`postLocalhostBufferResponse\\('/api/merchantCardStripe/${route}'`))
+	}
+	assert.match(server, /res\.status\(master\.statusCode\)\.type\('application\/json'\)/)
+	assert.match(server, /res\.pipe\(_res\)/, 'generic postLocalhost stream behavior stays unchanged')
+	assert.match(source('MemberCard.ts'), /maxUsdc6: maxUsdc\.capE6\.toString\(\)/)
+})
+
+test('handler sources redact low-level top-up exceptions and keep them in internal logs', () => {
+	const member = source('MemberCard.ts')
+	for (const line of [
+		"logger(Colors.red(`[topupLimit] limit read failed:",
+		"return { error: 'Card top-up limit could not be confirmed, please retry shortly.'",
+	]) assert.ok(member.includes(line))
+	assert.doesNotMatch(member, /Card top-up limit could not be confirmed: \$\{error\?\.shortMessage/)
+	const server = source('endpoint/beamioServer.ts')
+	assert.match(server, /Card currency could not be confirmed, please retry shortly\./)
 })
 
 test('source structure puts all Stripe order guards before create and cap-denial branches return before purchasingCard Master forwarding', () => {
