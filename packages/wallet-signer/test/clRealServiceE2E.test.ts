@@ -128,13 +128,12 @@ test('real SignerService cold-starts at two, replenishes to ten, recovers paired
 		txCountBeforeClose, 'queued settlement work is not broadcast while paired ingress is down')
 	await recoverPair(h, initialEpoch)
 	await waitUntil(() => {
-		const recovered = h.svc.clReadinessStatus() as { withdrawReady: boolean; reasons: string[]; replenish: { readyLocked: boolean } }
-		return recovered.withdrawReady && recovered.reasons.length === 0 && recovered.replenish.readyLocked
+		const recovered = h.svc.clReadinessStatus() as { withdrawReady: boolean; reasons: string[] }
+		return recovered.withdrawReady && recovered.reasons.length === 0
 	}, 5_000)
-	const readiness = h.svc.clReadinessStatus() as { withdrawReady: boolean; reasons: string[]; replenish: { readyLocked: boolean } }
+	const readiness = h.svc.clReadinessStatus() as { withdrawReady: boolean; reasons: string[] }
 	assert.equal(readiness.withdrawReady, true, 'withdraw readiness is immediate after the paired listeners recover')
 	assert.deepEqual(readiness.reasons, [], 'recovered ingress has no stale readiness reasons')
-	assert.equal(readiness.replenish.readyLocked, true, 'the completed replenisher records the recovered ready state')
 	h.rpc.releaseSettlementEstimate()
 	await waitUntil(() => h.rpc.transactions.some(({ to, data }) => to === REAL_CL_CONTRACT.toLowerCase() && data.slice(0, 10).toLowerCase() === settlementSelector))
 	assert.equal(accounts().length, 10, 'dispatch resumes after listeners reopen without deriving an eleventh wallet')

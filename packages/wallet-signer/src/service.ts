@@ -507,7 +507,6 @@ export class SignerService {
 			withdrawMaxItems: this.clWithdrawMaxItems(),
 			cluster: cluster ?? { queued: 0, idle: 0, members: 0, parked: 0, completing: 0, membershipVersion: 0 },
 			expansion: locked ? null : pool.expansionStatus(),
-			replenish: replenish ?? null,
 		}
 	}
 

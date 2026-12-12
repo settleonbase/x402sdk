@@ -21,11 +21,10 @@ test('V1 gas keeper state rejects a real invalid allocation address', {
 	assert.ok(stopped.generation)
 	assert.equal((await h.svc.releaseClScopeStop(stopped.generation)).phase, 'open')
 	const end = Date.now() + 12_000
-	let status = h.svc.clReadinessStatus() as { replenish: { state: string; waitReason: string | null } }
-	while (status.replenish.state !== 'blocked' && Date.now() < end) {
+	let status = h.svc.clReadinessStatus() as { reasons: string[] }
+	while (!status.reasons.some((reason) => reason.startsWith('replenish-blocked:') && /invalid target address/.test(reason)) && Date.now() < end) {
 		await wait(10)
-		status = h.svc.clReadinessStatus() as { replenish: { state: string; waitReason: string | null } }
+		status = h.svc.clReadinessStatus() as { reasons: string[] }
 	}
-	assert.equal(status.replenish.state, 'blocked')
-	assert.match(status.replenish.waitReason ?? '', /invalid target address/)
+	assert.ok(status.reasons.some((reason) => reason.startsWith('replenish-blocked:') && /invalid target address/.test(reason)))
 })
