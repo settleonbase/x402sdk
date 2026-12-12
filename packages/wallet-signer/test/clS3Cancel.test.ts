@@ -3038,12 +3038,8 @@ test('乙-纯 compatibility: pool and local service readiness preserve legacy ke
 	assert.ok(internal.clPool.walletFactDiagnostics().every((row) => row.unknown.length === 0),'fixture read events establish all facts')
 	for (const row of pool.wallets) assert.deepEqual(Object.keys(row).sort(),['address','balance','roles'])
 	for (const row of service.wallets) assert.deepEqual(Object.keys(row).sort(),['address','balance','roles'])
-	const output = { pool, service, poolTopLevelKeys:Object.keys(pool).sort(), serviceTopLevelKeys:Object.keys(service).sort(),
-		poolWalletKeys:[...new Set(pool.wallets.map((row) => Object.keys(row).sort().join(',')))],
-		serviceWalletKeys:[...new Set(service.wallets.map((row) => Object.keys(row).sort().join(',')))],
-		pendingCompatibility:{poolWalletCount:pool.wallets.length,serviceWalletCount:service.wallets.length,serviceHasReplenish:Object.hasOwn(service,'replenish')} }
-	const outputPath = process.env.P155_READINESS_C3C_OUTPUT
-	if (outputPath) writeFileSync(outputPath,JSON.stringify(output,null,2)+'\n',{mode:0o600})
+	assert.deepEqual(Object.keys(service).sort(),['cluster','epoch','expansion','fullyReady','reasons','wallets','withdrawMaxItems','withdrawReady'])
+	assert.equal(Object.hasOwn(service,'replenish'),false)
 })
 
 test('a leased request that meets STOP before send waits at the FIFO head without failure or shrink proof', async (t) => {

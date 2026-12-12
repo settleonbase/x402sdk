@@ -22,6 +22,6 @@ test('registry history ignores external allowlisted and aborted PM grants', {
 	const end = Date.now() + 8_000
 	while (!h.svc.clListenersReady() && Date.now() < end) await wait(10)
 	assert.equal(h.svc.clListenersReady(), true)
-	const status = h.svc.clReadinessStatus() as { replenish: { waitReason: string | null } }
-	assert.notEqual(status.replenish.waitReason, 'registry-rollback-detected')
+	const status = h.svc.clReadinessStatus() as { reasons: string[] }
+	assert.equal(status.reasons.includes('registry-rollback-detected'), false)
 })

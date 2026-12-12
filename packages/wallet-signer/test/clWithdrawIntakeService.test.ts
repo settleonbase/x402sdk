@@ -720,7 +720,8 @@ test('the refusal map holds at most CL_WITHDRAW_REFUSAL_MAX keys and drops the o
 test('local readiness answers its fields to the local Unix caller only; any other route is POLICY_DENIED with reason route', async (t) => {
 	const { svc } = await fixture(t)
 	const status = svc.getClReadiness(CLIENT, true) as Record<string, unknown>
-	assert.deepEqual(Object.keys(status).sort(), ['cluster', 'epoch', 'expansion', 'fullyReady', 'reasons', 'replenish', 'wallets', 'withdrawMaxItems', 'withdrawReady'])
+	assert.deepEqual(Object.keys(status).sort(), ['cluster', 'epoch', 'expansion', 'fullyReady', 'reasons', 'wallets', 'withdrawMaxItems', 'withdrawReady'])
+	assert.equal(Object.hasOwn(status, 'replenish'), false)
 	assert.equal(status.withdrawMaxItems, 50, 'the canonical batch bound of this route')
 	assert.throws(() => svc.getClReadiness(CLIENT, false), reasonOf(ErrorCode.POLICY_DENIED, 'route'))
 	assert.throws(() => svc.getClReadiness('other-client', true), reasonOf(ErrorCode.POLICY_DENIED, 'route'))

@@ -24,6 +24,6 @@ test('V1 gas keeper daily state with migrated-global empty address remains a val
 	while (h.svc.accounts(REAL_CL_CLIENT, REAL_CL_ARRAY, REAL_CL_CHAIN).length <= 2 && Date.now() < end) await wait(10)
 	assert.ok(h.svc.accounts(REAL_CL_CLIENT, REAL_CL_ARRAY, REAL_CL_CHAIN).length > 2)
 	assert.equal(h.svc.clListenersReady(), true)
-	assert.notEqual((h.svc.clReadinessStatus() as { replenish?: { state?: string; waitReason?: string | null } }).replenish?.waitReason,
-		'Gas keeper state contains an invalid target address')
+	const reasons = (h.svc.clReadinessStatus() as { reasons: string[] }).reasons
+	assert.equal(reasons.some((reason) => reason.startsWith('replenish-blocked:') && /Gas keeper state contains an invalid target address/.test(reason)), false)
 })
