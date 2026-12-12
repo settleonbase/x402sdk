@@ -3,6 +3,7 @@ import { getClientIp, oracleBackoud, checkSign, BeamioTransfer, settleBeamioX402
 import { nfcTopupValidateMintLimit } from '../MemberCard'
 import { validateCardTopupMetadata } from '../MemberCard'
 import { mergeCardTopupMetadata, shouldForwardPurchasingCardPrecheck } from '../cardTopupLimit'
+import { usdcTopupPreviewRouteFailure } from '../usdcTopupPreviewPolicy'
 import { onboardingOpenAiClient } from './openAiClient'
 import { registerBeamioActionRoute } from './beamioActionRoute'
 import { checkSmartAccount } from '../MemberCard'
@@ -9176,7 +9177,8 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 		}
 		const preview = await usdcTopupPreview(cardAddress, from, 'auto', usdcAmount)
 		if (!preview.success) {
-			return res.status(preview.statusCode ?? 400).json({ success: false, error: preview.error, ...(preview.errorCode ? { errorCode: preview.errorCode } : {}) }).end()
+			const failure = usdcTopupPreviewRouteFailure(preview)
+			return res.status(failure.statusCode).json(failure.body).end()
 		}
 		return res.status(200).json(preview).end()
 	})

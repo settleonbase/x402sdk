@@ -126,6 +126,7 @@ test('all five limit failure call sites supply explicit paths', () => {
 		)
 		if (path === 'purchasingCardPreCheck') assert.equal(matchingLines.length, 3)
 		else if (path === 'nfcTopupPreparePayload') assert.equal(matchingLines.length, 2)
+		else if (path === 'nfcTopupValidateMintLimit') assert.equal(matchingLines.length, 2)
 		else assert.equal(matchingLines.length, 1, `expected one path-bearing call for ${path}`)
 	}
 })

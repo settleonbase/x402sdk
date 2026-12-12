@@ -11,6 +11,7 @@ import { homedir } from 'node:os'
 import cluster from 'cluster'
 import { logger } from './logger'
 import { CARD_TOPUP_USDC_CAP_E6, cardTopupMetadataPolicy, effectiveCardTopupCap, nfcTopupLimitDecision, parseCardTopupAmountToE6, purchasingCardPrecheckError, resolveCardMembershipFeeMode, resolveCardTopupCapForCurrency, shouldBypassDirectNfcMintLimit, usdcCapFromCardTopupLimit, usdcTopupLimitDecision, validateCardTopupAmount, validateCardTopupMetadataPolicy } from './cardTopupLimit'
+import { readUsdcTopupPreviewLimits, usdcTopupPreviewAmountCheck, usdcTopupPreviewUnavailable } from './usdcTopupPreviewPolicy'
 import {
 	acquireStripeCardFulfillmentSigner,
 	getStripeCardFulfillmentAdminAddresses as getStripePoolAdminAddresses,
@@ -23174,48 +23175,35 @@ export const usdcTopupPreview = async (
 	| { success: true; preview: UsdcTopupPreview; maxUsdc6: string; amountCheck?: { ok: boolean; requiredMinUsdc6: string; providedUsdc6: string } }
 	| { success: false; statusCode?: number; errorCode?: 'ORACLE_RATE_UNAVAILABLE'; error: string }
 > => {
-	const CENT_USDC6 = 10_000n
-	const ROUND_HALF_USDC6 = 5_000n // 0.005 USDC
-	const roundUsdc6ToCents = (val: bigint) => ((val + ROUND_HALF_USDC6) / CENT_USDC6) * CENT_USDC6
 	const rules = await resolveUsdcTopupRules(cardAddress, from, 'auto')
 	if (!rules.success) return rules
-	let currency = ''
-	let cardLimit: Awaited<ReturnType<typeof readCardTopupLimit>>
-	try {
-		const cardChain = await resolveUserCardChain(cardAddress)
-		const card = new ethers.Contract(cardAddress, ['function currency() view returns (uint8)'], providerForUserCardChain(cardChain))
-		const currencyMap: Record<number, string> = { 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' }
-		currency = currencyMap[Number(await card.currency())] ?? ''
-		if (!currency) throw new Error('Unsupported card currency')
-		cardLimit = await readCardTopupLimit(cardAddress, currency)
-	} catch (e: any) {
-		logger(Colors.red(`[topupLimit][UNAVAILABLE] path=usdcTopupPreview reason=${e?.name ?? 'unknown'}`))
-		return { success: false, statusCode: 503, errorCode: 'ORACLE_RATE_UNAVAILABLE', error: 'Card top-up limit could not be confirmed, please retry shortly.' }
+	const limits = await readUsdcTopupPreviewLimits({
+		readCurrency: async () => {
+			const cardChain = await resolveUserCardChain(cardAddress)
+			const card = new ethers.Contract(cardAddress, ['function currency() view returns (uint8)'], providerForUserCardChain(cardChain))
+			const currencyMap: Record<number, string> = { 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' }
+			return currencyMap[Number(await card.currency())] ?? ''
+		},
+		readLimit: async (currency) => readCardTopupLimit(cardAddress, currency),
+	})
+	if (!limits.success) {
+		logger(Colors.red(`[topupLimit][UNAVAILABLE] path=usdcTopupPreview reason=${limits.reason}`))
+		return limits.failure
 	}
+	const { currency, cardLimit } = limits
 	const maxUsdc = usdcCapFromCardTopupLimit({ currency, snapshot: getOracleRequest(), ...cardLimit })
-	if (!maxUsdc.ok) return { success: false, statusCode: 503, errorCode: 'ORACLE_RATE_UNAVAILABLE', error: 'Card top-up limit could not be confirmed, please retry shortly.' }
+	if (!maxUsdc.ok) return usdcTopupPreviewUnavailable()
 	const ret: { success: true; preview: UsdcTopupPreview; maxUsdc6: string; amountCheck?: { ok: boolean; requiredMinUsdc6: string; providedUsdc6: string } } = {
 		success: true,
 		preview: rules.preview,
 		maxUsdc6: maxUsdc.capE6.toString(),
 	}
 	if (typeof usdcAmount === 'string' && usdcAmount.trim() !== '') {
-		try {
-			const rawProvided = BigInt(usdcAmount)
-			const provided = roundUsdc6ToCents(rawProvided)
-			const required = roundUsdc6ToCents(BigInt(rules.preview.requiredMinUsdc6))
-			ret.amountCheck = {
-				ok: provided >= required && rawProvided <= maxUsdc.capE6,
-				requiredMinUsdc6: required.toString(),
-				providedUsdc6: provided.toString(),
-			}
-		} catch {
-			ret.amountCheck = {
-				ok: false,
-				requiredMinUsdc6: rules.preview.requiredMinUsdc6,
-				providedUsdc6: '0',
-			}
-		}
+		ret.amountCheck = usdcTopupPreviewAmountCheck({
+			usdcAmount,
+			requiredMinUsdc6: rules.preview.requiredMinUsdc6,
+			capE6: maxUsdc.capE6,
+		})
 	}
 	return ret
 }
