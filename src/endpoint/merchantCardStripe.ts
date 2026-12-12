@@ -41,6 +41,7 @@ import { providerForUserCardChain, resolveUserCardChain } from '../beamioUserCar
 import { cardTopupFiatLimitCheck } from '../MemberCard'
 import { stripeTopupOrderCapDecision } from '../cardTopupLimit'
 import { stripeFulfillmentTopupDecision } from '../cardTopupLimit'
+import { classifyStripeFulfillmentPreflightError } from '../stripeTopupRejectCodes'
 import { CONET_RPC_URL } from '../chainAddresses'
 import {
 	purchaseMerchantGiftRedeemPreCheck,
@@ -62,6 +63,22 @@ import {
 } from './merchantCardStripeDisplay'
 
 const APP_BASE_URL = 'https://beamio.ca'
+
+function stripeTopupLogCard(cardAddress: string | undefined): string {
+	return cardAddress && /^0x[0-9a-fA-F]{40}$/.test(cardAddress)
+		? `${cardAddress.slice(0, 6)}…${cardAddress.slice(-4)}`
+		: 'unknown'
+}
+
+function stripeTopupLogCurrency(currency: unknown): string {
+	const normalized = String(currency ?? '').trim().toUpperCase()
+	return /^[A-Z]{3,12}$/.test(normalized) ? normalized : 'unknown'
+}
+
+function stripeTopupLogAmount(amount6: unknown): string {
+	const normalized = String(amount6 ?? '')
+	return /^\d+$/.test(normalized) ? normalized : 'unknown'
+}
 
 export function buildStripeConnectOAuthAuthorizationUrl(params: {
 	clientId: string
@@ -197,10 +214,19 @@ async function verifiedStripeTopupMetadata(params: {
 		currency: params.currency,
 	})
 	if (!result.success) {
+		if (result.errorCode !== 'ORACLE_RATE_UNAVAILABLE') {
+			const reason = result.errorCode === 'INVALID_CARD_CURRENCY' ? 'invalid_currency' : 'exceeded'
+			logger(Colors.yellow(`[topupLimit][REJECT] path=stripe_create card=${stripeTopupLogCard(params.cardAddress)} currency=${stripeTopupLogCurrency(params.currency)} amount6=${stripeTopupLogAmount(verifiedAmount)} effectiveCap6=unknown capSource=unavailable reason=${reason}`))
+		}
 		return { success: false, error: result.error, errorCode: result.errorCode, statusCode: result.statusCode }
 	}
 	const limitDecision = stripeTopupOrderCapDecision({ kind: params.kind, amountFiat6: BigInt(verifiedAmount), capE6: result.capE6 })
-	if (!limitDecision.ok) return { success: false, error: 'Stripe top-up amount exceeds the verified card limit', errorCode: limitDecision.errorCode, statusCode: limitDecision.statusCode }
+	if (!limitDecision.ok) {
+		if (limitDecision.errorCode === 'TOPUP_LIMIT_EXCEEDED') {
+			logger(Colors.yellow(`[topupLimit][REJECT] path=stripe_create card=${stripeTopupLogCard(params.cardAddress)} currency=${stripeTopupLogCurrency(params.currency)} amount6=${stripeTopupLogAmount(verifiedAmount)} effectiveCap6=${result.capE6.toString()} capSource=unavailable reason=exceeded`))
+		}
+		return { success: false, error: 'Stripe top-up amount exceeds the verified card limit', errorCode: limitDecision.errorCode, statusCode: limitDecision.statusCode }
+	}
 	return { success: true, metadata: {
 		topup_limit_verified_at: String(Math.floor(Date.now() / 1000)),
 		topup_limit_verified_amount_fiat6: String(verifiedAmount),
@@ -1470,21 +1496,27 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 		})
 		return
 	}
-    if (!meta.card_address || !meta.buyer_eoa || !meta.amount_fiat6 || !meta.currency) {
-        throw new Error('Stripe session is missing fulfillment metadata')
-    }
-	const expectedAmount = stripeAmountFromFiat6(meta.amount_fiat6)
-	if (session.amount_total !== expectedAmount) {
-		throw new Error('Stripe amount does not match the fulfillment snapshot')
-	}
-	if ((session.currency ?? '').toLowerCase() !== normalizeStripeCurrency(meta.currency)) {
-		throw new Error('Stripe currency does not match the fulfillment snapshot')
-	}
 	let claimedPaymentRef: string | undefined
 	let ledgerLeaseToken: string | undefined
 	let heartbeatGuard: ReturnType<typeof createStripeLeaseEnqueueGuard> | undefined
 	let sessionClaimStartedAt: string | null = null
     try {
+		if (!meta.card_address || !meta.buyer_eoa || !meta.amount_fiat6 || !meta.currency) {
+			const error: any = new Error('Stripe session is missing fulfillment metadata')
+			error.errorCode = 'STRIPE_TOPUP_SNAPSHOT_REJECTED'
+			throw error
+		}
+		const expectedAmount = stripeAmountFromFiat6(meta.amount_fiat6)
+		if (session.amount_total !== expectedAmount) {
+			const error: any = new Error('Stripe amount does not match the fulfillment snapshot')
+			error.errorCode = 'STRIPE_TOPUP_SNAPSHOT_REJECTED'
+			throw error
+		}
+		if ((session.currency ?? '').toLowerCase() !== normalizeStripeCurrency(meta.currency)) {
+			const error: any = new Error('Stripe currency does not match the fulfillment snapshot')
+			error.errorCode = 'STRIPE_TOPUP_SNAPSHOT_REJECTED'
+			throw error
+		}
         const tierIndex = meta.membership_tier_index == null ? undefined : Number(meta.membership_tier_index)
         const verifiedSnapshot = {
 			kind: meta.kind,
@@ -1496,7 +1528,9 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 		}
 		if (!['topup', 'membership'].includes(meta.kind ?? '') ||
 			stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: false }) === 'reject_without_refund') {
-			throw new Error('Stripe top-up has no valid verified checkout limit snapshot')
+			const error: any = new Error('Stripe top-up has no valid verified checkout limit snapshot')
+			error.errorCode = 'STRIPE_TOPUP_SNAPSHOT_REJECTED'
+			throw error
 		}
 		const currentLimit = await cardTopupFiatLimitCheck({ cardAddress: meta.card_address, amountFiat6: BigInt(meta.amount_fiat6), currency: meta.currency })
 		if (!currentLimit.success && currentLimit.errorCode !== 'TOPUP_LIMIT_EXCEEDED') {
@@ -1505,7 +1539,6 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 			throw error
 		}
 		const topupDecision = stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: !currentLimit.success })
-		if (topupDecision === 'reject_without_refund') throw new Error('Stripe top-up verification snapshot does not match the paid amount')
 		if (topupDecision === 'allow_with_drift_warning') {
 			logger(Colors.yellow(`[topupLimit][WARN_FULFILL_DRIFT] path=stripe_checkout card=${meta.card_address} currency=${meta.currency} amount6=${meta.amount_fiat6}`))
 		}
@@ -1596,15 +1629,17 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 			logger(Colors.red(`[merchantCardStripe] worker failed: ${error?.message ?? error}`)),
 		)
     } catch (error: any) {
-		if (error?.errorCode === 'ORACLE_RATE_UNAVAILABLE') {
+		const preflightDisposition = classifyStripeFulfillmentPreflightError(error)
+		if (preflightDisposition === 'retry') {
 			logger(Colors.yellow(`[topupLimit][RETRY] path=stripe_checkout currency=${meta.currency} reason=oracle_stale`))
 			throw error
 		}
-		const safeCard = /^0x[0-9a-fA-F]{40}$/.test(meta.card_address) ? ethers.getAddress(meta.card_address) : 'unknown'
-		logger(Colors.red(`[topupLimit][REJECT] path=stripe_checkout card=${safeCard} currency=${String(meta.currency).toUpperCase()} amount6=${meta.amount_fiat6 ?? 'unknown'} effectiveCap6=unknown capSource=card_meta reason=exceeded`))
-		if (!sessionClaimStartedAt) {
-			await updateMerchantCardStripeSession({ sessionId, status: 'failed', fulfillmentStatus: 'fulfillment_failed', lastError: 'Stripe top-up verification failed; manual review required' })
-				.catch((statusErr: any) => logger(Colors.yellow(`[merchantCardStripe] rejected status update failed: ${statusErr?.message ?? statusErr}`)))
+		if (preflightDisposition === 'reject') {
+			logger(Colors.red(`[topupLimit][REJECT] path=stripe_checkout card=${stripeTopupLogCard(meta.card_address)} currency=${stripeTopupLogCurrency(meta.currency)} amount6=${stripeTopupLogAmount(meta.amount_fiat6)} effectiveCap6=unknown capSource=card_meta reason=${error?.errorCode === 'STRIPE_TOPUP_SNAPSHOT_REJECTED' ? 'snapshot_rejected' : error?.errorCode === 'INVALID_CARD_CURRENCY' ? 'invalid_currency' : 'exceeded'}`))
+			if (!sessionClaimStartedAt) {
+				await updateMerchantCardStripeSession({ sessionId, status: 'failed', fulfillmentStatus: 'fulfillment_failed', lastError: 'Stripe top-up verification failed; manual review required' })
+					.catch((statusErr: any) => logger(Colors.yellow(`[merchantCardStripe] rejected status update failed: ${statusErr?.message ?? statusErr}`)))
+			}
 		}
 		if (canMarkPaymentLedgerFailed({ claimedPaymentRef, ledgerLeaseToken, onChainConfirmed: false })) {
 			await updatePaymentLedger(claimedPaymentRef!, {
@@ -1657,23 +1692,29 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 		})
 		return
 	}
-	if (!meta.card_address || !meta.buyer_eoa || !meta.amount_fiat6 || !meta.currency) {
-		throw new Error('Stripe PaymentIntent is missing fulfillment metadata')
-	}
-	const chargeAmountFiat6 = meta.charge_amount_fiat6 || meta.amount_fiat6
-	const chargeCurrency = meta.charge_currency || meta.currency
-	const expectedAmount = stripeAmountFromFiat6(chargeAmountFiat6)
-	if (paymentIntent.amount !== expectedAmount) {
-		throw new Error('Stripe amount does not match the fulfillment snapshot')
-	}
-	if (paymentIntent.currency.toLowerCase() !== normalizeStripeCurrency(chargeCurrency)) {
-		throw new Error('Stripe currency does not match the fulfillment snapshot')
-	}
 	let claimedPaymentRef: string | undefined
 	let ledgerLeaseToken: string | undefined
 	let heartbeatGuard: ReturnType<typeof createStripeLeaseEnqueueGuard> | undefined
 	let sessionClaimStartedAt: string | null = null
 	try {
+		if (!meta.card_address || !meta.buyer_eoa || !meta.amount_fiat6 || !meta.currency) {
+			const error: any = new Error('Stripe PaymentIntent is missing fulfillment metadata')
+			error.errorCode = 'STRIPE_TOPUP_SNAPSHOT_REJECTED'
+			throw error
+		}
+		const chargeAmountFiat6 = meta.charge_amount_fiat6 || meta.amount_fiat6
+		const chargeCurrency = meta.charge_currency || meta.currency
+		const expectedAmount = stripeAmountFromFiat6(chargeAmountFiat6)
+		if (paymentIntent.amount !== expectedAmount) {
+			const error: any = new Error('Stripe amount does not match the fulfillment snapshot')
+			error.errorCode = 'STRIPE_TOPUP_SNAPSHOT_REJECTED'
+			throw error
+		}
+		if (paymentIntent.currency.toLowerCase() !== normalizeStripeCurrency(chargeCurrency)) {
+			const error: any = new Error('Stripe currency does not match the fulfillment snapshot')
+			error.errorCode = 'STRIPE_TOPUP_SNAPSHOT_REJECTED'
+			throw error
+		}
 		const tierIndex = meta.membership_tier_index == null ? undefined : Number(meta.membership_tier_index)
 		const verifiedSnapshot = {
 			kind: meta.kind,
@@ -1685,7 +1726,9 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 		}
 		if (!['topup', 'membership'].includes(meta.kind ?? '') ||
 			stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: false }) === 'reject_without_refund') {
-			throw new Error('Stripe top-up has no valid verified checkout limit snapshot')
+			const error: any = new Error('Stripe top-up has no valid verified checkout limit snapshot')
+			error.errorCode = 'STRIPE_TOPUP_SNAPSHOT_REJECTED'
+			throw error
 		}
 		const currentLimit = await cardTopupFiatLimitCheck({ cardAddress: meta.card_address, amountFiat6: BigInt(meta.amount_fiat6), currency: meta.currency })
 		if (!currentLimit.success && currentLimit.errorCode !== 'TOPUP_LIMIT_EXCEEDED') {
@@ -1694,7 +1737,6 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 			throw error
 		}
 		const topupDecision = stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: !currentLimit.success })
-		if (topupDecision === 'reject_without_refund') throw new Error('Stripe top-up verification snapshot does not match the paid amount')
 		if (topupDecision === 'allow_with_drift_warning') {
 			logger(Colors.yellow(`[topupLimit][WARN_FULFILL_DRIFT] path=stripe_payment_intent card=${meta.card_address} currency=${meta.currency} amount6=${meta.amount_fiat6}`))
 		}
@@ -1782,15 +1824,17 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 			logger(Colors.red(`[merchantCardStripe] worker failed: ${error?.message ?? error}`)),
 		)
 	} catch (error: any) {
-		if (error?.errorCode === 'ORACLE_RATE_UNAVAILABLE') {
+		const preflightDisposition = classifyStripeFulfillmentPreflightError(error)
+		if (preflightDisposition === 'retry') {
 			logger(Colors.yellow(`[topupLimit][RETRY] path=stripe_payment_intent currency=${meta.currency} reason=oracle_stale`))
 			throw error
 		}
-		const safeCard = /^0x[0-9a-fA-F]{40}$/.test(meta.card_address) ? ethers.getAddress(meta.card_address) : 'unknown'
-		logger(Colors.red(`[topupLimit][REJECT] path=stripe_payment_intent card=${safeCard} currency=${String(meta.currency).toUpperCase()} amount6=${meta.amount_fiat6 ?? 'unknown'} effectiveCap6=unknown capSource=card_meta reason=exceeded`))
-		if (!sessionClaimStartedAt) {
-			await updateMerchantCardStripeSession({ sessionId: paymentIntentId, status: 'failed', fulfillmentStatus: 'fulfillment_failed', lastError: 'Stripe top-up verification failed; manual review required' })
-				.catch((statusErr: any) => logger(Colors.yellow(`[merchantCardStripe] rejected status update failed: ${statusErr?.message ?? statusErr}`)))
+		if (preflightDisposition === 'reject') {
+			logger(Colors.red(`[topupLimit][REJECT] path=stripe_payment_intent card=${stripeTopupLogCard(meta.card_address)} currency=${stripeTopupLogCurrency(meta.currency)} amount6=${stripeTopupLogAmount(meta.amount_fiat6)} effectiveCap6=unknown capSource=card_meta reason=${error?.errorCode === 'STRIPE_TOPUP_SNAPSHOT_REJECTED' ? 'snapshot_rejected' : error?.errorCode === 'INVALID_CARD_CURRENCY' ? 'invalid_currency' : 'exceeded'}`))
+			if (!sessionClaimStartedAt) {
+				await updateMerchantCardStripeSession({ sessionId: paymentIntentId, status: 'failed', fulfillmentStatus: 'fulfillment_failed', lastError: 'Stripe top-up verification failed; manual review required' })
+					.catch((statusErr: any) => logger(Colors.yellow(`[merchantCardStripe] rejected status update failed: ${statusErr?.message ?? statusErr}`)))
+			}
 		}
 		if (canMarkPaymentLedgerFailed({ claimedPaymentRef, ledgerLeaseToken, onChainConfirmed: false })) {
 			await updatePaymentLedger(claimedPaymentRef!, {

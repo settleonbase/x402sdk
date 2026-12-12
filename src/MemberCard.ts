@@ -3000,7 +3000,7 @@ export const nfcTopupPreparePayload = async (params: {
 			if (!cardCurrency) return { error: 'Card currency is unsupported', errorCode: 'ORACLE_RATE_UNAVAILABLE', statusCode: 503 }
 			if (params.skipDynamicTopupCapForVerifiedStripeOrder) {
 				const currentCap = resolveCardTopupCapForCurrency(cardCurrency, getOracleRequest())
-				if (!currentCap.ok) return topupLimitFailure('ORACLE_RATE_UNAVAILABLE')
+				if (!currentCap.ok) return topupLimitFailure('ORACLE_RATE_UNAVAILABLE', undefined, cardCurrency, 'nfcTopupPreparePayload', cardAddr, amountCurrency6.toString(), 'oracle_100k')
 			} else {
 				const cardLimit = await readCardTopupLimit(cardAddr, cardCurrency)
 				const validation = nfcTopupLimitDecision({
@@ -15336,6 +15336,7 @@ export const createCardPreCheck = (body: {
 	if (body.shareTokenMetadata != null && typeof body.shareTokenMetadata !== 'object') {
 		return { success: false, error: 'shareTokenMetadata must be an object if provided' }
 	}
+	let normalizedTopupLimitValues: { minimumTopupE6?: bigint; maximumTopupE6?: bigint } | undefined
 	if (body.shareTokenMetadata != null && typeof body.shareTokenMetadata === 'object') {
 		const stm = body.shareTokenMetadata as Record<string, unknown>
 		if (stm.categories != null) {
@@ -15364,11 +15365,18 @@ export const createCardPreCheck = (body: {
 		})
 		if (!topupMetadataCheck.ok) {
 			const field = topupMetadataCheck.errorCode === 'INVALID_TOPUP_LIMIT' ? 'maximumTopup/minimumTopup' : 'maximumTopup'
+			const attemptedE6 = parseCreateCardTopupE6(stm.maximumTopup ?? stm.maxTopup, body.currency)
+			logger(Colors.yellow(`[topupLimit][REJECT] path=createCardPreCheck card=not_created currency=${body.currency} amount6=${attemptedE6?.toString() ?? 'unknown'} effectiveCap6=${currencyCap.capE6.toString()} capSource=card_meta reason=${topupMetadataCheck.errorCode === 'TOPUP_LIMIT_EXCEEDED' ? 'exceeded' : 'invalid_limit'}`))
 			return { success: false, statusCode: topupMetadataCheck.statusCode, errorCode: topupMetadataCheck.errorCode, error: `shareTokenMetadata.${field} exceeds or has invalid ${body.currency} limit.` }
+		}
+		normalizedTopupLimitValues = {
+			minimumTopupE6: topupMetadataCheck.minimumTopupE6,
+			maximumTopupE6: topupMetadataCheck.maximumTopupE6,
 		}
 		const minTopupE6 = topupMetadataCheck.minimumTopupE6
 		const maxTopupE6 = topupMetadataCheck.maximumTopupE6
 		if (minTopupE6 != null && minTopupE6 < BigInt(CREATE_CARD_TOPUP_MIN_USDC_UNITS) * 1_000_000n) {
+			logger(Colors.yellow(`[topupLimit][REJECT] path=createCardPreCheck card=not_created currency=${body.currency} amount6=${minTopupE6.toString()} effectiveCap6=${currencyCap.capE6.toString()} capSource=card_meta reason=below_minimum`))
 			return {
 				success: false,
 				error:
@@ -15551,12 +15559,8 @@ export const createCardPreCheck = (body: {
 			const bg = stm.backgroundColor.trim()
 			if (bg.length > 0 && bg.length <= 64) meta.backgroundColor = bg
 		}
-		let minTopupE6 = parseCreateCardTopupE6(stm.minimumTopup ?? stm.minTopup, body.currency)
-		let maxTopupE6 = parseCreateCardTopupE6(stm.maximumTopup ?? stm.maxTopup, body.currency)
-		if ((stm.minimumTopup != null && String(stm.minimumTopup).trim() !== '' && minTopupE6 == null) || (stm.minTopup != null && String(stm.minTopup).trim() !== '' && minTopupE6 == null) ||
-			(stm.maximumTopup != null && String(stm.maximumTopup).trim() !== '' && maxTopupE6 == null) || (stm.maxTopup != null && String(stm.maxTopup).trim() !== '' && maxTopupE6 == null)) {
-			return { success: false, error: `shareTokenMetadata top-up limits have invalid ${body.currency} precision or format` }
-		}
+		let minTopupE6 = normalizedTopupLimitValues?.minimumTopupE6
+		let maxTopupE6 = normalizedTopupLimitValues?.maximumTopupE6
 		if (!createCardIsMembershipFeeMode({ tiers: body.tiers, baseMembership: body.baseMembership })) {
 			minTopupE6 = BigInt(CREATE_CARD_DEFAULT_NON_MEMBERSHIP_MIN_TOPUP) * 1_000_000n
 			maxTopupE6 = currencyCap.capE6
@@ -22956,7 +22960,7 @@ export const purchasingCardPreCheck = async (
 	const SC = pool[0]
 	const usdc6 = BigInt(usdcAmount)
 	if (usdc6 <= 0n) return { success: false, error: 'usdcAmount must be > 0' }
-	if (usdc6 > CARD_TOPUP_USDC_CAP_E6) return { success: false, ...topupLimitFailure('TOPUP_LIMIT_EXCEEDED', CARD_TOPUP_USDC_CAP_E6) }
+	if (usdc6 > CARD_TOPUP_USDC_CAP_E6) return { success: false, ...topupLimitFailure('TOPUP_LIMIT_EXCEEDED', CARD_TOPUP_USDC_CAP_E6, 'USDC', 'purchasingCardPreCheck', cardAddress, usdc6.toString(), 'usdc_100k') }
 	try {
 		const cardChain = await resolveUserCardChain(cardAddress)
 		const factory = cardChain === 'conet' ? SC.conetFactoryPaymaster : SC.baseFactoryPaymaster
@@ -22981,7 +22985,7 @@ export const purchasingCardPreCheck = async (
 		])
 		const currencyMap: Record<number, string> = { 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' }
 		const cardCurrency = currencyMap[Number(_currency)]
-		if (!cardCurrency) return { success: false, ...topupLimitFailure('ORACLE_RATE_UNAVAILABLE') }
+		if (!cardCurrency) return { success: false, ...topupLimitFailure('ORACLE_RATE_UNAVAILABLE', undefined, `unsupported_${String(_currency)}`, 'purchasingCardPreCheck', cardAddress, usdc6.toString(), 'oracle_100k') }
 		const cardLimit = await readCardTopupLimit(cardAddress, cardCurrency)
 		const usdcLimit = usdcTopupLimitDecision({ amountUsdc6: usdc6, currency: cardCurrency, snapshot: getOracleRequest(), ...cardLimit })
 		if (!usdcLimit.ok) return { success: false, ...topupLimitFailure(usdcLimit.errorCode, usdcLimit.capE6, 'USDC', 'purchasingCardPreCheck', cardAddress, usdc6.toString(), usdcLimit.capSource) }
@@ -23238,7 +23242,7 @@ export const usdcTopupPreCheck = async (
 		if (!ethers.isAddress(cardAddress)) return { success: false, error: 'Invalid cardAddress' }
 		if (!ethers.isAddress(from)) return { success: false, error: 'Invalid from address' }
 		const rawUsdc6 = BigInt(usdcAmount)
-		if (rawUsdc6 > CARD_TOPUP_USDC_CAP_E6) return { success: false, ...topupLimitFailure('TOPUP_LIMIT_EXCEEDED', CARD_TOPUP_USDC_CAP_E6) }
+		if (rawUsdc6 > CARD_TOPUP_USDC_CAP_E6) return { success: false, ...topupLimitFailure('TOPUP_LIMIT_EXCEEDED', CARD_TOPUP_USDC_CAP_E6, 'USDC', 'usdcTopupPreCheck', cardAddress, rawUsdc6.toString(), 'usdc_100k') }
 		const usdc6 = roundUsdc6ToCents(rawUsdc6)
 		if (usdc6 <= 0n) return { success: false, error: 'usdcAmount must be > 0' }
 		const rules = await resolveUsdcTopupRules(cardAddress, from, 'auto')
