@@ -1963,7 +1963,7 @@ const routing = ( router: Router ) => {
 					}),
 				})
 				if (!r.success) {
-					res.status(400).json({ success: false, error: r.error ?? 'Metadata update failed' }).end()
+					res.status(r.statusCode ?? 400).json({ success: false, error: r.error ?? 'Metadata update failed', ...(r.errorCode ? { errorCode: r.errorCode } : {}) }).end()
 					return
 				}
 				res.status(200).json({ success: true, cardAddress: ethers.getAddress(cardAddress) }).end()
@@ -5029,7 +5029,7 @@ const routing = ( router: Router ) => {
 						: {}),
 				})
 				if ('error' in result) {
-					return res.status(400).json({ success: false, error: result.error })
+					return res.status(result.statusCode ?? 400).json({ success: false, error: result.error, ...(result.errorCode ? { errorCode: result.errorCode } : {}) })
 				}
 				return res.status(200).json(result).end()
 			} catch (e: any) {
@@ -7185,7 +7185,7 @@ const initialize = async (reactBuildFolder: string, PORT: number) => {
 			return res.json(await createMerchantCardStripeCheckoutSession(body)).end()
 		} catch (e: any) {
 			logger(Colors.red('[merchantCardStripe] createCheckout failed'), e?.message ?? e)
-			return res.status(400).json({ error: e?.message ?? String(e) }).end()
+			return res.status(e?.statusCode ?? 400).json({ error: e?.message ?? String(e), ...(e?.errorCode ? { errorCode: e.errorCode } : {}) }).end()
 		}
 	})
 
@@ -7196,7 +7196,7 @@ const initialize = async (reactBuildFolder: string, PORT: number) => {
 			return res.json(await createMerchantCardStripePaymentIntent(body)).end()
 		} catch (e: any) {
 			logger(Colors.red('[merchantCardStripe] createPaymentIntent failed'), e?.message ?? e)
-			return res.status(400).json({ error: e?.message ?? String(e) }).end()
+			return res.status(e?.statusCode ?? 400).json({ error: e?.message ?? String(e), ...(e?.errorCode ? { errorCode: e.errorCode } : {}) }).end()
 		}
 	})
 
@@ -7207,7 +7207,7 @@ const initialize = async (reactBuildFolder: string, PORT: number) => {
 			return res.json(await createMerchantCardStripeTerminalPaymentIntent(body)).end()
 		} catch (e: any) {
 			logger(Colors.red('[merchantCardStripe] createTerminalPaymentIntent failed'), e?.message ?? e)
-			return res.status(400).json({ error: e?.message ?? String(e) }).end()
+			return res.status(e?.statusCode ?? 400).json({ error: e?.message ?? String(e), ...(e?.errorCode ? { errorCode: e.errorCode } : {}) }).end()
 		}
 	})
 

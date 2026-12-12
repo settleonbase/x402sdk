@@ -1,0 +1,159 @@
+/** Shared, side-effect-free top-up cap calculations. Amounts are E6; oracle rates are E18. */
+export const CARD_TOPUP_USDC_CAP_E6 = 100_000_000_000n
+export const CARD_TOPUP_USDC_CAP_UNITS = 100_000n
+export const CARD_TOPUP_USDC_CAP_E18 = CARD_TOPUP_USDC_CAP_UNITS * 10n ** 18n
+export const CARD_TOPUP_ORACLE_TTL_SEC = 10 * 60
+
+export const CARD_CURRENCY_DECIMALS: Readonly<Record<string, number>> = Object.freeze({
+	CAD: 2, USD: 2, JPY: 0, CNY: 2, USDC: 2, HKD: 2, EUR: 2, SGD: 2, TWD: 0,
+})
+
+export type CardTopupRateSnapshot = {
+	timestamp?: unknown
+	ratesE18?: unknown
+}
+
+export type CardTopupCap =
+	| { ok: true; currency: string; decimals: number; rateE18: bigint; capMinor: bigint; capE6: bigint }
+	| { ok: false; currency: string; errorCode: 'ORACLE_RATE_UNAVAILABLE' }
+
+export type CardTopupValidation =
+	| { ok: true; capE6: bigint; capSource: 'card_meta' | 'oracle_100k' | 'usdc_100k' }
+	| { ok: false; errorCode: 'ORACLE_RATE_UNAVAILABLE' | 'TOPUP_LIMIT_EXCEEDED'; capE6?: bigint }
+
+export function parseCardTopupAmountToE6(value: unknown, currencyRaw: string): bigint | undefined {
+	if (value == null || (typeof value !== 'string' && typeof value !== 'number')) return undefined
+	const currency = currencyRaw.trim().toUpperCase()
+	const decimals = CARD_CURRENCY_DECIMALS[currency]
+	if (decimals == null) return undefined
+	const raw = String(value).replace(/,/g, '').trim()
+	if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(raw)) return undefined
+	const [whole, fraction = ''] = raw.split('.')
+	if (fraction.length > decimals) return undefined
+	const minor = BigInt(whole) * 10n ** BigInt(decimals) + BigInt((fraction + '0'.repeat(decimals)).slice(0, decimals) || '0')
+	return minor * 10n ** BigInt(6 - decimals)
+}
+
+export function resolveCardTopupCapForCurrency(
+	currencyRaw: string,
+	snapshot: CardTopupRateSnapshot,
+	nowSec = Math.floor(Date.now() / 1000),
+): CardTopupCap {
+	const currency = currencyRaw.trim().toUpperCase()
+	const decimals = CARD_CURRENCY_DECIMALS[currency]
+	if (decimals == null) return { ok: false, currency, errorCode: 'ORACLE_RATE_UNAVAILABLE' }
+	if (currency === 'USD' || currency === 'USDC') {
+		const capMinor = CARD_TOPUP_USDC_CAP_UNITS * 10n ** BigInt(decimals)
+		return { ok: true, currency, decimals, rateE18: 10n ** 18n, capMinor, capE6: CARD_TOPUP_USDC_CAP_E6 }
+	}
+	const ts = Number(snapshot.timestamp)
+	const rates = snapshot.ratesE18 && typeof snapshot.ratesE18 === 'object'
+		? snapshot.ratesE18 as Record<string, unknown>
+		: undefined
+	let rateE18: bigint
+	try {
+		if (!Number.isSafeInteger(ts) || ts <= 0 || nowSec < ts || nowSec - ts > CARD_TOPUP_ORACLE_TTL_SEC) {
+			return { ok: false, currency, errorCode: 'ORACLE_RATE_UNAVAILABLE' }
+		}
+		const raw = rates?.[currency]
+		if (raw == null || !/^[0-9]+$/.test(String(raw))) throw new Error('invalid rate')
+		rateE18 = BigInt(String(raw))
+	} catch {
+		return { ok: false, currency, errorCode: 'ORACLE_RATE_UNAVAILABLE' }
+	}
+	if (rateE18 <= 0n) return { ok: false, currency, errorCode: 'ORACLE_RATE_UNAVAILABLE' }
+  const capMinor = CARD_TOPUP_USDC_CAP_E18 * 10n ** BigInt(decimals) / rateE18
+	const capE6 = capMinor * 10n ** BigInt(6 - decimals)
+	if (capMinor <= 0n || capE6 <= 0n) return { ok: false, currency, errorCode: 'ORACLE_RATE_UNAVAILABLE' }
+	return { ok: true, currency, decimals, rateE18, capMinor, capE6 }
+}
+
+/** The legacy exception is only for non-membership cards with the exact old default in card-currency units. */
+export function isLegacyNonMembershipTopupDefault(input: {
+	maximumTopupE6: bigint | undefined
+	membershipFeeMode: boolean
+}): boolean {
+	return !input.membershipFeeMode && input.maximumTopupE6 === 50_000_000_000n
+}
+
+export function effectiveCardTopupCap(input: {
+	currency: string
+	snapshot: CardTopupRateSnapshot
+	maximumTopupE6?: bigint
+	minimumTopupE6?: bigint
+	membershipFeeMode?: boolean
+	nowSec?: number
+}): CardTopupCap {
+	const cap = resolveCardTopupCapForCurrency(input.currency, input.snapshot, input.nowSec)
+	if (!cap.ok) return cap
+	if (isLegacyNonMembershipTopupDefault({
+		maximumTopupE6: input.maximumTopupE6,
+		membershipFeeMode: input.membershipFeeMode === true,
+	})) return cap
+	return {
+		...cap,
+		capE6: input.maximumTopupE6 == null || input.maximumTopupE6 > cap.capE6 ? cap.capE6 : input.maximumTopupE6,
+	}
+}
+
+export function validateCardTopupAmount(input: {
+	currency: string
+	amountFiat6: bigint
+	snapshot: CardTopupRateSnapshot
+	maximumTopupE6?: bigint
+	minimumTopupE6?: bigint
+	membershipFeeMode?: boolean
+	nowSec?: number
+}): CardTopupValidation {
+	const cap = effectiveCardTopupCap(input)
+	if (!cap.ok) return cap
+	if (input.amountFiat6 < 0n || input.amountFiat6 > cap.capE6) {
+		return { ok: false, errorCode: 'TOPUP_LIMIT_EXCEEDED', capE6: cap.capE6 }
+	}
+	const capSource = input.currency.toUpperCase() === 'USD' || input.currency.toUpperCase() === 'USDC'
+		? 'usdc_100k'
+		: input.maximumTopupE6 != null && input.maximumTopupE6 < cap.capE6 ? 'card_meta' : 'oracle_100k'
+	return { ok: true, capE6: cap.capE6, capSource }
+}
+
+export function usdcCapFromCardTopupLimit(input: {
+	currency: string
+	snapshot: CardTopupRateSnapshot
+	maximumTopupE6?: bigint
+	minimumTopupE6?: bigint
+	membershipFeeMode?: boolean
+	nowSec?: number
+}): CardTopupCap {
+	const cap = effectiveCardTopupCap({ ...input, maximumTopupE6: input.maximumTopupE6 })
+	if (!cap.ok) return cap
+	if (isLegacyNonMembershipTopupDefault({ maximumTopupE6: input.maximumTopupE6, membershipFeeMode: input.membershipFeeMode === true })) {
+		return { ...cap, capE6: CARD_TOPUP_USDC_CAP_E6 }
+	}
+	const usdcCapE6 = cap.capE6 * cap.rateE18 / (10n ** 18n)
+	return { ...cap, capE6: usdcCapE6 }
+}
+
+export function isVerifiedStripeTopupSnapshot(input: {
+	kind: unknown
+	verifiedAt: unknown
+	verifiedAmountFiat6: unknown
+	amountFiat6: unknown
+}): boolean {
+	if (input.kind !== 'topup' && input.kind !== 'membership') return false
+	const verifiedAt = String(input.verifiedAt ?? '')
+	const verifiedAmount = String(input.verifiedAmountFiat6 ?? '')
+	const amount = String(input.amountFiat6 ?? '')
+	return /^[1-9]\d{0,11}$/.test(verifiedAt) && /^\d+$/.test(verifiedAmount) &&
+		/^\d+$/.test(amount) && verifiedAmount === amount
+}
+
+export function stripeFulfillmentTopupDecision(input: {
+	kind: unknown
+	verifiedAt: unknown
+	verifiedAmountFiat6: unknown
+	amountFiat6: unknown
+	dynamicCapExceeded: boolean
+}): 'allow' | 'allow_with_drift_warning' | 'reject_without_refund' {
+	if (!isVerifiedStripeTopupSnapshot(input)) return 'reject_without_refund'
+	return input.dynamicCapExceeded ? 'allow_with_drift_warning' : 'allow'
+}

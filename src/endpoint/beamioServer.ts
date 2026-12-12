@@ -1,5 +1,7 @@
 import express, { Request, Response, Router} from 'express'
 import { getClientIp, oracleBackoud, checkSign, BeamioTransfer, settleBeamioX402ToCardOwner, setOracleSnapshot, isOracleFresh, submitUsdcChargeSettleIndexer, resolveBeamioConetHttpRpcUrl, TX_CATEGORY_TERMINAL_RESET } from '../util'
+import { nfcTopupValidateMintLimit } from '../MemberCard'
+import { validateCardTopupMetadata } from '../MemberCard'
 import { onboardingOpenAiClient } from './openAiClient'
 import { registerBeamioActionRoute } from './beamioActionRoute'
 import { checkSmartAccount } from '../MemberCard'
@@ -1615,8 +1617,8 @@ const masterServerPort = 1111
 const serverPort = 2222
 
 /** Cluster 本地缓存 oracle，监听 CoNET 出块（约 6s/块），每 10 块（约 1 分钟）从 master 拉取 */
-const defaultOracle = { bnb: '', eth: '', usdc: '1', timestamp: 0, usdcad: '1', usdjpy: '150', usdcny: '7.2', usdhkd: '7.8', usdeur: '0.92', usdsgd: '1.35', usdtwd: '31' }
-let clusterOracleCache: Record<string, string | number> = { ...defaultOracle }
+const defaultOracle = { bnb: '', eth: '', usdc: '1', timestamp: 0, usdcad: '1', usdjpy: '150', usdcny: '7.2', usdhkd: '7.8', usdeur: '0.92', usdsgd: '1.35', usdtwd: '31', ratesE18: {} }
+let clusterOracleCache: Record<string, unknown> = { ...defaultOracle }
 
 const fetchOracleFromMaster = () => {
 	const opts: RequestOptions = { hostname: 'localhost', path: '/api/oracleForCluster', port: masterServerPort, method: 'GET' }
@@ -5023,6 +5025,16 @@ const routing = ( router: Router ) => {
 				) {
 					return res.status(400).json({ success: false, error: 'Invalid mintPointsByAdmin amount' })
 				}
+				const topupLimitCheck = await nfcTopupValidateMintLimit({
+					cardAddress,
+					points6: mintAmt.points6,
+					membershipFeeFiat6: feeMembershipChk.stage?.feePaid6 ?? 0n,
+				})
+				if (!topupLimitCheck.success) {
+					return res.status(topupLimitCheck.statusCode).json({
+						success: false, error: topupLimitCheck.error, errorCode: topupLimitCheck.errorCode,
+					}).end()
+				}
 				if (mintAmt.points6 > 0n) {
 					const airdropLimitCheck = await nfcTopupPreCheckAdminAirdropLimit(cardAddress, signer, mintAmt.points6)
 					if (!airdropLimitCheck.success) {
@@ -6347,7 +6359,7 @@ const routing = ( router: Router ) => {
 			})
 			if ('error' in prepared) {
 				sessionUpdate({ state: 'error', error: prepared.error })
-				return res.status(400).json({ success: false, error: prepared.error }).end()
+				return res.status(prepared.statusCode ?? 400).json({ success: false, error: prepared.error, ...(prepared.errorCode ? { errorCode: prepared.errorCode } : {}) }).end()
 			}
 
 			// 4. USDC 报价 — merchant card uses deposit spread (Programs → Exchange rate); else settle oracle
@@ -9070,7 +9082,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 				// 集群链上 Oracle/报价未配置时，仍转发给 master，master 用自身配置完成校验与发交易
 			} else {
 				logger(Colors.red(`server /api/purchasingCard preCheck FAIL: ${preCheck.error}`))
-				return res.status(400).json({ success: false, error: preCheck.error }).end()
+				return res.status(preCheck.statusCode ?? 400).json({ success: false, error: preCheck.error, ...(preCheck.errorCode ? { errorCode: preCheck.errorCode } : {}) }).end()
 			}
 		}
 
@@ -9173,7 +9185,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 		const preCheck = createCardPreCheck(body)
 		if (!preCheck.success) {
 			logger(Colors.red(`server /api/createCard preCheck FAIL: ${preCheck.error}`), inspect(body, false, 2, true))
-			return res.status(400).json({ success: false, error: preCheck.error }).end()
+			return res.status(preCheck.statusCode ?? 400).json({ success: false, error: preCheck.error, ...(preCheck.errorCode ? { errorCode: preCheck.errorCode } : {}) }).end()
 		}
 		const originalCardOwner = preCheck.preChecked.cardOwner
 		const resolveResult = await resolveCardOwnerToEOA(providerBase, originalCardOwner)
@@ -10515,6 +10527,21 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 			}
 			// found: Master will register. untrusted: do not treat as unpublished.
 		}
+		const requestedLimits = body.shareTokenMetadata as Record<string, unknown>
+		if ('minimumTopup' in requestedLimits || 'maximumTopup' in requestedLimits || 'minTopup' in requestedLimits || 'maxTopup' in requestedLimits) {
+			let cardCurrency = String(existingRow?.currency ?? '').trim().toUpperCase()
+			if (!cardCurrency) {
+				const chain = await resolveUserCardChain(cardAddress)
+				const card = new ethers.Contract(cardAddress, ['function currency() view returns (uint8)'], providerForUserCardChain(chain))
+				const currencyId = Number(await card.currency())
+				cardCurrency = ({ 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' } as Record<number, string>)[currencyId] ?? ''
+			}
+			const prior = existingRow?.metadata && typeof existingRow.metadata === 'object'
+				? ((existingRow.metadata as Record<string, unknown>).shareTokenMetadata as Record<string, unknown> | undefined) ?? existingRow.metadata as Record<string, unknown>
+				: {}
+			const limitCheck = validateCardTopupMetadata(cardCurrency, { ...prior, ...requestedLimits })
+			if (!limitCheck.success) return res.status(limitCheck.statusCode).json({ success: false, error: limitCheck.error, errorCode: limitCheck.errorCode }).end()
+		}
 		logger(
 			Colors.green('server /api/updateCardShareMetadata preCheck OK, forwarding to master'),
 			inspect(
@@ -10770,6 +10797,22 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 		}
 		if (!Array.isArray(body.tiers)) {
 			return res.status(400).json({ success: false, error: 'tiers array is required' }).end()
+		}
+		const requestedLimits = body.shareTokenMetadata as Record<string, unknown>
+		if ('minimumTopup' in requestedLimits || 'maximumTopup' in requestedLimits || 'minTopup' in requestedLimits || 'maxTopup' in requestedLimits) {
+			const existingRow = await getBeamioCardRowForMetadataSync(cardAddress)
+			let cardCurrency = String(existingRow?.currency ?? '').trim().toUpperCase()
+			if (!cardCurrency) {
+				const chain = await resolveUserCardChain(cardAddress)
+				const card = new ethers.Contract(cardAddress, ['function currency() view returns (uint8)'], providerForUserCardChain(chain))
+				const currencyId = Number(await card.currency())
+				cardCurrency = ({ 0: 'CAD', 1: 'USD', 2: 'JPY', 3: 'CNY', 4: 'USDC', 5: 'HKD', 6: 'EUR', 7: 'SGD', 8: 'TWD' } as Record<number, string>)[currencyId] ?? ''
+			}
+			const prior = existingRow?.metadata && typeof existingRow.metadata === 'object'
+				? ((existingRow.metadata as Record<string, unknown>).shareTokenMetadata as Record<string, unknown> | undefined) ?? existingRow.metadata as Record<string, unknown>
+				: {}
+			const limitCheck = validateCardTopupMetadata(cardCurrency, { ...prior, ...requestedLimits })
+			if (!limitCheck.success) return res.status(limitCheck.statusCode).json({ success: false, error: limitCheck.error, errorCode: limitCheck.errorCode }).end()
 		}
 		if (
 			body.baseMembership != null &&

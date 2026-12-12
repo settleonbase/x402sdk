@@ -38,6 +38,8 @@ import {
     type NfcTopupMembershipFeeStage,
 } from '../MemberCard'
 import { providerForUserCardChain, resolveUserCardChain } from '../beamioUserCardChain'
+import { cardTopupFiatLimitCheck } from '../MemberCard'
+import { stripeFulfillmentTopupDecision } from '../cardTopupLimit'
 import { CONET_RPC_URL } from '../chainAddresses'
 import {
 	purchaseMerchantGiftRedeemPreCheck,
@@ -170,6 +172,35 @@ function normalizeStripeCurrency(raw: string): string {
 	const currency = raw.trim().toLowerCase()
 	if (!/^[a-z]{3}$/.test(currency)) throw new Error('Invalid currency')
 	return currency
+}
+
+async function verifiedStripeTopupMetadata(params: {
+	cardAddress: string
+	amountFiat6: string
+	currency: string
+	kind: 'topup' | 'membership' | 'gift' | 'charge'
+	giftTopupPrincipalE6?: string
+}): Promise<Stripe.MetadataParam> {
+	if (params.kind === 'charge') return {}
+	const verifiedAmount = params.kind === 'gift' ? params.giftTopupPrincipalE6 : params.amountFiat6
+	if (params.kind === 'gift' && !verifiedAmount) return {}
+	if (!verifiedAmount || !/^\d+$/.test(String(verifiedAmount))) throw new Error('Invalid top-up amount for limit verification')
+	const result = await cardTopupFiatLimitCheck({
+		cardAddress: params.cardAddress,
+		amountFiat6: BigInt(verifiedAmount),
+		currency: params.currency,
+	})
+	if (!result.success) {
+		const error = new Error(result.error) as Error & { statusCode?: number; errorCode?: string }
+		error.statusCode = result.statusCode
+		error.errorCode = result.errorCode
+		throw error
+	}
+	return {
+		topup_limit_verified_at: String(Math.floor(Date.now() / 1000)),
+		topup_limit_verified_amount_fiat6: String(verifiedAmount),
+		topup_limit_verified_currency: params.currency.toUpperCase(),
+	}
 }
 
 const STRIPE_COUNTRY_CURRENCY: Record<string, string> = {
@@ -708,6 +739,7 @@ export async function createMerchantCardStripeCheckoutSession(params: {
 	}
 	const stripe = stripeClient()
 	const giftMetadata = giftStripeMetadata(params)
+	const topupLimitMetadata = await verifiedStripeTopupMetadata(params)
 	const display = buildMerchantCardStripeDisplayText({ kind: params.kind, merchantName, surface: 'checkout' })
 	const session = await stripe.checkout.sessions.create({
 		mode: 'payment',
@@ -740,6 +772,7 @@ export async function createMerchantCardStripeCheckoutSession(params: {
 				...(params.membershipTierIndex == null ? {} : { membership_tier_index: String(params.membershipTierIndex) }),
 				...(params.membershipFeeFiat6 == null ? {} : { membership_fee_fiat6: params.membershipFeeFiat6 }),
 				...giftMetadata,
+				...topupLimitMetadata,
 			},
 		},
 		metadata: {
@@ -752,6 +785,7 @@ export async function createMerchantCardStripeCheckoutSession(params: {
                     ...(params.membershipTierIndex == null ? {} : { membership_tier_index: String(params.membershipTierIndex) }),
                     ...(params.membershipFeeFiat6 == null ? {} : { membership_fee_fiat6: params.membershipFeeFiat6 }),
                     ...giftMetadata,
+					...topupLimitMetadata,
 		},
 		// SilentPassUI uses HashRouter. Keep the session query inside the hash so
 		// Stripe returns to a URL that the PWA router can actually match.
@@ -846,6 +880,7 @@ export async function createMerchantCardStripePaymentIntent(params: {
 		if (!existingIntent.client_secret) throw new Error('Stripe PaymentIntent has no client secret')
 		return { paymentIntentId: existingIntent.id, clientSecret: existingIntent.client_secret, publishableKey, merchantName }
 	}
+	const topupLimitMetadata = await verifiedStripeTopupMetadata(params)
 	const metadata: Stripe.MetadataParam = {
 		product: 'merchantCardStripe',
 		card_address: cardAddress,
@@ -856,6 +891,7 @@ export async function createMerchantCardStripePaymentIntent(params: {
 		...(params.membershipTierIndex == null ? {} : { membership_tier_index: String(params.membershipTierIndex) }),
 		...(params.membershipFeeFiat6 == null ? {} : { membership_fee_fiat6: params.membershipFeeFiat6 }),
 		...giftStripeMetadata(params),
+		...topupLimitMetadata,
 	}
 	const paymentIntent = await stripeClient().paymentIntents.create({
 		amount,
@@ -1084,6 +1120,7 @@ export async function createMerchantCardStripeTerminalPaymentIntent(
 		}
 		return { paymentIntentId: existingIntent.id, clientSecret: existingIntent.client_secret, publishableKey, locationId }
 	}
+	const topupLimitMetadata = await verifiedStripeTopupMetadata(params)
 	const metadata: Stripe.MetadataParam = {
 		product: 'merchantCardStripe',
 		payment_mode: 'terminal',
@@ -1097,6 +1134,7 @@ export async function createMerchantCardStripeTerminalPaymentIntent(
 		kind: params.kind,
 		...(params.membershipTierIndex == null ? {} : { membership_tier_index: String(params.membershipTierIndex) }),
 		...(params.membershipFeeFiat6 == null ? {} : { membership_fee_fiat6: params.membershipFeeFiat6 }),
+		...topupLimitMetadata,
 	}
 	const paymentIntent = await stripe.paymentIntents.create({
 		amount,
@@ -1437,12 +1475,30 @@ export async function fulfillMerchantCardStripeSession(sessionId: string): Promi
 	let sessionClaimStartedAt: string | null = null
     try {
         const tierIndex = meta.membership_tier_index == null ? undefined : Number(meta.membership_tier_index)
+        const verifiedSnapshot = {
+			kind: meta.kind,
+			verifiedAt: meta.topup_limit_verified_at,
+			verifiedAmountFiat6: meta.topup_limit_verified_amount_fiat6,
+			amountFiat6: meta.amount_fiat6,
+		}
+		if (!['topup', 'membership'].includes(meta.kind ?? '') ||
+			stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: false }) === 'reject_without_refund') {
+			throw new Error('Stripe top-up has no valid verified checkout limit snapshot')
+		}
+		const currentLimit = await cardTopupFiatLimitCheck({ cardAddress: meta.card_address, amountFiat6: BigInt(meta.amount_fiat6), currency: meta.currency })
+		if (!currentLimit.success && currentLimit.errorCode !== 'TOPUP_LIMIT_EXCEEDED') throw new Error(currentLimit.error)
+		const topupDecision = stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: !currentLimit.success })
+		if (topupDecision === 'reject_without_refund') throw new Error('Stripe top-up verification snapshot does not match the paid amount')
+		if (topupDecision === 'allow_with_drift_warning') {
+			logger(Colors.yellow(`[topupLimit][WARN_FULFILL_DRIFT] path=stripe_checkout card=${meta.card_address} currency=${meta.currency} amount6=${meta.amount_fiat6}`))
+		}
         const prepared = await nfcTopupPreparePayload({
             cardAddress: meta.card_address,
             wallet: meta.buyer_eoa,
             amount: ethers.formatUnits(BigInt(meta.amount_fiat6), 6),
             currency: meta.currency,
             idempotencyKey: `stripe-session:${sessionId}`,
+            ...(topupDecision === 'allow_with_drift_warning' ? { skipDynamicTopupCapForVerifiedStripeOrder: true } : {}),
             ...(tierIndex == null ? {} : { membershipTierIndex: tierIndex }),
             ...(meta.membership_fee_fiat6 ? { membershipFeeFiat6: meta.membership_fee_fiat6 } : {}),
         })
@@ -1588,12 +1644,30 @@ export async function fulfillMerchantCardStripePaymentIntent(paymentIntentId: st
 	let sessionClaimStartedAt: string | null = null
 	try {
 		const tierIndex = meta.membership_tier_index == null ? undefined : Number(meta.membership_tier_index)
+		const verifiedSnapshot = {
+			kind: meta.kind,
+			verifiedAt: meta.topup_limit_verified_at,
+			verifiedAmountFiat6: meta.topup_limit_verified_amount_fiat6,
+			amountFiat6: meta.amount_fiat6,
+		}
+		if (!['topup', 'membership'].includes(meta.kind ?? '') ||
+			stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: false }) === 'reject_without_refund') {
+			throw new Error('Stripe top-up has no valid verified checkout limit snapshot')
+		}
+		const currentLimit = await cardTopupFiatLimitCheck({ cardAddress: meta.card_address, amountFiat6: BigInt(meta.amount_fiat6), currency: meta.currency })
+		if (!currentLimit.success && currentLimit.errorCode !== 'TOPUP_LIMIT_EXCEEDED') throw new Error(currentLimit.error)
+		const topupDecision = stripeFulfillmentTopupDecision({ ...verifiedSnapshot, dynamicCapExceeded: !currentLimit.success })
+		if (topupDecision === 'reject_without_refund') throw new Error('Stripe top-up verification snapshot does not match the paid amount')
+		if (topupDecision === 'allow_with_drift_warning') {
+			logger(Colors.yellow(`[topupLimit][WARN_FULFILL_DRIFT] path=stripe_payment_intent card=${meta.card_address} currency=${meta.currency} amount6=${meta.amount_fiat6}`))
+		}
 		const prepared = await nfcTopupPreparePayload({
 			cardAddress: meta.card_address,
 			wallet: meta.buyer_eoa,
 			amount: ethers.formatUnits(BigInt(meta.amount_fiat6), 6),
 			currency: meta.currency,
 			idempotencyKey: `stripe-payment-intent:${paymentIntentId}`,
+			...(topupDecision === 'allow_with_drift_warning' ? { skipDynamicTopupCapForVerifiedStripeOrder: true } : {}),
 			...(tierIndex == null ? {} : { membershipTierIndex: tierIndex }),
 			...(meta.membership_fee_fiat6 ? { membershipFeeFiat6: meta.membership_fee_fiat6 } : {}),
 		})

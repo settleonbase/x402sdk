@@ -3,6 +3,7 @@ import {homedir} from 'node:os'
 import {ethers} from 'ethers'
 import Colors from 'colors/safe'
 import {logger} from './logger'
+import { CONET_BEAMIO_ORACLE } from './chainAddresses'
 import CoinCodeABI from './ABI/cashcoin-abi.json'
 import USDC_ABI from './ABI/usdc_abi.json'
 import CashcodeNode_abi from './ABI/cashcodeNote.abi.json'
@@ -103,7 +104,9 @@ const USDC_decimals = BigInt(10 ** 6)
 //	const conet_CashCodeNote = '0xCe1F36a78904F9506E5cD3149Ce4992cC91385AF'
 const conet_CashCodeNote = '0xB8c526aC40f5BA9cC18706efE81AC7014A4aBB6d'
 const oracleSC_addr = '0xE9922F900Eef37635aF06e87708545ffD9C3aa99'
-/** Base 主网部署的 BeamioOracle，用于 oracolPrice 汇率获取 */
+/** CoNET 主网 BeamioOracle；10 万 USDC 折算统一以此链上 E18 快照为准。 */
+const oracleSC_addr_conet = CONET_BEAMIO_ORACLE
+/** Base Oracle 保留给既有 Base 链 gas 估值读取；oracolPrice 不再使用它。 */
 const oracleSC_addr_base = '0xDa4AE8301262BdAaf1bb68EC91259E6C512A9A2B'
 const eventContract = '0x18A976ee42A89025f0d3c7Fb8B32e0f8B840E1F3'
 
@@ -277,7 +280,8 @@ const oracle = {
 	usdhkd: '',
 	usdeur: '',
 	usdsgd: '',
-	usdtwd: ''
+	usdtwd: '',
+	ratesE18: {} as Record<string, string>
 }
 
 let oracolPriceProcess = false
@@ -293,28 +297,33 @@ export const oracolPrice = async () => {
 	if (oracolPriceProcess) return
 	oracolPriceProcess = true
 	try {
-		const [cadRaw, jpyRaw, cnyRaw, usdcRaw, hkdRaw, eurRaw, sgdRaw, twdRaw] = await Promise.all([
-			oracleSCBase.getRate(0).then((r: bigint) => ethers.formatEther(r)), // CAD
-			oracleSCBase.getRate(2).then((r: bigint) => ethers.formatEther(r)), // JPY
-			oracleSCBase.getRate(3).then((r: bigint) => ethers.formatEther(r)), // CNY
-			oracleSCBase.getRate(4).then((r: bigint) => ethers.formatEther(r)), // USDC
-			oracleSCBase.getRate(5).then((r: bigint) => ethers.formatEther(r)), // HKD
-			oracleSCBase.getRate(6).then((r: bigint) => ethers.formatEther(r)), // EUR
-			oracleSCBase.getRate(7).then((r: bigint) => ethers.formatEther(r)), // SGD
-			oracleSCBase.getRate(8).then((r: bigint) => ethers.formatEther(r)), // TWD
+		const [cadE18, jpyE18, cnyE18, usdcE18, hkdE18, eurE18, sgdE18, twdE18] = await Promise.all([
+			oracleSCConet.getRate(0) as Promise<bigint>, // CAD
+			oracleSCConet.getRate(2) as Promise<bigint>, // JPY
+			oracleSCConet.getRate(3) as Promise<bigint>, // CNY
+			oracleSCConet.getRate(4) as Promise<bigint>, // USDC
+			oracleSCConet.getRate(5) as Promise<bigint>, // HKD
+			oracleSCConet.getRate(6) as Promise<bigint>, // EUR
+			oracleSCConet.getRate(7) as Promise<bigint>, // SGD
+			oracleSCConet.getRate(8) as Promise<bigint>, // TWD
 		])
 		const timestamp = Math.floor(Date.now() / 1000)
+		const ratesE18 = {
+			CAD: cadE18.toString(), JPY: jpyE18.toString(), CNY: cnyE18.toString(), USDC: usdcE18.toString(),
+			HKD: hkdE18.toString(), EUR: eurE18.toString(), SGD: sgdE18.toString(), TWD: twdE18.toString(),
+		}
 		oracle.bnb = ''
 		oracle.eth = ''
-		oracle.usdc = usdcRaw.toString()
-		oracle.usdcad = inv(cadRaw)
-		oracle.usdjpy = inv(jpyRaw)
-		oracle.usdcny = inv(cnyRaw)
-		oracle.usdhkd = inv(hkdRaw)
-		oracle.usdeur = inv(eurRaw)
-		oracle.usdsgd = inv(sgdRaw)
-		oracle.usdtwd = inv(twdRaw)
+		oracle.usdc = ethers.formatEther(usdcE18)
+		oracle.usdcad = inv(ethers.formatEther(cadE18))
+		oracle.usdjpy = inv(ethers.formatEther(jpyE18))
+		oracle.usdcny = inv(ethers.formatEther(cnyE18))
+		oracle.usdhkd = inv(ethers.formatEther(hkdE18))
+		oracle.usdeur = inv(ethers.formatEther(eurE18))
+		oracle.usdsgd = inv(ethers.formatEther(sgdE18))
+		oracle.usdtwd = inv(ethers.formatEther(twdE18))
 		oracle.timestamp = timestamp
+		oracle.ratesE18 = ratesE18
 	} catch (e: any) {
 		// Exceeded quota / RPC 限流时保留旧数据，避免崩溃
 		logger('oracolPrice failed (quota/RPC):', e?.message?.slice?.(0, 80) ?? e)
@@ -425,7 +434,8 @@ const beamioTransferPreCheckBUnitBalance = async (payerEOA: string): Promise<{ s
 }
 /** BeamioOracle ABI：getRate(uint8) 返回货币对 USD 的 E18 汇率 */
 const BeamioOracleAbi = ['function getRate(uint8 c) view returns (uint256)']
-/** Base 主网的 BeamioOracle 合约实例，供 oracolPrice 使用 */
+/** CoNET 主网的 BeamioOracle 合约实例，供 oracolPrice 使用 */
+const oracleSCConet = new ethers.Contract(oracleSC_addr_conet, BeamioOracleAbi, providerConet)
 const oracleSCBase = new ethers.Contract(oracleSC_addr_base, BeamioOracleAbi, providerBase)
 
 export let Settle_ContractPool: {
@@ -2197,6 +2207,15 @@ export const setOracleSnapshot = (snap: Record<string, unknown> | null | undefin
 		const v = pickStr(f as string)
 		if (v !== undefined) (oracle as any)[f] = v
 	}
+	const rawRates = (snap as any).ratesE18
+	if (rawRates && typeof rawRates === 'object' && !Array.isArray(rawRates)) {
+		const next: Record<string, string> = {}
+		for (const currency of ['CAD', 'JPY', 'CNY', 'USDC', 'HKD', 'EUR', 'SGD', 'TWD']) {
+			const value = rawRates[currency]
+			if (typeof value === 'string' && /^\d+$/.test(value)) next[currency] = value
+		}
+		oracle.ratesE18 = next
+	}
 	const ts = pickNum('timestamp')
 	if (ts !== undefined && ts > 0) oracle.timestamp = ts
 }
@@ -2209,7 +2228,7 @@ export const isOracleFresh = (windowSec = ORACLE_FRESH_WINDOW_SEC): boolean => {
 	const ts = Number(oracle.timestamp)
 	if (!Number.isFinite(ts) || ts <= 0) return false
 	const nowSec = Math.floor(Date.now() / 1000)
-	return (nowSec - ts) <= windowSec
+	return nowSec >= ts && (nowSec - ts) <= windowSec
 }
 
 // const getBalance = async (address: string) => {
