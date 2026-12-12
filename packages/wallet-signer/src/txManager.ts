@@ -2619,9 +2619,11 @@ export class TxManager {
 				const canonical = await ctx.provider.getBlock(r.blockNumber)
 				if (canonical === null || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
 			}
-			if (rec.clReservation && r.status === 0 && !rec.clReservation.childId) {
-				const canonical = await ctx.provider.getBlock(r.blockNumber)
-				if (!canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
+			if (rec.clReservation && r.status === 0 && !rec.clReservation.childId && isGuardedClSettlement(rec.data)) {
+				const [finalized, canonical] = await Promise.all([
+					ctx.provider.getBlock('finalized'), ctx.provider.getBlock(r.blockNumber),
+				])
+				if (!finalized || r.blockNumber > finalized.number || !canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
 			}
 			if (rec.clReservation && (r.status === 1 || rec.clReservation.childId)) {
 				let canonical
@@ -2780,6 +2782,9 @@ export class TxManager {
 				this.emitClObservation(failed)
 				this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:'journal_commit_failed',rows:failed.rows})
 				return
+			}
+			if (rec.hashes.some((hash) => hash.toLowerCase() === h.toLowerCase()) && h.toLowerCase() !== rec.cancel?.hash.toLowerCase()) {
+				this.releaseClS3Fault(updated, 'original_final')
 			}
 			if (feeSettled) this.settleBudget(rec, updated, actualFee!, originalDay)
 			this.refreshUnpriced(rec.chainId, rec.from)
