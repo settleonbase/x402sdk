@@ -623,7 +623,7 @@ export class TxManager {
 			const observed = await this.observeClOriginal(ctx, rec)
 			if (observed.kind === 'conflict') return 'evidence_conflict'
 			if (observed.kind !== 'included' || !observed.receipt) return 'pending'
-			await this.reconcileTerminalRecord(ctx, rec, observed.receipt)
+			await this.finishObservedClOriginal(ctx, rec, observed.receipt)
 		} finally {
 			this.clObservationListeners.delete(capture)
 		}

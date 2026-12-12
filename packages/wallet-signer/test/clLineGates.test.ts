@@ -273,13 +273,21 @@ test('CL settlement recheck proves canonical inclusion above finalized immediate
 	f.internals.records.set(rec.id, rec)
 	f.receipts.set(rec.hash.toLowerCase(), included)
 	const internals = f.internals as unknown as {
+		records: Map<string, TxRecord>
 		reconcileTerminalRecord(ctx: unknown, saved: TxRecord, receipt?: ReceiptShape): Promise<void>
 		emitClObservation(observation: unknown): void
+		state(chainId: number, address: string): { inflight: Set<string> }
 	}
 	internals.reconcileTerminalRecord = async (_ctx, saved) => {
+		internals.records.set(saved.id, { ...saved, clHandoffComplete: true })
+		internals.state(CHAIN, saved.from).inflight.delete(saved.id)
 		internals.emitClObservation({ status: 'proven', recordId: saved.id, originalHash: saved.hash, signedByProcess: true, transaction: { hash: saved.hash } })
 	}
+	internals.state(CHAIN, rec.from).inflight.add(rec.id)
 	assert.equal(await f.internals.recheckClSettlementFault(f.internals.chains.get(CHAIN), rec), 'proven')
+	assert.equal(f.internals.records.get(rec.id)?.status, 'mined')
+	assert.equal(f.internals.records.get(rec.id)?.clHandoffComplete, true)
+	assert.equal(internals.state(CHAIN, rec.from).inflight.has(rec.id), false)
 	assert.equal(f.finalizedReads(), 0)
 })
 
