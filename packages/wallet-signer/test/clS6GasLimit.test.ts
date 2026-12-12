@@ -49,6 +49,8 @@ test('CL estimate uses the effective cap strictly: equal is eligible, only compl
 	const txm = manager(dir)
 	const provider = txm.provider(CHAIN)
 	const estimateClGas: EstimateClGas = txm.estimateClGas.bind(txm)
+	provider.getFeeData = async () => ({ gasPrice: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n })
+	provider.getBalance = async () => 10n ** 30n
 	const a = Wallet.createRandom().address
 	const b = Wallet.createRandom().address
 	let estimates = new Map([[a, 100_000n], [b, 100_001n]])
@@ -80,6 +82,35 @@ test('CL estimate uses the effective cap strictly: equal is eligible, only compl
 	const allFailed = await estimateClGas(req, [a, b])
 	assert.equal(allFailed.allOverCap, false)
 	assert.equal(allFailed.allEstimateFailed, true, 'all failed complete candidates classify as an execution/node fault, not over-cap')
+})
+
+test('CL wallet selection reserves every unmined gas upper bound plus the next transaction', async (t) => {
+	const dir = dirFor(t)
+	const txm = manager(dir)
+	const provider = txm.provider(CHAIN)
+	provider.getFeeData = async () => ({ gasPrice: 2n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n })
+	provider.estimateGas = async () => 100_000n
+	let balance = 500_000n
+	provider.getBalance = async () => balance
+	const wallet = Wallet.createRandom()
+	const record: TxRecord = {
+		id: `${CHAIN}:${wallet.address.toLowerCase()}:0`, client: CLIENT, array: 'cl', chainId: CHAIN, from: wallet.address,
+		to: TO, data: '0x12345678', value: '0', nonce: 0, gasLimit: '100000', type: 2, maxFeePerGas: '3',
+		hash: HASH, hashes: [HASH], raw: '0x', status: 'sent', resends: 0, createdAt: new Date().toISOString(),
+		updatedAt: new Date().toISOString(), lastSentAt: Date.now(), idempotencyKey: 'pending',
+	}
+	const internals = txm as unknown as { records: Map<string, TxRecord> }
+	internals.records.set(record.id, record)
+	const request = { ...comparisonRequest(wallet.address, 1), maxGasPriceWei: 2n }
+	const estimate = txm.estimateClGas.bind(txm)
+	const insufficient = await estimate(request, [wallet.address])
+	assert.equal(insufficient.limits.has(wallet.address), false, 'existing 100,000×3 and next 170,000×2 exceed the 500,000 balance')
+	record.status = 'mined'
+	const minedNoLongerReserves = await estimate(request, [wallet.address])
+	assert.equal(minedNoLongerReserves.limits.get(wallet.address), 170_000n, 'a mined payment releases its gas reserve before finality')
+	balance = 0n
+	const noBalance = await estimate(request, [wallet.address])
+	assert.equal(noBalance.limits.has(wallet.address), false, 'confirmed zero balance is not treated as usable')
 })
 
 test('multi-row withdrawal refuses only after a pinned successful estimate, empty-revert cap failure, and successful higher-gas simulation', async (t) => {

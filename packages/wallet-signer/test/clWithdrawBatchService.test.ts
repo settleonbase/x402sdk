@@ -1,6 +1,6 @@
 /**
  * Service-level coverage for the batch withdraw under CL STOP: the broadcast-time STOP check, the replay of the original raw, the CL scope,
- * the finalized gate for MINED, the local status socket, the readiness gate and the gas keeper wiring. darwin has no /usr/bin/flock, so the scope
+ * the mined inclusion handoff, the local status socket, the readiness gate and the gas keeper wiring. darwin has no /usr/bin/flock, so the scope
  * fence (clStop.withWork) is replaced on the instance by a pass-through that records each route. Where a test expects a refusal, the STOP observation
  * is the real one (its projection branch runs on darwin). The transaction manager, keyring and cluster are real. Every keyring signature goes through
  * Keyring.prototype.signDigest, so a counter on that method is the signing count.
@@ -61,7 +61,7 @@ type Internals = {
 	clStop: { withWork(route: unknown, callback: (work: ScopeWork) => unknown): Promise<unknown> }
 }
 
-/** The fake chain. Receipts are keyed by lowercase hash. receiptBlock is the block of every receipt; finalized moves the finality gate. */
+/** The fake chain. Receipts are keyed by lowercase hash. receiptBlock is the block of every receipt; finalized remains independent. */
 type Chain = { finalized: number; receiptBlock: number; blockHash: string; receipts: Map<string, Record<string, unknown>> }
 
 function blockAt(n: number, hash: string) {
@@ -529,7 +529,7 @@ test('status is UNKNOWN_UNTRUSTED when the journal is not trusted, and only a lo
 		error instanceof SignerError && error.code === ErrorCode.POLICY_DENIED)
 })
 
-test('MINED is reported only after the receipt block is finalized; before that the batch stays SENT', async (t) => {
+test('CL MINED handoff follows verified inclusion without finalized polling', async (t) => {
 	const { svc, internals, chain, raws, signatures, request } = await parkedBatch(t)
 	openStopForTest(internals)
 	const tx = svc.txm as unknown as Internals['txm']
@@ -539,7 +539,7 @@ test('MINED is reported only after the receipt block is finalized; before that t
 	await sleep(100)
 	assert.equal(raws.length, 1, 'the original raw is out again')
 	assert.equal(signatures.count, 1)
-	// The receipt lands in block 16 while the finalized block is still 15. Every tick waits out ethers' 250 ms read window, so each one reads fresh.
+	// The receipt lands in block 16 while the finalized block remains 15.
 	await sleep(300)
 	chain.receipts.set(record.hash.toLowerCase(), {
 		transactionHash: record.hash, transactionIndex: '0x0', blockHash: chain.blockHash, blockNumber: '0x' + RECEIPT_BLOCK.toString(16),
@@ -549,17 +549,21 @@ test('MINED is reported only after the receipt block is finalized; before that t
 	await sleep(300)
 	await tx.tick()
 	await sleep(100)
-	const before = svc.getClWithdraw(CLIENT, { paymentKey: request.idempotencyKey }, true) as { status: string; hash: string }
-	assert.equal(before.status, 'SENT', 'a receipt above the finalized block is not terminal yet')
+	const before = svc.getClWithdraw(CLIENT, { paymentKey: request.idempotencyKey }, true) as { status: string; hash: string; blockNumber: number | null }
+	assert.equal(before.status, 'MINED', 'a verified status=1 receipt in its canonical block completes CL payment')
 	assert.equal(before.hash, record.hash)
-	// ethers shares identical reads only within a 250 ms window; a real tick is seconds apart, so the test waits out the window.
+	assert.equal(before.blockNumber, RECEIPT_BLOCK)
+	const mined = tx.records.get(record.id)!
+	assert.equal(mined.status, 'mined', 'the signed journal retains a terminal mined row after the wallet is released')
+	// The latest P155 ruling treats mined as complete and does not poll for post-mined reorgs.
 	await sleep(300)
-	chain.finalized = RECEIPT_BLOCK
+	chain.receipts.delete(record.hash.toLowerCase())
 	await tx.tick()
 	await sleep(100)
 	const after = svc.getClWithdraw(CLIENT, { paymentKey: request.idempotencyKey }, true) as { status: string; blockNumber: number | null }
-	assert.equal(after.status, 'MINED')
+	assert.equal(after.status, 'MINED', 'a post-mined receipt disappearance does not reverse the terminal payment record')
 	assert.equal(after.blockNumber, RECEIPT_BLOCK)
+	assert.equal(tx.records.get(record.id)?.status, 'mined', 'a terminal mined record is not polled again after a possible reorg')
 })
 
 /**

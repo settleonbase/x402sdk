@@ -49,7 +49,7 @@ const SETTLEMENT_CONFLICT_CAUSE: Readonly<Record<string, SettlementCause | undef
 
 /** The original payment's observation result. `cause` is set only for a chain-evidence conflict of a withdrawal (protocol 43, withdraw list). */
 type ClOriginalObservation = {
-	kind: 'finalized' | 'none' | 'wait' | 'conflict' | 'error'; hash?: string; receipt?: TransactionReceipt; cause?: WithdrawCause
+	kind: 'finalized' | 'included' | 'none' | 'wait' | 'conflict' | 'error'; hash?: string; receipt?: TransactionReceipt; cause?: WithdrawCause
 }
 
 function receiptConflictCause(signed: Transaction, receipt: TransactionReceipt): WithdrawCause {
@@ -829,10 +829,24 @@ export class TxManager {
 		if (configured === undefined || configured <= 0n) throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL gas ceiling is required')
 		const ceiling = request.maxGas !== undefined && request.maxGas < configured ? request.maxGas : configured
 		const provider = this.chain(request.chainId).provider
+		let nextGasPrice = request.maxGasPriceWei
+		if (nextGasPrice === undefined) {
+			const feeData = await provider.getFeeData()
+			nextGasPrice = feeData.maxFeePerGas ?? feeData.gasPrice ?? undefined
+		}
+		if (nextGasPrice === null || nextGasPrice === undefined || nextGasPrice <= 0n) {
+			throw new SignerError(ErrorCode.UPSTREAM, 'CL gas reserve cannot be assessed without a valid fee quote')
+		}
 		const observations = await Promise.allSettled(candidates.map(async (from) => {
 			const estimate = await provider.estimateGas({ from, to: request.to, data: request.data, value: request.value, chainId: request.chainId })
 			if (estimate <= 0n) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet estimate is invalid')
-			return [getAddress(from), (estimate * 120n) / 100n + 50_000n] as const
+			const address = getAddress(from)
+			const limit = (estimate * 120n) / 100n + 50_000n
+			const balance = await provider.getBalance(address)
+			if (balance < this.unminedGasReserve(request.chainId, address) + limit * nextGasPrice + request.value) {
+				throw new SignerError(ErrorCode.RATE_LIMITED, 'CL wallet lacks cumulative gas reserve for unmined transactions and the next transaction')
+			}
+			return [address, limit] as const
 		}))
 		const eligible = new Map<string, bigint>()
 		const failures: string[] = []
@@ -853,6 +867,26 @@ export class TxManager {
 			allEstimateFailed: candidates.length > 0 && failures.length === candidates.length,
 			...(failures.length ? { failureReason: failures.join('; ').slice(0, 200), failedCandidates:failures.length } : {}),
 		}
+	}
+
+	/** Worst-case gas held by every signed transaction whose nonce has not been consumed by a mined receipt. */
+	private unminedGasReserve(chainId: number, address: string): bigint {
+		let total = 0n
+		for (const record of this.records.values()) {
+			if (record.chainId !== chainId || record.from.toLowerCase() !== address.toLowerCase() ||
+				(record.status !== 'sent' && record.status !== 'stuck')) continue
+			const originalPrice = record.maxFeePerGas ?? record.gasPrice
+			if (!originalPrice || !record.gasLimit) throw new SignerError(ErrorCode.UPSTREAM, 'unmined transaction gas reserve is unknown')
+			let cost = BigInt(record.gasLimit) * BigInt(originalPrice)
+			if (record.cancel) {
+				const cancelPrice = record.cancel.maxFeePerGas ?? record.cancel.gasPrice
+				if (!cancelPrice) throw new SignerError(ErrorCode.UPSTREAM, 'unmined replacement gas reserve is unknown')
+				const cancelCost = BigInt(record.cancel.gasLimit) * BigInt(cancelPrice)
+				if (cancelCost > cost) cost = cancelCost
+			}
+			total += cost
+		}
+		return total
 	}
 
 	/**
@@ -1823,6 +1857,11 @@ export class TxManager {
 				this.alerter.send('warn', `gas-skip:${from}`, reason)
 				throw new SignerError(ErrorCode.RATE_LIMITED, reason, { preSignWallet: from, clFailureKind: 'INSUFFICIENT_BALANCE' })
 			}
+			if ((req.clReservation !== undefined || isClWithdrawBatchCall(req.chainId, req.to, req.data)) &&
+				balance < this.unminedGasReserve(req.chainId, from) + worstCaseWei) {
+				throw new SignerError(ErrorCode.RATE_LIMITED, 'CL wallet balance is below the cumulative reserve for unmined transactions and the next transaction',
+					{ preSignWallet: from, clFailureKind: 'INSUFFICIENT_BALANCE' })
+			}
 			let budgetHeld = 0n
 			if (req.dailyBudgetWei !== undefined) {
 				budgetReservationDay = clBudgetedRoute ? utcDay() : undefined
@@ -2166,7 +2205,7 @@ export class TxManager {
 		return observed
 	}
 
-	private async observeClOriginalRead(ctx: ChainCtx, rec: TxRecord): Promise<ClOriginalObservation> {
+	private async observeClOriginalRead(ctx: ChainCtx, rec: TxRecord, requireFinality = true): Promise<ClOriginalObservation> {
 		let signed: Transaction
 		try { signed = Transaction.from(rec.raw) } catch { return { kind: 'conflict' } }
 		if (signed.hash?.toLowerCase() !== rec.hash.toLowerCase() || !rec.hashes.some((hash) => hash.toLowerCase() === rec.hash.toLowerCase()) ||
@@ -2185,15 +2224,17 @@ export class TxManager {
 		}
 		try {
 			const [chainTx, finalized, canonical] = await Promise.all([
-				ctx.provider.getTransaction(rec.hash), ctx.provider.getBlock('finalized'), ctx.provider.getBlock(receipt.blockNumber),
+				ctx.provider.getTransaction(rec.hash), requireFinality ? ctx.provider.getBlock('finalized') : Promise.resolve(null), ctx.provider.getBlock(receipt.blockNumber),
 			])
 			if (chainTx && (chainTx.hash.toLowerCase() !== signed.hash!.toLowerCase() ||
 				chainTx.from.toLowerCase() !== signed.from!.toLowerCase() || chainTx.chainId !== signed.chainId ||
 				chainTx.nonce !== signed.nonce || chainTx.to?.toLowerCase() !== signed.to?.toLowerCase() ||
 				chainTx.value !== signed.value || chainTx.data.toLowerCase() !== signed.data.toLowerCase())) return { kind: 'conflict', cause: chainConflictCause(signed, chainTx) }
-			if (!finalized || !Number.isSafeInteger(finalized.number) || !canonical) return { kind: 'wait' }
-			if (receipt.blockNumber > finalized.number) return { kind: 'wait' }
+			if (!canonical) return { kind: 'wait' }
 			if (canonical.number !== receipt.blockNumber || typeof canonical.hash !== 'string' || canonical.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return { kind: 'conflict', cause: 'block_mismatch' }
+			if (!requireFinality) return { kind: 'included', hash: rec.hash, receipt }
+			if (!finalized || !Number.isSafeInteger(finalized.number)) return { kind: 'wait' }
+			if (receipt.blockNumber > finalized.number) return { kind: 'wait' }
 			return { kind: 'finalized', hash: rec.hash, receipt }
 		} catch { return { kind: 'error' } }
 	}
@@ -2242,7 +2283,8 @@ export class TxManager {
 			if (!candidates.includes(want)) throw new SignerError(ErrorCode.POLICY_DENIED, `from ${want} is not in ${req.array}`)
 			pool = [want]
 		}
-		const max = Math.max(1, req.maxInflightPerKey)
+		const max = req.clReservation !== undefined || isClWithdrawBatchCall(req.chainId, req.to, req.data)
+			? 1 : Math.max(1, req.maxInflightPerKey)
 		const deadline = Date.now() + this.keyWaitMs
 		for (;;) {
 			let best: string | undefined
@@ -2564,28 +2606,38 @@ export class TxManager {
 			}
 			if (!r) continue
 			if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
-				const finalized = await ctx.provider.getBlock('finalized')
-				if (!finalized || r.blockNumber > finalized.number) return
+				if (r.status === 0) {
+					const finalized = await ctx.provider.getBlock('finalized')
+					if (!finalized || r.blockNumber > finalized.number) return
+				}
 				const canonical = await ctx.provider.getBlock(r.blockNumber)
 				if (canonical === null || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
 			}
+			if (rec.clReservation && r.status === 0 && !rec.clReservation.childId) {
+				const finalized = await ctx.provider.getBlock('finalized')
+				if (!finalized || r.blockNumber > finalized.number) return
+				const canonical = await ctx.provider.getBlock(r.blockNumber)
+				if (!canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
+			}
 			if (rec.clReservation && (r.status === 1 || rec.clReservation.childId)) {
-				let finalized
-				try { finalized = await ctx.provider.getBlock('finalized') }
-				catch {
-					await stuckIfCandidate()
+				if (r.status === 0) {
+					let finalized
+					try { finalized = await ctx.provider.getBlock('finalized') }
+					catch {
+						await stuckIfCandidate()
 						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','finalized_block_read_failed',null))
-					return
-				}
-				if (!finalized) {
-					await stuckIfCandidate()
+						return
+					}
+					if (!finalized) {
+						await stuckIfCandidate()
 						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','finalized_block_unavailable',null))
-					return
-				}
-				if (r.blockNumber > finalized.number) {
-					await stuckIfCandidate()
+						return
+					}
+					if (r.blockNumber > finalized.number) {
+						await stuckIfCandidate()
 						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','receipt_not_finalized',null))
-					return
+						return
+					}
 				}
 				let canonical
 				try { canonical = await ctx.provider.getBlock(r.blockNumber) }
@@ -2724,7 +2776,7 @@ export class TxManager {
 			const originalHold = journalBudgetReservations({ ...rec, cancel: undefined }).filter((entry) => entry.day === journalDay(rec.budgetDay, rec.createdAt.slice(0, 10)))
 			const originalDay = journalDay(rec.budgetDay, rec.createdAt.slice(0, 10))
 			const updated: TxRecord = {
-				...rec, hash: h, status: r.status === 1 ? 'mined' : 'reverted', blockNumber: r.blockNumber,
+					...rec, hash: h, status: r.status === 1 ? 'mined' : 'reverted', blockNumber: r.blockNumber,
 				gasUsed: r.gasUsed.toString(), feeWei: actualFee?.toString(), feeSettled,
 				budgetWei: feeSettled ? actualFee!.toString() : (originalHold.every((entry) => typeof entry.amount === 'bigint') ? originalHold.reduce((sum, entry) => sum + (entry.amount as bigint), 0n).toString() : rec.budgetWei),
 				budgetDay: feeSettled ? originalDay : rec.budgetDay,
@@ -2899,6 +2951,11 @@ export class TxManager {
 		if (rec.clReservation && (!this.clAdmission || !isGuardedClSettlement(rec.data))) return
 		if (this.records.get(rec.id) !== rec) return
 		this.verifyPreviousTransaction(rec)
+		const included = await this.observeClOriginalRead(ctx, rec, false)
+		if (included.kind === 'included' && included.receipt?.status === 1) {
+			await this.finishObservedClOriginal(ctx, rec, included.receipt)
+			return
+		}
 
 		if (rec.cancel) {
 			let cancelTx: Transaction

@@ -238,6 +238,40 @@ test('recheck: tick keeps a standing withdrawal conflict held, then releases it 
 	assert.equal(f.reopenedCount(), 1)
 })
 
+test('CL status=0 is not handed off before the reverted receipt reaches finalized', async (t) => {
+	const f = managerFixture(t)
+	useOpenTestClScope(f.txm)
+	const request = makeWithdraw()
+	const rec = withdrawRecord(f.wallet, request.paymentKey, request.data)
+	const unfinalizedRevert = receipt(rec.hash, rec.from, rec.to, { status: 0, blockNumber: 200 })
+	f.internals.records.set(rec.id, rec)
+	f.receipts.set(rec.hash.toLowerCase(), unfinalizedRevert)
+	await f.internals.trackClCancellation(f.internals.chains.get(CHAIN), rec, passWork)
+	assert.equal(f.txm.get({ idempotencyKey: request.paymentKey, client: CLIENT })?.status, 'sent', 'a status=0 receipt is not a paid result')
+	assert.equal(f.txm.get({ idempotencyKey: request.paymentKey, client: CLIENT })?.clHandoffComplete, undefined)
+})
+
+test('CL reserve caps unmined wallet slots at one regardless of policy max and preserves the advanced nonce cursor', async (t) => {
+	const f = managerFixture(t)
+	const request = {
+		client: CLIENT, array: ARRAY, chainId: CHAIN, candidates: [f.wallet.address], to: CL_WITHDRAW_TARGET, data: '0x12345678',
+		value: 0n, gasLimit: 200_000n, maxGas: 200_000n, idempotencyKey: 'cl-reserve-test', maxInflightPerKey: 8,
+		clReservation: { client: CLIENT, paymentKey: 'cl-reserve-test', fingerprint: 'fp' },
+	} as unknown as SendRequest
+	const internal = f.txm as unknown as {
+		reserveKey(req: SendRequest, reservation: string): Promise<string>
+		state(chainId: number, address: string): { next: number | null; inflight: Set<string> }
+	}
+	assert.equal(await internal.reserveKey(request, 'pending-0'), f.wallet.address)
+	await assert.rejects(internal.reserveKey(request, 'pending-1'), (error: unknown) =>
+		error instanceof SignerError && error.code === ErrorCode.NO_IDLE_KEY, 'a high policy max cannot create a second unmined CL slot')
+	const state = internal.state(CHAIN, f.wallet.address)
+	state.inflight.delete('pending-0')
+	state.next = 1
+	assert.equal(await internal.reserveKey(request, 'pending-1'), f.wallet.address, 'after terminal bookkeeping clears the first slot the same wallet can lease again')
+	assert.equal(state.next, 1, 'the next lease retains the already advanced per-wallet nonce cursor')
+})
+
 const OTHER_TO = '0x000000000000000000000000000000000000dEaD'
 
 /** A CL-reserved record on a generic target (not a withdraw, not the unified target): the replace and broadcast gates apply to it. */
