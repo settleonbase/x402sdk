@@ -1156,7 +1156,7 @@ test('the status table never returns rows: a refused status request of any reaso
 	}
 })
 
-test('an aborted generation GET cannot proceed to a stale POST', async () => {
+test('an aborted generation GET cannot proceed to a stale POST; the next pass can post once', async () => {
 	const payment = routeKeys()
 	const controller = new AbortController()
 	let releaseGeneration!: () => void
@@ -1164,14 +1164,19 @@ test('an aborted generation GET cannot proceed to a stale POST', async () => {
 	const generationStarted = new Promise<void>((resolve) => { generationRead = resolve })
 	const delayedGeneration = new Promise<void>((resolve) => { releaseGeneration = resolve })
 	let posts = 0
-	const exchange: ClPaymentExchange = async (method) => {
+	let firstGeneration = true
+	const exchange: ClPaymentExchange = async (method, _key, _body) => {
 		if (method === 'GET') {
-			generationRead()
-			await delayedGeneration // Deliberately ignore abort, then return as a late socket implementation might.
-			return JSON.stringify({ generation: GEN_A })
+			if (firstGeneration) {
+				firstGeneration = false
+				generationRead()
+				await delayedGeneration // Deliberately ignore abort, then return as a late socket implementation might.
+				return JSON.stringify({ generation: GEN_A })
+			}
+			return JSON.stringify({ generation: GEN_B })
 		}
 		posts += 1
-		return settleAccepted(ID)
+		return settleAccepted(bodyOf(_body!).id)
 	}
 	const send = sendClJobPaymentVia(
 		(body, beforePost, signal) => sendAuthenticatedClPaymentVia(exchange, payment, body, beforePost, signal),
@@ -1184,6 +1189,11 @@ test('an aborted generation GET cannot proceed to a stale POST', async () => {
 	releaseGeneration()
 	await assert.rejects(send, /aborted/)
 	assert.equal(posts, 0, 'the old generation never crosses the POST fence')
+	await sendClJobPaymentVia(
+		(body, beforePost, signal) => sendAuthenticatedClPaymentVia(exchange, payment, body, beforePost, signal),
+		SETTLE_PAYMENT,
+	)
+	assert.equal(posts, 1, 'the next generation acquires a fresh lease and posts once')
 })
 
 test('a POST already handed off is aborted once and is never resent under the same run', async () => {
