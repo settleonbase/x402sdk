@@ -5026,15 +5026,23 @@ async function runSettlementReoffer(intent: SettleIntent, ticket: SettlementTick
 }
 
 async function dispatchAutonomousPayment(
-	config: VdrSignerConfig, intent: SettleIntent, payment: ClJobPayment, previouslyObserved: boolean, ticket: SettlementTicket
+	config: VdrSignerConfig,
+	intent: SettleIntent,
+	payment: ClJobPayment,
+	previouslyObserved: boolean,
+	ticket: SettlementTicket,
+	isCurrent: () => boolean = () => true
 ): Promise<SubmitOutcome> {
+	if (!isCurrent()) return 'state_conflict'
 	const state = peekLatestState()
 	if (stateWriteUncertain || !ownsPayment(state, intent) || !stillPreparedForDispatch(state, intent)) return 'state_conflict'
 	bindSettlementTicket(ticket, intent)
 	let posted = false
 	try {
 		if (!previouslyObserved) {
+			if (!isCurrent()) return 'state_conflict'
 			assertReporterStopProjectionOpen()
+			if (!isCurrent()) return 'state_conflict'
 			await postAutonomousPayment(config, payment, () => leaveSettlementTicket(ticket))
 			posted = true
 		}
@@ -5061,7 +5069,14 @@ async function dispatchAutonomousPayment(
  * idempotencyKey + fingerprint — never invent a new batch.
  * Every state change is its own serial merge; signer proof and guarded offers run outside the queue.
  */
-async function submitPayoutBatchOnchain(contractAddr: string, entries: SettlementReadyRow[], sourceFence: SettlementSourceFence, ticket: SettlementTicket): Promise<SubmitOutcome> {
+async function submitPayoutBatchOnchain(
+	contractAddr: string,
+	entries: SettlementReadyRow[],
+	sourceFence: SettlementSourceFence,
+	ticket: SettlementTicket,
+	isCurrent: () => boolean = () => true
+): Promise<SubmitOutcome> {
+	if (!isCurrent()) return 'state_conflict'
 	if (!entries.length) return 'accepted'
 	if (payoutDryRun()) {
 		logger(Colors.cyan('[validatorClRewardPayout] dry-run settleNodeRewards n=' + entries.length + ' total=' + ethers.formatEther(entries.reduce((sum, entry) => sum + entry.amount, 0n)) + ' CNET'))
@@ -5112,15 +5127,23 @@ async function submitPayoutBatchOnchain(contractAddr: string, entries: Settlemen
 		logger(Colors.yellow('[validatorClRewardPayout] autonomous CL signer unavailable class=' + paymentProofFailureCategory(error) + '; no payment offer'))
 		return 'signer_blocked'
 	}
+	if (!isCurrent()) return 'state_conflict'
 	const persisted = await persistIntentBeforeSign(intent, selected, sourceFence)
 	if (persisted === 'blocked') return 'signer_blocked'
 	if (persisted === 'conflict') return 'state_conflict'
 	if (persisted === 'uncertain') return 'state_write_uncertain'
-	return dispatchAutonomousPayment(config, intent, payment, previouslyObserved, ticket)
+	if (!isCurrent()) return 'state_conflict'
+	return dispatchAutonomousPayment(config, intent, payment, previouslyObserved, ticket, isCurrent)
 }
 
-async function submitPayoutBatch(contractAddr: string, entries: SettlementReadyRow[], sourceFence: SettlementSourceFence, ticket: SettlementTicket): Promise<SubmitOutcome> {
-	return submitPayoutBatchOnchain(contractAddr, entries, sourceFence, ticket)
+async function submitPayoutBatch(
+	contractAddr: string,
+	entries: SettlementReadyRow[],
+	sourceFence: SettlementSourceFence,
+	ticket: SettlementTicket,
+	isCurrent: () => boolean = () => true
+): Promise<SubmitOutcome> {
+	return submitPayoutBatchOnchain(contractAddr, entries, sourceFence, ticket, isCurrent)
 }
 
 /** Refused intents remain observable but are not sent through a legacy transaction retry path. */
@@ -5129,14 +5152,21 @@ function waitingNotSigned(state: DualCursorState): SettleIntent[] {
 	return state.settleIntents.filter((intent) => isRetryableRefusal(intent) && !intent.eventKeys.some((key) => holds.has(key.toLowerCase())))
 }
 
-async function submitPayableBatch(contractAddr: string, entries: SettlementReadyRow[], sourceFence: SettlementSourceFence, ticket: SettlementTicket): Promise<SubmitOutcome | undefined> {
+async function submitPayableBatch(
+	contractAddr: string,
+	entries: SettlementReadyRow[],
+	sourceFence: SettlementSourceFence,
+	ticket: SettlementTicket,
+	isCurrent: () => boolean = () => true
+): Promise<SubmitOutcome | undefined> {
+	if (!isCurrent()) return undefined
 	if (!entries.length) return undefined
 	const preGate = assertAmountCapOrAbort(entries)
 	if (!preGate.ok) {
 		logger(Colors.red('[validatorClRewardPayout] FORCE_BLOCK amount_cap_block (pre-sign pack) n=' + entries.length + ' batchSumWei=' + preGate.batchSumWei + ' capWei=' + preGate.capWei + ' — leave pending, no broadcast'))
 		return 'amount_blocked'
 	}
-	const outcome = await submitPayoutBatch(contractAddr, entries, sourceFence, ticket)
+	const outcome = await submitPayoutBatch(contractAddr, entries, sourceFence, ticket, isCurrent)
 	if (outcome !== 'accepted' && outcome !== 'dry_run_no_send' && outcome !== 'signer_refused_retry' && outcome !== 'gas_shrunk') {
 		logger(Colors.yellow('[validatorClRewardPayout] leave batch in pending after ' + outcome + '; no alternate send or split n=' + entries.length))
 	}
@@ -5735,7 +5765,7 @@ async function flushPendingBatches(
 			return 'failed_before_post'
 		}
 		if (returnedKeys.size > 0) for (const key of returnedKeys) settlementReturnedSkip.delete(key)
-		const outcome = await submitPayableBatch(contractAddr, ready, sourceFence, ticket)
+		const outcome = await submitPayableBatch(contractAddr, ready, sourceFence, ticket, isCurrent)
 		// The batch was handed off to successor intents: the pool offers them, and this batch is not re-scanned.
 		if (outcome === 'gas_shrunk') return 'busy'
 		if (outcome === 'signer_refused_retry' && !afterReturned) {
