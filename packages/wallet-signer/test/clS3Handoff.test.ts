@@ -506,6 +506,13 @@ test('§4.2 N01-N03: missing event, wrong amount, duplicate event never release 
 			assert.equal(f.audits.some((a) => a.event === 'cl.receipt.payment_unproven' && a.reason === 'missing_evidence'), true)
 			assert.notEqual(f.ledger.jobStatus(parent).status, 'SETTLED')
 			assert.equal(f.ledger.jobStatus(parent).rows.some((r) => r.status === 'PAID'), false)
+			const job = f.ledger.jobStatus(parent)
+			assert.equal(job.status, 'HELD')
+			assert.equal(job.rows.length, 1)
+			assert.equal(job.rows[0]?.eventKey, eventKey)
+			assert.equal(job.rows[0]?.status, 'UNKNOWN')
+			assert.equal('txHash' in job.rows[0]!, false)
+			assert.equal(f.manager.clTerminalHandoffPending(CLIENT, parent.paymentKey), true)
 			const db = (f.ledger as unknown as { db: DatabaseSync }).db
 			const reqRow = db.prepare('SELECT state FROM requests WHERE client=? AND payment_key=?')
 				.get(parent.client, parent.paymentKey) as { state: string } | undefined
@@ -513,6 +520,10 @@ test('§4.2 N01-N03: missing event, wrong amount, duplicate event never release 
 				.get(parent.client, parent.paymentKey) as { result: string | null } | undefined
 			assert.equal(reqRow?.state, 'signed')
 			assert.equal(itemRow?.result, null)
+			const exactRows = db.prepare('SELECT result FROM cl_request_rows WHERE client=? AND payment_key=? AND event_key=?')
+				.all(parent.client, parent.paymentKey, eventKey) as { result: string | null }[]
+			assert.equal(exactRows.length, 1)
+			assert.equal(exactRows[0]?.result, null)
 			assert.equal(f.signatures(), 0)
 			assert.equal(f.broadcasts.length, 0)
 		})
