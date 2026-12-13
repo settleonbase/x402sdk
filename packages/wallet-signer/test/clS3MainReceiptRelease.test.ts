@@ -293,18 +293,21 @@ test('N3: a terminal record cannot release an unrelated S3 hold', async (t) => {
 	assert.equal(f.reopened(), 0)
 })
 
-test('N4: unfinalized or noncanonical receipts keep protected childless reverted, child settlement, and withdrawal pending and held', async (t) => {
-	await t.test('protected childless reverted unfinalized (S4 parent/STOP)', async (t) => {
+test('N4: canonical childless reverted releases after handoff without finalized polling, while noncanonical receipts stay pending and held', async (t) => {
+	await t.test('protected childless reverted canonical above finalized (S4 parent/STOP)', async (t) => {
 		const f = fixture(t, { withClStop: true })
 		const { rec } = createGuardedChildlessParentRecord(t, f)
 		seedHeld(f, rec)
 		f.setFinalized(9)
 		f.receipts.set(rec.hash.toLowerCase(), receiptFor(rec, rec.hash, { status: 0, blockNumber: 10 }))
 		await f.internals.track(rec)
-		assert.ok(f.finalizedReads() > 0, 'the guarded childless reverted path must reach the finalized check')
-		assert.equal(f.manager.get({ client: CLIENT, idempotencyKey: rec.idempotencyKey })?.status, 'sent')
-		assert.equal(f.gate.isHeld(CL_PAYMENT_LINE), true)
-		assert.equal(f.reopened(), 0)
+		assert.equal(f.finalizedReads(), 0, 'the guarded childless reverted path must not poll finalized')
+		const saved = f.manager.get({ client: CLIENT, idempotencyKey: rec.idempotencyKey })
+		assert.equal(saved?.status, 'reverted')
+		assert.equal(saved?.clHandoffComplete, true)
+		assert.equal(f.gate.isHeld(CL_PAYMENT_LINE), false)
+		assert.equal(f.reopened(), 1)
+		assert.equal(f.internals.state(CHAIN, rec.from).inflight.has(rec.id), false)
 	})
 
 	await t.test('protected childless reverted noncanonical (S4 parent/STOP)', async (t) => {
