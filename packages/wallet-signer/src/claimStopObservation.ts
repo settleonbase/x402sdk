@@ -1,8 +1,13 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, type BigIntStats, type Stats } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
-import { denied } from './errors'
+import { denied, SignerError, ErrorCode } from './errors'
+
+const stopDenied = (message: string) => denied(message,{ reason:'stop', clFailureKind:'STOP' })
+const isStopDenied = (error: unknown): boolean => error instanceof SignerError && error.code === ErrorCode.POLICY_DENIED &&
+	(error.data as { reason?: unknown; clFailureKind?: unknown } | undefined)?.reason === 'stop' &&
+	(error.data as { clFailureKind?: unknown } | undefined)?.clFailureKind === 'STOP'
 
 export type ClaimStopObservation = Readonly<{
 	client: string
@@ -23,7 +28,7 @@ type ClaimRecordIdentity = Readonly<{
 	idempotencyKey?: string
 }>
 
-type WriterIdentity = Readonly<{
+export type ClaimStopWriterIdentity = Readonly<{
 	bootId: string
 	pid: number
 	startTicks: string
@@ -49,6 +54,50 @@ export function assertClaimBackgroundNotStopped(record: ClaimRecordIdentity, obs
 	lease?.close()
 }
 
+/**
+ * pm.fixedOps.retire gate: the shared CL projection must say STOP now, with no fence. Reads only; it never sets STOP.
+ * Uses the same path binding, stat, bounded read and projection parser as the lease, and the challenge socket check.
+ * Any read or binding problem fails closed.
+ */
+export function assertClaimStopActive(observation: ClaimStopObservation): void {
+	if (!observation.projectionFile || !observation.writerLeaseFile || !observation.challengeSocket ||
+		typeof observation.expectedUid !== 'number' || !Number.isSafeInteger(observation.expectedUid) || observation.expectedUid < 0 ||
+		typeof observation.expectedGid !== 'number' || !Number.isSafeInteger(observation.expectedGid) || observation.expectedGid < 0) {
+		throw stopDenied('Claim STOP state binding unknown')
+	}
+	const absolute = resolve(observation.projectionFile)
+	const parent = dirname(absolute)
+	const writerLeaseFile = resolve(observation.writerLeaseFile)
+	const challengeSocket = resolve(observation.challengeSocket)
+	let fd: number | undefined
+	try {
+		if (realpathSync(parent) !== parent || absolute !== observation.projectionFile ||
+			dirname(writerLeaseFile) !== parent || dirname(challengeSocket) !== parent ||
+			writerLeaseFile !== observation.writerLeaseFile || challengeSocket !== observation.challengeSocket) {
+			throw stopDenied('Claim STOP path binding unknown')
+		}
+		assertSharedObservationPaths(observation, absolute, writerLeaseFile, challengeSocket)
+		assertNoStopFence(absolute)
+		const beforePath = lstatSync(absolute)
+		assertProjectionStat(beforePath, observation.expectedUid!, observation.expectedGid!)
+		fd = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+		const beforeFd = fstatSync(fd)
+		if (!sameFile(beforePath, beforeFd)) throw new Error('projection changed before open')
+		const bytes = readBounded(fd, beforeFd.size)
+		const afterFd = fstatSync(fd)
+		const afterPath = lstatSync(absolute)
+		if (!sameStableFile(beforeFd, afterFd) || !sameStableFile(beforeFd, afterPath)) throw new Error('projection changed during read')
+		const parsed = parseProjection(bytes, observation, writerLeaseFile)
+		if (!parsed.stop) throw stopDenied('Claim STOP is not active')
+		assertNoStopFence(absolute)
+	} catch (error) {
+		if (isStopDenied(error)) throw error
+		throw stopDenied('Claim STOP state unavailable')
+	} finally {
+		if (fd !== undefined) closeSync(fd)
+	}
+}
+
 /** Keep the exact projection FD open through the final transport handoff. */
 export function openClaimStopObservation(record: ClaimRecordIdentity, observation?: ClaimStopObservation): ClaimStopObservationLease | undefined {
 	const claimKey = record.idempotencyKey?.startsWith('vdr-settle:') === true
@@ -59,7 +108,7 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 	if (!claimKey || !observation || !routeMatches || !observation.projectionFile || !observation.writerLeaseFile || !observation.challengeSocket ||
 		typeof expectedUid !== 'number' || !Number.isSafeInteger(expectedUid) || expectedUid < 0 ||
 		typeof observation.expectedGid !== 'number' || !Number.isSafeInteger(observation.expectedGid) || observation.expectedGid < 0) {
-		throw denied('Claim STOP state binding unknown')
+		throw stopDenied('Claim STOP state binding unknown')
 	}
 	const absolute = resolve(observation.projectionFile)
 	const parent = dirname(absolute)
@@ -69,12 +118,12 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 		if (realpathSync(parent) !== parent || absolute !== observation.projectionFile ||
 			dirname(writerLeaseFile) !== parent || dirname(challengeSocket) !== parent ||
 			writerLeaseFile !== observation.writerLeaseFile || challengeSocket !== observation.challengeSocket) {
-			throw denied('Claim STOP path binding unknown')
+			throw stopDenied('Claim STOP path binding unknown')
 		}
 		assertSharedObservationPaths(observation, absolute, writerLeaseFile, challengeSocket)
 	} catch (error) {
-		if (error instanceof Error && error.message.startsWith('Claim STOP')) throw error
-		throw denied('Claim STOP state unavailable')
+		if (isStopDenied(error)) throw error
+		throw stopDenied('Claim STOP state unavailable')
 	}
 	let fd: number | undefined
 	try {
@@ -90,13 +139,13 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 		const afterReadPath = lstatSync(absolute)
 		if (!sameStableFile(beforeFd, afterReadFd) || !sameStableFile(beforeFd, afterReadPath)) throw new Error('projection changed during open read')
 		const initial = parseProjection(originalBytes, observation, writerLeaseFile)
-		if (initial.stop) throw denied('Claim STOP is active')
+		if (initial.stop) throw stopDenied('Claim STOP is active')
 		const heldFd = openedFd
 		fd = undefined
 		let closed = false
 		return Object.freeze({
 				async recheck(): Promise<void> {
-				if (closed) throw denied('Claim STOP observation closed')
+				if (closed) throw stopDenied('Claim STOP observation closed')
 				try {
 					assertNoStopFence(absolute)
 					const pathBefore = lstatSync(absolute)
@@ -125,7 +174,7 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 						throw new Error('final projection bytes or path changed')
 					}
 				} catch {
-					throw denied('Claim STOP state unavailable')
+					throw stopDenied('Claim STOP state unavailable')
 				}
 			},
 			close(): void {
@@ -135,8 +184,8 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 			},
 		})
 	} catch (error) {
-		if (error instanceof Error && error.message.startsWith('Claim STOP')) throw error
-		throw denied('Claim STOP state unavailable')
+		if (isStopDenied(error)) throw error
+		throw stopDenied('Claim STOP state unavailable')
 	} finally {
 		if (fd !== undefined) closeSync(fd)
 	}
@@ -145,11 +194,11 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 function assertNoStopFence(stateFile: string): void {
 	try {
 		lstatSync(`${stateFile}.fence`)
-		throw denied('Claim STOP fence is active')
+		throw stopDenied('Claim STOP fence is active')
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return
-		if (error instanceof Error && error.message === 'Claim STOP fence is active') throw error
-		throw denied('Claim STOP fence state unavailable')
+		if (isStopDenied(error)) throw error
+		throw stopDenied('Claim STOP fence state unavailable')
 	}
 }
 
@@ -179,7 +228,7 @@ function sameFile(pathStat: Stats, fdStat: Stats): boolean {
 	return pathStat.isFile() && !pathStat.isSymbolicLink() && sameStableFile(pathStat, fdStat)
 }
 
-function parseProjection(bytes: Buffer, observation: ClaimStopObservation, writerLeaseFile: string): { stop: boolean; writer?: WriterIdentity } {
+function parseProjection(bytes: Buffer, observation: ClaimStopObservation, writerLeaseFile: string): { stop: boolean; writer?: ClaimStopWriterIdentity } {
 	const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
 	const parsed: unknown = JSON.parse(text)
 	if (JSON.stringify(parsed, null, 2) + '\n' !== text || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('projection not canonical')
@@ -205,7 +254,7 @@ function parseProjection(bytes: Buffer, observation: ClaimStopObservation, write
 		typeof raw.lockIno !== 'number' || !Number.isSafeInteger(raw.lockIno) || raw.lockIno <= 0 ||
 		typeof raw.witnessDev !== 'number' || !Number.isSafeInteger(raw.witnessDev) || raw.witnessDev < 0 ||
 		typeof raw.witnessIno !== 'number' || !Number.isSafeInteger(raw.witnessIno) || raw.witnessIno <= 0) throw new Error('writer projection invalid')
-	const writer: WriterIdentity = Object.freeze({
+	const writer: ClaimStopWriterIdentity = Object.freeze({
 		bootId: raw.bootId, pid: raw.pid, startTicks: raw.startTicks, uid: raw.uid, generation: raw.generation,
 		lockDev: raw.lockDev, lockIno: raw.lockIno, witnessDev: raw.witnessDev, witnessIno: raw.witnessIno,
 	})
@@ -216,7 +265,7 @@ function parseProjection(bytes: Buffer, observation: ClaimStopObservation, write
 	return { stop: control.stop, writer }
 }
 
-function sameWriter(a?: WriterIdentity, b?: WriterIdentity): boolean {
+function sameWriter(a?: ClaimStopWriterIdentity, b?: ClaimStopWriterIdentity): boolean {
 	return Boolean(a && b && a.bootId === b.bootId && a.pid === b.pid && a.startTicks === b.startTicks && a.uid === b.uid &&
 		a.generation === b.generation && a.lockDev === b.lockDev && a.lockIno === b.lockIno && a.witnessDev === b.witnessDev && a.witnessIno === b.witnessIno)
 }
@@ -239,7 +288,7 @@ function assertSharedObservationPaths(observation: ClaimStopObservation, project
 	assertChallengeSocket(challengeSocket, observation.expectedUid!, observation.expectedGid!)
 }
 
-function assertLiveWriter(writer: WriterIdentity, expectedUid: number, expectedGid: number, writerLeaseFile: string): void {
+function assertLiveWriter(writer: ClaimStopWriterIdentity, expectedUid: number, expectedGid: number, writerLeaseFile: string): void {
 	if (process.platform !== 'linux') throw new Error('linux process identity unavailable')
 	const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim().toLowerCase()
 	if (!BOOT_ID_RE.test(bootId) || bootId !== writer.bootId) throw new Error('boot identity mismatch')
@@ -299,7 +348,15 @@ cfg=json.loads(sys.stdin.read(4096))
 s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
 s.settimeout(0.75)
 s.connect(sys.argv[1])
-peer=struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
+if hasattr(socket,'SO_PEERCRED'):
+ peer=struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
+else:
+ import ctypes
+ uid=ctypes.c_uint(); gid=ctypes.c_uint()
+ libc=ctypes.CDLL(None,use_errno=True)
+ if libc.getpeereid(s.fileno(),ctypes.byref(uid),ctypes.byref(gid))!=0: raise SystemExit(20)
+ pid=struct.unpack('i',s.getsockopt(getattr(socket,'SOL_LOCAL',0),0x002,struct.calcsize('i')))[0]
+ peer=(pid,uid.value,gid.value)
 if peer[0] != cfg['pid'] or peer[1] != cfg['uid'] or peer[2] < 0: raise SystemExit(21)
 s.sendall((json.dumps({'v':1,'nonce':cfg['nonce']},separators=(',',':'))+'\\n').encode())
 b=b''
@@ -313,7 +370,7 @@ if r.get('v')!=1 or r.get('nonce')!=cfg['nonce'] or r.get('pid')!=cfg['pid'] or 
 print(json.dumps({'peerPid':peer[0],'peerUid':peer[1],'peerGid':peer[2],'reply':r},separators=(',',':')))
 `
 
-async function challengeReporter(socketPath: string, writer: WriterIdentity, expectedGid: number): Promise<void> {
+export async function challengeReporter(socketPath: string, writer: ClaimStopWriterIdentity, expectedGid: number): Promise<void> {
 	const nonce = randomBytes(24).toString('hex')
 	const cfg = { ...writer, nonce }
 	const response = await new Promise<Record<string, unknown>>((resolvePromise, reject) => {
@@ -343,4 +400,30 @@ async function challengeReporter(socketPath: string, writer: WriterIdentity, exp
 		reply.bootId !== writer.bootId || reply.startTicks !== writer.startTicks || reply.generation !== writer.generation ||
 		reply.lockDev !== writer.lockDev || reply.lockIno !== writer.lockIno || reply.witnessDev !== writer.witnessDev ||
 		reply.witnessIno !== writer.witnessIno || reply.live !== true) throw new Error('reporter challenge identity mismatch')
+}
+
+// Acquired after challenge and before the final synchronous intake. Never wait for the
+// reporter from inside a ledger transaction. A missing or changed lock refuses intake.
+let intakeLockIdentity: string | undefined
+export function holdClaimIntake(observation?: ClaimStopObservation): () => void {
+	if (!observation || observation.expectedUid === undefined || observation.expectedGid === undefined)
+		throw stopDenied('Claim commit identity unknown')
+	const file = observation.projectionFile + '.commit.lock'
+	const parent = dirname(file)
+	if (realpathSync(parent) !== parent) throw stopDenied('Claim commit path changed')
+	const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+	try {
+		const st = fstatSync(fd, { bigint: true })
+		const id = st.dev + ':' + st.ino
+		if (!st.isFile() || st.nlink !== 1n || st.uid !== BigInt(observation.expectedUid) ||
+			st.gid !== BigInt(observation.expectedGid) || (st.mode & 0o7777n) !== 0o640n ||
+			st.dev !== lstatSync(parent, { bigint: true }).dev || (intakeLockIdentity !== undefined && intakeLockIdentity !== id))
+			throw stopDenied('Claim commit identity changed')
+		const result = spawnSync('/usr/bin/flock', ['-s', '-n', '3'], { stdio: ['ignore','ignore','ignore',fd], timeout: 1000 })
+		const named = lstatSync(file, { bigint: true })
+		if (result.error || result.status !== 0 || named.dev !== st.dev || named.ino !== st.ino || named.ctimeNs !== st.ctimeNs)
+			throw stopDenied('Claim commit unavailable')
+		intakeLockIdentity = id
+		return () => closeSync(fd)
+	} catch (error) { closeSync(fd); throw error }
 }

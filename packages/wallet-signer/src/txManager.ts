@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { Interface, JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, keccak256, toUtf8Bytes, type TransactionRequest } from 'ethers'
+import { Interface, JsonRpcProvider, Network, Transaction, getAddress, getCreateAddress, keccak256, toQuantity, toUtf8Bytes, type TransactionReceipt, type TransactionRequest } from 'ethers'
 import { randomBytes } from 'node:crypto'
 import { canonicalHash } from './canonical'
 import { CL_SCOPE, scopeOf, type ClScopeStop, type ScopeCoverage, type ScopeWork } from './clScopeStop'
+import { clWithdrawFingerprint } from './clWithdrawAdmission'
 import type { Alerter } from './alerts'
 import type { AuditLog } from './audit'
 import { bigintReplacer } from './audit'
@@ -12,8 +13,9 @@ import type { Keyring } from './keyring'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
 import type { ClaimStopObservationLease } from './claimStopObservation'
-import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation } from './clAdmission'
+import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation, type ClSettlementObservation, type ClObservedTransactionIdentity, type ClObservationRecordIdentity } from './clAdmission'
 import { isFixedClPoolGrant } from './clSignerPool'
+import { CL_PAYMENT_LINE, ClLineGate, LINE_REASON_PAYMENT_EVIDENCE, type CancelReleaseEvidence, type FaultEvidence, type GateAction, type RecheckVerdict, type SettlementCause, type WithdrawCause } from './clLineGate'
 
 import {
 	claimRewardLibOperation, makeRewardLibTransaction, persistRewardLibRaw, PM_REWARD_LIB_CHAIN, PM_REWARD_LIB_FROM,
@@ -25,6 +27,44 @@ import {
 	VDR_PROXY, VDR_UPGRADE_CALLDATA,
 } from './pmVdrUpgrade'
 import { matchesRuntime } from './runtimeCode'
+
+/**
+ * Protocol 43 real evidence conflicts, by S4 reason. Each reason maps to one trigger cause; anything not listed (missing, unavailable,
+ * canonical block mismatch, journal or admission problems) is not an S5 trigger and holds nothing.
+ */
+const SETTLEMENT_CONFLICT_CAUSE: Readonly<Record<string, SettlementCause | undefined>> = {
+	duplicate: 'duplicate_event',
+	conflict: 'conflicting_event',
+	field_mismatch: 'decode_or_field_invalid',
+	decode_failure: 'decode_or_field_invalid',
+	suspicious_attribution: 'suspicious_attribution',
+	durable_child_conflict: 'binding_conflict',
+	durable_owner_evidence_conflict: 'binding_conflict',
+	legacy_durable_binding_mismatch: 'binding_conflict',
+	receipt_identity_mismatch: 'binding_conflict',
+	transaction_mismatch: 'binding_conflict',
+	duplicate_terminal_settled: 'two_final_settled',
+	// Not listed, so no hold: commit, journal, missing-evidence, key-set and canonical-block reasons (protocol 43 no-trigger rows).
+}
+
+/** The original payment's observation result. `cause` is set only for a chain-evidence conflict of a withdrawal (protocol 43, withdraw list). */
+type ClOriginalObservation = { kind: 'included' | 'none' | 'wait' | 'conflict' | 'error'; hash?: string; receipt?: TransactionReceipt; cause?: WithdrawCause }
+
+function receiptConflictCause(signed: Transaction, receipt: TransactionReceipt): WithdrawCause {
+	if (receipt.hash.toLowerCase() !== signed.hash!.toLowerCase()) return 'hash_mismatch'
+	if (receipt.from.toLowerCase() !== signed.from!.toLowerCase()) return 'from_mismatch'
+	if (receipt.to?.toLowerCase() !== signed.to?.toLowerCase()) return 'to_mismatch'
+	// Status, block number or block hash is not a valid value.
+	return 'block_field_invalid'
+}
+
+function chainConflictCause(signed: Transaction, chainTx: { hash: string; from: string; to: string | null }): WithdrawCause {
+	if (chainTx.hash.toLowerCase() !== signed.hash!.toLowerCase()) return 'hash_mismatch'
+	if (chainTx.from.toLowerCase() !== signed.from!.toLowerCase()) return 'from_mismatch'
+	if (chainTx.to?.toLowerCase() !== signed.to?.toLowerCase()) return 'to_mismatch'
+	// Nonce, chain id, value or data differ from the signed raw: the chain transaction is not ours.
+	return 'hash_mismatch'
+}
 
 type RewardLibJournalState = {
 	phase: 'signing' | 'signed'
@@ -62,11 +102,61 @@ const upgradedEvent = new Interface(['event Upgraded(address indexed implementat
 
 type RewardLibResult = {
 	operation: string
-	stage: 'unattempted' | 'unknown' | 'signed'
+	stage: 'unattempted' | 'unknown' | 'signed' | 'retired'
 	nonce?: number
 	expectedCreate?: string
 	expectedImplementation?: string
 	hash?: string
+}
+
+/** pm.fixedOps.retire marker, written on a copy of each of the three original PM rows (no new event type). */
+type FixedRetireMarker = { version: 1; retireId: string; operator: string; reason: string; retiredAt: string; ids: string[] }
+const FIXED_PM_OPERATIONS: readonly FixedPmOperation[] = [PM_REWARD_LIB_OPERATION, PM_VDR_IMPLEMENTATION_OPERATION, PM_VDR_UPGRADE_OPERATION]
+
+export type FixedRetireMeta = Omit<FixedRetireMarker, 'version' | 'ids'>
+export type FixedRetireOperation = { operation: FixedPmOperation; id: string; nonce: number; hash: string; checks: { archive: boolean; chain: boolean } }
+export type FixedRetireCheck = {
+	retired: boolean
+	partial: boolean
+	eligible: boolean
+	stopActive: boolean
+	blockers: string[]
+	pmLatestNonce?: number
+	pmPendingNonce?: number
+	operations: FixedRetireOperation[]
+	meta?: FixedRetireMeta
+}
+
+/** Stable JSON: sorted object keys, bigint as the journal writes it. Used to compare a retire copy with its original row. */
+function stableRetireJson(value: unknown): string {
+	return JSON.stringify(value, (key, v: unknown) => {
+		const plain = bigintReplacer(key, v)
+		if (plain && typeof plain === 'object' && !Array.isArray(plain)) {
+			const sorted: Record<string, unknown> = {}
+			for (const k of Object.keys(plain).sort()) sorted[k] = (plain as Record<string, unknown>)[k]
+			return sorted
+		}
+		return plain
+	})
+}
+
+function withoutRetireMarker(row: TxRecord): TxRecord {
+	const { fixedOpsRetired: _marker, ...base } = row as TxRecord & { fixedOpsRetired?: unknown }
+	return base as TxRecord
+}
+
+/** Validates a retire marker against the three expected record ids. Anything else is not a retire marker. */
+function parseFixedRetireMarker(raw: unknown, expectedIds: string[]): FixedRetireMarker | undefined {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+	const m = raw as Record<string, unknown>
+	if (m.version !== 1 || typeof m.retireId !== 'string' || !/^[0-9a-f]{32}$/.test(m.retireId) ||
+		typeof m.operator !== 'string' || !/^[A-Za-z0-9_.:@-]{1,64}$/.test(m.operator) ||
+		typeof m.reason !== 'string' || m.reason.length < 1 || m.reason.length > 200 || /[\u0000-\u001f\u007f]/.test(m.reason) ||
+		typeof m.retiredAt !== 'string' || !Number.isFinite(Date.parse(m.retiredAt)) || !Array.isArray(m.ids)) return undefined
+	const ids = [...(m.ids as unknown[])].map(String).sort()
+	const want = [...expectedIds].sort()
+	if (ids.length !== want.length || ids.some((id, i) => id !== want[i])) return undefined
+	return { version: 1, retireId: m.retireId, operator: m.operator, reason: m.reason, retiredAt: m.retiredAt, ids: want }
 }
 
 export type SendRequest = {
@@ -74,7 +164,17 @@ export type SendRequest = {
 	/** Internal-only: the next derived wallet validated by ClSignerPool. */
 	clPoolGrantCandidate?: string
 	clReservation?: ClReservation
+	/** Stable CL business-request identity, distinct from the signed transaction digest. */
+	clPaymentFingerprint?: string
 	clGasLimits?: ReadonlyMap<string, bigint>
+	/** Internal CL terminal-cancellation eligibility check, re-run by TxManager immediately before signature. */
+	clRetryGuard?: (wallet: string) => Promise<void>
+	/** Synchronous final qualification/version check at the exact key-use boundary, after the last STOP await. */
+	clRetryGuardSync?: (wallet: string) => boolean
+	/** Synchronous check at the same key-use boundary: the gas limit about to be signed must still be the live estimate for the wallet. */
+	clRetryGasLimitSync?: (wallet: string, gasLimit: bigint) => boolean
+	/** The FIFO lease this send runs under. Checked at the same boundary: a send whose lease has ended never reaches the key. */
+	clRetryLease?: { isCurrent(): boolean; signRecheck?: () => 'sign' | 'hold' }
 	/** Optional reporter ticket correlation; observation never grants signing permission. */
 	ticketRef?: string
 	array: string
@@ -97,6 +197,11 @@ export type SendRequest = {
 	args?: string[]
 	/** Skip eth_call simulation (plain value transfers from the gas keeper). */
 	skipSimulation?: boolean
+	/** Internal-only: CL signing simulations intentionally omit the policy gas cap. Never serialized or included in request identity. */
+	uncappedSimulation?: boolean
+	/** Internal-only: multi-row CL withdrawal comparison metadata. */
+	clWithdrawBatchCount?: number
+	clRequestFingerprint?: string
 	/** Internal-only: do not run the post-sign wallet check for the check's own PM transfer. */
 	skipPostSignCheck?: boolean
 	/** Internal-only preflight assertion used by fixed, reviewed PM send flows. */
@@ -105,11 +210,59 @@ export type SendRequest = {
 	fixedEip1559Fees?: { baseFeePerGas: bigint; maxPriorityFeePerGas: bigint; maxFeePerGas: bigint }
 }
 
-export type TxStatus = 'sent' | 'mined' | 'reverted' | 'stuck' | 'rejected'
+const CONFIRMED_NO_SIGNATURE = Symbol('confirmed-no-signature')
+// Gas standby hold (protocol 50): the gate returned the leased request before key use; nothing is signed.
+const CONFIRMED_GAS_STANDBY_HOLD = Symbol('confirmed-gas-standby-hold')
+
+export type VerifiedClWithdrawGasRefusal = Readonly<{
+	client: string
+	paymentKey: string
+	requestFingerprint: string
+	rowCount: number
+}>
+type ClWithdrawRefusalRegistration = { evidence: VerifiedClWithdrawGasRefusal; request: SendRequest; attempt: object }
+const clWithdrawGasRefusals = new WeakMap<SignerError, ClWithdrawRefusalRegistration>()
+
+export function verifiedClWithdrawGasRefusal(error: unknown): VerifiedClWithdrawGasRefusal | undefined {
+	if (!(error instanceof SignerError)) return undefined
+	const registration = clWithdrawGasRefusals.get(error)
+	if (!registration || !registration.attempt || typeof registration.attempt !== 'object') return undefined
+	const { evidence, request } = registration
+	const data = error.data && typeof error.data === 'object' ? error.data as { reason?: unknown; paymentKey?: unknown; requestFingerprint?: unknown } : undefined
+	if (error.code !== ErrorCode.POLICY_DENIED || data?.reason !== 'gas_limit_exceeded' ||
+		request.client !== evidence.client || request.idempotencyKey !== evidence.paymentKey ||
+		request.clRequestFingerprint !== evidence.requestFingerprint || request.clWithdrawBatchCount !== evidence.rowCount ||
+		data.paymentKey !== evidence.paymentKey || data.requestFingerprint !== evidence.requestFingerprint ||
+		!Number.isSafeInteger(evidence.rowCount) || evidence.rowCount <= 1) return undefined
+	return evidence
+}
+
+export type TxStatus = 'sent' | 'mined' | 'reverted' | 'stuck' | 'rejected' | 'cancelled'
+/** Statuses that end a transaction's life in the journal: the listeners of onTerminal hear every save into one of them. */
+const TERMINAL_TX_STATUSES: ReadonlySet<TxStatus> = new Set<TxStatus>(['mined', 'reverted', 'rejected', 'cancelled'])
+
+type CancelRecord = {
+	hash: string
+	raw: string
+	createdAt: string
+	lastSentAt: number
+	gasLimit: string
+	type: number
+	gasPrice?: string
+	maxFeePerGas?: string
+	maxPriorityFeePerGas?: string
+	budgetWei?: string
+	budgetDay?: string
+	feeWei?: string
+	broadcastAttempts?: number
+	broadcastOutcome?: 'accepted' | 'rejected' | 'unknown'
+}
 
 export type TxRecord = {
 	id: string
 	clReservation?: ClReservation
+	/** Stable CL business-request identity, distinct from the signed transaction digest. */
+	clPaymentFingerprint?: string
 	idempotencyKey?: string
 	client: string
 	array: string
@@ -140,6 +293,12 @@ export type TxRecord = {
 	 */
 	rewardLib?: RewardLibJournalState
 	status: TxStatus
+	/** A zero-value, same-nonce CL replacement; deliberately excluded from hashes. */
+	cancel?: CancelRecord
+	/** A definite refusal of the first payment broadcast; never replay that original raw on a later tick. */
+	firstBroadcastRejected?: boolean
+	/** False until the terminal journal row and CL admission row have both been handed off. */
+	clHandoffComplete?: boolean
 	resends: number
 	createdAt: string
 	updatedAt: string
@@ -147,12 +306,15 @@ export type TxRecord = {
 	blockNumber?: number
 	gasUsed?: string
 	feeWei?: string
+	/** True once a known terminal fee has replaced the reservation in the persisted budget ledger. */
+	feeSettled?: boolean
 	/**
-	 * Wei reserved against the UTC day of updatedAt.
-	 * Absent on journals written before reservation; those pending rows are
-	 * rebuilt from gasLimit and the stored gas price, or they block the key.
+	 * Wei reserved for the original transaction. budgetDay binds this amount to its UTC accounting day;
+	 * older pending rows are reconstructed from gasLimit and the stored gas price.
 	 */
 	budgetWei?: string
+	/** UTC day to which the original transaction reservation is charged. */
+	budgetDay?: string
 	/** Policy max fee copied so a restarted resend still obeys maxGasPriceGwei. */
 	feeCapWei?: string
 	dailyBudgetWei?: string
@@ -178,7 +340,9 @@ type ClTicketEvent = {
 	requestFingerprint: string
 	attempt?: number
 }
-function clTxScope(route: Pick<TxRecord, 'client' | 'array' | 'chainId' | 'to' | 'method'>) {
+function clTxScope(route: Pick<TxRecord, 'client' | 'array' | 'chainId' | 'to' | 'method' | 'data'>) {
+	// cl-withdraw-v1 batches are inside the CL STOP scope whatever client or array carried them.
+	if (isClWithdrawBatchCall(route.chainId, route.to, route.data)) return CL_SCOPE
 	return route.client === 'cl-pool-redeem-admin' && route.array === 'PM' && route.chainId === CL_SCOPE.chainId &&
 		route.method === 'clPool.addRedeemAdmin' && route.to.toLowerCase() === '0xc71e246dd78b37c2fabc905d340932f28f503433'
 		? CL_SCOPE : route
@@ -197,6 +361,61 @@ export function claimFirstObservationTicket(req: Pick<SendRequest, 'array' | 'ch
 const BUMP_NUM = 1125n
 const BUMP_DEN = 1000n
 
+function withdrawalRevertData(error: unknown): 'absent' | 'empty' | 'nonempty' | 'invalid' {
+	if (!error || typeof error !== 'object') return 'invalid'
+	const outer = error as { info?: unknown; error?: unknown; data?: unknown }
+	const infoError = outer.info && typeof outer.info === 'object' ? (outer.info as { error?: unknown }).error : undefined
+	const candidates = [infoError, outer.error, outer]
+	let sawEmpty = false
+	for (const candidate of candidates) {
+		if (!candidate || typeof candidate !== 'object') continue
+		const data = (candidate as { data?: unknown }).data
+		if (data === undefined) continue
+		if (data === '0x') { sawEmpty = true; continue }
+		if (typeof data !== 'string' || !/^0x(?:[0-9a-fA-F]{2})+$/.test(data)) return 'invalid'
+		return 'nonempty'
+	}
+	return sawEmpty ? 'empty' : 'absent'
+}
+
+function withdrawalHasStructuredExecutionFailure(error: unknown): boolean {
+	if (!error || typeof error !== 'object') return false
+	const outer = error as { info?: unknown; error?: unknown }
+	const infoError = outer.info && typeof outer.info === 'object' ? (outer.info as { error?: unknown }).error : undefined
+	const nested = [infoError, outer.error].filter((candidate): candidate is object => candidate !== null && typeof candidate === 'object')
+	// An ethers CALL_EXCEPTION wrapper cannot overrule a concrete RPC/internal error carried inside it.
+	if (nested.some((candidate) => {
+		const code = (candidate as { code?: unknown }).code
+		return code !== undefined && code !== 'CALL_EXCEPTION'
+	})) return false
+	return [infoError, outer.error, error].some((candidate) => candidate !== null && typeof candidate === 'object' &&
+		(candidate as { code?: unknown }).code === 'CALL_EXCEPTION')
+}
+
+function validRpcQuantity(value: unknown): value is string {
+	return typeof value === 'string' && /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$/.test(value)
+}
+
+function validEthCallResult(result: unknown): result is string {
+	return typeof result === 'string' && /^0x(?:[0-9a-fA-F]{2})*$/.test(result)
+}
+
+function rpcFailureDetails(error: unknown): Record<string, unknown> {
+	if (!error || typeof error !== 'object') return {}
+	const outer = error as { info?: unknown; error?: unknown; code?: unknown; data?: unknown }
+	const candidates = [outer.info && typeof outer.info === 'object' ? (outer.info as { error?: unknown }).error : undefined, outer.error, error]
+	for (const candidate of candidates) {
+		if (!candidate || typeof candidate !== 'object') continue
+		const detail = candidate as { code?: unknown; data?: unknown }
+		const code = detail.code
+		const data = detail.data
+		if ((typeof code === 'string' || typeof code === 'number') && typeof data === 'string' && /^0x(?:[0-9a-fA-F]{2})*$/.test(data)) {
+			return { rpcCode: code, revertData: data }
+		}
+	}
+	return {}
+}
+
 export class TxManager {
 	private chains = new Map<number, ChainCtx>()
 	private addr = new Map<string, AddrState>()
@@ -208,19 +427,45 @@ export class TxManager {
 	private clJournalTrusted = true
 	private clAdmission?: ClAdmission
 	private protectedClSettlements = false
-	private checkClBeneficiaries?: (request: SendRequest) => Promise<void>
 	private openClStop?: (request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method'>) => ClaimStopObservationLease
 	private spent = new Map<string, bigint>()
-	/** Today's pending rows whose gas price cannot be rebuilt. Key is chain:from. */
+	/** Original CL reservation actually saved for this signed row; aggregate wallet spend is not an ownership record. */
+	private clOriginalBudgetHolds = new Map<string, { day: string; wei: bigint }>()
+	/** Unified CL payment line gate (protocol 49). Memory only: a new TxManager is a process restart. */
+	private clLineGate?: ClLineGate
+	/** Record ids this process signed and saved. Only a fault on such a record holds the line; older records alert only. Memory only. */
+	private readonly clSignedHere = new Set<string>()
+	/** Record ids whose prior-process S3 STUCK was already alerted. Memory only. */
+	private readonly clPriorS3Alerted = new Set<string>()
+	/** Called when the line reopens so the cluster re-evaluates its queue (protocol 49). */
+	private clLineReopened?: () => void
+	/** Unpriced CL rows are day-scoped; non-CL legacy rows retain the original wallet-scoped gate. */
 	private unpriced = new Set<string>()
 	private timer?: ReturnType<typeof setInterval>
 	private ticking = false
 	private readonly fixedCreateStorage: Record<FixedPmOperation, FixedCreateStorage>
 	private readonly rewardLibFrom: string
 	private readonly poolTerminals: PoolTerminals
+	/** pm.fixedOps.retire: record ids of the three fixed PM operations, once a complete retire group is in the trusted journal. */
+	private fixedRetiredIds = new Set<string>()
+	private fixedRetireMeta?: FixedRetireMeta
+	/** A retire group that is present but incomplete (a crash between copies). Not retired; apply again to finish. */
+	private fixedRetirePartial = false
+	/** Latest retire marker per record id (loadJournal). Only a copy that equals its prior row apart from the marker is kept. */
+	private readonly fixedRetireMarkers = new Map<string, FixedRetireMarker>()
 	private ownsWallet?: (array:string,address:string,recovery:boolean) => boolean
 	private walletSigning?: <T>(array:string,address:string,sign:()=>T) => T
 	private postSignHook?: (client: string, address: string, internal: boolean) => Promise<void>
+	/** Receives the balance that a signing read found, before the worst-case check. It only observes and never blocks a send. */
+	private balanceObserver?: (chainId: number, from: string, balanceWei: bigint) => void
+	/** Terminal-save listeners. In memory only: no timer, no chain read. */
+	private readonly terminalListeners = new Set<(rec: TxRecord) => void>()
+	private readonly clObservationListeners = new Set<(observation: ClSettlementObservation) => void>()
+	private readonly processSignedClRecords = new Set<string>()
+	private readonly inflightReleaseListeners = new Set<(chainId: number, address: string) => void>()
+	private readonly clWithdrawFailures = new Map<string, { hashes: string[]; cancelled: string[] }>()
+	/** Resolves current daily-budget policy only for legacy CL records that predate the persisted field. */
+	private clDailyBudgetResolver?: (record: TxRecord) => bigint | null | undefined
 
 	constructor(
 		chainCfg: Record<string, ChainConfig>,
@@ -230,7 +475,15 @@ export class TxManager {
 		private readonly journalPath: string,
 		private readonly keyWaitMs: number,
 		private readonly clStop?: ClScopeStop,
-		rewardLib?: { archive: string; implementationArchive?: string; upgradeArchive?: string; testOnlyFrom?: string; testOnlyPoolTerminals?: PoolTerminals },
+		rewardLib?: {
+			archive: string
+			implementationArchive?: string
+			upgradeArchive?: string
+			// @qa-begin
+			testOnlyFrom?: string
+			testOnlyPoolTerminals?: PoolTerminals
+			// @qa-end
+		},
 	) {
 		const storage = (archive: string): FixedCreateStorage => ({
 			archive, claim: archive + '.claim', reservationUncertain: false, archiveUncertain: false,
@@ -240,10 +493,12 @@ export class TxManager {
 			[PM_VDR_IMPLEMENTATION_OPERATION]: storage(rewardLib?.implementationArchive ?? this.journalPath + '.vdr-implementation-create.signed'),
 			[PM_VDR_UPGRADE_OPERATION]: storage(rewardLib?.upgradeArchive ?? this.journalPath + '.vdr-proxy-upgrade.signed'),
 		}
-		this.rewardLibFrom = rewardLib?.testOnlyFrom ?? PM_REWARD_LIB_FROM
-		this.poolTerminals = (rewardLib?.testOnlyFrom && rewardLib.testOnlyPoolTerminals) || {
-			rewardLib: FINALIZED_REWARD_LIB, implementation: FINALIZED_VDR_IMPLEMENTATION, upgrade: FINALIZED_VDR_UPGRADE,
-		}
+		this.rewardLibFrom = PM_REWARD_LIB_FROM
+		this.poolTerminals = { rewardLib: FINALIZED_REWARD_LIB, implementation: FINALIZED_VDR_IMPLEMENTATION, upgrade: FINALIZED_VDR_UPGRADE }
+		// @qa-begin
+		this.rewardLibFrom = rewardLib?.testOnlyFrom ?? this.rewardLibFrom
+		this.poolTerminals = (rewardLib?.testOnlyFrom && rewardLib.testOnlyPoolTerminals) || this.poolTerminals
+		// @qa-end
 		for (const [idStr, cfg] of Object.entries(chainCfg)) {
 			const chainId = Number(idStr)
 			const url = cfg.rpcUrls[0]
@@ -280,15 +535,222 @@ export class TxManager {
 		}
 	}
 
-	setClAdmission(ledger: ClAdmission | undefined, openClStop: NonNullable<TxManager['openClStop']>, checkClBeneficiaries?: (request: SendRequest) => Promise<void>, protectedClSettlements = false): void {
+	setClAdmission(ledger: ClAdmission | undefined, openClStop: NonNullable<TxManager['openClStop']>, protectedClSettlements = false): void {
 		this.clAdmission = ledger
 		this.protectedClSettlements = protectedClSettlements
 		this.openClStop = openClStop
-		this.checkClBeneficiaries = checkClBeneficiaries
+	}
+
+	/** Opens a payment-evidence line fault (protocol 43, 49). A new hold alerts; an earlier record alerts once and holds nothing. */
+	private openClLineFault(evidence: FaultEvidence, rec: TxRecord, identity: string): void {
+		if (!this.clLineGate) return
+		const opened = this.clLineGate.open({ line: CL_PAYMENT_LINE, evidence, recordId: rec.id, identity, signedByThisProcess: this.clSignedHere.has(rec.id), now: Date.now() })
+		if (!opened.alert) return
+		const what = `${evidence.lane} ${evidence.cause} on record ${rec.id}`
+		if (opened.held) this.alerter.send('critical', `cl-line:${rec.id}:${identity}`, `CL payment line held: ${what}; signing and broadcasting wait for a recheck that proves the payment`)
+		else this.alerter.send('warn', `cl-line:${rec.id}:${identity}`, `CL payment evidence conflict on an earlier record (${what}); it was not signed by this process and holds nothing`)
+	}
+
+	/** Protocol 43 settlement evidence: only the listed S4 reasons of this record's own transaction open the line. */
+	private openClSettlementFault(observation: ClSettlementObservation): void {
+		if (!this.clLineGate || observation.status !== 'evidence_conflict') return
+		const cause = observation.reason === undefined ? undefined : SETTLEMENT_CONFLICT_CAUSE[observation.reason]
+		const hash = observation.transaction?.hash
+		if (!cause || !hash) return
+		const rec = [...this.records.values()].find((candidate) => candidate.clReservation !== undefined && candidate.hash.toLowerCase() === hash.toLowerCase())
+		if (!rec) return
+		this.openClLineFault({ lane: 'settlement', cause }, rec, `${observation.reason}|${hash.toLowerCase()}|${[...observation.disputedKeys].sort().join(',')}`)
+	}
+
+	/** Protocol 47: a finalized nonce advance without proof that our own replacement won opens an S3 cancel-unproven entry. */
+	private openClS3Fault(rec: TxRecord): void {
+		if (!this.clLineGate || !this.isClCancellationCandidate(rec)) return
+		// Protocol 49: a record signed by an earlier process is structured alert only; a restart never re-holds it.
+		if (!this.clSignedHere.has(rec.id)) {
+			if (!this.clPriorS3Alerted.has(rec.id)) {
+				this.clPriorS3Alerted.add(rec.id)
+				this.alerter.send('warn', `cl-line-s3-prior:${rec.id}`, `CL S3 STUCK on record ${rec.id}, signed by an earlier process: finalized nonce ${rec.nonce} of ${rec.from} advanced; alert only, holds nothing`)
+			}
+			return
+		}
+		const opened = this.clLineGate.openCancelUnproven({ line: CL_PAYMENT_LINE, recordId: rec.id, identity: `${rec.from.toLowerCase()}:${rec.nonce}`, now: Date.now() })
+		if (opened.alert) this.alerter.send('critical', `cl-line-s3:${rec.id}`, `CL payment line held: finalized nonce ${rec.nonce} of ${rec.from} advanced without proof of our own replacement (record ${rec.id}); S3 must prove the terminal outcome`)
+	}
+
+	/** Protocol 47, 48: the S3 entry is released only after its terminal outcome was durably saved (`rec` is the saved record). */
+	private releaseClS3Fault(rec: TxRecord, evidence: CancelReleaseEvidence): void {
+		if (!this.clLineGate) return
+		const current = this.records.get(rec.id)
+		const identityMatches = Boolean(current && current.id === rec.id && current.from.toLowerCase() === rec.from.toLowerCase() &&
+			current.nonce === rec.nonce && current.hash.toLowerCase() === rec.hash.toLowerCase())
+		let terminalPersisted = false
+		if (identityMatches && current) {
+			const evidenceMatches = evidence === 'own_cancel_final'
+				? current.status === 'cancelled' && Boolean(current.cancel)
+				: current.status === 'mined' || current.status === 'reverted'
+			if (current.clReservation) {
+				const reservationMatches = Boolean(rec.clReservation &&
+					current.clReservation.client === rec.clReservation.client &&
+					current.clReservation.paymentKey === rec.clReservation.paymentKey &&
+					current.clReservation.fingerprint === rec.clReservation.fingerprint &&
+					current.clReservation.childId === rec.clReservation.childId)
+				terminalPersisted = reservationMatches && evidenceMatches && this.clJournalTrusted && current.clHandoffComplete === true
+			} else {
+				const terminalOrWireUnit = (current.status === 'mined' || current.status === 'reverted' || current.status === 'cancelled')
+					? evidenceMatches
+					: current.clHandoffComplete === undefined
+				terminalPersisted = current.clHandoffComplete !== false && terminalOrWireUnit
+			}
+		}
+		const released = this.clLineGate.releaseCancelUnproven({ line: CL_PAYMENT_LINE, recordId: rec.id, identity: `${rec.from.toLowerCase()}:${rec.nonce}`, evidence, terminalPersisted })
+		if (released.lineReopened) this.clLineReopened?.()
+	}
+
+	/**
+	 * Minute recheck of held payment-evidence faults (protocol 49). Reads are read-only; a proof is saved durably inside the check, and only
+	 * then does the entry clear. A failed or unproven check keeps the entry held, and the next check is a minute after it ends.
+	 */
+	private async runClLineRechecks(now: number): Promise<void> {
+		const gate = this.clLineGate
+		if (!gate) return
+		for (const key of gate.dueFaultKeys(now)) {
+			const fault = gate.views(CL_PAYMENT_LINE).find((view) => view.key === key)
+			const ticket = gate.beginCheck(key, now)
+			if (!fault || !ticket) continue
+			let verdict: RecheckVerdict = 'pending'
+			try {
+				const rec = this.records.get(fault.recordId)
+				const ctx = rec ? this.chains.get(rec.chainId) : undefined
+				if (rec && ctx) verdict = rec.clReservation ? await this.recheckClSettlementFault(ctx, rec) : await this.recheckClWithdrawFault(ctx, rec)
+			} catch (error) {
+				verdict = 'pending'
+				process.stderr.write(`[tx] CL line recheck ${fault.recordId}: ${errorMessage(error)}\n`)
+			}
+			const finished = gate.finishCheck(ticket, verdict, Date.now())
+			if (finished.kind !== 'save_required') continue
+			// Confirm the record's durable terminal/handoff save is actually in place before clearing S5.
+			const current = this.records.get(fault.recordId)
+			const durablySaved = Boolean(current && (!this.clAdmission || !current.clReservation || current.clHandoffComplete === true) &&
+				(current.status === 'mined' || (current.status === 'reverted' && !current.clReservation)))
+			if (!durablySaved) {
+				gate.saveFailed(ticket, Date.now())
+				continue
+			}
+			// The proof was saved durably inside the check; only now does the entry clear.
+			const cleared = gate.confirmSaved(ticket)
+			if (cleared.kind === 'cleared' && cleared.lineReopened) this.clLineReopened?.()
+		}
+	}
+
+	/** Settlement: the S4 classification of this record's own transaction. Proven only when S4 commits a proven row; the commit is the save. */
+	private async recheckClSettlementFault(ctx: ChainCtx, rec: TxRecord): Promise<RecheckVerdict> {
+		if (!rec.clReservation) return 'pending'
+		const expectedOriginalHash = (rec.hashes[0] ?? rec.hash).toLowerCase()
+		const expectedHash = rec.hash.toLowerCase()
+		const reservation = rec.clReservation
+		const seen: ClSettlementObservation[] = []
+		let capturing = false
+		const capture = (observation: ClSettlementObservation): void => {
+			if (!capturing) return
+			if (observation.recordId !== rec.id) return
+			if (observation.originalHash.toLowerCase() !== expectedOriginalHash) return
+			if (observation.transaction?.hash?.toLowerCase() !== expectedHash) return
+			if (observation.parent !== undefined && (
+				observation.parent.client !== reservation.client ||
+				observation.parent.paymentKey !== reservation.paymentKey ||
+				observation.parent.fingerprint !== reservation.fingerprint
+			)) return
+			if (observation.child !== undefined && (observation.child?.childId ?? undefined) !== reservation.childId) return
+			seen.push(observation)
+		}
+		this.clObservationListeners.add(capture)
+		try {
+			const observed = await this.observeClOriginal(ctx, rec)
+			if (observed.kind === 'conflict') return 'evidence_conflict'
+			if (observed.kind !== 'included' || !observed.receipt) return 'pending'
+			if (observed.receipt.status === 0) {
+				await this.finishObservedClOriginal(ctx, rec, observed.receipt)
+				return 'reverted'
+			}
+			capturing = true
+			await this.finishObservedClOriginal(ctx, rec, observed.receipt)
+		} finally {
+			capturing = false
+			this.clObservationListeners.delete(capture)
+		}
+		if (seen.some((observation) => observation.status === 'evidence_conflict')) return 'evidence_conflict'
+		if (seen.some((observation) => observation.status === 'commit_failed')) return 'pending'
+		if (seen.some((observation) => observation.status === 'reverted')) return 'reverted'
+		if (seen.some((observation) => observation.status === 'proven')) {
+			const latest = this.records.get(rec.id)
+			if (!latest || latest.status !== 'mined' || latest.hash.toLowerCase() !== expectedHash || (this.clAdmission && latest.clHandoffComplete !== true)) return 'pending'
+			return 'proven'
+		}
+		return 'pending'
+	}
+
+	/** Withdrawal: a canonical included receipt that matches the record proves the payment; the terminal save is the durable proof. */
+	private async recheckClWithdrawFault(ctx: ChainCtx, rec: TxRecord): Promise<RecheckVerdict> {
+		const observed = await this.observeClOriginal(ctx, rec)
+		// Withdraw: a block mismatch is an unfinal wait, rechecked next minute; it does not trigger.
+		if (observed.kind === 'conflict' && observed.cause !== 'block_mismatch') return 'evidence_conflict'
+		if (observed.kind !== 'included' || !observed.receipt) return 'pending'
+		const succeeded = observed.receipt.status === 1
+		await this.finishObservedClOriginal(ctx, rec, observed.receipt)
+		return succeeded ? 'proven' : 'reverted'
+	}
+
+	setClDailyBudgetResolver(resolve: (record: TxRecord) => bigint | null | undefined): void {
+		this.clDailyBudgetResolver = resolve
+	}
+
+	/** Installs the unified CL payment line gate (protocol 49). The gate is shared with the service intake and lease decisions. */
+	setClLineGate(gate: ClLineGate | undefined, onReopened?: () => void): void {
+		this.clLineGate = gate
+		this.clLineReopened = onReopened
+	}
+
+	/**
+	 * Line-gate decision for one action on a CL payment-line request (settlement, withdrawal). Non-CL requests and read-only
+	 * observation are never refused. Returns true when the action must not happen now (protocol 49).
+	 */
+	private clLineDenies(action: GateAction, request: { chainId: number; to: string; data: string; clReservation?: unknown }): boolean {
+		if (!this.clLineGate || action === 'observe') return false
+		if (!request.clReservation && !isClWithdrawBatchCall(request.chainId, request.to, request.data)) return false
+		return !this.clLineGate.decide(CL_PAYMENT_LINE, action).allow
+	}
+
+	private dailyBudgetFor(record: TxRecord): bigint | null | undefined {
+		if (!this.isClCancellationCandidate(record)) {
+			if (record.dailyBudgetWei !== undefined) {
+				try { return BigInt(record.dailyBudgetWei) } catch { return undefined }
+			}
+			return null
+		}
+		// A CL terminal's stored limit describes its historical reservation only. Any new cancellation
+		// reservation or fee reconciliation must use the current policy; unavailable policy waits.
+		try { return this.clDailyBudgetResolver?.(record) } catch { return undefined }
+	}
+
+	/** S5 consumes complete, in-memory observations; this is not a new RPC or query response field. */
+	onClObservation(listener: (observation: ClSettlementObservation) => void): () => void {
+		this.clObservationListeners.add(listener)
+		return () => this.clObservationListeners.delete(listener)
+	}
+
+	private emitClObservation(observation: ClSettlementObservation): void {
+		this.openClSettlementFault(observation)
+		for (const listener of this.clObservationListeners) {
+			try { listener(observation) } catch (error) { process.stderr.write(`[tx] CL observation listener: ${errorMessage(error)}\n`) }
+		}
 	}
 
 	setPostSignHook(hook: (client: string, address: string, internal: boolean) => Promise<void>): void {
 		this.postSignHook = hook
+	}
+
+	setBalanceObserver(observer: (chainId: number, from: string, balanceWei: bigint) => void): void {
+		this.balanceObserver = observer
 	}
 
 	private async notifyPostSign(client: string, address: string, internal = false): Promise<void> {
@@ -323,6 +785,50 @@ export class TxManager {
 		return this.state(chainId, address).inflight.size
 	}
 
+	/** Journal trust and the record of one idempotency key for a client. Read-only; used by the CL withdraw status socket. */
+	clWithdrawRecord(client: string, key: string): { trusted: boolean; record?: TxRecord } {
+		return { trusted: this.clJournalTrusted, record: this.get({ idempotencyKey: key, client }) }
+	}
+
+	clTerminalHandoffPending(client: string, paymentKey: string): boolean {
+		return [...this.records.values()].some((record) => record.clReservation?.client === client &&
+			record.clReservation.paymentKey === paymentKey && record.clHandoffComplete === false)
+	}
+
+	clWithdrawFailureOf(client: string, key: string): { failures: string[]; cancelledFailures: string[] } {
+		const failure = this.clWithdrawFailures.get(client + '\n' + key)
+		return failure ? { failures: [...failure.hashes], cancelledFailures: [...failure.cancelled] } : { failures: [], cancelledFailures: [] }
+	}
+
+	/** Whether the journal is trusted now. Read-only: the CL payment proof reports UNKNOWN_UNTRUSTED while it is not. */
+	clJournalTrustedNow(): boolean {
+		return this.clJournalTrusted
+	}
+
+	/**
+	 * Subscribes to every save of a record into a terminal status (mined, reverted or rejected). The listener runs inside save(), after the
+	 * record is in memory, so it must only read memory and must not await. Returns the unsubscribe function. No timer is involved.
+	 */
+	onTerminal(listener: (rec: TxRecord) => void): () => void {
+		this.terminalListeners.add(listener)
+		return () => { this.terminalListeners.delete(listener) }
+	}
+
+	/**
+	 * Subscribes to the release of a pre-signature reservation. A reservation that ends before it signs lowers the in-flight count of its
+	 * wallet without any terminal save, so onTerminal alone cannot announce it. The listener runs inside doSend and must only read memory. No timer.
+	 */
+	onInflightRelease(listener: (chainId: number, address: string) => void): () => void {
+		this.inflightReleaseListeners.add(listener)
+		return () => { this.inflightReleaseListeners.delete(listener) }
+	}
+
+	private notifyInflightRelease(chainId: number, address: string): void {
+		for (const listener of [...this.inflightReleaseListeners]) {
+			try { listener(chainId, address) } catch { /* isolated: the reservation is already released */ }
+		}
+	}
+
 	spentToday(chainId: number, address: string): bigint {
 		return this.spent.get(spendKey(chainId, address)) ?? 0n
 	}
@@ -350,22 +856,119 @@ export class TxManager {
 		return [...this.records.values()].filter((r) => !r.rewardLib).sort((a, b) => b.lastSentAt - a.lastSentAt).slice(0, limit)
 	}
 
-	async estimateClGas(request: SendRequest, candidates: readonly string[]): Promise<{ limits: ReadonlyMap<string, bigint>; allOverCap: boolean }> {
-		const ceiling = request.gasLimit
-		if (ceiling === undefined || ceiling <= 0n) throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL gas ceiling is required')
+	/** Addresses that have signed a journaled transaction; an untrusted journal cannot certify a candidate child unused. */
+	journalSenderAddresses(): ReadonlySet<string> {
+		if (!this.clJournalTrusted) throw new SignerError(ErrorCode.POLICY_DENIED, 'transaction journal is not trusted')
+		return new Set([...this.records.values()].filter((record) => !record.rewardLib).map((record) => record.from.toLowerCase()))
+	}
+
+	/** Targets of transactions signed by the PM key; these addresses are occupied for child allocation. */
+	journalPmTargetAddresses(pm: string): ReadonlySet<string> {
+		if (!this.clJournalTrusted) throw new SignerError(ErrorCode.POLICY_DENIED, 'transaction journal is not trusted')
+		const owner = pm.toLowerCase()
+		return new Set([...this.records.values()].filter((record) => !record.rewardLib && record.from.toLowerCase() === owner)
+			.map((record) => record.to.toLowerCase()))
+	}
+
+	/** CL route senders are cold-start evidence for wallet registry history. */
+	clJournalSenderAddresses(client: string, array: string, chainId: number): ReadonlySet<string> {
+		if (!this.clJournalTrusted) throw new SignerError(ErrorCode.POLICY_DENIED, 'transaction journal is not trusted')
+		return new Set([...this.records.values()].filter((record) => !record.rewardLib && record.client === client &&
+			record.array === array && record.chainId === chainId).map((record) => record.from.toLowerCase()))
+	}
+
+	async estimateClGas(request: SendRequest, candidates: readonly string[]): Promise<{
+		limits: ReadonlyMap<string, bigint>; allOverCap: boolean; complete: boolean; allEstimateFailed?: boolean; failureReason?: string; failedCandidates?: number
+	}> {
+		const configured = request.gasLimit
+		if (configured === undefined || configured <= 0n) throw new SignerError(ErrorCode.INVALID_PARAMS, 'CL gas ceiling is required')
+		const ceiling = request.maxGas !== undefined && request.maxGas < configured ? request.maxGas : configured
 		const provider = this.chain(request.chainId).provider
-		const observations = await Promise.allSettled(candidates.map(async (from) => {
+		// Price the same kind of transaction as the final check. A policy ceiling is
+		// not a quote. Never turn a missing price into a zero-cost reservation.
+		const quoted = await this.fees(this.chain(request.chainId), request.fixedEip1559Fees ? request.maxGasPriceWei : undefined,
+			request.fixedEip1559Fees, true)
+		const unit = quoted.maxFeePerGas ?? quoted.gasPrice
+		if (unit === undefined) throw new SignerError(ErrorCode.UPSTREAM, 'CL fee quote unavailable')
+		// Keep over-cap work eligible for the existing queue. Key use still checks
+		// the actual market against the cap; this estimate grants no exemption.
+		const nextGasPrice = request.maxGasPriceWei !== undefined && unit > request.maxGasPriceWei ? request.maxGasPriceWei : unit
+		const observations = await Promise.all(candidates.map(async (from) => {
+			try {
 			const estimate = await provider.estimateGas({ from, to: request.to, data: request.data, value: request.value, chainId: request.chainId })
 			if (estimate <= 0n) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet estimate is invalid')
-			return [getAddress(from), (estimate * 120n) / 100n + 50_000n] as const
+			const address = getAddress(from)
+			const limit = (estimate * 120n) / 100n + 50_000n
+			const balance = await provider.getBalance(address)
+			if (balance < this.unminedGasReserve(request.chainId, address) + limit * nextGasPrice + request.value) {
+				return { kind: 'reserve-limited' as const }
+			}
+			return { kind: 'estimated' as const, address, limit }
+			} catch (error) { return { kind: 'failed' as const, error } }
 		}))
 		const eligible = new Map<string, bigint>()
+		const failures: string[] = []
+		let allSuccessful = candidates.length > 0
+		let reserveLimited = false
 		for (const observation of observations) {
-			if (observation.status !== 'fulfilled') continue
-			const [from, limit] = observation.value
-			if (limit <= ceiling && (request.maxGas === undefined || limit <= request.maxGas)) eligible.set(from, limit)
+			if (observation.kind === 'failed') {
+				allSuccessful = false
+				failures.push(errorMessage(observation.error))
+				continue
+			}
+			if (observation.kind === 'reserve-limited') {
+				allSuccessful = false
+				reserveLimited = true
+				continue
+			}
+			const { address: from, limit } = observation
+			if (limit <= ceiling) eligible.set(from, limit)
 		}
-		return { limits: eligible, allOverCap: !eligible.size && observations.length > 0 && observations.every((observation) => observation.status === 'fulfilled') }
+		return {
+			limits: eligible,
+			allOverCap: allSuccessful && observations.length > 0 && observations.every((observation) => observation.kind === 'estimated' && observation.limit > ceiling),
+			complete: observations.every((observation) => observation.kind === 'estimated') && !reserveLimited,
+			allEstimateFailed: candidates.length > 0 && failures.length === candidates.length,
+			...(failures.length ? { failureReason: failures.join('; ').slice(0, 200), failedCandidates:failures.length } : {}),
+		}
+	}
+
+	/** Worst-case gas held by every signed transaction whose nonce has not been consumed by a mined receipt. */
+	private unminedGasReserve(chainId: number, address: string): bigint {
+		let total = 0n
+		for (const record of this.records.values()) {
+			if (record.chainId !== chainId || record.from.toLowerCase() !== address.toLowerCase() ||
+				(record.status !== 'sent' && record.status !== 'stuck')) continue
+			const originalPrice = record.maxFeePerGas ?? record.gasPrice
+			if (!originalPrice || !record.gasLimit) throw new SignerError(ErrorCode.UPSTREAM, 'unmined transaction gas reserve is unknown')
+			let cost = BigInt(record.gasLimit) * BigInt(originalPrice)
+			if (record.cancel) {
+				const cancelPrice = record.cancel.maxFeePerGas ?? record.cancel.gasPrice
+				if (!cancelPrice) throw new SignerError(ErrorCode.UPSTREAM, 'unmined replacement gas reserve is unknown')
+				const cancelCost = BigInt(record.cancel.gasLimit) * BigInt(cancelPrice)
+				if (cancelCost > cost) cost = cancelCost
+			}
+			total += cost
+		}
+		return total
+	}
+
+	/**
+	 * Whether the signer journal holds any row for this client's payment key, as a parent or as its child. An untrusted journal answers yes:
+	 * a fresh child is never created while the history cannot be read.
+	 */
+	hasClJournalHistory(client: string, key: string): boolean {
+		if (!this.clJournalTrusted) return true
+		for (const record of this.records.values()) {
+			if (record.client === client && (record.idempotencyKey === key || record.clReservation?.paymentKey === key)) return true
+		}
+		return false
+	}
+
+	/** A child retries while it is queued. A pre-child parent retries only under the one authorization bound to this exact terminal hash. */
+	private clRetryAuthorized(reservation: ClReservation, hash: string): boolean {
+		if (reservation.childId !== undefined) return Boolean(this.clAdmission?.isQueued(reservation))
+		return reservation.legacyRetryOf === hash && Boolean(this.clAdmission?.hasLegacyParentRetry(reservation, hash))
 	}
 
 	getTrustedTransaction(client: string, key: string): TxRecord | undefined {
@@ -373,10 +976,160 @@ export class TxManager {
 		return this.get({ client, idempotencyKey: key })
 	}
 
+	isCurrentClTerminal(client: string, paymentKey: string, fingerprint: string, childId: string | undefined, hash: string,
+		statuses: readonly ('cancelled' | 'reverted')[]): boolean {
+		let record: TxRecord | undefined
+		try { record = this.getTrustedTransaction(client, childId ?? paymentKey) } catch { return false }
+		return Boolean(record && record.client === client && record.idempotencyKey === (childId ?? paymentKey) &&
+			record.clReservation?.client === client && record.clReservation.paymentKey === paymentKey &&
+			record.clReservation.fingerprint === fingerprint && record.clReservation.childId === childId &&
+			this.hasCurrentTerminalCredential(record, hash, statuses))
+	}
+
+	/** Validated same-content terminal credential for the CL withdraw lane; call under the payment-key send lock. */
+	isCurrentClWithdrawTerminal(client: string, paymentKey: string, fingerprint: string, hash: string,
+		statuses: readonly ('cancelled' | 'reverted')[] = ['cancelled', 'reverted']): boolean {
+		let record: TxRecord | undefined
+		try { record = this.getTrustedTransaction(client, paymentKey) } catch { return false }
+		if (!record || record.client !== client || record.idempotencyKey !== paymentKey || record.clReservation || !this.isClCancellationCandidate(record)) return false
+		// For pre-fingerprint withdrawals, derive the binding only from the trusted journal route and
+		// calldata. The incoming request's self-reported values are never used to establish old content.
+		let recordedFingerprint: string
+		try { recordedFingerprint = record.clPaymentFingerprint ?? clWithdrawFingerprint(record.array, record.to, record.data) }
+		catch { return false }
+		return recordedFingerprint === fingerprint && this.hasCurrentTerminalCredential(record, hash, statuses)
+	}
+
+	private hasCurrentTerminalCredential(record: TxRecord, hash: string, statuses: readonly ('cancelled' | 'reverted')[]): boolean {
+		if (record.clHandoffComplete === false || !statuses.includes(record.status as 'cancelled' | 'reverted') ||
+			record.hash.toLowerCase() !== hash.toLowerCase() || !record.hashes.some((item) => item.toLowerCase() === hash.toLowerCase())) return false
+		try {
+			const signed = Transaction.from(record.raw)
+			if (signed.hash?.toLowerCase() !== record.hash.toLowerCase() || signed.from?.toLowerCase() !== record.from.toLowerCase() ||
+				signed.chainId !== BigInt(record.chainId) || signed.nonce !== record.nonce || signed.to?.toLowerCase() !== record.to.toLowerCase() ||
+				signed.value !== BigInt(record.value) || signed.data.toLowerCase() !== record.data.toLowerCase() ||
+				record.id !== `${record.chainId}:${record.from.toLowerCase()}:${record.nonce}`) return false
+			if (record.status === 'cancelled') {
+				if (!record.cancel) return false
+				const cancel = Transaction.from(record.cancel.raw)
+				if (cancel.hash?.toLowerCase() !== record.cancel.hash.toLowerCase() || cancel.from?.toLowerCase() !== record.from.toLowerCase() ||
+					cancel.to?.toLowerCase() !== record.from.toLowerCase() || cancel.chainId !== BigInt(record.chainId) || cancel.nonce !== record.nonce ||
+					cancel.value !== 0n || cancel.data !== '0x' || cancel.gasLimit !== BigInt(record.cancel.gasLimit) || cancel.type !== record.cancel.type ||
+					(record.cancel.type === 2 && (cancel.maxFeePerGas !== BigInt(record.cancel.maxFeePerGas ?? '0') ||
+						cancel.maxPriorityFeePerGas !== BigInt(record.cancel.maxPriorityFeePerGas ?? '0'))) ||
+					(record.cancel.type === 0 && cancel.gasPrice !== BigInt(record.cancel.gasPrice ?? '0'))) return false
+			}
+			return true
+		} catch { return false }
+	}
+
+	/**
+	 * S6 handoff seam. The decision and callback run under the same per-key lock as send();
+	 * settlement reads by childId and reports the parent paymentKey separately, withdrawal uses paymentKey as the whole key.
+	 * `unknown` or `pending` is never permission to shrink/re-sign.
+	 */
+	async withClSendGate<T>(client: string, paymentKey: string, fingerprint: string, childId: string | undefined,
+		callback: (decision: { paymentObligation: 'none' | 'pending' | 'unknown'; canResign: boolean; record?: TxRecord },
+			sendLocked: (request: SendRequest) => Promise<SendResult>) => Promise<T>): Promise<T> {
+		const key = childId ?? paymentKey
+		const dispatch = (work?: ScopeWork) => this.withKeyLock(idempotencyScopeId(client, key), async () => {
+			const sendLocked = async (request: SendRequest): Promise<SendResult> => {
+				if (!this.clJournalTrusted) throw new SignerError(ErrorCode.UPSTREAM, 'CL transaction journal is not trusted')
+				if (request.client !== client || request.idempotencyKey !== key ||
+					(request.clReservation && (request.clReservation.paymentKey !== paymentKey || request.clReservation.fingerprint !== fingerprint || request.clReservation.childId !== childId))) {
+					throw new SignerError(ErrorCode.POLICY_DENIED, 'S6 locked send request does not match its payment-key gate')
+				}
+				return this.sendWithin(request, work)
+			}
+			if (!this.clJournalTrusted) return callback({ paymentObligation: 'unknown', canResign: false }, sendLocked)
+			const record = this.get({ client, idempotencyKey: key })
+			const ticket = this.clTicketForPayment(client, key)
+			const unresolvedTicket = ticket ? [...ticket.attempts.values()].some((state) => state === 'open' || state === 'signing' || (!record && state === 'signed')) : false
+			const canResign = record?.clReservation
+				? this.isCurrentClTerminal(client, paymentKey, fingerprint, childId, record.hash, ['cancelled', 'reverted']) && (record.clReservation.childId === undefined
+						? Boolean(this.clAdmission?.hasLegacyParentRetry(record.clReservation, record.hash))
+						: Boolean(this.clAdmission?.isQueued(record.clReservation)))
+				: childId === undefined && this.isCurrentClWithdrawTerminal(client, paymentKey, fingerprint, record?.hash ?? '', ['cancelled', 'reverted'])
+			const terminalRetry = record?.status === 'cancelled' || record?.status === 'reverted'
+			const parentRecords = childId === undefined ? [] : [...this.records.values()].filter((item) =>
+				item.clReservation?.client === client && item.clReservation.paymentKey === paymentKey)
+			const parentPending = parentRecords.some((item) => item.status === 'sent' || item.status === 'stuck' || item.clHandoffComplete === false)
+			const parentTerminalUnknown = parentRecords.some((item) =>
+				(item.status === 'cancelled' || item.status === 'reverted') &&
+				!this.hasCurrentTerminalCredential(item, item.hash, ['cancelled', 'reverted']))
+			let claimUnknown = false
+			if (childId !== undefined && this.clAdmission) {
+				try {
+					claimUnknown = this.clAdmission.unresolvedSigningClaims((wallet, nonce, hash, claimChild) => {
+						const signed = this.records.get(`${CL_SCOPE.chainId}:${wallet.toLowerCase()}:${nonce}`)
+						return signed?.clReservation?.childId === claimChild && signed.hash === hash
+					}) > 0
+				} catch { claimUnknown = true }
+			}
+			const currentPending = record?.status === 'sent' || record?.status === 'stuck' || record?.clHandoffComplete === false
+			const currentTerminalUnknown = terminalRetry && !canResign
+			const paymentObligation = unresolvedTicket || claimUnknown || parentTerminalUnknown || currentTerminalUnknown ? 'unknown' :
+				currentPending || parentPending ? 'pending' : 'none'
+			return callback({ paymentObligation, canResign, ...(record ? { record } : {}) }, sendLocked)
+		})
+		return this.clStop?.withWork(CL_SCOPE, dispatch) ?? dispatch()
+	}
+
+	clWithdrawGasRefusalIntentOutcome(client: string, paymentKey: string, fingerprint: string): 'committed' | 'not-committed' | 'unknown' {
+		try { return this.clAdmission?.gasLimitWithdrawIntentOutcome(client,paymentKey,fingerprint) ?? 'unknown' }
+		catch { return 'unknown' }
+	}
+
+	clWithdrawGasRefusalState(client: string, paymentKey: string, fingerprint: string): 'closed' | 'open' | 'unknown' {
+		const outcome = this.clWithdrawGasRefusalIntentOutcome(client,paymentKey,fingerprint)
+		if (outcome === 'committed') return 'closed'
+		if (outcome === 'unknown') return 'unknown'
+		try {
+			if (this.clStop?.hasIntent('cl-withdraw-gas-refusal:' + paymentKey)) return 'unknown'
+		} catch { return 'unknown' }
+		return 'open'
+	}
+
 	canCloseClGas(reservation: ClReservation): boolean {
 		const key = reservation.childId ?? reservation.paymentKey
-		return this.clJournalTrusted && !this.get({ client: reservation.client, idempotencyKey: key }) &&
-			!this.clTicketForPayment(reservation.client, key)
+		const scope = idempotencyScopeId(reservation.client, key)
+		return this.clJournalTrusted && !this.pending.has(scope) && !this.keyLocks.has(scope) &&
+			!this.get({ client: reservation.client, idempotencyKey: key }) && !this.clTicketForPayment(reservation.client, key)
+	}
+
+	private assertNoDurableGasRefusal(req: SendRequest): void {
+		if (!req.clReservation && !req.clRequestFingerprint) return
+		const admission = this.clAdmission
+		if (!admission) throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal ledger is unavailable',{ clGasRefusalPending:true })
+		// Protocol 57 fault boundary: only the reads of durable refusal state are fail-closed (readDurableGasRefusalState).
+		// The payee list and the decision itself stay outside it, so any other exception propagates in its original shape.
+		if (req.clReservation) {
+			const reservation = req.clReservation
+			if (!reservation.childId || admission.childPayees(reservation).length < 2) return
+			const outcome = this.readDurableGasRefusalState(() => admission.gasLimitRefusalIntentOutcome(reservation.client,reservation.paymentKey,reservation.childId ?? '',reservation.fingerprint))
+			if (outcome === 'unknown') throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal status is unreadable or inconsistent',{ clGasRefusalPending:true })
+			if (outcome === 'committed') throw new SignerError(ErrorCode.POLICY_DENIED,'CL batch was durably closed for gas-limit refusal',{ reason:'gas_limit_exceeded',gasLimitRefusal:true,paymentKey:req.idempotencyKey,requestFingerprint:reservation.fingerprint })
+			return
+		}
+		const paymentKey = req.idempotencyKey ?? ''
+		const fingerprint = req.clRequestFingerprint ?? ''
+		const state = this.readDurableGasRefusalState(() => this.clWithdrawGasRefusalState(req.client,paymentKey,fingerprint))
+		if (state === 'unknown') throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal intent is unresolved; the original key must wait',{ clGasRefusalPending:true })
+		if (state === 'open') return
+		const refusal = this.readDurableGasRefusalState(() => admission.gasLimitWithdrawRefusal(req.client,paymentKey))
+		if (!refusal || refusal.requestFingerprint !== fingerprint) throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal evidence is inconsistent',{ clGasRefusalPending:true })
+		throw new SignerError(ErrorCode.POLICY_DENIED,'CL withdrawal was durably closed for gas-limit refusal',{ reason:'gas_limit_exceeded',gasLimitRefusal:true,paymentKey,requestFingerprint:refusal.requestFingerprint })
+	}
+
+	/** A read fault of durable refusal state fails closed as UPSTREAM; a SignerError that already carries a refusal verdict passes through unchanged. */
+	private readDurableGasRefusalState<T>(read: () => T): T {
+		try { return read() }
+		catch (error) {
+			if (error instanceof SignerError && (error.data as { reason?: unknown } | undefined)?.reason === 'gas_limit_exceeded') throw error
+			if (error instanceof SignerError && (error.data as { reason?: unknown } | undefined)?.reason === 'key_conflict') throw error
+			if (error instanceof SignerError && (error.data as { clGasRefusalPending?: unknown } | undefined)?.clGasRefusalPending === true) throw error
+			throw new SignerError(ErrorCode.UPSTREAM,'CL durable gas-refusal status could not be verified',{ clGasRefusalPending:true })
+		}
 	}
 
 	stuck(): TxRecord[] {
@@ -384,18 +1137,50 @@ export class TxManager {
 		return [...this.records.values()].filter((r) => r.status === 'sent' && now - r.lastSentAt > 120_000)
 	}
 
-	private pendingRewardLib(operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): TxRecord | undefined {
+	/** The live fixed PM operation record. Retired operations are included here; `pendingRewardLib` excludes them. */
+	private fixedOpRecord(operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): TxRecord | undefined {
 		for (const record of this.records.values()) if (record.rewardLib && record.client === operation) return record
 	}
 
+	private pendingRewardLib(operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): TxRecord | undefined {
+		if (this.fixedOpRetired(operation)) return undefined
+		return this.fixedOpRecord(operation)
+	}
+
+	/** Record id of a fixed PM operation, from the pinned terminal (never from the caller). */
+	private fixedOpId(operation: FixedPmOperation): string {
+		const terminal = operation === PM_REWARD_LIB_OPERATION ? this.poolTerminals.rewardLib
+			: operation === PM_VDR_IMPLEMENTATION_OPERATION ? this.poolTerminals.implementation : this.poolTerminals.upgrade
+		return `${PM_REWARD_LIB_CHAIN}:${this.rewardLibFrom.toLowerCase()}:${terminal.nonce}`
+	}
+
+	private fixedOpIds(): string[] {
+		return FIXED_PM_OPERATIONS.map((op) => this.fixedOpId(op))
+	}
+
+	private fixedOpRetired(operation: FixedPmOperation): boolean {
+		return this.fixedRetiredIds.has(this.fixedOpId(operation))
+	}
+
 	private rewardLibMayHaveStarted(operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): boolean {
+		if (this.fixedOpRetired(operation)) return false
 		const storage = this.fixedCreateStorage[operation]
 		return storage.reservationUncertain || rewardLibStorageMayContain(storage.claim) || rewardLibStorageMayContain(storage.archive)
 	}
 
+	/**
+	 * The single PM-lock judgement for the send path and for preview. Operations already retired are skipped.
+	 * The caller keeps the chain check for the send path; preview passes the same PM address.
+	 */
+	fixedPmLockActive(from: string): boolean {
+		if (from !== this.rewardLibFrom) return false
+		return FIXED_PM_OPERATIONS.some((op) => this.pendingRewardLib(op) !== undefined || this.rewardLibMayHaveStarted(op))
+	}
+
 	rewardLibStatus(operation: FixedPmOperation = PM_REWARD_LIB_OPERATION): RewardLibResult {
 		const storage = this.fixedCreateStorage[operation]
-		const record = this.pendingRewardLib(operation)
+		const retired = this.fixedOpRetired(operation)
+		const record = this.fixedOpRecord(operation)
 		if (!record?.rewardLib) return { operation, stage: this.rewardLibMayHaveStarted(operation) ? 'unknown' : 'unattempted' }
 		const address = record.rewardLib.expectedCreate
 		const status = operation === PM_VDR_UPGRADE_OPERATION
@@ -406,7 +1191,7 @@ export class TxManager {
 		}
 		try {
 			const hash = sameRewardLibArchive(storage.archive, record.from, record.rewardLib.unsignedHash, record.hash || undefined, false, operation)
-			return { ...status, stage: 'signed', hash }
+			return { ...status, stage: retired ? 'retired' : 'signed', hash }
 		} catch {
 			return { ...status, stage: 'unknown' }
 		}
@@ -458,6 +1243,8 @@ export class TxManager {
 		const from = this.rewardLibFrom
 		const st = this.state(PM_REWARD_LIB_CHAIN, from)
 		return this.withLock(st, async () => {
+			// A retired operation is never signed again: its status is the answer (pm.fixedOps.retire).
+			if (this.fixedOpRetired(operation)) return this.rewardLibStatus(operation)
 			const prior = this.pendingRewardLib(operation)
 			if (prior && this.rewardLibMayRecoverReceipt(operation)) return this.recoverRewardLibReceipt(operation, prior, approval, recheck)
 			if (prior || this.rewardLibMayHaveStarted(operation)) return this.rewardLibStatus(operation)
@@ -598,7 +1385,8 @@ export class TxManager {
 
 	private verifyPoolGrantArchive(operation: FixedPmOperation, from: string, expected: PmTerminal): string {
 		const { nonce, hash, address } = expected
-		const record = this.pendingRewardLib(operation)
+		// fixedOpRecord, not pendingRewardLib: a retired row keeps its original status and still binds the pool grant (pm.fixedOps.retire).
+		const record = this.fixedOpRecord(operation)
 		const storage = this.fixedCreateStorage[operation]
 		const id = `${PM_REWARD_LIB_CHAIN}:${from.toLowerCase()}:${nonce}`
 		const to = operation === PM_VDR_UPGRADE_OPERATION ? VDR_PROXY : ''
@@ -717,6 +1505,176 @@ export class TxManager {
 		throw new SignerError(ErrorCode.UPSTREAM, 'CL pool grant PM nonce changed or could not be reconfirmed')
 	}
 
+	/** Same rule as requirePoolGrantNonce for PM nonces above the fixed operations. Kept separate so that reviewed path is untouched. */
+	private async requireRetireInterveningAttempts(provider: JsonRpcProvider, from: string, later: TxRecord[]): Promise<void> {
+		for (const row of later) {
+			const [tx, receipt] = await Promise.all([provider.getTransaction(row.hash), provider.getTransactionReceipt(row.hash)])
+			if (!receipt || tx?.from !== from || tx.chainId !== BigInt(PM_REWARD_LIB_CHAIN) || tx.nonce !== row.nonce ||
+				tx.hash !== row.hash || receipt.hash !== row.hash || receipt.from !== from ||
+				receipt.status !== (row.status === 'mined' ? 1 : 0) || tx.blockHash !== receipt.blockHash ||
+				tx.blockNumber !== receipt.blockNumber || !Number.isSafeInteger(receipt.blockNumber) ||
+				receipt.blockNumber < 1 || typeof receipt.blockHash !== 'string' || !/^0x[0-9a-f]{64}$/.test(receipt.blockHash)) {
+				throw new SignerError(ErrorCode.UPSTREAM, 'intervening PM attempt could not be bound')
+			}
+			const canonical = await provider.getBlock(receipt.blockNumber)
+			if (canonical?.number !== receipt.blockNumber || canonical.hash !== receipt.blockHash) {
+				throw new SignerError(ErrorCode.UPSTREAM, 'intervening PM block is not canonical')
+			}
+		}
+	}
+
+	/** Retire only: the creation transaction body must match the pinned terminal. requireCreationReceipt itself is unchanged. */
+	private async requireRetireCreationTx(provider: JsonRpcProvider, from: string, label: string, expected: PmCreationTerminal): Promise<void> {
+		let bound: boolean
+		try {
+			const tx = await provider.getTransaction(expected.hash)
+			bound = tx?.hash === expected.hash && tx.from === from && tx.to === null && tx.nonce === expected.nonce &&
+				tx.chainId === BigInt(PM_REWARD_LIB_CHAIN) && tx.value === 0n &&
+				tx.blockNumber === expected.blockNumber && tx.blockHash === expected.blockHash
+		} catch {
+			throw new SignerError(ErrorCode.UPSTREAM, 'original ' + label + ' transaction is unavailable')
+		}
+		if (!bound) throw new SignerError(ErrorCode.POLICY_DENIED, 'original ' + label + ' transaction body could not be bound')
+	}
+
+	/**
+	 * pm.fixedOps.retire gates, read-only. Blockers are collected rather than thrown, so a preview lists them all.
+	 * Apply runs this under the PM nonce lock and writes only when no blocker is left.
+	 */
+	private async fixedRetireCheck(from: string, stopGate: () => void): Promise<FixedRetireCheck> {
+		const blockers: string[] = []
+		const { rewardLib, implementation, upgrade } = this.poolTerminals
+		const plan: Array<{ operation: FixedPmOperation; terminal: PmCreationTerminal | PmTerminal; label: string }> = [
+			{ operation: PM_REWARD_LIB_OPERATION, terminal: rewardLib, label: 'RewardLib' },
+			{ operation: PM_VDR_IMPLEMENTATION_OPERATION, terminal: implementation, label: 'VDR implementation' },
+			{ operation: PM_VDR_UPGRADE_OPERATION, terminal: upgrade, label: 'VDR upgrade' },
+		]
+		const operations: FixedRetireOperation[] = plan.map(({ operation, terminal }) => ({
+			operation, id: this.fixedOpId(operation), nonce: terminal.nonce, hash: terminal.hash, checks: { archive: false, chain: false },
+		}))
+		const retired = this.fixedRetiredIds.size === plan.length && operations.every((op) => this.fixedRetiredIds.has(op.id))
+		const out: FixedRetireCheck = {
+			retired, partial: !retired && this.fixedRetirePartial, eligible: false, stopActive: false, blockers, operations,
+			...(retired && this.fixedRetireMeta ? { meta: this.fixedRetireMeta } : {}),
+		}
+		if (!this.clJournalTrusted) blockers.push('transaction journal is not trusted')
+		if (!this.keyring.unlocked || this.keyring.info(from)?.role !== 'pm') blockers.push('PM key is not unlocked with the pm role')
+		for (const [i, { operation, terminal, label }] of plan.entries()) {
+			try {
+				this.verifyPoolGrantArchive(operation, from, terminal)
+				operations[i]!.checks.archive = true
+			} catch (error) {
+				blockers.push(`${label} archive: ${errorMessage(error)}`)
+			}
+		}
+		try { stopGate(); out.stopActive = true } catch { out.stopActive = false }
+		if (retired) {
+			// Already retired: the archives must still bind and each status must read as retired. No nonce or STOP gate applies to a no-op.
+			for (const { operation, label } of plan) {
+				if (this.rewardLibStatus(operation).stage !== 'retired') blockers.push(`${label} status is not retired`)
+			}
+			out.eligible = blockers.length === 0
+			return out
+		}
+		if (!out.stopActive) blockers.push('conet-cl STOP is not active or its state cannot be read')
+		let provider: JsonRpcProvider
+		try { provider = this.chain(PM_REWARD_LIB_CHAIN).provider }
+		catch { blockers.push('chain 224422 provider is unavailable'); return out }
+		let chain: unknown, latest: number, pending: number
+		try {
+			[chain, latest, pending] = await Promise.all([
+				provider.send('eth_chainId', []), this.readPoolNonce(provider, from, 'latest'), this.readPoolNonce(provider, from, 'pending'),
+			])
+		} catch {
+			blockers.push('PM nonce or chain id is unavailable')
+			return out
+		}
+		out.pmLatestNonce = Number.isSafeInteger(latest) ? latest : undefined
+		out.pmPendingNonce = Number.isSafeInteger(pending) ? pending : undefined
+		if (chain !== '0x36ca6') blockers.push('chain id is not 224422')
+		for (const [i, { terminal, label }] of plan.entries()) {
+			try {
+				if (i === 2) await this.requireFinalizedPoolUpgrade(provider, from, terminal)
+				else {
+					await this.requireCreationReceipt(provider, from, label, terminal as PmCreationTerminal)
+					await this.requireRetireCreationTx(provider, from, label, terminal as PmCreationTerminal)
+				}
+				operations[i]!.checks.chain = true
+			} catch (error) {
+				blockers.push(`${label} finality: ${errorMessage(error)}`)
+			}
+		}
+		const nonceOk = Number.isSafeInteger(latest) && Number.isSafeInteger(pending) && latest > upgrade.nonce
+		if (!nonceOk) {
+			blockers.push('PM nonce has not passed the three fixed operations')
+		} else {
+			if (latest !== pending) blockers.push('PM latest and pending nonces differ')
+			const settled = new Set(operations.map((op) => op.id))
+			const st = this.state(PM_REWARD_LIB_CHAIN, from)
+			const pmRows = [...this.records.values()].filter((row) => row.chainId === PM_REWARD_LIB_CHAIN && row.from === from)
+			if (pmRows.some((row) => (row.status === 'sent' || row.status === 'stuck') && !settled.has(row.id))) {
+				blockers.push('PM has sent or stuck records outside the three fixed operations')
+			}
+			if ([...st.inflight].some((id) => !id.startsWith('reserve:') && !settled.has(id))) {
+				blockers.push('PM in-flight slot is held outside the three fixed operations')
+			}
+			if (st.floor > latest) blockers.push('PM journal nonce floor is ahead of the chain')
+			if (st.next !== null && st.next > latest) blockers.push('PM next nonce is ahead of the chain')
+			const first = upgrade.nonce + 1
+			const later = pmRows.filter((row) => row.nonce > upgrade.nonce && row.nonce < latest && (row.status === 'mined' || row.status === 'reverted'))
+				.sort((a, b) => a.nonce - b.nonce)
+			if (later.length !== latest - first || later.some((row, i) => row.nonce !== first + i)) {
+				blockers.push('PM nonces above the fixed operations are not all accounted for')
+			} else {
+				try { await this.requireRetireInterveningAttempts(provider, from, later) }
+				catch (error) { blockers.push(errorMessage(error)) }
+			}
+		}
+		out.eligible = blockers.length === 0
+		return out
+	}
+
+	/** pm.fixedOps.retire preview: read-only (no journal, no state). The PM lock is read through the same function as the send path. */
+	async fixedOpsRetirePreview(from: string, stopGate: () => void): Promise<FixedRetireCheck> {
+		return this.withLock(this.state(PM_REWARD_LIB_CHAIN, from), () => this.fixedRetireCheck(from, stopGate))
+	}
+
+	/**
+	 * pm.fixedOps.retire apply. Under the PM nonce lock: re-check every gate, read the STOP again in the same turn,
+	 * then append the three copies in one durable write, and only then publish them in memory.
+	 */
+	async fixedOpsRetireApply(from: string, input: { operator: string; reason: string; stopGate: () => void }):
+		Promise<FixedRetireCheck & { idempotent: boolean }> {
+		return this.withLock(this.state(PM_REWARD_LIB_CHAIN, from), async () => {
+			const check = await this.fixedRetireCheck(from, input.stopGate)
+			if (!check.eligible) throw new SignerError(ErrorCode.POLICY_DENIED, 'fixed PM retire refused: ' + check.blockers.join('; '), { blockers: check.blockers })
+			if (check.retired) return { ...check, idempotent: true }
+			input.stopGate()
+			const retiredAt = new Date().toISOString()
+			const retireId = randomBytes(16).toString('hex')
+			const ids = check.operations.map((op) => op.id)
+			const marker: FixedRetireMarker = { version: 1, retireId, operator: input.operator, reason: input.reason, retiredAt, ids }
+			const copies = check.operations.map((op) => {
+				const record = this.records.get(op.id)
+				if (!record) throw new SignerError(ErrorCode.POLICY_DENIED, 'fixed PM record is missing')
+				return withoutRetireMarker(record)
+			})
+			const text = copies.map((copy) => `${JSON.stringify({ ...copy, fixedOpsRetired: marker }, bigintReplacer)}\n`).join('')
+			try {
+				appendDurableJournalLine(this.journalPath, text)
+			} catch (err) {
+				throw new SignerError(ErrorCode.UPSTREAM, `tx journal persist failed: ${errorMessage(err)}`)
+			}
+			// Published only after the durable write. The records keep their original shape; the marker lives in fixedRetireMarkers.
+			for (const copy of copies) this.records.set(copy.id, copy)
+			for (const id of ids) this.fixedRetireMarkers.set(id, marker)
+			this.fixedRetiredIds = new Set(ids)
+			this.fixedRetireMeta = { retireId, operator: input.operator, reason: input.reason, retiredAt }
+			this.fixedRetirePartial = false
+			return { ...check, retired: true, partial: false, meta: this.fixedRetireMeta, idempotent: false }
+		})
+	}
+
 	async send(req: SendRequest): Promise<SendResult> {
 		const dispatch = (work?: ScopeWork) => req.idempotencyKey
 			? this.withKeyLock(idempotencyScopeId(req.client, req.idempotencyKey), () => this.sendWithin(req, work))
@@ -737,7 +1695,7 @@ export class TxManager {
 			const records = [...this.records.values()].filter((r) => r.client === client && r.idempotencyKey === paymentKey)
 			if (records.length) {
 				const status = records.some((record) => record.requestHash === fingerprint &&
-					['sent', 'mined', 'reverted', 'rejected', 'stuck'].includes(record.status) &&
+					['sent', 'mined', 'reverted', 'rejected', 'stuck', 'cancelled'].includes(record.status) &&
 					/^0x[0-9a-f]{64}$/i.test(record.hash) && !/^0x0{64}$/i.test(record.hash)) ? 'SIGNED_OR_IN_FLIGHT' : 'UNKNOWN'
 				return { status, ticketRef, paymentKey, requestFingerprint: fingerprint }
 			}
@@ -763,7 +1721,7 @@ export class TxManager {
 			}
 		}
 		const key = req.idempotencyKey
-		if (!key) return this.doSend(req, work)
+		if (!key) return this.doSend(req, work, undefined, Object.freeze({}))
 		const scope = idempotencyScopeId(req.client, key)
 		const fingerprint = requestFingerprint(req)
 		const ticketForKey = this.clTicketForPayment(req.client, key)
@@ -780,11 +1738,24 @@ export class TxManager {
 		if (existing && req.clPoolGrantCandidate && (existing.status === 'reverted' || existing.status === 'rejected')) {
 			throw new SignerError(ErrorCode.POLICY_DENIED, 'CL pool grant already reached a terminal signing attempt')
 		}
+		const terminalStatus = existing?.status === 'cancelled' || existing?.status === 'reverted'
+		const clRetryableSettlement = Boolean(req.clReservation && existing && terminalStatus &&
+			existing.clReservation?.fingerprint === req.clReservation.fingerprint &&
+			this.isCurrentClTerminal(req.clReservation.client, req.clReservation.paymentKey, req.clReservation.fingerprint,
+				req.clReservation.childId, existing.hash, ['cancelled', 'reverted']) && this.clRetryAuthorized(req.clReservation, existing.hash))
+		const clRetryableWithdraw = Boolean(!req.clReservation && req.clPaymentFingerprint && existing && terminalStatus &&
+			isClWithdrawBatchCall(req.chainId, req.to, req.data) &&
+			this.isCurrentClWithdrawTerminal(req.client, key, req.clPaymentFingerprint, existing.hash, ['cancelled', 'reverted']))
+		const clRetryableTerminal = clRetryableSettlement || clRetryableWithdraw
 		if (req.clReservation && existing && (existing.clReservation?.fingerprint !== req.clReservation.fingerprint ||
-			existing.status === 'reverted' || existing.status === 'rejected')) {
-			throw new SignerError(ErrorCode.UPSTREAM, 'CL request has unresolved or terminal previously signed history')
+			((existing.status === 'reverted' || existing.status === 'rejected' || existing.status === 'cancelled') && !clRetryableTerminal) ||
+			(clRetryableTerminal && existing.requestHash !== undefined && existing.requestHash !== fingerprint))) {
+			throw new SignerError(ErrorCode.UPSTREAM, 'CL request has unresolved or terminal previously signed history', { clFailureKind: 'S3_PENDING' })
 		}
-		const existingCanReply = existing && existing.status !== 'reverted' && existing.status !== 'rejected'
+		if (!req.clReservation && existing && isClWithdrawBatchCall(req.chainId, req.to, req.data) && terminalStatus && !clRetryableWithdraw) {
+			throw new SignerError(ErrorCode.UPSTREAM, 'CL withdrawal has unresolved or untrusted terminal history')
+		}
+		const existingCanReply = existing && existing.status !== 'reverted' && existing.status !== 'rejected' && existing.status !== 'cancelled'
 		if (existing && (existingCanReply || (req.ticketRef !== undefined && existing.requestHash !== undefined))) {
 			assertSameIdempotentRequest(existing, req, fingerprint)
 		}
@@ -832,6 +1803,7 @@ export class TxManager {
 		}
 		// A known reverted or rejected record with the exact request digest can follow the existing retry path.
 		const attempt = ticket ? this.openClAttempt(ticket) : undefined
+		const refusalAttempt = Object.freeze({})
 		let resolveInflight!: (value: SendResult) => void
 		let rejectInflight!: (reason: unknown) => void
 		const promise = new Promise<SendResult>((resolve, reject) => {
@@ -840,7 +1812,7 @@ export class TxManager {
 		})
 		void promise.catch(() => undefined)
 		this.pending.set(scope, { fingerprint, promise })
-		const run = this.doSend(req, work, attempt)
+		const run = this.doSend(req, work, attempt, refusalAttempt)
 		void run.then(resolveInflight, rejectInflight)
 		try {
 			const result = await run
@@ -861,22 +1833,38 @@ export class TxManager {
 		}
 	}
 
-	private async doSend(req: SendRequest, work?: ScopeWork, attempt?: ClAttempt): Promise<SendResult> {
+	private async doSend(req: SendRequest, work?: ScopeWork, attempt?: ClAttempt, refusalAttempt: object = Object.freeze({})): Promise<SendResult> {
 		const ctx = this.chain(req.chainId)
+		const clBudgetedRoute = isClWithdrawBatchCall(req.chainId, req.to, req.data) ||
+			(req.clReservation !== undefined && isGuardedClSettlement(req.data))
 		const reservation = `reserve:${Math.random().toString(36).slice(2)}`
 		const from = await this.reserveKey(req, reservation)
 		const st = this.state(req.chainId, from)
 		let reserved = true
+		let budgetReservationDay: string | undefined
 		try {
 			const base: TransactionRequest = { from, to: req.to, data: req.data, value: req.value, chainId: req.chainId }
 			let gasLimit = req.clReservation ? req.clGasLimits?.get(from) : req.gasLimit
 			if (req.clReservation && gasLimit === undefined) {
+				// Key-use recheck first: a retry whose lease ended or whose live gas map was replaced has no current estimate
+				// for this wallet, which is "changed before key use" (NO_IDLE_KEY, re-lease), not a missing-estimate fault.
+				if (req.clRetryLease || req.clRetryGuardSync || req.clRetryGasLimitSync) {
+					throw new SignerError(ErrorCode.NO_IDLE_KEY, 'CL retry qualification or gas estimate changed before key use', { preSignWallet: from })
+				}
 				throw new SignerError(ErrorCode.UPSTREAM, 'selected CL wallet lacks an accepted gas estimate', { preSignWallet: from })
 			}
+			this.assertNoDurableGasRefusal(req)
+			let comparisonSimulated = false
+			if (req.clWithdrawBatchCount !== undefined && req.clWithdrawBatchCount > 1) {
+				const comparison = await this.simulateClWithdrawGasComparison(ctx, req, from, gasLimit!, refusalAttempt)
+				comparisonSimulated = comparison === 'simulation-completed'
+			}
 			try {
-				if (!req.skipSimulation) await this.simulate(ctx, { ...base, gasLimit })
+				if (!req.skipSimulation && !comparisonSimulated) {
+					await this.simulate(ctx, { ...base, ...(!req.uncappedSimulation && gasLimit !== undefined ? { gasLimit } : {}) })
+				}
 			} catch (error) {
-				if (req.clReservation && error instanceof SignerError) throw new SignerError(error.code, error.message, { preSignWallet: from })
+				if (req.clReservation || req.clWithdrawBatchCount !== undefined || req.clRequestFingerprint) throw this.clSigningFailure(error, from, 'simulation')
 				throw error
 			}
 			if (gasLimit === undefined) {
@@ -889,7 +1877,14 @@ export class TxManager {
 			if (req.maxGas !== undefined && gasLimit > req.maxGas) {
 				throw new SignerError(ErrorCode.POLICY_DENIED, `gas ${gasLimit} above policy max ${req.maxGas}`)
 			}
-			const fees = await this.fees(ctx, req.maxGasPriceWei, req.fixedEip1559Fees)
+			let fees: { type: number; gasPrice?: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint }
+			try { fees = await this.fees(ctx, req.maxGasPriceWei, req.fixedEip1559Fees, clBudgetedRoute) }
+			catch (error) {
+				if ((req.clReservation || req.clWithdrawBatchCount !== undefined || req.clRequestFingerprint) && error instanceof SignerError && error.code === ErrorCode.UPSTREAM) {
+					throw this.clSigningFailure(error, from, 'fee-data')
+				}
+				throw error
+			}
 			const priceForBudget = fees.maxFeePerGas ?? fees.gasPrice ?? 0n
 			const budgetCost = gasLimit * priceForBudget
 			const worstCaseWei = gasLimit * priceForBudget + req.value
@@ -897,7 +1892,15 @@ export class TxManager {
 			try {
 				balance = await ctx.provider.getBalance(from)
 			} catch (e) {
-				throw new SignerError(ErrorCode.UPSTREAM, `balance read failed: ${errorMessage(e)}`)
+				const failure = new SignerError(ErrorCode.UPSTREAM, `balance read failed: ${errorMessage(e)}`)
+				if (req.clReservation || req.clWithdrawBatchCount !== undefined || req.clRequestFingerprint) throw this.clSigningFailure(failure, from, 'balance-read')
+				throw failure
+			}
+			// The observer sees the balance this signing read found, before the worst-case check. Its failure is contained and never blocks the payment.
+			try {
+				this.balanceObserver?.(req.chainId, from, balance)
+			} catch {
+				// Observation only: a failing observer leaves the payment as it was.
 			}
 			if (balance < worstCaseWei) {
 				const reason = `skip: balance ${balance} below worst-case gas ${worstCaseWei} (gasLimit ${gasLimit} * gasPrice ${priceForBudget} + value ${req.value})`
@@ -916,14 +1919,20 @@ export class TxManager {
 					value: req.value.toString(),
 				})
 				this.alerter.send('warn', `gas-skip:${from}`, reason)
-				throw new SignerError(ErrorCode.RATE_LIMITED, reason, { preSignWallet: from })
+				throw new SignerError(ErrorCode.RATE_LIMITED, reason, { preSignWallet: from, clFailureKind: 'INSUFFICIENT_BALANCE' })
+			}
+			if ((req.clReservation !== undefined || isClWithdrawBatchCall(req.chainId, req.to, req.data)) &&
+				balance < this.unminedGasReserve(req.chainId, from) + worstCaseWei) {
+				throw new SignerError(ErrorCode.RATE_LIMITED, 'CL wallet balance is below the cumulative reserve for unmined transactions and the next transaction',
+					{ preSignWallet: from, clFailureKind: 'INSUFFICIENT_BALANCE' })
 			}
 			let budgetHeld = 0n
 			if (req.dailyBudgetWei !== undefined) {
-				const block = this.reserveOrExplain(req.chainId, from, budgetCost, req.dailyBudgetWei)
+				budgetReservationDay = clBudgetedRoute ? utcDay() : undefined
+				const block = this.reserveOrExplain(req.chainId, from, budgetCost, req.dailyBudgetWei, budgetReservationDay)
 				if (block) {
 					this.alerter.send('warn', `budget:${req.chainId}:${from}`, `${block} for ${req.array} ${from}`)
-					throw new SignerError(ErrorCode.RATE_LIMITED, block, { preSignWallet: from })
+					throw new SignerError(ErrorCode.RATE_LIMITED, block, { preSignWallet: from, clFailureKind: 'BUDGET' })
 				}
 				budgetHeld = budgetCost
 			}
@@ -931,9 +1940,7 @@ export class TxManager {
 				const rec = await this.withLock(st, async () => {
 					const fixedPoolGrant = req.chainId === PM_REWARD_LIB_CHAIN && from === this.rewardLibFrom && req.method === 'clPool.addRedeemAdmin'
 					if (req.chainId === PM_REWARD_LIB_CHAIN && from === this.rewardLibFrom &&
-						(req.method === 'clPool.addRedeemAdmin' || this.pendingRewardLib() || this.rewardLibMayHaveStarted() ||
-							this.pendingRewardLib(PM_VDR_IMPLEMENTATION_OPERATION) || this.rewardLibMayHaveStarted(PM_VDR_IMPLEMENTATION_OPERATION) ||
-							this.pendingRewardLib(PM_VDR_UPGRADE_OPERATION) || this.rewardLibMayHaveStarted(PM_VDR_UPGRADE_OPERATION))) {
+						(req.method === 'clPool.addRedeemAdmin' || this.fixedPmLockActive(from))) {
 						st.next = await this.requirePoolGrantNonce(ctx, req, from, st, work)
 					}
 					if (req.expectedNonce !== undefined) {
@@ -946,7 +1953,15 @@ export class TxManager {
 							throw new SignerError(ErrorCode.UPSTREAM, 'PM journal nonce floor is newer than Lab initial-Gas preflight; refusing to sign')
 						}
 						st.next = pendingNonce
-					} else if (st.next === null) st.next = await ctx.provider.getTransactionCount(from, 'pending')
+					} else if (st.next === null) {
+						try { st.next = await ctx.provider.getTransactionCount(from, 'pending') }
+						catch (error) {
+							if (req.clReservation || req.clWithdrawBatchCount !== undefined || req.clRequestFingerprint) {
+								throw this.clSigningFailure(new SignerError(ErrorCode.UPSTREAM, `nonce read failed: ${errorMessage(error)}`), from, 'nonce-read')
+							}
+							throw error
+						}
+					}
 					if (st.next < st.floor) st.next = st.floor
 					const nonce = st.next
 					const tx = Transaction.from({
@@ -961,14 +1976,38 @@ export class TxManager {
 							? { maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas }
 							: { gasPrice: fees.gasPrice }),
 					})
-					await this.checkClStop(req)
-					if (req.clReservation?.childId) {
-						if (!this.checkClBeneficiaries) throw new SignerError(ErrorCode.POLICY_DENIED, 'CL child beneficiary check is unavailable')
-						await this.checkClBeneficiaries(req)
-						await this.checkClStop(req)
+					const stopRecheck = async () => {
+						try { await this.checkClStop(req) }
+						catch (error) {
+							if (!req.clRequestFingerprint && !req.clReservation) throw error
+							const original = error instanceof SignerError ? error : new SignerError(ErrorCode.POLICY_DENIED,errorMessage(error),{ reason:'stop',clFailureKind:'STOP' })
+							const data = original.data && typeof original.data === 'object' ? original.data as Record<string,unknown> : {}
+							throw new SignerError(original.code,original.message,{ ...data,clPreSignStop:true })
+						}
 					}
+					await req.clRetryGuard?.(from)
+					await stopRecheck()
+					this.assertNoDurableGasRefusal(req)
 					if (fixedPoolGrant) await this.confirmPoolNonce(ctx.provider, from, nonce)
-					const persistSigned = (): TxRecord => {
+					// Recheck immediately before signing after every async preflight, retaining STOP as the final gate.
+					if (req.clRetryGuard) {
+						await req.clRetryGuard(from)
+						await stopRecheck()
+					}
+					const persistSigned = (): TxRecord | typeof CONFIRMED_NO_SIGNATURE | typeof CONFIRMED_GAS_STANDBY_HOLD => {
+							// Line gate (protocol 49, requeue_unsigned): a held line signs nothing; no nonce, intent, failure or wallet change.
+							if (this.clLineDenies('sign', req)) return CONFIRMED_NO_SIGNATURE
+								// Gas standby re-judgement (protocol 50) at the key-use boundary, before any nonce or key use: a hold consumes no nonce, counts no failure and changes no wallet.
+								if (req.clRetryLease?.signRecheck?.() === 'hold') return CONFIRMED_GAS_STANDBY_HOLD
+						const qualified = (req.clRetryLease?.isCurrent() ?? true) && (req.clRetryGuardSync?.(from) ?? true)
+							// The gas limit being signed must equal the live estimate. Without a live check, a CL retry compares its own snapshot.
+							const gasMatches = req.clRetryGasLimitSync?.(from, gasLimit) ??
+								(!req.clRetryGuardSync || !req.clReservation || req.clGasLimits?.get(from) === gasLimit)
+							if (!qualified || !gasMatches) {
+																																				// The scope effect is still held and can safely complete because no key use occurred.
+						return CONFIRMED_NO_SIGNATURE
+						}
+						this.assertNoDurableGasRefusal(req)
 						if (req.clReservation) {
 							if (!work || !this.clAdmission || !this.clJournalTrusted) {
 								throw new SignerError(ErrorCode.UPSTREAM, 'CL signing journal or scope is unavailable')
@@ -984,6 +2023,7 @@ export class TxManager {
 							id: `${req.chainId}:${from.toLowerCase()}:${nonce}`,
 							idempotencyKey: req.idempotencyKey,
 							clReservation: req.clReservation,
+							clPaymentFingerprint: req.clPaymentFingerprint ?? req.clReservation?.fingerprint,
 							client: req.client,
 							array: req.array,
 							chainId: req.chainId,
@@ -1006,7 +2046,8 @@ export class TxManager {
 							createdAt: now,
 							updatedAt: now,
 							lastSentAt: Date.now(),
-							budgetWei: req.dailyBudgetWei !== undefined ? budgetCost.toString() : undefined,
+							budgetWei: req.dailyBudgetWei !== undefined ? budgetCost.toString() : clBudgetedRoute ? '0' : undefined,
+							budgetDay: clBudgetedRoute ? budgetReservationDay : undefined,
 							feeCapWei: req.maxGasPriceWei?.toString(),
 							dailyBudgetWei: req.dailyBudgetWei?.toString(),
 							method: req.method,
@@ -1018,18 +2059,31 @@ export class TxManager {
 						try {
 							this.save(signed)
 						} catch (err) {
-							st.inflight.delete(signed.id)
+							st.inflight.delete(signed.id); this.notifyInflightRelease(req.chainId, from)
 							if (!req.clReservation && !attempt) st.next = nonce
 							throw err
 						}
+						if (clBudgetedRoute && budgetReservationDay !== undefined && budgetCost > 0n) {
+							this.clOriginalBudgetHolds.set(signed.id, { day: budgetReservationDay, wei: budgetCost })
+						}
 						budgetHeld = 0n
+						if (req.clReservation) this.processSignedClRecords.add(`${signed.id}\\n${hash}`)
 						if (req.clReservation) this.clAdmission!.recordSigned(req.clReservation, from, nonce, hash)
+							this.clSignedHere.add(signed.id)
 						return signed
 					}
 					const seal = () => this.walletSigning ? this.walletSigning(req.array,from,persistSigned) : persistSigned()
 					const signed = work ? await work.effect(`tx:${req.chainId}:${from.toLowerCase()}:${nonce}`,seal) : seal()
+					if (signed === CONFIRMED_GAS_STANDBY_HOLD) {
+							throw new SignerError(ErrorCode.UPSTREAM, 'CL gas standby held the request before key use', { clGasStandbyHold: true })
+						}
+						if (signed === CONFIRMED_NO_SIGNATURE) {
+						throw new SignerError(ErrorCode.NO_IDLE_KEY, 'CL retry qualification or gas estimate changed before key use', { preSignWallet: from })
+					}
 					await this.notifyPostSign(req.client, from, signed.skipPostSignCheck === true)
 					await this.broadcastOrRecover(ctx, st, signed, work)
+					// Broadcast accepted: the successful send clears the parent's lastFailure.
+					if (req.clReservation) this.clAdmission!.clearLastFailure(req.clReservation)
 					return signed
 				})
 				this.audit.write({
@@ -1048,10 +2102,10 @@ export class TxManager {
 				})
 				return summary(rec)
 			} finally {
-				if (budgetHeld !== 0n) this.releaseSpend(req.chainId, from, budgetHeld)
+				if (budgetHeld !== 0n) this.releaseSpend(req.chainId, from, budgetHeld, budgetReservationDay)
 			}
 		} finally {
-			if (reserved) st.inflight.delete(reservation)
+			if (reserved) { st.inflight.delete(reservation); this.notifyInflightRelease(req.chainId, from) }
 		}
 	}
 
@@ -1064,29 +2118,36 @@ export class TxManager {
 	private async broadcastOrRecover(ctx: ChainCtx, st: AddrState, rec: TxRecord, work?: ScopeWork): Promise<void> {
 		const first = work ? await work.effect('tx:' + rec.id, () => this.broadcastOnce(ctx, rec), (result) => result !== 'keep') :
 			await this.broadcastOnce(ctx, rec)
-		if (first === 'accepted') return
+		if (first === 'accepted' || first === 'held') return
 		if (first === 'absent-reject') {
-			if (rec.clReservation) throw new SignerError(ErrorCode.UPSTREAM, 'CL signed transaction remains reserved after broadcast rejection')
+			if (rec.clReservation || isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
+				// Preserve the signed nonce, but remember that this raw was certainly rejected: the next tick observes it and goes straight to replacement.
+				this.save({ ...rec, firstBroadcastRejected: true, updatedAt: new Date().toISOString() })
+				throw new SignerError(ErrorCode.UPSTREAM, 'CL signed transaction remains reserved after broadcast rejection', { clFailureKind: 'BROADCAST_REJECTED' })
+			}
 			this.abandonRejected(st, rec)
 			throw new SignerError(ErrorCode.UPSTREAM, 'broadcast rejected')
 		}
 		if (work) throw new SignerError(ErrorCode.UPSTREAM, 'CL broadcast outcome is unknown')
 		const second = await this.broadcastOnce(ctx, rec)
-		if (second === 'accepted') return
+		if (second === 'accepted' || second === 'held') return
 		// The first attempt was already uncertain. A later miss or insufficient funds
 		// does not prove the earlier broadcast was dropped.
 		throw new SignerError(ErrorCode.UPSTREAM, 'broadcast uncertain')
 	}
 
-	private async checkClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method' | 'clReservation'>): Promise<void> {
-		if (!request.clReservation && request.method !== 'clPool.addRedeemAdmin') return
-		if (!this.openClStop) throw new SignerError(ErrorCode.POLICY_DENIED, 'CL STOP observation unavailable')
+	private async checkClStop(request: Pick<SendRequest, 'client' | 'array' | 'chainId' | 'to' | 'idempotencyKey' | 'method' | 'clReservation' | 'data'>): Promise<void> {
+		// A batch withdraw is checked at signing and again at broadcast, like a settlement.
+		if (!request.clReservation && request.method !== 'clPool.addRedeemAdmin' && !isClWithdrawBatchCall(request.chainId, request.to, request.data)) return
+		if (!this.openClStop) throw new SignerError(ErrorCode.POLICY_DENIED, 'CL STOP observation unavailable',{ reason:'stop',clFailureKind:'STOP' })
 		const lease = this.openClStop(request)
 		try { await lease.recheck() }
 		finally { lease.close() }
 	}
 
-	private async broadcastOnce(ctx: ChainCtx, rec: TxRecord): Promise<'accepted' | 'absent-reject' | 'keep'> {
+	private async broadcastOnce(ctx: ChainCtx, rec: TxRecord): Promise<'accepted' | 'absent-reject' | 'keep' | 'held'> {
+		// Line gate (protocol 49, hold_signed): a held line never hands the raw to the provider. The signed record is kept, is not counted, and waits.
+		if (this.clLineDenies('broadcast', rec)) return 'held'
 		await this.checkClStop(rec)
 		this.verifyPreviousTransaction(rec)
 		try {
@@ -1106,11 +2167,7 @@ export class TxManager {
 		}
 	}
 
-	/**
-	 * After latest nonce moves and none of our receipts are visible: original hash,
-	 * a later hash we signed, an unidentified occupant, or an RPC lookup that failed.
-	 * A failed lookup does not become "other".
-	 */
+	/** Baseline non-CL nonce ownership check: a failed transaction lookup is unknown, never proof of another occupant. */
 	private async identifyNonce(ctx: ChainCtx, rec: TxRecord): Promise<'original' | 'replacement' | 'other' | 'unknown'> {
 		if (rec.hashes.length === 0) return 'unknown'
 		let missing = 0
@@ -1119,11 +2176,128 @@ export class TxManager {
 				const tx = await ctx.provider.getTransaction(rec.hashes[i]!)
 				if (tx) return i === 0 ? 'original' : 'replacement'
 				missing++
-			} catch {
-				return 'unknown'
-			}
+			} catch { return 'unknown' }
 		}
 		return missing === rec.hashes.length ? 'other' : 'unknown'
+	}
+
+	/**
+	 * Finalized nonce movement without a trusted receipt of our own raw is a line fault. Latest is only a postponement hint; every read error waits.
+	 * Returns true when the caller must not replay, and leaves the record occupied even when it saves the STUCK classification.
+	 */
+	private async markStuckIfNonceTaken(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
+		// Non-CL callers retain the generic latest-nonce and transaction-index rule from 439da056.
+		if (!this.isClCancellationCandidate(rec)) {
+			const latest = await ctx.provider.getTransactionCount(rec.from, 'latest')
+			if (latest <= rec.nonce) return false
+			const who = await this.identifyNonce(ctx, rec)
+			if (who === 'original' || who === 'replacement' || who === 'unknown') return true
+			const receipt = await this.ownReceipt(ctx, rec)
+			if (receipt === 'settles') return true
+			const updated: TxRecord = { ...rec, status: 'stuck', updatedAt: new Date().toISOString() }
+			const state = this.state(rec.chainId, rec.from)
+			state.inflight.delete(rec.id)
+			state.next = null
+			try { this.save(updated) }
+			finally { this.notifyInflightRelease(rec.chainId, rec.from) }
+			this.audit.write({ event: 'tx.stuck', client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, nonce: rec.nonce, hash: rec.hash, reason: receipt === 'mismatch' ? 'receipt does not match the record' : 'unidentified nonce occupant' })
+			if (receipt === 'mismatch') this.alerter.send('critical', `receipt:${rec.id}`, `receipt of ${rec.id} does not match its record (nonce ${rec.nonce} of ${rec.from}); the record is STUCK and is not resent`)
+			else this.alerter.send('critical', `replaced:${rec.id}`, `nonce ${rec.nonce} of ${rec.from} was consumed by a transaction that is not this task`)
+			return true
+		}
+		let finalizedNonce: number
+		try { finalizedNonce = await ctx.provider.getTransactionCount(rec.from, 'finalized') }
+		catch { return true }
+		if (!Number.isSafeInteger(finalizedNonce) || finalizedNonce < 0) return true
+		// A latest-only advance may be reorganized or not yet final: consult it only when finalized did not advance.
+		if (finalizedNonce <= rec.nonce) {
+			let latest: number
+			try { latest = await ctx.provider.getTransactionCount(rec.from, 'latest') } catch { return true }
+			if (!Number.isSafeInteger(latest) || latest < 0) return true
+			return latest > rec.nonce
+		}
+		// A trusted empty lookup is STUCK evidence only after finalized nonce movement; read errors and own receipts remain waits.
+		const receipt = await this.ownReceipt(ctx, rec)
+		// Read failure means the nonce evidence cannot be interpreted. A positively observed but
+		// unfinalized original is different: it cannot hide an independent finalized nonce advance.
+		if (receipt === 'settles' || receipt === 'error') return true
+		const mismatch = receipt === 'mismatch'
+		// Protocol 47: a finalized nonce advance without proof of our own replacement holds the line until S3 proves the outcome.
+		// Opened on every such decision; openCancelUnproven is idempotent per process, so repeats never stack or error. A record signed by an earlier process only alerts (openClS3Fault), so a restart does not re-hold it.
+		this.openClS3Fault(rec)
+		if (rec.status !== 'stuck') {
+			const updated: TxRecord = { ...rec, status: 'stuck', updatedAt: new Date().toISOString() }
+			this.state(rec.chainId, rec.from).inflight.add(rec.id)
+			this.save(updated)
+			this.state(rec.chainId, rec.from).next = Math.max(this.state(rec.chainId, rec.from).next ?? 0, rec.nonce + 1)
+			this.audit.write({ event: 'tx.stuck', client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, nonce: rec.nonce, hash: rec.hash, reason: mismatch ? 'receipt does not match the record' : 'finalized nonce advanced without own evidence' })
+			if (mismatch) this.alerter.send('critical', `receipt:${rec.id}`, `receipt of ${rec.id} does not match its record (nonce ${rec.nonce} of ${rec.from}); the record remains STUCK and occupied`)
+			else this.alerter.send('critical', `replaced:${rec.id}`, `finalized nonce ${rec.nonce} of ${rec.from} advanced without verifiable own evidence; the record remains STUCK and occupied`)
+		}
+		return true
+	}
+
+	/**
+	 * The receipts of the record's own hashes, read as track reads them. 'settles': one passes the track checks. 'mismatch': a receipt exists but fails
+	 * them, so it cannot settle the record. 'none' is a trusted empty result; 'error' is an unavailable read and cannot prove absence.
+	 */
+	private async ownReceipt(ctx: ChainCtx, rec: TxRecord): Promise<'settles' | 'mismatch' | 'none' | 'wait' | 'error'> {
+		if (this.isClCancellationCandidate(rec)) {
+			const observed = await this.observeClOriginal(ctx, rec)
+			return observed.kind === 'included' ? 'settles' : observed.kind === 'conflict' ? 'mismatch' :
+				observed.kind === 'error' ? 'error' : observed.kind === 'wait' ? 'wait' : 'none'
+		}
+		let found: 'mismatch' | 'none' = 'none'
+		for (const hash of rec.hashes) {
+			let receipt: TransactionReceipt | null
+			try { receipt = await ctx.provider.getTransactionReceipt(hash) }
+			catch { return 'error' }
+			if (!receipt) continue
+			if (receiptPassesChecks(rec, hash, receipt)) return 'settles'
+			found = 'mismatch'
+		}
+		return found
+	}
+
+	/** A CL original payment is trusted when the signed journal raw binds every transaction field and its receipt is canonical. */
+	private async observeClOriginal(ctx: ChainCtx, rec: TxRecord): Promise<ClOriginalObservation> {
+		const observed = await this.observeClOriginalRead(ctx, rec)
+		// Protocol 43 withdraw list: a chain-evidence conflict of our own withdrawal opens the line for a signed record only.
+		if (observed.kind === 'conflict' && observed.cause && !rec.clReservation && isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
+			this.openClLineFault({ lane: 'withdraw', cause: observed.cause }, rec, `${observed.cause}|${rec.hash.toLowerCase()}`)
+		}
+		return observed
+	}
+
+	private async observeClOriginalRead(ctx: ChainCtx, rec: TxRecord): Promise<ClOriginalObservation> {
+		let signed: Transaction
+		try { signed = Transaction.from(rec.raw) } catch { return { kind: 'conflict' } }
+		if (signed.hash?.toLowerCase() !== rec.hash.toLowerCase() || !rec.hashes.some((hash) => hash.toLowerCase() === rec.hash.toLowerCase()) ||
+			signed.from?.toLowerCase() !== rec.from.toLowerCase() || signed.chainId !== BigInt(rec.chainId) || signed.nonce !== rec.nonce ||
+			signed.to?.toLowerCase() !== rec.to.toLowerCase() || signed.value !== BigInt(rec.value) || signed.data.toLowerCase() !== rec.data.toLowerCase()) {
+			return { kind: 'conflict' }
+		}
+		let receipt: TransactionReceipt | null
+		try { receipt = await ctx.provider.getTransactionReceipt(rec.hash) }
+		catch { return { kind: 'error' } }
+		if (!receipt) return { kind: 'none' }
+		if (receipt.hash.toLowerCase() !== signed.hash!.toLowerCase() || receipt.from.toLowerCase() !== signed.from!.toLowerCase() ||
+			receipt.to?.toLowerCase() !== signed.to?.toLowerCase() || (receipt.status !== 0 && receipt.status !== 1) ||
+			!Number.isSafeInteger(receipt.blockNumber) || receipt.blockNumber < 0 || !/^0x[0-9a-f]{64}$/i.test(receipt.blockHash)) {
+			return { kind: 'conflict', cause: receiptConflictCause(signed, receipt) }
+		}
+		try {
+			const [chainTx, canonical] = await Promise.all([
+				ctx.provider.getTransaction(rec.hash), ctx.provider.getBlock(receipt.blockNumber),
+			])
+			if (chainTx && (chainTx.hash.toLowerCase() !== signed.hash!.toLowerCase() ||
+				chainTx.from.toLowerCase() !== signed.from!.toLowerCase() || chainTx.chainId !== signed.chainId ||
+				chainTx.nonce !== signed.nonce || chainTx.to?.toLowerCase() !== signed.to?.toLowerCase() ||
+				chainTx.value !== signed.value || chainTx.data.toLowerCase() !== signed.data.toLowerCase())) return { kind: 'conflict', cause: chainConflictCause(signed, chainTx) }
+			if (!canonical) return { kind: 'wait' }
+			if (canonical.number !== receipt.blockNumber || typeof canonical.hash !== 'string' || canonical.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return { kind: 'conflict', cause: 'block_mismatch' }
+			return { kind: 'included', hash: rec.hash, receipt }
+		} catch { return { kind: 'error' } }
 	}
 
 	/** ours: this hash is in the pool or a block. nonce-used: the account nonce moved on. absent: still free. */
@@ -1170,7 +2344,8 @@ export class TxManager {
 			if (!candidates.includes(want)) throw new SignerError(ErrorCode.POLICY_DENIED, `from ${want} is not in ${req.array}`)
 			pool = [want]
 		}
-		const max = Math.max(1, req.maxInflightPerKey)
+		const max = req.clReservation !== undefined || isClWithdrawBatchCall(req.chainId, req.to, req.data)
+			? 1 : Math.max(1, req.maxInflightPerKey)
 		const deadline = Date.now() + this.keyWaitMs
 		for (;;) {
 			let best: string | undefined
@@ -1196,6 +2371,62 @@ export class TxManager {
 		}
 	}
 
+	private clSigningFailure(error: unknown, wallet: string, stage: string): SignerError {
+		const original = error instanceof SignerError ? error : new SignerError(ErrorCode.UPSTREAM, errorMessage(error))
+		const data = original.data && typeof original.data === 'object' ? original.data as Record<string, unknown> : {}
+		return new SignerError(original.code, original.message, { ...data, clLastFailure: true, clFailureKind: 'O1', clFailureStage: stage, wallet })
+	}
+
+	private canCloseClWithdrawGasDuringAttempt(req: SendRequest): boolean {
+		const key = req.idempotencyKey
+		if (!key || !this.clJournalTrusted) return false
+		return !this.get({ client:req.client,idempotencyKey:key }) && !this.clTicketForPayment(req.client,key)
+	}
+
+	private async simulateClWithdrawGasComparison(ctx: ChainCtx, req: SendRequest, from: string, ceiling: bigint, attempt: object): Promise<'simulation-completed' | 'resume-original-simulation'> {
+		// This probe is evidence gathering only. Every non-conclusive branch resumes the ordinary
+		// signing simulation with the original key; probe failures are not payment failures.
+		if (!attempt || typeof attempt !== 'object' || ceiling <= 0n || req.maxGas !== ceiling || !req.clRequestFingerprint || !req.idempotencyKey ||
+			typeof req.clWithdrawBatchCount !== 'number' || req.clWithdrawBatchCount <= 1) return 'resume-original-simulation'
+		let snapshot
+		try { snapshot = await ctx.provider.getBlock('latest') } catch { return 'resume-original-simulation' }
+		if (!snapshot || !Number.isSafeInteger(snapshot.number) || snapshot.number < 0 || typeof snapshot.hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(snapshot.hash)) return 'resume-original-simulation'
+		const blockRef = { blockHash: snapshot.hash, requireCanonical: true }
+		const baseRequest = () => ({ from: getAddress(from), to: getAddress(req.to), data: req.data, value: toQuantity(req.value) })
+		let estimateResult: unknown
+		try { estimateResult = await ctx.provider.send('eth_estimateGas', [baseRequest(), blockRef]) } catch { return 'resume-original-simulation' }
+		if (!validRpcQuantity(estimateResult)) return 'resume-original-simulation'
+		const estimate = BigInt(estimateResult)
+		if (estimate <= 0n || estimate <= ceiling) return 'resume-original-simulation'
+
+		const cappedRequest = { ...baseRequest(), gas: toQuantity(ceiling) }
+		let cappedResult: unknown
+		let cappedError: unknown
+		try { cappedResult = await ctx.provider.send('eth_call', [cappedRequest, blockRef]) } catch (error) { cappedError = error }
+		if (cappedError === undefined) return validEthCallResult(cappedResult) ? 'simulation-completed' : 'resume-original-simulation'
+		const revertData = withdrawalRevertData(cappedError)
+		if ((revertData !== 'absent' && revertData !== 'empty') || !withdrawalHasStructuredExecutionFailure(cappedError)) return 'resume-original-simulation'
+
+		const base = estimate > ceiling ? estimate : ceiling
+		const higher = base + (base > 50_000n ? base / 2n : 50_001n)
+		if (higher <= ceiling) return 'resume-original-simulation'
+		let higherResult: unknown
+		try { higherResult = await ctx.provider.send('eth_call', [{ ...baseRequest(), gas: toQuantity(higher) }, blockRef]) }
+		catch { return 'resume-original-simulation' }
+		if (!validEthCallResult(higherResult) || !this.canCloseClWithdrawGasDuringAttempt(req)) return 'resume-original-simulation'
+		const evidence: VerifiedClWithdrawGasRefusal = Object.freeze({
+			client: req.client, paymentKey: req.idempotencyKey, requestFingerprint: req.clRequestFingerprint,
+			rowCount: req.clWithdrawBatchCount,
+		})
+		const refusalData: Record<string,unknown> = {
+			reason: 'gas_limit_exceeded', gasLimitRefusal: true, paymentKey: req.idempotencyKey,
+			requestFingerprint: req.clRequestFingerprint, cappedRevertData: revertData === 'empty' ? '0x' : undefined, estimate: estimateResult,
+		}
+		const refusal = new SignerError(ErrorCode.POLICY_DENIED, 'CL batch exceeds the policy gas limit; submit smaller batches', refusalData)
+		clWithdrawGasRefusals.set(refusal,{ evidence,request:req,attempt })
+		throw refusal
+	}
+
 	private async simulate(ctx: ChainCtx, tx: TransactionRequest): Promise<void> {
 		try {
 			await ctx.provider.call(tx)
@@ -1212,6 +2443,7 @@ export class TxManager {
 		ctx: ChainCtx,
 		cap?: bigint,
 		fixed?: { baseFeePerGas: bigint; maxPriorityFeePerGas: bigint; maxFeePerGas: bigint },
+		cl = false,
 	): Promise<{ type: number; gasPrice?: bigint; maxFeePerGas?: bigint; maxPriorityFeePerGas?: bigint }> {
 		if (fixed) {
 			if (cap === undefined || fixed.maxFeePerGas > cap || fixed.baseFeePerGas + fixed.maxPriorityFeePerGas > fixed.maxFeePerGas) throw new SignerError(ErrorCode.GAS_PRICE_TOO_HIGH, 'fixed EIP-1559 fee is incompatible with canonical base fee or configured cap')
@@ -1222,6 +2454,10 @@ export class TxManager {
 			fee = await ctx.provider.getFeeData()
 		} catch (e) {
 			throw new SignerError(ErrorCode.UPSTREAM, `fee data: ${errorMessage(e)}`)
+		}
+		if (cl && (!fee || (fee.gasPrice == null && fee.maxFeePerGas == null) ||
+			[fee.gasPrice, fee.maxFeePerGas, fee.maxPriorityFeePerGas, cap].some(x => x != null && (typeof x !== 'bigint' || x < 0n)))) {
+			throw new SignerError(ErrorCode.UPSTREAM, 'CL fee quote unavailable or invalid')
 		}
 		const market = fee.gasPrice ?? fee.maxFeePerGas ?? 0n
 		if (cap !== undefined && market > cap) {
@@ -1236,18 +2472,80 @@ export class TxManager {
 		return { type: 0, gasPrice: market }
 	}
 
+	private clObservationRecordIdentity(rec: TxRecord): ClObservationRecordIdentity {
+		const originalHash = rec.hashes[0] ?? rec.hash
+		return {recordId:rec.id,originalHash,signedByProcess:this.processSignedClRecords.has(`${rec.id}\\n${originalHash}`)}
+	}
+
+	private signedClTransaction(rec: TxRecord, hash: string): { identity: ClObservedTransactionIdentity; matches: boolean } | undefined {
+		try {
+			const signed = Transaction.from(rec.raw)
+			if (!signed.from || !signed.to || signed.chainId === 0n || !signed.hash) return undefined
+			const identity: ClObservedTransactionIdentity = {chainId:Number(signed.chainId),from:signed.from,to:signed.to,nonce:signed.nonce,
+				value:signed.value.toString(),data:signed.data,hash:signed.hash}
+			const matches = signed.hash.toLowerCase() === hash.toLowerCase() && hash.toLowerCase() === rec.hash.toLowerCase() &&
+				signed.chainId === BigInt(rec.chainId) && signed.from.toLowerCase() === rec.from.toLowerCase() &&
+				signed.to.toLowerCase() === rec.to.toLowerCase() && signed.nonce === rec.nonce && signed.value === BigInt(rec.value) &&
+				signed.data.toLowerCase() === rec.data.toLowerCase()
+			return {identity,matches}
+		} catch { return undefined }
+	}
+
+	private makeClObservation(rec: TxRecord, status: ClSettlementObservation['status'], reason: string, transaction: ClObservedTransactionIdentity | null): ClSettlementObservation {
+		const reservation = rec.clReservation!
+		const recordIdentity = this.clObservationRecordIdentity(rec)
+		transaction ??= this.signedClTransaction(rec,rec.hash)?.identity ?? {chainId:rec.chainId,from:rec.from,to:rec.to,nonce:rec.nonce,value:rec.value,data:rec.data,hash:rec.hash}
+		let indexes: number[] = [], keys: string[] = [], unavailable = false
+		if (reservation.childId && this.clAdmission) {
+			try {
+				const payees = this.clAdmission.childPayees(reservation)
+				indexes = payees.map((row) => row.index)
+				keys = payees.map((row) => row.eventKey)
+			} catch { unavailable = true }
+		} else unavailable = true
+		return {...recordIdentity,status,parent:{client:reservation.client,paymentKey:reservation.paymentKey,fingerprint:reservation.fingerprint},
+			child:reservation.childId ? {childId:reservation.childId,indexes} : null,transaction,rows:[],
+			disputedKeys:keys.length && status === 'evidence_conflict' ? keys : [],reason,
+			...(unavailable ? {keySetReason:'key_set_unavailable' as const} : {})}
+	}
+
+	private hasActiveClS5Fault(recordId: string): boolean {
+		if (!this.clLineGate) return false
+		return this.clLineGate.views(CL_PAYMENT_LINE).some((view) => view.reason === LINE_REASON_PAYMENT_EVIDENCE && view.recordId === recordId)
+	}
+
 	private async tick(): Promise<void> {
 		if (this.ticking) return
 		this.ticking = true
 		try {
+			// Protocol 49 minute rechecks run first, inside the same ticking guard; a failure is logged and never stops the tick (review O-3).
+			try { await this.runClLineRechecks(Date.now()) }
+			catch (error) { process.stderr.write(`[tx] CL line recheck: ${errorMessage(error)}\n`) }
 			for (const rec of [...this.records.values()]) {
-				if (rec.status !== 'sent') continue
+				const clRecord = this.isClCancellationCandidate(rec)
+				if (!clRecord && rec.status !== 'sent') continue
+				if (rec.clReservation && this.hasActiveClS5Fault(rec.id)) continue
+				const terminal = rec.status === 'cancelled' || rec.status === 'reverted' || rec.status === 'mined'
+				const stoppedTerminalClRecord = terminal && clRecord &&
+					typeof this.clStop?.admissionGeneration === 'function' && this.clStop.admissionGeneration() === null
+				const needsFeeSettlement = terminal && clRecord && (rec.feeWei === undefined || rec.feeSettled === false)
+				if (rec.status !== 'sent' && rec.status !== 'stuck' && !(rec.clHandoffComplete === false) && !stoppedTerminalClRecord && !needsFeeSettlement) continue
 				const ticket = rec.idempotencyKey ? this.clTicketForPayment(rec.client, rec.idempotencyKey) : undefined
-				const tracked = ticket ? this.withKeyLock(idempotencyScopeId(ticket.client, ticket.paymentKey), async () => {
+				const keyScope = rec.idempotencyKey && this.isClCancellationCandidate(rec)
+					? idempotencyScopeId(rec.client, rec.idempotencyKey) : ticket ? idempotencyScopeId(ticket.client, ticket.paymentKey) : undefined
+				const tracked = keyScope ? this.withKeyLock(keyScope, async () => {
 					const current = this.records.get(rec.id)
-					if (current?.status === 'sent') await this.track(current, ticket)
+					if (!current) return
+					if (current.clReservation && this.hasActiveClS5Fault(current.id)) return
+					const curTerminal = current.status === 'cancelled' || current.status === 'reverted' || current.status === 'mined'
+					const curStopped = curTerminal && this.isClCancellationCandidate(current) &&
+						typeof this.clStop?.admissionGeneration === 'function' && this.clStop.admissionGeneration() === null
+					const curNeedsFee = curTerminal && this.isClCancellationCandidate(current) && (current.feeWei === undefined || current.feeSettled === false)
+					if (current.status !== 'sent' && current.status !== 'stuck' && !(current.clHandoffComplete === false) && !curStopped && !curNeedsFee) return
+					await this.track(current, ticket)
 				}) : this.track(rec)
 				await tracked.catch((e: unknown) => {
+					if (rec.clReservation?.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','observation_read_failed',null))
 					process.stderr.write(`[tx] track ${rec.id}: ${errorMessage(e)}\n`)
 				})
 			}
@@ -1258,58 +2556,977 @@ export class TxManager {
 
 	private async track(rec: TxRecord, ticket?: ClTicket): Promise<void> {
 		const ctx = this.chains.get(rec.chainId)
-		if (!ctx) return
-		for (const h of rec.hashes) {
-			const r = await ctx.provider.getTransactionReceipt(h)
-			if (!r) continue
-			if (r.status !== 0 && r.status !== 1) continue
-			if (rec.clReservation && (r.hash.toLowerCase() !== h.toLowerCase() || r.from.toLowerCase() !== rec.from.toLowerCase() ||
-				r.to?.toLowerCase() !== rec.to.toLowerCase() || !Number.isSafeInteger(r.blockNumber))) continue
-			if (rec.clReservation && (r.status === 1 || rec.clReservation.childId)) {
-				// Keep the reservation until this exact canonical receipt is finalized.
-				const finalized = await ctx.provider.getBlock('finalized')
-				if (!finalized || r.blockNumber > finalized.number) return
-				const canonical = await ctx.provider.getBlock(r.blockNumber)
-				if (!canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash || !this.clAdmission || !this.clJournalTrusted) return
-				if (r.status === 0) this.clAdmission.recordChildReverted(rec.clReservation,rec.from,rec.nonce,h)
-				else if (rec.clReservation.childId) {
-					const payees = this.clAdmission.childPayees(rec.clReservation)
-					const logs = isGuardedClSettlement(rec.data) ? r.logs.filter((log) =>
-						!log.removed && log.transactionHash === h && log.blockNumber === r.blockNumber && log.blockHash === r.blockHash) : r.logs
-					const proven = clReceiptPaymentKeys(rec.to,rec.data,logs,new Map(payees.map((row) => [row.eventKey,row.beneficiary])))
-					const skipped = clReceiptSkippedKeys(rec.to,rec.data,logs)
-					this.clAdmission.recordChildPayments(rec.clReservation,rec.from,rec.nonce,h,proven ?? [],skipped,rec.data)
-					if (!proven?.length && !skipped.length) this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: h })
-				}
-				else if (clReceiptMatches(rec.to, rec.data, r.logs)) this.clAdmission.recordPaid(rec.clReservation, rec.from, rec.nonce, h)
-				else this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: h })
+		if (!ctx) {
+			if (rec.clReservation?.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','chain_unavailable',null))
+			return
+		}
+		// Before a waiting or conflict return on a candidate record, STUCK is checked as the S3 observer did.
+		const stuckIfCandidate = async (): Promise<void> => {
+			if (this.isClCancellationCandidate(rec)) await this.markStuckIfNonceTaken(ctx, rec)
+		}
+		if (this.isClCancellationCandidate(rec) && this.clStop &&
+			typeof this.clStop.admissionGeneration === 'function' && this.clStop.admissionGeneration() === null) {
+			if (rec.cancel) await this.recoverStoppedClCancellation(ctx, rec)
+			else await this.recoverStoppedClPayment(ctx, rec)
+			return
+		}
+		if (rec.status === 'cancelled' || rec.status === 'reverted' || rec.status === 'mined') {
+			// A CL payment that has been durably handed off is complete. Do not poll for a post-mined
+			// reorg or undo its nonce/idempotency result; the receipt was checked before handoff.
+			if (this.isClCancellationCandidate(rec) && rec.clHandoffComplete === true) {
+				await this.reconcileTerminalRecord(ctx, rec)
+				return
 			}
-			const fee = r.gasUsed * (r.gasPrice ?? 0n)
-			this.releaseCounted(rec)
-			this.addSpend(rec.chainId, rec.from, fee)
+			let terminalEvidence: TransactionReceipt | undefined
+			if (this.isClCancellationCandidate(rec)) {
+				if (rec.status === 'cancelled') {
+					let original: Transaction
+					try { original = Transaction.from(rec.raw) } catch { return }
+					if (original.hash?.toLowerCase() !== rec.hash.toLowerCase() || original.from?.toLowerCase() !== rec.from.toLowerCase() ||
+						original.chainId !== BigInt(rec.chainId) || original.nonce !== rec.nonce || original.to?.toLowerCase() !== rec.to.toLowerCase() ||
+						original.value !== BigInt(rec.value) || original.data.toLowerCase() !== rec.data.toLowerCase()) return
+					terminalEvidence = await this.verifyFinalizedClCancellation(ctx, rec) ?? undefined
+					if (!terminalEvidence) return
+				} else {
+					const observed = await this.observeClOriginalRead(ctx, rec)
+					if (observed.kind !== 'included' || !observed.receipt ||
+						(rec.status === 'mined' && observed.receipt.status !== 1) || (rec.status === 'reverted' && observed.receipt.status !== 0)) return
+					terminalEvidence = observed.receipt
+					if (rec.cancel && this.clStop && typeof this.clStop.reconcileEffects === 'function') {
+						const keys = [`tx:${rec.id}`, `cl-payment-replay:${rec.id}`, `cl-cancel-broadcast:${rec.id}:${rec.cancel.hash.toLowerCase()}`]
+						await this.clStop.reconcileEffects(keys, async () => observed)
+					}
+				}
+			}
+			await this.reconcileTerminalRecord(ctx, rec, terminalEvidence)
+			return
+		}
+		let signedRecord: {identity:ClObservedTransactionIdentity;matches:boolean}|undefined
+		if (rec.clReservation) {
+			signedRecord = this.signedClTransaction(rec,rec.hash)
+			if (!signedRecord?.matches) {
+				this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','transaction_mismatch',signedRecord?.identity ?? null))
+				this.audit.write({event:'cl.receipt.transaction_mismatch',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,hash:rec.hash,
+					chainId:signedRecord?.identity.chainId,from:signedRecord?.identity.from,to:signedRecord?.identity.to,nonce:signedRecord?.identity.nonce,value:signedRecord?.identity.value})
+				// A candidate returning here still holds its nonce: a taken nonce makes the record STUCK and raises the critical alarm.
+				await stuckIfCandidate()
+				return
+			}
+			if (!this.clJournalTrusted) {
+				this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','journal_untrusted',signedRecord!.identity))
+				this.audit.write({event:'cl.receipt.journal_untrusted',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,hash:rec.hash})
+				return
+			}
+			// Only a non-guarded parent without a child is bound through the legacy binding; a guarded one is handed off by reconcile.
+			if (!rec.clReservation.childId && !isGuardedClSettlement(rec.data) && (!this.clAdmission || !signedRecord ||
+				!this.clAdmission.legacyReceiptBinding(rec.clReservation,rec.from,rec.nonce,rec.hash,signedRecord.identity))) {
+				this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','legacy_durable_binding_mismatch',signedRecord?.identity ?? null))
+				this.audit.write({event:'cl.receipt.legacy_binding_mismatch',client:rec.client,paymentKey:rec.clReservation.paymentKey,hash:rec.hash,from:rec.from,nonce:rec.nonce})
+				return
+			}
+		}
+		let pendingProvenObservation: ClSettlementObservation | undefined
+		// A withdrawal batch candidate has no child row: it keeps the S3 observer. Every other record is read inline.
+		const withdrawCandidate = this.isClCancellationCandidate(rec) && !rec.clReservation
+		for (const h of (withdrawCandidate ? [rec.hash] : rec.hashes)) {
+			let r: TransactionReceipt | null
+			let signedCandidate: {identity:ClObservedTransactionIdentity;matches:boolean}|undefined
+			if (withdrawCandidate) {
+				const observed = await this.observeClOriginalRead(ctx, rec)
+				if (observed.kind === 'error') return
+				if (observed.kind === 'wait') {
+					await this.markStuckIfNonceTaken(ctx, rec)
+					return
+				}
+				if (observed.kind === 'conflict') {
+					await this.markStuckIfNonceTaken(ctx, rec)
+					return
+				}
+				if (observed.kind === 'none') continue
+				r = observed.receipt!
+			} else {
+				r = await ctx.provider.getTransactionReceipt(h)
+				if (!r) {
+					if (rec.clReservation?.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','receipt_unavailable',null))
+					await stuckIfCandidate()
+					continue
+				}
+				if (r.status !== 0 && r.status !== 1) {
+					if (rec.clReservation?.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','receipt_status_unavailable',null))
+					await stuckIfCandidate()
+					return
+				}
+				if (!receiptPassesChecks(rec, h, r)) {
+					if (rec.clReservation) {
+						await stuckIfCandidate()
+						this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','receipt_identity_mismatch',null))
+						this.audit.write({event:'cl.receipt.identity_mismatch',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,hash:h})
+						return
+					}
+					continue
+				}
+				signedCandidate = rec.clReservation ? this.signedClTransaction(rec,h) : undefined
+				if (rec.clReservation && !signedCandidate?.matches) {
+					await stuckIfCandidate()
+					this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','transaction_mismatch',signedCandidate?.identity ?? null))
+					this.audit.write({event:'cl.receipt.transaction_mismatch',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,hash:h,
+						chainId:signedCandidate?.identity.chainId,from:signedCandidate?.identity.from,to:signedCandidate?.identity.to,nonce:signedCandidate?.identity.nonce,value:signedCandidate?.identity.value})
+					return
+				}
+				if (signedCandidate && this.isClCancellationCandidate(rec)) {
+					// Non-blocking cross-check: a read failure or a missing method is ignored; only a present answer that disagrees with the signed raw is a conflict.
+					let onChain: { hash?: string | null; from?: string; to?: string | null; nonce?: number; data?: string } | null | undefined
+					try { onChain = typeof ctx.provider.getTransaction === 'function' ? await ctx.provider.getTransaction(h) : undefined }
+					catch { onChain = undefined }
+					const id = signedCandidate.identity
+					if (onChain && (onChain.hash?.toLowerCase() !== h.toLowerCase() || onChain.from?.toLowerCase() !== id.from.toLowerCase() ||
+						onChain.to?.toLowerCase() !== id.to.toLowerCase() || onChain.nonce !== id.nonce || onChain.data?.toLowerCase() !== id.data.toLowerCase())) {
+						await stuckIfCandidate()
+						this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','transaction_mismatch',id))
+						this.audit.write({event:'cl.receipt.transaction_mismatch',client:rec.client,paymentKey:rec.clReservation!.paymentKey,childId:rec.clReservation!.childId,hash:h,
+							chainId:id.chainId,from:id.from,to:id.to,nonce:id.nonce,value:id.value})
+						return
+					}
+				}
+			}
+			if (!r) continue
+			if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
+				const canonical = await ctx.provider.getBlock(r.blockNumber)
+				if (canonical === null || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) return
+			}
+			if (rec.clReservation) {
+				let canonical
+				try { canonical = await ctx.provider.getBlock(r.blockNumber) }
+				catch {
+					await stuckIfCandidate()
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','canonical_block_read_failed',null))
+					return
+				}
+				if (!canonical) {
+					await stuckIfCandidate()
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'waiting','canonical_block_unavailable',null))
+					return
+				}
+				if (!canonical || canonical.number !== r.blockNumber || canonical.hash !== r.blockHash) {
+					await stuckIfCandidate()
+						if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','canonical_block_mismatch',null))
+					this.audit.write({event:'cl.receipt.canonical_mismatch',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,
+						hash:h,receiptBlock:r.blockNumber,receiptBlockHash:r.blockHash,canonicalBlock:canonical.number,canonicalBlockHash:canonical.hash})
+					return
+				}
+				if (!this.clAdmission) {
+					if (rec.clReservation.childId) this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','admission_unavailable',null))
+					return
+				}
+				const guardedChild = Boolean(rec.clReservation.childId && signedCandidate && isGuardedClSettlement(signedCandidate.identity.data))
+				const guardedSigned = guardedChild ? signedCandidate : undefined
+				if (guardedChild && !this.clJournalTrusted) {
+					this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','journal_untrusted',guardedSigned!.identity))
+					this.audit.write({event:'cl.receipt.journal_untrusted',client:rec.client,paymentKey:rec.clReservation.paymentKey,childId:rec.clReservation.childId,hash:h})
+					return
+				}
+				if (r.status === 0) {
+					if (rec.clReservation.childId) {
+						try {
+							this.clAdmission.recordChildReverted(rec.clReservation,rec.from,rec.nonce,h)
+							this.emitClObservation(this.makeClObservation(rec,'reverted','receipt_reverted',guardedSigned?.identity ?? null))
+						} catch (error) {
+							const conflict = /does not match its durable child/i.test(errorMessage(error))
+							this.emitClObservation(this.makeClObservation(rec,conflict ? 'evidence_conflict' : 'commit_failed',conflict ? 'durable_child_conflict' : 'terminal_commit_failed',guardedSigned?.identity ?? null))
+							return
+						}
+					}
+				} else if (rec.clReservation.childId) {
+					if (isGuardedClSettlement(rec.data)) {
+						const outcome = this.clAdmission.recordChildReceiptOutcome(rec.clReservation,rec.from,rec.nonce,h,rec.to,rec.data,r.logs,
+							{hash:h,blockNumber:r.blockNumber,blockHash:r.blockHash},guardedSigned!.identity,this.clObservationRecordIdentity(rec))
+						if (outcome.status === 'proven' || outcome.status === 'classified') pendingProvenObservation = outcome
+						else this.emitClObservation(outcome)
+						const unproven = outcome.rows.filter((row) => row.result === 'UNPROVEN')
+						if (unproven.length || outcome.status === 'evidence_conflict' || outcome.status === 'commit_failed') this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,
+							rows:unproven.map((row) => ({eventKey:row.eventKey,result:row.result,reason:row.result === 'UNPROVEN' ? row.reason : 'field_mismatch'})),reason:outcome.reason ?? outcome.keySetReason,
+							conflicts:outcome.conflicts})
+						if (outcome.status === 'commit_failed' || outcome.status === 'evidence_conflict') return
+					} else {
+						let payees: ReturnType<ClAdmission['childPayees']>
+						try { payees = this.clAdmission.childPayees(rec.clReservation) }
+						catch {
+							const unavailable = this.makeClObservation(rec,'evidence_conflict','key_set_unavailable',this.signedClTransaction(rec,h)?.identity ?? null)
+							this.emitClObservation(unavailable)
+							this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:'key_set_unavailable'})
+							return
+						}
+						const proven = clReceiptPaymentKeys(rec.to,rec.data,r.logs,new Map(payees.map((row) => [row.eventKey,row.beneficiary])))
+						const skipped = clReceiptSkippedKeys(rec.to,rec.data,r.logs)
+						const signed = this.signedClTransaction(rec,h)
+						const observedTransaction = signed?.identity ?? {chainId:rec.chainId,from:rec.from,to:rec.to,nonce:rec.nonce,value:rec.value,data:rec.data,hash:h}
+						let classifications: ReturnType<ClAdmission['recordChildPayments']>
+						try { classifications = this.clAdmission.recordChildPayments(rec.clReservation,rec.from,rec.nonce,h,proven ?? [],skipped,rec.data,observedTransaction) }
+						catch (error) {
+							const conflict = /does not match|binding unavailable|evidence does not belong/i.test(errorMessage(error))
+							const reason = conflict ? 'durable_child_conflict' as const : 'commit_failed' as const
+							const rows = payees.map((row) => ({eventKey:row.eventKey,result:'UNPROVEN' as const,source:'unproven' as const,reason}))
+							const observation: ClSettlementObservation = {...this.clObservationRecordIdentity(rec),status:conflict ? 'evidence_conflict' : 'commit_failed',
+								parent:{client:rec.clReservation.client,paymentKey:rec.clReservation.paymentKey,fingerprint:rec.clReservation.fingerprint},
+								child:{childId:rec.clReservation.childId,indexes:payees.map((row) => row.index)},transaction:observedTransaction,
+								rows,disputedKeys:payees.map((row) => row.eventKey),reason:conflict ? 'durable_child_conflict' : 'row_commit_failed'}
+							this.emitClObservation(observation)
+							this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,rows,reason:observation.reason})
+							return
+						}
+						const unproven = classifications.filter((row) => row.result === 'UNPROVEN')
+						const observation: ClSettlementObservation = {...this.clObservationRecordIdentity(rec),status:unproven.length || !classifications.length ? 'evidence_conflict' : classifications.every((row) => row.result === 'PAID') ? 'proven' : 'classified',
+							parent:{client:rec.clReservation.client,paymentKey:rec.clReservation.paymentKey,fingerprint:rec.clReservation.fingerprint},
+							child:{childId:rec.clReservation.childId,indexes:payees.map((row) => row.index)},transaction:observedTransaction,
+							rows:classifications,disputedKeys:unproven.map((row) => row.eventKey),
+							...(!classifications.length ? {keySetReason:'key_set_unavailable' as const,reason:'key_set_unavailable'} : {})}
+						if (observation.status === 'proven' || observation.status === 'classified') pendingProvenObservation = observation
+						else this.emitClObservation(observation)
+						if (unproven.length || !classifications.length) {
+							this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,
+								rows:unproven.map((row) => ({eventKey:row.eventKey,reason:row.result === 'UNPROVEN' ? row.reason : 'field_mismatch'})),reason:classifications.length ? undefined : 'key_set_unavailable'})
+							return
+						}
+					}
+				}
+			}
+			if (!this.isClCancellationCandidate(rec)) {
+				// Other lines keep 439da056 accounting in S4's order: the terminal is saved first, then the reservation is released and the observed fee is booked.
+				const fee = r.gasUsed * (r.gasPrice ?? 0n)
+				const previous = this.records.get(rec.id)
+				const updated: TxRecord = { ...rec, hash: h, status: r.status === 1 ? 'mined' : 'reverted',
+					blockNumber: r.blockNumber, gasUsed: r.gasUsed.toString(), feeWei: fee.toString(), budgetWei: fee.toString(),
+					updatedAt: new Date().toISOString(), clHandoffComplete: true }
+				try { this.save(updated,false) }
+				catch (error) {
+					if (!rec.clReservation) throw error
+					const base = pendingProvenObservation ?? this.makeClObservation(rec,'commit_failed','journal_commit_failed',signedCandidate?.identity ?? null)
+					this.emitClObservation({...base,status:'commit_failed',reason:'journal_commit_failed'})
+					this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:'journal_commit_failed',rows:base.rows})
+					return
+				}
+				this.releaseCounted(rec)
+				this.addSpend(rec.chainId, rec.from, fee)
+				this.state(rec.chainId, rec.from).inflight.delete(rec.id)
+				this.refreshUnpriced(rec.chainId, rec.from)
+				if (this.terminalPublicationDue(previous, updated)) this.notifyTerminal(updated)
+				if (pendingProvenObservation) this.emitClObservation(pendingProvenObservation)
+				this.audit.write({ event: `tx.${updated.status}`, client: rec.client, array: rec.array, chainId: rec.chainId,
+					from: rec.from, hash: h, nonce: rec.nonce, gasUsed: updated.gasUsed, blockNumber: r.blockNumber })
+				return
+			}
+			const actualFee = r.gasPrice === null || r.gasPrice === undefined ? undefined : r.gasUsed * r.gasPrice
+			const feeSettled = actualFee !== undefined
+			const originalHold = journalBudgetReservations({ ...rec, cancel: undefined }).filter((entry) => entry.day === journalDay(rec.budgetDay, rec.createdAt.slice(0, 10)))
+			const originalDay = journalDay(rec.budgetDay, rec.createdAt.slice(0, 10))
 			const updated: TxRecord = {
-				...rec,
-				hash: h,
-				status: r.status === 1 ? 'mined' : 'reverted',
-				blockNumber: r.blockNumber,
-				gasUsed: r.gasUsed.toString(),
-				feeWei: fee.toString(),
-				budgetWei: fee.toString(),
+					...rec, hash: h, status: r.status === 1 ? 'mined' : 'reverted', blockNumber: r.blockNumber,
+				gasUsed: r.gasUsed.toString(), feeWei: actualFee?.toString(), feeSettled,
+				budgetWei: feeSettled ? actualFee!.toString() : (originalHold.every((entry) => typeof entry.amount === 'bigint') ? originalHold.reduce((sum, entry) => sum + (entry.amount as bigint), 0n).toString() : rec.budgetWei),
+				budgetDay: feeSettled ? originalDay : rec.budgetDay,
+				dailyBudgetWei: rec.dailyBudgetWei,
+				cancel: rec.cancel ? { ...rec.cancel, budgetWei: feeSettled ? '0' : rec.cancel.budgetWei } : undefined,
+				// A guarded parent without a child is not handed off here; reconcile completes its handoff. Other records hand off once their rows are saved.
+				clHandoffComplete: !rec.clReservation || (!(!rec.clReservation.childId && isGuardedClSettlement(rec.data)) && (r.status === 1 || Boolean(rec.clReservation.childId))),
 				updatedAt: new Date().toISOString(),
 			}
-			this.state(rec.chainId, rec.from).inflight.delete(rec.id)
-			this.save(updated)
+			const recordIdentity = rec.clReservation ? this.clObservationRecordIdentity(rec) : undefined
+			const previous = this.records.get(rec.id)
+			try { this.save(updated,false) }
+			catch (error) {
+				if (!rec.clReservation) throw error
+				const base = pendingProvenObservation ?? this.makeClObservation(rec,'commit_failed','journal_commit_failed',signedCandidate?.identity ?? null)
+				const failed: ClSettlementObservation = {...base,status:'commit_failed',reason:'journal_commit_failed'}
+				this.emitClObservation(failed)
+				this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:'journal_commit_failed',rows:failed.rows})
+				return
+			}
+			if (feeSettled) this.settleBudget(rec, updated, actualFee!, originalDay)
 			this.refreshUnpriced(rec.chainId, rec.from)
 			this.audit.write({ event: `tx.${updated.status}`, client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, hash: h, nonce: rec.nonce, gasUsed: updated.gasUsed, blockNumber: r.blockNumber })
+			await this.reconcileTerminalRecord(ctx, updated, r, { previous, pendingObservation: pendingProvenObservation, recordIdentity })
+			if (rec.cancel && this.clStop && this.isClCancellationCandidate(rec) && typeof this.clStop.reconcileEffects === 'function') {
+				const keys = [`tx:${rec.id}`, `cl-payment-replay:${rec.id}`, `cl-cancel-broadcast:${rec.id}:${rec.cancel.hash.toLowerCase()}`]
+				await this.clStop.reconcileEffects(keys, async () => ({ kind: 'finalized' as const, hash: h, receipt: r }))
+			}
+			return
+		}
+		if (rec.cancel && this.clStop && this.isClCancellationCandidate(rec) &&
+			typeof this.clStop.admissionGeneration === 'function' && this.clStop.admissionGeneration() === null) {
+			if (await this.recoverStoppedClCancellation(ctx, rec)) return
+		}
+		if (rec.status === 'stuck' && this.isClCancellationCandidate(rec)) {
+			// The approved CL STUCK quarantine is read-only and keeps the nonce occupied.
+			if (rec.cancel && this.clStop) await this.clStop.withWork(clTxScope(rec), (work) => this.trackClCancellation(ctx, rec, work, ticket))
+			else await this.markStuckIfNonceTaken(ctx, rec)
+			return
+		}
+		if (rec.status === 'stuck') {
+			// Keep a legacy non-CL STUCK marker intact while retaining its generic same-raw replay path.
+			await this.trackAfterReceipt(ctx, rec, undefined, ticket)
+			return
+		}
+		if (rec.clReservation?.childId && typeof this.clAdmission?.hasUnresolvedChildEvidence === 'function' &&
+			this.clAdmission.hasUnresolvedChildEvidence(rec.clReservation,rec.hash)) {
+			// A durable row dispute is an obligation to observe only. A later missing receipt cannot authorize cancellation or replay.
+			return
+		}
+		if (this.isClCancellationCandidate(rec)) {
+			if (this.clStop) await this.clStop.withWork(clTxScope(rec), (work) => this.trackClCancellation(ctx, rec, work, ticket))
 			return
 		}
 		if (this.clStop) await this.clStop.withWork(clTxScope(rec), (work) => this.trackAfterReceipt(ctx, rec, work, ticket))
 		else await this.trackAfterReceipt(ctx, rec, undefined, ticket)
 	}
 
+	private isClCancellationCandidate(rec: TxRecord): boolean {
+		// A durable S3 intent remains under its original CL lifecycle even if a live feature gate changes after signing.
+		return isClWithdrawBatchCall(rec.chainId, rec.to, rec.data) ||
+			(isGuardedClSettlement(rec.data) && rec.clReservation !== undefined)
+	}
+
+	private signedClCancellation(rec: TxRecord): Transaction | null {
+		if (!rec.cancel) return null
+		try {
+			const signed = Transaction.from(rec.cancel.raw)
+			if (signed.hash?.toLowerCase() !== rec.cancel.hash.toLowerCase() || signed.from?.toLowerCase() !== rec.from.toLowerCase() ||
+				signed.to?.toLowerCase() !== rec.from.toLowerCase() || signed.chainId !== BigInt(rec.chainId) || signed.nonce !== rec.nonce ||
+				signed.value !== 0n || signed.data !== '0x' || signed.gasLimit !== BigInt(rec.cancel.gasLimit) || signed.type !== rec.cancel.type ||
+				(signed.type === 2 && (signed.maxFeePerGas !== BigInt(rec.cancel.maxFeePerGas ?? '0') ||
+					signed.maxPriorityFeePerGas !== BigInt(rec.cancel.maxPriorityFeePerGas ?? '0'))) ||
+				(signed.type === 0 && signed.gasPrice !== BigInt(rec.cancel.gasPrice ?? '0'))) return null
+			return signed
+		} catch { return null }
+	}
+
+	private async verifyFinalizedClCancellation(ctx: ChainCtx, rec: TxRecord): Promise<TransactionReceipt | null> {
+		const signed = this.signedClCancellation(rec)
+		if (!rec.cancel || !signed) return null
+		let receipt: TransactionReceipt | null
+		try { receipt = await ctx.provider.getTransactionReceipt(rec.cancel.hash) } catch { return null }
+		if (!receipt || receipt.hash.toLowerCase() !== signed.hash!.toLowerCase() || receipt.from.toLowerCase() !== signed.from!.toLowerCase() ||
+			receipt.to?.toLowerCase() !== signed.to!.toLowerCase() || receipt.status !== 1 || !Number.isSafeInteger(receipt.blockNumber) ||
+			!/^0x[0-9a-f]{64}$/i.test(receipt.blockHash)) return null
+		try {
+			const [tx, finalized, canonical] = await Promise.all([
+				ctx.provider.getTransaction(rec.cancel.hash), ctx.provider.getBlock('finalized'), ctx.provider.getBlock(receipt.blockNumber),
+			])
+			if (tx && (tx.hash.toLowerCase() !== signed.hash!.toLowerCase() || tx.from.toLowerCase() !== signed.from!.toLowerCase() ||
+				tx.chainId !== signed.chainId || tx.nonce !== signed.nonce || tx.to?.toLowerCase() !== signed.to!.toLowerCase() ||
+				tx.value !== 0n || tx.data !== '0x' || tx.gasLimit !== signed.gasLimit || tx.type !== signed.type ||
+				(signed.type === 2 && (tx.maxFeePerGas !== signed.maxFeePerGas || tx.maxPriorityFeePerGas !== signed.maxPriorityFeePerGas)) ||
+				(signed.type === 0 && tx.gasPrice !== signed.gasPrice))) return null
+			if (!finalized || receipt.blockNumber > finalized.number || canonical?.number !== receipt.blockNumber ||
+				typeof canonical.hash !== 'string' || canonical.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return null
+			return receipt
+		} catch { return null }
+	}
+
+	private async recoverStoppedClPayment(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
+		if (!this.clStop || !this.isClCancellationCandidate(rec)) return false
+		const observed = await this.observeClOriginalRead(ctx, rec)
+		if (observed.kind !== 'included' || !observed.receipt) return false
+		const terminalStatus = observed.receipt.status === 1 ? 'mined' : 'reverted'
+		if (TERMINAL_TX_STATUSES.has(rec.status) && rec.status !== terminalStatus) return false
+		const result = await this.clStop.reconcileEffects([`tx:${rec.id}`, `cl-payment-replay:${rec.id}`], async () => observed)
+		if (result.kind === 'unknown') return false
+		if (rec.status === terminalStatus) await this.reconcileTerminalRecord(ctx, rec, observed.receipt)
+		else await this.finishObservedClOriginal(ctx, rec, observed.receipt)
+		return true
+	}
+
+	private async recoverStoppedClCancellation(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
+		if (!this.clJournalTrusted || !this.clStop || !this.isClCancellationCandidate(rec)) return false
+		const current = this.records.get(rec.id) ?? rec
+		if (!current.cancel || !this.signedClCancellation(current)) return false
+		const keys = [
+			`tx:${rec.id}`,
+			`cl-payment-replay:${rec.id}`,
+			`cl-cancel-sign:${rec.id}`,
+			`cl-cancel-broadcast:${rec.id}:${current.cancel.hash.toLowerCase()}`,
+		]
+		// Prefer the original payment if its exact signed transaction is now included. The
+		// same validated receipt is used both to reconcile old STOP intents and finish SQLite.
+		const original = await this.observeClOriginalRead(ctx, current)
+		if (original.kind === 'included' && original.receipt) {
+			const terminalStatus = original.receipt.status === 1 ? 'mined' : 'reverted'
+			if (TERMINAL_TX_STATUSES.has(current.status) && current.status !== terminalStatus) return false
+			const result = await this.clStop.reconcileEffects(keys, async () => original)
+			if (result.kind === 'unknown') return false
+			if (current.status === terminalStatus) await this.reconcileTerminalRecord(ctx, current, original.receipt)
+			else await this.finishObservedClOriginal(ctx, current, original.receipt)
+			return true
+		}
+		if (original.kind === 'error' || original.kind === 'conflict' || original.kind === 'wait') return false
+		if (TERMINAL_TX_STATUSES.has(current.status) && current.status !== 'cancelled') return false
+		const receipt = await this.verifyFinalizedClCancellation(ctx, current)
+		if (!receipt) return false
+		const evidence = { kind: 'cancelled' as const, receipt }
+		const result = await this.clStop.reconcileEffects(keys, async () => evidence)
+		if (result.kind === 'unknown') return false
+		if (current.status === 'cancelled') await this.reconcileTerminalRecord(ctx, current, receipt)
+		else await this.finishClCancellation(current, receipt)
+		return true
+	}
+
+	private async finishObservedClOriginal(ctx: ChainCtx, rec: TxRecord, receipt: TransactionReceipt): Promise<void> {
+		const current = this.records.get(rec.id) ?? rec
+		const expectedStatus = receipt.status === 1 ? 'mined' : 'reverted'
+		if (current.status === 'cancelled') return
+		if (current.status === 'mined' || current.status === 'reverted') {
+			if (current.status !== expectedStatus) return
+			await this.reconcileTerminalRecord(ctx, current, receipt)
+			return
+		}
+		const recordIdentity = current.clReservation ? this.clObservationRecordIdentity(current) : undefined
+		const previous = this.records.get(current.id)
+		const actualFee = receipt.gasPrice === null || receipt.gasPrice === undefined ? undefined : receipt.gasUsed * receipt.gasPrice
+		const originalHold = journalBudgetReservations({ ...current, cancel: undefined }).filter((entry) => entry.day === journalDay(current.budgetDay, current.createdAt.slice(0, 10)))
+		const originalDay = journalDay(current.budgetDay, current.createdAt.slice(0, 10))
+		const feeSettled = actualFee !== undefined
+		const updated: TxRecord = {
+			...current, hash: current.hash, status: expectedStatus, blockNumber: receipt.blockNumber,
+			gasUsed: receipt.gasUsed.toString(), feeWei: actualFee?.toString(), feeSettled,
+			budgetWei: feeSettled ? actualFee!.toString() : (originalHold.every((entry) => typeof entry.amount === 'bigint') ? originalHold.reduce((sum, entry) => sum + (entry.amount as bigint), 0n).toString() : current.budgetWei),
+			budgetDay: feeSettled ? originalDay : current.budgetDay, dailyBudgetWei: current.dailyBudgetWei,
+			cancel: current.cancel ? { ...current.cancel, budgetWei: feeSettled ? '0' : current.cancel.budgetWei } : undefined,
+			clHandoffComplete: current.clReservation ? false : true, updatedAt: new Date().toISOString(),
+		}
+		try {
+			this.save(updated, false)
+		} catch (error) {
+			if (!current.clReservation) throw error
+			const base = this.makeClObservation(current, 'commit_failed', 'journal_commit_failed', this.signedClTransaction(current, current.hash)?.identity ?? null)
+			const failed: ClSettlementObservation = { ...base, status: 'commit_failed', reason: 'journal_commit_failed' }
+			this.emitClObservation(failed)
+			this.audit.write({ event: 'cl.receipt.payment_unproven', client: current.client, hash: current.hash, reason: 'journal_commit_failed', rows: failed.rows })
+			throw error
+		}
+		if (feeSettled && current.feeSettled !== true) this.settleBudget(current, updated, actualFee!, originalDay)
+		this.refreshUnpriced(current.chainId, current.from)
+		await this.reconcileTerminalRecord(ctx, updated, receipt, { previous, recordIdentity })
+		this.audit.write({ event: `tx.${updated.status}`, client: current.client, array: current.array, chainId: current.chainId, from: current.from, hash: current.hash, nonce: current.nonce, gasUsed: updated.gasUsed, blockNumber: receipt.blockNumber })
+	}
+
+	private async trackClCancellation(ctx: ChainCtx, rec: TxRecord, work?: ScopeWork, ticket?: ClTicket): Promise<void> {
+		if (!work || !this.keyring.unlocked || !this.clJournalTrusted) return
+		if (rec.clReservation && (!this.clAdmission || !isGuardedClSettlement(rec.data))) return
+		if (this.records.get(rec.id) !== rec) return
+		this.verifyPreviousTransaction(rec)
+		const included = await this.observeClOriginalRead(ctx, rec)
+		if (included.kind === 'included' && included.receipt) {
+			await this.finishObservedClOriginal(ctx, rec, included.receipt)
+			return
+		}
+
+		if (rec.cancel) {
+			let cancelTx: Transaction
+			try { cancelTx = Transaction.from(rec.cancel.raw) }
+			catch { this.alerter.send('critical', `cl-cancel-journal:${rec.id}`, 'CL cancellation journal raw is invalid; the signed record remains reserved'); return }
+			if (cancelTx.hash !== rec.cancel.hash || cancelTx.from !== getAddress(rec.from) || cancelTx.to !== getAddress(rec.from) ||
+				cancelTx.value !== 0n || cancelTx.data !== '0x' || cancelTx.nonce !== rec.nonce || cancelTx.chainId !== BigInt(rec.chainId)) {
+				this.alerter.send('critical', `cl-cancel-journal:${rec.id}`, 'CL cancellation does not match its wallet, nonce, or zero-value self-transfer; the record remains reserved')
+				return
+			}
+			const original = await this.observeClOriginalRead(ctx, rec)
+			if (original.kind === 'included' && original.receipt) {
+				await this.finishObservedClOriginal(ctx, rec, original.receipt)
+				return
+			}
+			if (original.kind !== 'none') return
+			let cancellationReceipt: TransactionReceipt | null
+			try { cancellationReceipt = await ctx.provider.getTransactionReceipt(rec.cancel.hash) }
+			catch (error) {
+				this.audit.write({ event: 'tx.cl_cancel.observe_wait', client: rec.client, id: rec.id, reason: errorMessage(error) })
+				return
+			}
+			if (cancellationReceipt) {
+				const finalizedCancellation = await this.verifyFinalizedClCancellation(ctx, rec)
+				if (finalizedCancellation) await this.finishClCancellation(rec, finalizedCancellation)
+				else await this.markStuckIfNonceTaken(ctx, rec)
+				return
+			}
+			if (await this.markStuckIfNonceTaken(ctx, rec) || rec.status === 'stuck') return
+			if (Date.now() - rec.cancel.lastSentAt < ctx.cfg.resendAfterMs) return
+			await this.checkClStop(rec)
+			this.requireWalletOwner(rec.array, rec.from, true)
+			const replay = { ...rec, cancel: { ...rec.cancel, lastSentAt: Date.now() }, updatedAt: new Date().toISOString() }
+			this.save(replay)
+			await this.broadcastClCancel(ctx, replay, work)
+			return
+		}
+
+		const age = Date.now() - Date.parse(rec.createdAt)
+		if (!Number.isFinite(age)) return
+		const originalReceipt = await this.ownReceipt(ctx, rec)
+		if (originalReceipt === 'error' || originalReceipt === 'settles') return
+		if (originalReceipt === 'mismatch') {
+			await this.markStuckIfNonceTaken(ctx, rec)
+			return
+		}
+		if (originalReceipt === 'wait') {
+			// An explicitly observed but not-yet-finalized original waits by itself. Still inspect
+			// finalized nonce independently; if it moved, preserve the CL STUCK quarantine.
+			await this.markStuckIfNonceTaken(ctx, rec)
+			return
+		}
+		if (await this.markStuckIfNonceTaken(ctx, rec)) return
+		if (age < 60_000 && rec.firstBroadcastRejected !== true) {
+			// Line gate (protocol 49): a held line does not replay the original raw.
+			if (this.clLineDenies('broadcast', rec)) return
+			if (Date.now() - rec.lastSentAt < ctx.cfg.resendAfterMs) return
+			await this.checkClStop(rec)
+			if (rec.clReservation) this.clAdmission!.recordSigned(rec.clReservation, rec.from, rec.nonce, rec.hash)
+			const replay = { ...rec, lastSentAt: Date.now(), updatedAt: new Date().toISOString() }
+			this.save(replay)
+			try {
+				await work.effect('cl-payment-replay:' + rec.id, async () => {
+					try { await ctx.provider.broadcastTransaction(rec.raw) }
+					catch (error) { if (!rpcText(error).includes('already known')) throw error }
+				})
+			} catch (error) {
+				this.audit.write({ event: 'tx.cl_payment.replay_wait', client: rec.client, nonce: rec.nonce, id: rec.id, reason: errorMessage(error) })
+			}
+			return
+		}
+		// Line gate (protocol 49, hold_record): a held line signs no second transaction (the S3 replacement) and changes no wallet.
+		if (this.clLineDenies('replace', rec)) return
+		await this.checkClStop(rec)
+		if (ticket && [...ticket.attempts.values()].some((state) => state === 'open' || state === 'signing')) return
+		const fee = await this.fees(ctx)
+		const gasLimit = 21_000n
+		const oldPrice = rec.type === 2 ? BigInt(rec.maxFeePerGas ?? '0') : BigInt(rec.gasPrice ?? '0')
+		const market = fee.maxFeePerGas ?? fee.gasPrice ?? 0n
+		let maxFee: bigint | undefined
+		let priority: bigint | undefined
+		let gasPrice: bigint | undefined
+		if (rec.type === 2) {
+			maxFee = market > cappedBump(oldPrice) ? market : cappedBump(oldPrice)
+			const oldPriority = BigInt(rec.maxPriorityFeePerGas ?? '0')
+			priority = fee.maxPriorityFeePerGas !== undefined && fee.maxPriorityFeePerGas > cappedBump(oldPriority)
+				? fee.maxPriorityFeePerGas : cappedBump(oldPriority)
+			if (priority > maxFee) maxFee = priority
+		} else {
+			const oldGas = BigInt(rec.gasPrice ?? '0')
+			gasPrice = market > cappedBump(oldGas) ? market : cappedBump(oldGas)
+		}
+		const unitPrice = maxFee ?? gasPrice ?? 0n
+		if (unitPrice <= 0n) {
+			this.alerter.send('warn', `cl-cancel-fee:${rec.id}`, 'CL cancellation waits because no usable gas price is available')
+			return
+		}
+		const reserveCost = gasLimit * unitPrice
+		let balance: bigint
+		try { balance = await ctx.provider.getBalance(rec.from) }
+		catch (error) { throw new SignerError(ErrorCode.UPSTREAM, `CL cancellation balance read failed: ${errorMessage(error)}`) }
+		try { this.balanceObserver?.(rec.chainId, rec.from, balance) } catch { /* observation must not change the existing balance gate */ }
+		if (balance < reserveCost) {
+			const reason = `CL cancellation cannot cover worst-case gas ${reserveCost}`
+			this.alerter.send('warn', `gas-skip:${rec.from}`, reason)
+			return
+		}
+		const originalHold = this.clOriginalBudgetHolds.get(rec.id)
+		const cancellationDay = utcDay()
+		const dailyBudget = this.dailyBudgetFor(rec)
+		let additional = 0n
+		if (dailyBudget === undefined) {
+			this.alerter.send('warn', `cl-cancel-budget:${rec.id}`, 'CL cancellation waits because the applicable daily-budget configuration is unknown')
+			return
+		}
+		if (dailyBudget !== null) {
+			const originalToday = originalHold?.day === cancellationDay ? originalHold.wei : 0n
+			additional = reserveCost > originalToday ? reserveCost - originalToday : 0n
+			if (!this.tryReserve(rec.chainId, rec.from, additional, dailyBudget, cancellationDay)) {
+				this.audit.write({ event: 'tx.cl_cancel.budget', client: rec.client, from: rec.from, nonce: rec.nonce, id: rec.id })
+				this.alerter.send('warn', `cl-cancel-budget:${rec.id}`, `CL cancellation waits because the daily gas budget is reached for ${rec.from}`)
+				return
+			}
+		}
+		const tx = Transaction.from({
+			type: rec.type, chainId: rec.chainId, nonce: rec.nonce, to: rec.from, data: '0x', value: 0n, gasLimit,
+			...(rec.type === 2 ? { maxFeePerGas: maxFee!, maxPriorityFeePerGas: priority! } : { gasPrice: gasPrice! }),
+		})
+		let durableWriteAttempted = false
+		let persisted = false
+		let signed: TxRecord
+		try {
+			await this.checkClStop(rec)
+			const result = await work.effect('cl-cancel-sign:' + rec.id, async () => {
+				try {
+					this.requireWalletOwner(rec.array, rec.from, true)
+					await this.checkClStop(rec)
+				} catch (error) {
+					// This scope effect has not signed or broadcast; a STOP refusal is a completed, safe wait.
+					return { kind: 'wait' as const, error }
+				}
+				let raw: string
+				let hash: string
+				try {
+					raw = this.walletSigning ? this.walletSigning(rec.array, rec.from, () => this.keyring.signTransaction(rec.from, tx)) : this.keyring.signTransaction(rec.from, tx)
+					hash = Transaction.from(raw).hash!
+				} catch (error) {
+					return { kind: 'wait' as const, error }
+				}
+				const cancel: CancelRecord = {
+					hash, raw, createdAt: new Date().toISOString(), lastSentAt: Date.now(), gasLimit: gasLimit.toString(), type: rec.type,
+					gasPrice: gasPrice?.toString(), maxFeePerGas: maxFee?.toString(), maxPriorityFeePerGas: priority?.toString(),
+					budgetWei: dailyBudget !== null ? additional.toString() : '0',
+					budgetDay: dailyBudget !== null ? cancellationDay : undefined,
+				}
+				const updated = { ...rec, cancel, updatedAt: new Date().toISOString() }
+				durableWriteAttempted = true
+				this.save(updated)
+				persisted = true
+				return { kind: 'signed' as const, record: updated }
+			}, () => true)
+			if (result.kind === 'wait') throw result.error
+			signed = result.record
+		} catch (error) {
+			if (!durableWriteAttempted && !persisted && additional > 0n) this.releaseSpend(rec.chainId, rec.from, additional, cancellationDay)
+			throw error
+		}
+		await this.notifyPostSign(rec.client, rec.from, rec.skipPostSignCheck === true)
+		await this.broadcastClCancel(ctx, signed, work)
+	}
+
+	private async broadcastClCancel(ctx: ChainCtx, rec: TxRecord, work: ScopeWork): Promise<void> {
+		if (!rec.cancel) return
+		// Line gate (protocol 49): a held line does not broadcast the journaled cancellation; it is kept and not counted.
+		if (this.clLineDenies('broadcast', rec)) return
+		const cancel = Transaction.from(rec.cancel.raw)
+		if (cancel.hash !== rec.cancel.hash || cancel.from !== getAddress(rec.from) || cancel.to !== getAddress(rec.from) ||
+			cancel.value !== 0n || cancel.data !== '0x' || cancel.nonce !== rec.nonce || cancel.chainId !== BigInt(rec.chainId)) {
+			this.alerter.send('critical', `cl-cancel-journal:${rec.id}`, 'CL cancellation raw no longer matches its signed wallet, nonce, or zero-value self-transfer')
+			return
+		}
+		this.requireWalletOwner(rec.array, rec.from, true)
+		await this.checkClStop(rec)
+		const attempt = (rec.cancel.broadcastAttempts ?? 0) + 1
+		const attemptRecord: TxRecord = { ...rec, cancel: { ...rec.cancel, broadcastAttempts: attempt, lastSentAt: Date.now(), broadcastOutcome: 'unknown' }, updatedAt: new Date().toISOString() }
+		this.save(attemptRecord)
+		let outcome: NonNullable<CancelRecord['broadcastOutcome']> = 'unknown'
+		try {
+			const result = await work.effect(`cl-cancel-broadcast:${rec.id}:${rec.cancel.hash.toLowerCase()}`, async () => {
+				this.requireWalletOwner(rec.array, rec.from, true)
+				await this.checkClStop(rec)
+				try {
+					await ctx.provider.broadcastTransaction(rec.cancel!.raw)
+					return { kind: 'accepted' as const }
+				} catch (error) {
+					if (rpcText(error).includes('already known')) return { kind: 'accepted' as const }
+					if (isDefiniteReject(error)) {
+						try {
+							const [seen, pending] = await Promise.all([
+								ctx.provider.getTransaction(rec.cancel!.hash),
+								ctx.provider.getTransactionCount(rec.from, 'pending'),
+							])
+							if (!seen && pending <= rec.nonce) return { kind: 'rejected' as const }
+						} catch { /* absence is not established; preserve the unresolved intent */ }
+					}
+					throw error
+				}
+			}, () => true, true)
+			// The stable key and raw hash bind this outcome to one replay-safe transaction effect.
+			outcome = result.kind
+		} catch (error) {
+			this.audit.write({ event: 'tx.cl_cancel.wait', client: rec.client, nonce: rec.nonce, id: rec.id, reason: errorMessage(error) })
+		}
+		const current = this.records.get(rec.id) ?? attemptRecord
+		this.save({ ...current, cancel: { ...current.cancel!, broadcastOutcome: outcome }, updatedAt: new Date().toISOString() })
+	}
+
+	private async finishClCancellation(rec: TxRecord, receipt: TransactionReceipt): Promise<void> {
+		const current = this.records.get(rec.id) ?? rec
+		if (!current.cancel) return
+		if (current.status === 'cancelled') {
+			await this.reconcileTerminalRecord(this.chain(current.chainId), current, receipt)
+			return
+		}
+		const previous = this.records.get(current.id)
+		const actualFee = receipt.gasPrice === null || receipt.gasPrice === undefined ? undefined : receipt.gasUsed * receipt.gasPrice
+		const cancelDay = journalDay(current.cancel.budgetDay, current.cancel.createdAt.slice(0, 10))
+		const originalEntries = journalBudgetReservations({ ...current, cancel: undefined })
+		const originalKnown = originalEntries.every((entry) => typeof entry.amount === 'bigint')
+		const feeSettled = actualFee !== undefined
+		const updated: TxRecord = {
+			...current, status: 'cancelled', blockNumber: undefined, gasUsed: receipt.gasUsed.toString(), feeWei: actualFee?.toString(), feeSettled,
+			budgetWei: feeSettled ? actualFee!.toString() : (originalKnown ? originalEntries.reduce((sum, entry) => sum + (entry.amount as bigint), 0n).toString() : current.budgetWei),
+			budgetDay: feeSettled ? cancelDay : current.budgetDay,
+			dailyBudgetWei: current.dailyBudgetWei,
+			cancel: { ...current.cancel, budgetWei: feeSettled ? '0' : current.cancel.budgetWei, budgetDay: cancelDay, feeWei: actualFee?.toString() },
+			clHandoffComplete: current.clReservation ? false : true, updatedAt: new Date().toISOString(),
+		}
+		try {
+			this.save(updated, false)
+		} catch (error) {
+			if (!current.clReservation) throw error
+			const base = this.makeClObservation(current, 'commit_failed', 'journal_commit_failed', this.signedClTransaction(current, current.hash)?.identity ?? null)
+			const failed: ClSettlementObservation = { ...base, status: 'commit_failed', reason: 'journal_commit_failed' }
+			this.emitClObservation(failed)
+			this.audit.write({ event: 'cl.receipt.payment_unproven', client: current.client, hash: current.hash, reason: 'journal_commit_failed', rows: failed.rows })
+			throw error
+		}
+		if (actualFee !== undefined && current.feeSettled !== true) this.settleBudget(current, updated, actualFee, cancelDay)
+		this.refreshUnpriced(current.chainId, current.from)
+		await this.reconcileTerminalRecord(this.chain(current.chainId), updated, receipt, { previous })
+		this.audit.write({ event: 'tx.cancelled', client: current.client, chainId: current.chainId, from: current.from, nonce: current.nonce, paymentHash: current.hash, cancelHash: current.cancel.hash })
+	}
+
+	private settleBudget(previous: TxRecord, terminal: TxRecord, actualFee: bigint, day: string): void {
+		this.releaseCounted(previous)
+		this.addSpend(terminal.chainId, terminal.from, actualFee, day)
+	}
+
+	private releaseCancellationHold(rec: TxRecord): void {
+		const raw = rec.cancel?.budgetWei
+		if (raw === undefined) return
+		try {
+			const amount = BigInt(raw)
+			if (amount > 0n) this.releaseSpend(rec.chainId, rec.from, amount, journalDay(rec.cancel?.budgetDay, rec.cancel?.createdAt.slice(0, 10) ?? rec.createdAt.slice(0, 10)))
+		} catch { /* unpriced reservation remains blocked; never synthesize a release */ }
+	}
+
+	private verifyClParentPayment(
+		rec: TxRecord,
+		receipt: TransactionReceipt,
+		signedIdentity: ClObservedTransactionIdentity,
+		recordIdentity: ClObservationRecordIdentity,
+	): { ok: true; observation: ClSettlementObservation } | { ok: false } {
+		if (!this.clAdmission || !this.clJournalTrusted || !rec.clReservation) return { ok: false }
+		if (!clReceiptMatches(rec.to, rec.data, receipt.logs)) {
+			const outcome = this.makeClObservation(rec, 'evidence_conflict', 'missing_evidence', signedIdentity)
+			this.emitClObservation({ ...outcome, rows: [], disputedKeys: [], keySetReason: 'key_set_unavailable' })
+			this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash, reason: 'missing_evidence' })
+			return { ok: false }
+		}
+		const outcome = this.clAdmission.recordLegacyPaidOutcome(rec.clReservation, rec.from, rec.nonce, rec.hash, signedIdentity, recordIdentity)
+		if (outcome.status !== 'proven') {
+			this.emitClObservation(outcome)
+			this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash, reason: outcome.reason ?? outcome.keySetReason, rows: outcome.rows })
+			return { ok: false }
+		}
+		return { ok: true, observation: outcome }
+	}
+
+	private completeClTerminalHandoff(
+		rec: TxRecord,
+		cancelEvidence: CancelReleaseEvidence | undefined,
+		options: { previous?: TxRecord; pendingObservation?: ClSettlementObservation } = {},
+	): void {
+		const current = this.records.get(rec.id)
+		if (!current || current.id !== rec.id || current.hash.toLowerCase() !== rec.hash.toLowerCase()) return
+		if (current.clReservation && current.clHandoffComplete !== true) return
+		const state = this.state(current.chainId, current.from)
+		if (state.inflight.delete(current.id)) this.notifyInflightRelease(current.chainId, current.from)
+		if (cancelEvidence && this.isClCancellationCandidate(current)) {
+			this.releaseClS3Fault(current, cancelEvidence)
+		}
+		if (options.pendingObservation) this.emitClObservation(options.pendingObservation)
+		if (options.previous !== undefined && this.terminalPublicationDue(options.previous, current)) {
+			this.notifyTerminal(current)
+		}
+	}
+
+	/** Retry only durable terminal bookkeeping and fee observation; this method never signs or broadcasts. */
+	private async reconcileTerminalRecord(
+		ctx: ChainCtx,
+		saved: TxRecord,
+		observedReceipt?: TransactionReceipt,
+		options: { previous?: TxRecord; pendingObservation?: ClSettlementObservation; recordIdentity?: ClObservationRecordIdentity } = {},
+	): Promise<void> {
+		let rec = this.records.get(saved.id) ?? saved
+		const currentBudget = this.dailyBudgetFor(rec)
+		const terminal = rec.status === 'mined' || rec.status === 'reverted' || rec.status === 'cancelled'
+		if (terminal && currentBudget === undefined && (rec.feeWei === undefined || rec.feeSettled !== true)) {
+			this.alerter.send('warn', `cl-cancel-budget:${rec.id}`, 'terminal CL fee reconciliation waits because the applicable daily-budget configuration is unknown')
+		}
+		if (terminal && rec.feeWei === undefined) {
+			const feeHash = rec.status === 'cancelled' ? rec.cancel?.hash : rec.hash
+			if (feeHash) {
+				try {
+					const receipt = observedReceipt ?? await ctx.provider.getTransactionReceipt(feeHash)
+					if (receipt && receipt.gasPrice !== null && receipt.gasPrice !== undefined &&
+						receipt.hash.toLowerCase() === feeHash.toLowerCase() && receipt.from.toLowerCase() === rec.from.toLowerCase() &&
+						receipt.to?.toLowerCase() === (rec.status === 'cancelled' ? rec.from : rec.to).toLowerCase() &&
+						receipt.status === (rec.status === 'reverted' ? 0 : 1)) {
+						let finalizedAndCanonical = observedReceipt !== undefined
+						if (!observedReceipt) {
+							const canonical = await ctx.provider.getBlock(receipt.blockNumber)
+							if ((rec.clReservation || this.isClCancellationCandidate(rec)) && rec.status !== 'cancelled') {
+								finalizedAndCanonical = Boolean(canonical?.number === receipt.blockNumber && canonical.hash === receipt.blockHash)
+							} else {
+								const finalized = await ctx.provider.getBlock('finalized')
+								finalizedAndCanonical = Boolean(finalized && receipt.blockNumber <= finalized.number && canonical?.number === receipt.blockNumber && canonical.hash === receipt.blockHash)
+							}
+						}
+						if (finalizedAndCanonical) {
+							const actualFee = receipt.gasUsed * receipt.gasPrice
+							const day = rec.status === 'cancelled' ? journalDay(rec.cancel?.budgetDay, rec.cancel?.createdAt.slice(0, 10) ?? rec.createdAt.slice(0, 10)) : journalDay(rec.budgetDay, rec.createdAt.slice(0, 10))
+							const updated = { ...rec, feeWei: actualFee.toString(), feeSettled: false, updatedAt: new Date().toISOString(),
+								...(rec.cancel ? { cancel: { ...rec.cancel, feeWei: actualFee.toString() } } : {}) }
+							this.save(updated, false)
+							rec = updated
+						}
+					}
+				} catch (error) {
+					this.audit.write({ event: 'tx.terminal.fee_wait', client: rec.client, id: rec.id, reason: errorMessage(error) })
+				}
+			}
+		}
+		if (terminal && rec.feeWei !== undefined && rec.feeSettled === false) {
+			try {
+				const actualFee = BigInt(rec.feeWei)
+				const day = rec.status === 'cancelled' ? journalDay(rec.cancel?.budgetDay, rec.cancel?.createdAt.slice(0, 10) ?? rec.createdAt.slice(0, 10)) : journalDay(rec.budgetDay, rec.createdAt.slice(0, 10))
+				const updated = { ...rec, feeSettled: true, budgetWei: actualFee.toString(), budgetDay: day,
+					dailyBudgetWei: rec.dailyBudgetWei,
+					cancel: rec.cancel ? { ...rec.cancel, budgetWei: '0', feeWei: actualFee.toString() } : undefined,
+					updatedAt: new Date().toISOString() }
+				this.save(updated, false)
+				this.settleBudget(rec, updated, actualFee, day)
+				rec = updated
+			} catch (error) {
+				this.audit.write({ event: 'tx.terminal.fee_wait', client: rec.client, id: rec.id, reason: errorMessage(error) })
+			}
+		}
+		const cancelEvidence: CancelReleaseEvidence | undefined = rec.status === 'cancelled'
+			? 'own_cancel_final'
+			: (rec.status === 'mined' || rec.status === 'reverted') && rec.hashes.some((hash) => hash.toLowerCase() === rec.hash.toLowerCase()) && rec.hash.toLowerCase() !== rec.cancel?.hash.toLowerCase()
+				? 'original_final'
+				: undefined
+		if (rec.clReservation && rec.clHandoffComplete === false) {
+			// The row observation is published only after the handoff's journal save (S4's publish-after-journal order).
+			let handoffObservation: ClSettlementObservation | undefined = options.pendingObservation
+			const recordIdentity = options.recordIdentity ?? this.clObservationRecordIdentity(rec)
+			if (!this.clAdmission || !this.clJournalTrusted) return
+			if (rec.status === 'cancelled') {
+				if (!this.signedClCancellation(rec)) return
+				try {
+					if (rec.clReservation.childId) this.clAdmission.recordChildCancelled(rec.clReservation, rec.from, rec.nonce, rec.hash)
+					else this.clAdmission.recordParentRetryableFailure(rec.clReservation, rec.from, rec.nonce, rec.hash, true)
+				} catch (error) {
+					const conflict = /does not match|binding unavailable|evidence does not belong/i.test(errorMessage(error))
+					const reason = conflict ? (rec.clReservation.childId ? 'durable_child_conflict' : 'durable_owner_evidence_conflict') : 'terminal_commit_failed'
+					this.emitClObservation(this.makeClObservation(rec, conflict ? 'evidence_conflict' : 'commit_failed', reason, this.signedClTransaction(rec, rec.hash)?.identity ?? null))
+					this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash, reason })
+					return
+				}
+			} else if (rec.status === 'reverted') {
+				try {
+					if (rec.clReservation.childId) {
+						this.clAdmission.recordChildReverted(rec.clReservation, rec.from, rec.nonce, rec.hash)
+						handoffObservation ??= this.makeClObservation(rec, 'reverted', 'receipt_reverted', this.signedClTransaction(rec, rec.hash)?.identity ?? null)
+					} else {
+						this.clAdmission.recordParentRetryableFailure(rec.clReservation, rec.from, rec.nonce, rec.hash, false)
+					}
+				} catch (error) {
+					const conflict = /does not match|binding unavailable|evidence does not belong/i.test(errorMessage(error))
+					const reason = conflict ? (rec.clReservation.childId ? 'durable_child_conflict' : 'durable_owner_evidence_conflict') : 'terminal_commit_failed'
+					this.emitClObservation(this.makeClObservation(rec, conflict ? 'evidence_conflict' : 'commit_failed', reason, this.signedClTransaction(rec, rec.hash)?.identity ?? null))
+					this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash, reason })
+					return
+				}
+			} else if (rec.status === 'mined') {
+				const receipt = observedReceipt ?? await ctx.provider.getTransactionReceipt(rec.hash)
+				if (!receipt || receipt.status !== 1 || !receiptPassesChecks(rec, rec.hash, receipt)) return
+				if (!observedReceipt) {
+					const canonical = await ctx.provider.getBlock(receipt.blockNumber)
+					if (canonical?.number !== receipt.blockNumber || canonical.hash !== receipt.blockHash) return
+				}
+				const signed = this.signedClTransaction(rec, rec.hash)
+				if (!signed?.matches) {
+					this.emitClObservation(this.makeClObservation(rec,'evidence_conflict','transaction_mismatch',signed?.identity ?? null))
+					this.audit.write({ event: 'cl.receipt.transaction_mismatch', client: rec.client, paymentKey: rec.clReservation.paymentKey, childId: rec.clReservation.childId, hash: rec.hash,
+						chainId: signed?.identity.chainId, from: signed?.identity.from, to: signed?.identity.to, nonce: signed?.identity.nonce, value: signed?.identity.value })
+					return
+				}
+				if (rec.clReservation.childId) {
+					// The child's result goes only through the S4 row model (cl_request_rows), with the signed transaction as its evidence.
+					const payees = this.clAdmission.childPayees(rec.clReservation)
+					const logs = isGuardedClSettlement(rec.data) ? receipt.logs.filter((log) =>
+						!log.removed && log.transactionHash === rec.hash && log.blockNumber === receipt.blockNumber && log.blockHash === receipt.blockHash) : receipt.logs
+					if (isGuardedClSettlement(rec.data)) {
+						const outcome = this.clAdmission.recordChildReceiptOutcome(rec.clReservation, rec.from, rec.nonce, rec.hash, rec.to, rec.data, logs,
+							{ hash: rec.hash, blockNumber: receipt.blockNumber, blockHash: receipt.blockHash }, signed.identity, recordIdentity)
+						// A disputed or failed commit keeps the handoff open; the record stays UNKNOWN and is not handed off.
+						if (outcome.status === 'commit_failed' || outcome.status === 'evidence_conflict') {
+							this.emitClObservation(outcome)
+							return
+						}
+						handoffObservation = outcome
+					} else {
+						const proven = clReceiptPaymentKeys(rec.to, rec.data, logs, new Map(payees.map((row) => [row.eventKey, row.beneficiary])))
+						const skipped = clReceiptSkippedKeys(rec.to, rec.data, logs)
+						this.clAdmission.recordChildPayments(rec.clReservation, rec.from, rec.nonce, rec.hash, proven ?? [], skipped, rec.data, signed.identity)
+						if (!proven?.length && !skipped.length) this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash })
+					}
+				} else if (isGuardedClSettlement(rec.data)) {
+					const verified = this.verifyClParentPayment(rec, receipt, signed.identity, recordIdentity)
+					if (!verified.ok) return
+					handoffObservation = verified.observation
+				} else {
+					if (!this.clAdmission.legacyReceiptBinding(rec.clReservation, rec.from, rec.nonce, rec.hash, signed.identity)) {
+						this.emitClObservation(this.makeClObservation(rec, 'evidence_conflict', 'legacy_durable_binding_mismatch', signed.identity))
+						this.audit.write({ event: 'cl.receipt.legacy_binding_mismatch', client: rec.client, paymentKey: rec.clReservation.paymentKey, hash: rec.hash, from: rec.from, nonce: rec.nonce })
+						return
+					}
+					if (!clReceiptMatches(rec.to, rec.data, receipt.logs)) {
+						const outcome = this.makeClObservation(rec, 'evidence_conflict', 'missing_evidence', signed.identity)
+						this.emitClObservation({ ...outcome, rows: [], disputedKeys: [], keySetReason: 'key_set_unavailable' })
+						this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash, reason: 'missing_evidence' })
+						return
+					}
+					const outcome = this.clAdmission.recordLegacyPaidOutcome(rec.clReservation, rec.from, rec.nonce, rec.hash, signed.identity, recordIdentity)
+					if (outcome.status !== 'proven') {
+						this.emitClObservation(outcome)
+						this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash, reason: outcome.reason ?? outcome.keySetReason, rows: outcome.rows })
+						return
+					}
+					handoffObservation = outcome
+				}
+			} else return
+			const handoffPrevious = this.records.get(rec.id)
+			const handedOff: TxRecord = { ...rec, clHandoffComplete: true, updatedAt: new Date().toISOString() }
+			try {
+				this.save(handedOff, false)
+			} catch (error) {
+				const base = handoffObservation ?? this.makeClObservation(rec, 'commit_failed', 'journal_commit_failed', this.signedClTransaction(rec, rec.hash)?.identity ?? null)
+				const failed: ClSettlementObservation = { ...base, status: 'commit_failed', reason: 'journal_commit_failed' }
+				this.emitClObservation(failed)
+				this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash, reason: 'journal_commit_failed', rows: failed.rows })
+				throw error
+			}
+			rec = handedOff
+			this.completeClTerminalHandoff(rec, cancelEvidence, { previous: handoffPrevious, pendingObservation: handoffObservation })
+		} else {
+			this.completeClTerminalHandoff(rec, cancelEvidence, { previous: options.previous, pendingObservation: options.pendingObservation })
+		}
+		this.refreshUnpriced(rec.chainId, rec.from)
+	}
+
+	private noteClWithdrawFailure(rec: TxRecord, hash: string, cancelled: boolean): void {
+		if (!isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) return
+		const name = rec.client + '\n' + rec.idempotencyKey
+		let failure = this.clWithdrawFailures.get(name)
+		if (!failure) {
+			failure = { hashes: [], cancelled: [] }
+			this.clWithdrawFailures.set(name, failure)
+			while (this.clWithdrawFailures.size > 512) this.clWithdrawFailures.delete(this.clWithdrawFailures.keys().next().value!)
+		}
+		if (!failure.hashes.includes(hash)) {
+			failure.hashes.push(hash)
+			if (failure.hashes.length > 10) {
+				const removed = failure.hashes.shift()!
+				failure.cancelled = failure.cancelled.filter((value) => value !== removed)
+			}
+		}
+		if (cancelled && failure.hashes.includes(hash) && !failure.cancelled.includes(hash)) failure.cancelled.push(hash)
+	}
+
 	private async trackAfterReceipt(ctx: ChainCtx, rec: TxRecord, work?: ScopeWork, ticket?: ClTicket): Promise<void> {
 		if (work && this.records.get(rec.id) !== rec) return
 		const rebroadcast = async (raw: string) => {
+			// Line gate (protocol 49): a held line replays no raw, including the protocol 46 pending replacement.
+			if (this.clLineDenies('broadcast', rec)) return
 			if (work) await work.effect('tx:' + rec.id, async () => {
 				try { await ctx.provider.broadcastTransaction(raw) }
 				catch (error) { if (!rpcText(error).includes('already known')) throw error }
@@ -1321,6 +3538,16 @@ export class TxManager {
 		if (this.ownsWallet) {
 			if (!this.keyring.unlocked) return
 			this.verifyPreviousTransaction(rec)
+		}
+		if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data)) {
+			// cl.withdrawNativeBatch: only the durable original raw is rebroadcast, under the STOP check. No new nonce, no new price,
+			// and never the generic resend below. Without a trusted journal and an unlocked keyring the record waits. The stuck check runs first
+			// A nonce that another transaction took makes the record STUCK, and the replay never returns before that.
+			if (await this.markStuckIfNonceTaken(ctx, rec)) return
+			if (!this.keyring.unlocked || !this.clJournalTrusted || !work) return
+			await this.checkClStop(rec)
+			await rebroadcast(rec.raw)
+			return
 		}
 		if (this.protectedClSettlements && isUnifiedClTarget(rec.chainId, rec.to, rec.data)) {
 			if (!isGuardedClSettlement(rec.data) || !rec.clReservation || !this.clAdmission || !this.clJournalTrusted || !this.keyring.unlocked || !work) return
@@ -1338,18 +3565,7 @@ export class TxManager {
 			await rebroadcast(rec.raw)
 			return
 		}
-		const latest = await ctx.provider.getTransactionCount(rec.from, 'latest')
-		if (latest > rec.nonce) {
-			const who = await this.identifyNonce(ctx, rec)
-			if (who === 'original' || who === 'replacement' || who === 'unknown') return
-			const updated: TxRecord = { ...rec, status: 'stuck', updatedAt: new Date().toISOString() }
-			this.state(rec.chainId, rec.from).inflight.delete(rec.id)
-			this.state(rec.chainId, rec.from).next = null
-			this.save(updated)
-			this.audit.write({ event: 'tx.stuck', client: rec.client, array: rec.array, chainId: rec.chainId, from: rec.from, nonce: rec.nonce, hash: rec.hash, reason: 'unidentified nonce occupant' })
-			this.alerter.send('critical', `replaced:${rec.id}`, `nonce ${rec.nonce} of ${rec.from} was consumed by a transaction that is not this task`)
-			return
-		}
+		if (await this.markStuckIfNonceTaken(ctx, rec)) return
 		if (!this.keyring.unlocked) {
 			// Receipt reads above are allowed while locked. Do not rebroadcast or reprice.
 			if (age > ctx.cfg.resendAfterMs * (ctx.cfg.maxResends + 2)) {
@@ -1373,6 +3589,8 @@ export class TxManager {
 			return
 		}
 		if (ticket && [...ticket.attempts.values()].some((state) => state === 'open' || state === 'signing')) return
+		// Line gate (protocol 49, hold_record): a held line signs no replacement, reserves no budget and changes no wallet.
+		if (this.clLineDenies('replace', rec)) return
 		const gasLimit = BigInt(rec.gasLimit)
 		const delta = gasLimit * (nextPrice - oldPrice)
 		let deltaHeld = 0n
@@ -1427,6 +3645,11 @@ export class TxManager {
 		attempt?.finish('signed')
 		const hash = Transaction.from(raw).hash!
 		await this.notifyPostSign(rec.client, rec.from, rec.skipPostSignCheck === true)
+		// Line gate (protocol 49, hold_signed): a replacement already signed is kept unbroadcast when the line is held meanwhile.
+		if (this.clLineDenies('broadcast', rec)) {
+			this.save(this.replacementRecord(rec, tx, raw, hash, deltaHeld))
+			return
+		}
 		try {
 			await ctx.provider.broadcastTransaction(raw)
 		} catch (e) {
@@ -1536,7 +3759,10 @@ export class TxManager {
 		return run
 	}
 
-	private save(rec: TxRecord): void {
+	private save(rec: TxRecord, notifyTerminal = true): void {
+		// A retired fixed PM row is final: a later write would be an unmarked row that drops the retire on restart.
+		if (this.fixedRetiredIds.has(rec.id)) throw new SignerError(ErrorCode.POLICY_DENIED, 'retired fixed PM record is immutable')
+		const previous = this.records.get(rec.id)
 		// Durable intent first. A failed fsync must not publish the idempotency key or broadcast.
 		try {
 			appendDurableJournalLine(this.journalPath, `${JSON.stringify(rec, bigintReplacer)}\n`)
@@ -1544,52 +3770,92 @@ export class TxManager {
 			throw new SignerError(ErrorCode.UPSTREAM, `tx journal persist failed: ${errorMessage(err)}`)
 		}
 		this.records.set(rec.id, rec)
-		if (rec.idempotencyKey) this.byKey.set(idempotencyScopeId(rec.client, rec.idempotencyKey), rec.id)
+		if (rec.idempotencyKey) {
+			const scope = idempotencyScopeId(rec.client, rec.idempotencyKey)
+			const currentId = this.byKey.get(scope)
+			// A later maintenance save for an older nonce must never reclaim the same key from its newer attempt.
+			if (currentId === undefined || currentId === rec.id || (!previous && rec.status === 'sent')) this.byKey.set(scope, rec.id)
+		}
+		const newTerminalPublication = TERMINAL_TX_STATUSES.has(rec.status) && (!previous || !TERMINAL_TX_STATUSES.has(previous.status))
+		if (newTerminalPublication && !rec.clReservation && (rec.status === 'cancelled' || rec.status === 'reverted')) {
+			this.noteClWithdrawFailure(rec, rec.hash, rec.status === 'cancelled')
+		}
+		if (TERMINAL_TX_STATUSES.has(rec.status) && rec.clReservation && rec.clHandoffComplete !== false) this.processSignedClRecords.delete(`${rec.id}\\n${rec.hashes[0] ?? rec.hash}`)
+		// Listeners see a terminal record once, and a CL record only after its handoff has committed (terminalPublicationDue).
+		if (notifyTerminal && this.terminalPublicationDue(previous, rec)) this.notifyTerminal(rec)
 	}
 
-	private addSpend(chainId: number, address: string, wei: bigint): void {
-		const k = spendKey(chainId, address)
+	/** S3's handoff gate: a terminal record is published once, and a CL record only when its handoff is complete. */
+	private terminalPublicationDue(previous: TxRecord | undefined, rec: TxRecord): boolean {
+		return TERMINAL_TX_STATUSES.has(rec.status) && (!rec.clReservation || rec.clHandoffComplete === true) &&
+			(!previous || !TERMINAL_TX_STATUSES.has(previous.status) || (rec.clReservation !== undefined && previous.clHandoffComplete !== true && rec.clHandoffComplete === true))
+	}
+
+	private notifyTerminal(rec: TxRecord): void {
+		// The handoff gate lives in this method too, so no direct call can publish an unfinished CL handoff.
+		if (rec.clReservation && rec.clHandoffComplete !== true) return
+		for (const listener of [...this.terminalListeners]) {
+			// A listener cannot change the saved record, so a failing listener cannot affect the journal or the receipt handling.
+			try { listener(rec) } catch { /* isolated: the record is already durable and in memory */ }
+		}
+	}
+
+	private addSpend(chainId: number, address: string, wei: bigint, day = utcDay()): void {
+		const k = spendKey(chainId, address, day)
 		this.spent.set(k, (this.spent.get(k) ?? 0n) + wei)
 	}
 
-	/** Check and add with no await between them, so concurrent sends cannot both pass. */
-	private tryReserve(chainId: number, address: string, cost: bigint, budget: bigint): boolean {
-		if (this.unpriced.has(unpricedKey(chainId, address))) return false
+	/** Check/add atomically. CL passes its captured day; ordinary paths retain wallet-scoped unpriced state and today's default bucket. */
+	private tryReserve(chainId: number, address: string, cost: bigint, budget: bigint, day?: string): boolean {
+		if (this.unpriced.has(unpricedKey(chainId, address, day))) return false
 		if (cost < 0n) return false
-		if (this.spentToday(chainId, address) + cost > budget) return false
-		this.addSpend(chainId, address, cost)
+		const bucketDay = day ?? utcDay()
+		if ((this.spent.get(spendKey(chainId, address, bucketDay)) ?? 0n) + cost > budget) return false
+		this.addSpend(chainId, address, cost, bucketDay)
 		return true
 	}
 
-	private reserveOrExplain(chainId: number, address: string, cost: bigint, budget: bigint): string | undefined {
-		if (this.unpriced.has(unpricedKey(chainId, address))) return 'pending transaction gas price cannot be reconstructed'
-		if (!this.tryReserve(chainId, address, cost, budget)) return 'daily gas budget reached'
+	private reserveOrExplain(chainId: number, address: string, cost: bigint, budget: bigint, day?: string): string | undefined {
+		if (this.unpriced.has(unpricedKey(chainId, address, day))) return 'pending transaction gas price cannot be reconstructed'
+		if (!this.tryReserve(chainId, address, cost, budget, day)) return 'daily gas budget reached'
 		return undefined
 	}
 
 	private refreshUnpriced(chainId: number, from: string): void {
-		const key = unpricedKey(chainId, from)
-		const today = new Date().toISOString().slice(0, 10)
-		let blocked = false
+		const walletKey = unpricedKey(chainId, from)
+		const suffix = `:${chainId}:${from.toLowerCase()}`
+		for (const key of this.unpriced) {
+			if (key === walletKey || key.endsWith(suffix)) this.unpriced.delete(key)
+		}
 		for (const rec of this.records.values()) {
 			if (rec.chainId !== chainId || rec.from.toLowerCase() !== from.toLowerCase()) continue
-			if (rec.updatedAt.slice(0, 10) !== today) continue
-			if (rec.status !== 'sent' && rec.status !== 'stuck') continue
-			if (journalReservationWei(rec) === 'unknown') blocked = true
+			if (this.isClCancellationCandidate(rec)) {
+				for (const entry of journalBudgetReservations(rec)) {
+					if (entry.amount === 'unknown') this.unpriced.add(unpricedKey(chainId, from, entry.day))
+				}
+				continue
+			}
+			if (rec.status !== 'sent' && rec.status !== 'stuck' && rec.status !== 'cancelled') continue
+			if (journalReservationWei(rec) === 'unknown') this.unpriced.add(walletKey)
 		}
-		if (blocked) this.unpriced.add(key)
-		else this.unpriced.delete(key)
 	}
 
-	/** Drop the wei loadJournal or tryReserve already added for this row. */
+	/** Drop the reservation counted for this row, preserving the pre-S3 non-CL release rule. */
 	private releaseCounted(rec: TxRecord): void {
-		if (rec.updatedAt.slice(0, 10) !== new Date().toISOString().slice(0, 10)) return
-		const hold = journalReservationWei(rec)
-		if (typeof hold === 'bigint' && hold > 0n) this.releaseSpend(rec.chainId, rec.from, hold)
+		if (!this.isClCancellationCandidate(rec)) {
+			if (rec.updatedAt.slice(0, 10) !== utcDay()) return
+			const hold = journalReservationWei(rec)
+			if (typeof hold === 'bigint' && hold > 0n) this.releaseSpend(rec.chainId, rec.from, hold)
+			return
+		}
+		this.clOriginalBudgetHolds.delete(rec.id)
+		for (const entry of journalBudgetReservations(rec)) {
+			if (typeof entry.amount === 'bigint' && entry.amount > 0n) this.releaseSpend(rec.chainId, rec.from, entry.amount, entry.day)
+		}
 	}
 
-	private releaseSpend(chainId: number, address: string, cost: bigint): void {
-		const k = spendKey(chainId, address)
+	private releaseSpend(chainId: number, address: string, cost: bigint, day = utcDay()): void {
+		const k = spendKey(chainId, address, day)
 		const next = (this.spent.get(k) ?? 0n) - cost
 		this.spent.set(k, next > 0n ? next : 0n)
 	}
@@ -1621,7 +3887,7 @@ export class TxManager {
 				const parsed = JSON.parse(line) as unknown
 				if (isClTicketEvent(parsed)) continue
 				const row = parsed as TxRecord
-				if (typeof row.id !== 'string' || !['sent', 'stuck', 'mined', 'reverted', 'rejected'].includes(row.status)) {
+				if (typeof row.id !== 'string' || !['sent', 'stuck', 'mined', 'reverted', 'rejected', 'cancelled'].includes(row.status)) {
 					unknown++
 					continue
 				}
@@ -1630,6 +3896,10 @@ export class TxManager {
 		}
 		let pending = 0
 		for (const record of current.values()) {
+			if (record.clReservation && record.clHandoffComplete === false) {
+				unknown++
+				continue
+			}
 			if (record.status !== 'sent' && record.status !== 'stuck') continue
 			const scope = scopeOf(clTxScope(record))
 			if (scope === 'other') continue
@@ -1658,6 +3928,35 @@ export class TxManager {
 		}
 	}
 
+	/**
+	 * A retire copy is trusted only when it is the three original rows' faithful copy: the same fields as the row before it,
+	 * apart from the marker. Anything else (bad marker, wrong ids, no prior row) fails closed.
+	 */
+	private noteFixedRetireRow(rec: TxRecord, previous: TxRecord | undefined, raw: unknown): void {
+		const ids = this.fixedOpIds()
+		const parsed = parseFixedRetireMarker(raw, ids)
+		const faithful = previous !== undefined && stableRetireJson(withoutRetireMarker(rec)) === stableRetireJson(withoutRetireMarker(previous))
+		if (!parsed || !faithful || !ids.includes(rec.id)) {
+			this.fixedRetireMarkers.delete(rec.id)
+			this.markClJournalUnknown()
+			return
+		}
+		this.fixedRetireMarkers.set(rec.id, parsed)
+	}
+
+	/** Retired only when all three ids carry the same valid retire. Some but not all: partial, not retired. */
+	private refreshFixedRetire(): void {
+		const ids = this.fixedOpIds()
+		const present = ids.map((id) => this.fixedRetireMarkers.get(id)).filter((m): m is FixedRetireMarker => m !== undefined)
+		const complete = present.length === ids.length && present.every((m) => m.retireId === present[0]!.retireId)
+		const first = present[0]
+		this.fixedRetiredIds = complete ? new Set(ids) : new Set<string>()
+		this.fixedRetireMeta = complete && first
+			? { retireId: first.retireId, operator: first.operator, reason: first.reason, retiredAt: first.retiredAt }
+			: undefined
+		this.fixedRetirePartial = !complete && present.length > 0
+	}
+
 	private loadJournal(): void {
 		if (existsSync(`${this.journalPath}.cl-fence-unknown`)) this.clJournalTrusted = false
 		if (!existsSync(this.journalPath)) return
@@ -1671,24 +3970,51 @@ export class TxManager {
 			try { row = JSON.parse(line) as unknown } catch { this.markClJournalUnknown(); continue }
 			if (isTxRecord(row)) {
 				const rec = row
+				const previous = this.records.get(rec.id)
 				this.records.set(rec.id, rec)
-				if (rec.idempotencyKey && rec.client) this.byKey.set(idempotencyScopeId(rec.client, rec.idempotencyKey), rec.id)
+				if (rec.idempotencyKey && rec.client) {
+					const scope = idempotencyScopeId(rec.client, rec.idempotencyKey)
+					const currentId = this.byKey.get(scope)
+					if (currentId === undefined || currentId === rec.id || (!previous && rec.status === 'sent')) this.byKey.set(scope, rec.id)
+				}
+				const marker = (row as TxRecord & { fixedOpsRetired?: unknown }).fixedOpsRetired
+				if (marker === undefined) this.fixedRetireMarkers.delete(rec.id)
+				else this.noteFixedRetireRow(rec, previous, marker)
 				continue
 			}
 			if (isClTicketEvent(row)) this.loadClTicketEvent(row)
 			else this.markClJournalUnknown()
 		}
+		this.refreshFixedRetire()
 		for (const rec of this.records.values()) {
-			if (rec.status === 'sent' || rec.status === 'stuck') {
+			const clRecord = this.isClCancellationCandidate(rec)
+			if (rec.status === 'sent' || rec.status === 'stuck' || rec.clHandoffComplete === false) {
 				const st = this.state(rec.chainId, rec.from)
-				if (rec.status === 'sent') st.inflight.add(rec.id)
+				// Preserve the pre-S3 non-CL rule: only sent rows occupy an in-flight slot.
+				if (rec.status === 'sent' || clRecord || rec.clHandoffComplete === false) st.inflight.add(rec.id)
+			}
+			if (rec.status === 'sent' || rec.status === 'stuck' || rec.status === 'mined' || rec.status === 'reverted' || rec.status === 'cancelled' || rec.clHandoffComplete === false) {
+				const st = this.state(rec.chainId, rec.from)
 				const floor = rec.nonce + 1
 				if (floor > st.floor) st.floor = floor
 			}
+			if (clRecord) {
+				for (const entry of journalBudgetReservations(rec)) {
+					if (entry.amount === 'unknown') this.unpriced.add(unpricedKey(rec.chainId, rec.from, entry.day))
+					else if (entry.amount > 0n) this.addSpend(rec.chainId, rec.from, entry.amount, entry.day)
+				}
+				if (rec.status === 'sent' || rec.status === 'stuck') {
+					const originalHold = journalBudgetReservations({ ...rec, cancel: undefined })
+					const counted = originalHold.find((entry) => typeof entry.amount === 'bigint' && entry.amount > 0n)
+					if (counted && typeof counted.amount === 'bigint') this.clOriginalBudgetHolds.set(rec.id, { day: counted.day, wei: counted.amount })
+				}
+				continue
+			}
+			// 439da056 reconstructs all non-CL entries only from the current UTC day using updatedAt.
 			if (rec.updatedAt.slice(0, 10) !== today) continue
 			const hold = journalReservationWei(rec)
 			if (hold === 'unknown') {
-				if (rec.status === 'sent' || rec.status === 'stuck') this.unpriced.add(unpricedKey(rec.chainId, rec.from))
+				if (rec.status === 'sent' || rec.status === 'stuck' || rec.status === 'cancelled') this.unpriced.add(unpricedKey(rec.chainId, rec.from))
 				continue
 			}
 			if (hold > 0n) this.addSpend(rec.chainId, rec.from, hold)
@@ -1750,28 +4076,57 @@ function validFingerprint(value: string): boolean { return /^0x[0-9a-f]{64}$/i.t
  * 'unknown' means a pending row cannot be priced and must block that key.
  */
 export function journalReservationWei(rec: TxRecord): bigint | 'unknown' {
-	if (rec.budgetWei !== undefined && rec.budgetWei !== '') {
-		try {
-			return BigInt(rec.budgetWei)
-		} catch {
-			return 'unknown'
-		}
+	const entries = journalBudgetReservations(rec)
+	if (entries.some((entry) => entry.amount === 'unknown')) return 'unknown'
+	return entries.reduce((sum, entry) => sum + (entry.amount as bigint), 0n)
+}
+
+/**
+ * Rebuild the amount that was actually reserved or spent. `budgetWei: "0"` is the explicit new-format
+ * marker for no reservation; a missing field is an old journal and must be conservatively reconstructed.
+ */
+function journalBudgetReservations(rec: TxRecord): { day: string; amount: bigint | 'unknown' }[] {
+	const reservations: { day: string; amount: bigint | 'unknown' }[] = []
+	const originalDay = journalDay(rec.budgetDay, rec.createdAt.slice(0, 10))
+	const terminal = rec.status === 'mined' || rec.status === 'reverted' || rec.status === 'cancelled'
+	let original: bigint | 'unknown' | undefined
+	if (terminal && rec.feeWei !== undefined && rec.budgetWei === undefined) {
+		try { original = BigInt(rec.feeWei) } catch { original = 'unknown' }
+	} else if (rec.budgetWei !== undefined && rec.budgetWei !== '') {
+		try { original = BigInt(rec.budgetWei) } catch { original = 'unknown' }
+	} else if (rec.status === 'sent' || rec.status === 'stuck') {
+		const price = conservativeGasPrice(rec)
+		try { original = price === undefined || !rec.gasLimit ? 'unknown' : BigInt(rec.gasLimit) * price } catch { original = 'unknown' }
+	} else if (terminal && rec.feeWei !== undefined) {
+		try { original = BigInt(rec.feeWei) } catch { original = 'unknown' }
+	} else if (terminal && rec.budgetWei === undefined) {
+		// A legacy terminal row with neither an actual fee nor a reservation amount is not zero-cost evidence.
+		original = 'unknown'
 	}
-	if ((rec.status === 'mined' || rec.status === 'reverted') && rec.feeWei) {
-		try {
-			return BigInt(rec.feeWei)
-		} catch {
-			return 'unknown'
-		}
+	if (original !== undefined && original !== 0n) reservations.push({ day: originalDay, amount: original })
+	if (rec.cancel) {
+		const cancelDay = journalDay(rec.cancel.budgetDay, rec.cancel.createdAt.slice(0, 10))
+		let cancelAmount: bigint | 'unknown' | undefined
+		if (rec.cancel.budgetWei !== undefined && rec.cancel.budgetWei !== '') {
+			try { cancelAmount = BigInt(rec.cancel.budgetWei) } catch { cancelAmount = 'unknown' }
+		} else if (rec.status === 'cancelled' && rec.cancel.feeWei !== undefined) {
+			try { cancelAmount = BigInt(rec.cancel.feeWei) } catch { cancelAmount = 'unknown' }
+		} else if (rec.dailyBudgetWei !== undefined && rec.status !== 'cancelled') {
+			const price = conservativeCancelGasPrice(rec.cancel)
+			try { cancelAmount = price === undefined || !rec.cancel.gasLimit ? 'unknown' : BigInt(rec.cancel.gasLimit) * price } catch { cancelAmount = 'unknown' }
+		} else if (rec.dailyBudgetWei !== undefined && rec.status === 'cancelled') cancelAmount = 'unknown'
+		if (cancelAmount !== undefined && cancelAmount !== 0n) reservations.push({ day: cancelDay, amount: cancelAmount })
 	}
-	if (rec.status !== 'sent' && rec.status !== 'stuck') return 0n
-	const price = conservativeGasPrice(rec)
-	if (price === undefined || rec.gasLimit === undefined || rec.gasLimit === '') return 'unknown'
-	try {
-		return BigInt(rec.gasLimit) * price
-	} catch {
-		return 'unknown'
+	return reservations
+}
+
+function conservativeCancelGasPrice(cancel: CancelRecord): bigint | undefined {
+	const prices: bigint[] = []
+	for (const raw of [cancel.gasPrice, cancel.maxFeePerGas]) {
+		if (raw === undefined || raw === '') continue
+		try { prices.push(BigInt(raw)) } catch { /* Ignore malformed sibling price. */ }
 	}
+	return prices.length ? prices.reduce((highest, price) => price > highest ? price : highest) : undefined
 }
 
 function conservativeGasPrice(rec: TxRecord): bigint | undefined {
@@ -1788,8 +4143,13 @@ function conservativeGasPrice(rec: TxRecord): bigint | undefined {
 	return prices.reduce((highest, price) => (price > highest ? price : highest))
 }
 
-function unpricedKey(chainId: number, address: string): string {
-	return `${chainId}:${address.toLowerCase()}`
+function unpricedKey(chainId: number, address: string, day?: string): string {
+	return day === undefined ? `${chainId}:${address.toLowerCase()}` : `${day}:${chainId}:${address.toLowerCase()}`
+}
+
+function utcDay(date = new Date()): string { return date.toISOString().slice(0, 10) }
+function journalDay(value: string | undefined, fallback: string): string {
+	return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : fallback
 }
 
 function rpcText(e: unknown): string {
@@ -1823,8 +4183,8 @@ function cappedBump(current: bigint, cap?: bigint): bigint {
 	return next
 }
 
-function spendKey(chainId: number, address: string): string {
-	return `${new Date().toISOString().slice(0, 10)}:${chainId}:${address.toLowerCase()}`
+function spendKey(chainId: number, address: string, day = utcDay()): string {
+	return `${day}:${chainId}:${address.toLowerCase()}`
 }
 
 /** Caller identity plus the key. Another client reusing the same string is a different slot. */
@@ -1872,6 +4232,20 @@ function assertSameIdempotentRequest(existing: TxRecord, req: SendRequest, finge
 
 function summary(r: TxRecord): SendResult {
 	return { hash: r.hash, from: r.from, nonce: r.nonce, chainId: r.chainId, status: r.status, idempotencyKey: r.idempotencyKey, raw: r.raw }
+}
+
+/**
+ * The checks that track applies to a receipt of the record's own hash before the receipt may settle the record: a final status, and for a CL
+ * reservation or a batch withdraw, the same hash, sender and recipient and a safe block number. The STUCK check uses the same checks, so a receipt
+ * that track would skip never holds the record in sent.
+ */
+function receiptPassesChecks(rec: TxRecord, hash: string, r: TransactionReceipt): boolean {
+	if (r.status !== 0 && r.status !== 1) return false
+	const fieldsMatch = r.hash.toLowerCase() === hash.toLowerCase() && r.from.toLowerCase() === rec.from.toLowerCase() &&
+		r.to?.toLowerCase() === rec.to.toLowerCase() && Number.isSafeInteger(r.blockNumber)
+	if (rec.clReservation && !fieldsMatch) return false
+	if (isClWithdrawBatchCall(rec.chainId, rec.to, rec.data) && !fieldsMatch) return false
+	return true
 }
 
 function sleep(ms: number): Promise<void> {

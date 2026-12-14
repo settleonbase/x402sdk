@@ -48,6 +48,32 @@ export const LAB_POSTSIGN_TARGET_WEI = 100_000_000_000_000_000n
  * ceiling as its fee cap; it does not read the shared per-chain `maxFeePerGasWei`, which belongs to the other keeper wallets.
  */
 export const LAB_POSTSIGN_MAX_FEE_WEI = 30_000_000n
+/**
+ * CL signing-wallet cluster top-up. Separate from the Lab post-sign constants above, which are not changed.
+ * A wallet below 0.01 CNET is topped up by a fixed 0.5 CNET, at no more than 0.03 Gwei, from the PM balance only. The top-up is requested while
+ * the wallet signs a payment, beside that signature, and the PM sends one cluster top-up at a time.
+ */
+export const CL_CLUSTER_CHAIN_ID = GAS_KEEPER_CHAIN_ID
+export const CL_CLUSTER_GAS_THRESHOLD_WEI = 10_000_000_000_000_000n
+export const CL_CLUSTER_GAS_TOPUP_WEI = 500_000_000_000_000_000n
+/** Minimum spacing of event-driven cluster retry sweeps. Inside it a sweep is coalesced away; there is no timer. */
+export const CLUSTER_RETRY_MIN_INTERVAL_MS = 5_000
+export const CL_CLUSTER_GAS_MAX_FEE_WEI = 30_000_000n
+/** A top-up in flight that has held the PM lane for longer than this raises a critical alert. It arms no timer. */
+export const CL_CLUSTER_LANE_BLOCKED_MS = 10 * 60 * 1000
+
+/**
+ * The amount one cluster top-up sends: the amount of an open top-up row when that row is reused, otherwise the fixed CL_CLUSTER_GAS_TOPUP_WEI. The
+ * preview of a fund step and the keeper both call this function, so the amount a fund step shows is the amount the keeper transfers.
+ */
+export function clusterTopUpAmountWei(reusedRowAmountWei?: string): bigint {
+	return reusedRowAmountWei === undefined ? CL_CLUSTER_GAS_TOPUP_WEI : BigInt(reusedRowAmountWei)
+}
+
+/** A cluster wallet needs a top-up while its balance is below the threshold. The preview of a fund step and the keeper both use this rule. */
+export function clusterTopUpNeeded(balanceWei: bigint): boolean {
+	return balanceWei < CL_CLUSTER_GAS_THRESHOLD_WEI
+}
 
 const OWNER_CALL = '0x8da5cb5b'
 
@@ -239,6 +265,29 @@ export function activeArrayAddresses(registry: RegistryBody, chainId: number, ar
 	return out
 }
 
+/**
+ * Eligibility of a CL cluster signing wallet for a top-up. It is deliberately not `isPostSignArrayTarget`: the wallet must be an
+ * ACTIVE member of the named CL array, not the PM, not denied, and a plain account. The PM is refused even if it is in the array.
+ */
+export async function isClusterArrayTarget(
+	chainId: number,
+	address: string,
+	registry: RegistryBody,
+	pm: string,
+	denied: ReadonlySet<string>,
+	reader: Pick<OwnerReader, 'getCode'>,
+	arrayName: string,
+): Promise<{ ok: boolean; reason?: string }> {
+	const key = getAddress(address).toLowerCase()
+	if (key === getAddress(pm).toLowerCase()) return { ok: false, reason: 'pm' }
+	if (denied.has(key)) return { ok: false, reason: 'denied' }
+	if (!activeArrayAddresses(registry, chainId, arrayName).has(key)) return { ok: false, reason: 'not-active-member' }
+	let code = ''
+	try { code = await reader.getCode(getAddress(address)) } catch { return { ok: false, reason: 'code' } }
+	if (!isEmptyRuntimeCode(code)) return { ok: false, reason: 'code' }
+	return { ok: true }
+}
+
 export type SpendStatus = 'pending' | 'settled' | 'released'
 
 export type SpendRow = {
@@ -254,7 +303,9 @@ export type SpendRow = {
 
 type KeeperState = { version: 2; spend: SpendRow[] }
 
-type TopupReceipt = { hash?: string; status?: string; duplicate?: boolean }
+type TopupReceipt = { hash?: string; status?: string; duplicate?: boolean; createdAt?: string }
+/** Statuses that settle a top-up row (settleOpenRow returns 'clear' for them); matches the txManager terminal statuses. */
+const TERMINAL_TOPUP_STATUSES: ReadonlySet<string> = new Set(['mined', 'reverted', 'rejected'])
 
 /**
  * Tops up the oracle owner wallet from the PM key only.
@@ -270,6 +321,32 @@ export class GasKeeper {
 	private running = false
 	private queue: Promise<void> = Promise.resolve()
 	private postSignActive = new Map<string, Promise<void>>()
+	private clusterArray?: string
+	/** Receives each balance a cluster wallet is read at: its signing read and admission read. Set by enableClusterGas; it only observes. */
+	private clusterBalance?: (address: string, balanceWei: bigint) => void
+	/**
+	 * The cluster top-up switch (config.clSignerPool.clusterTopUp), given by enableClusterGas. False means no cluster top-up is attempted at all.
+	 * It is independent of config.gasKeeper.enabled and starts no timer.
+	 */
+	private clusterTopUpEnabled = false
+	/** When the last event-driven retry sweep started. */
+	private lastSweepAt?: number
+	/**
+	 * Sweep events that arrived inside the window and were deferred, not dropped. `unscoped`: one of them named no wallet, so the next sweep covers every held
+	 * wallet. `excepts`: the wallets the deferred events named; the next sweep still retries each of them.
+	 */
+	private deferredSweep?: { unscoped: boolean; excepts: Set<string> }
+	/**
+	 * The cluster top-up requests not yet funded, in request order. A request does not hold its wallet out of the queue: the wallet keeps signing while its request waits.
+	 * `laneWait` = the attempt waits for the PM lane, and the lane's release retries it.
+	 * `busy` = an attempt is queued or running.
+	 * `again` = an event arrived meanwhile, so one more attempt follows (events are coalesced, never stacked).
+	 * `watch` = the unsubscribe of the terminal-record listener that waits for a broadcast top-up.
+	 */
+	private readonly clusterHolds = new Map<string, { promise: Promise<void>; resolve: () => void; busy: boolean; again: boolean; watch?: () => void; laneWait?: boolean }>()
+	/** The one terminal-record listener that waits for the top-up holding the PM lane, and that top-up's key. */
+	private laneWatch?: () => void
+	private laneWatchKey?: string
 
 	constructor(
 		private readonly chains: Record<string, GasKeeperChain>,
@@ -282,6 +359,8 @@ export class GasKeeper {
 		private readonly audit: AuditLog,
 		private readonly statePath: string,
 		private readonly postSignEnabled = false,
+		/** Clock of the retry-sweep spacing. Injected by tests; the default is the wall clock. */
+		private readonly clock: () => number = Date.now,
 	) {}
 
 	start(): void {
@@ -302,6 +381,9 @@ export class GasKeeper {
 		this.stopped = true
 		if (this.timer !== undefined) clearTimeout(this.timer)
 		this.timer = undefined
+		// The receipt watches of held cluster wallets end with the keeper; the next unlock requests a fresh attempt.
+		for (const hold of this.clusterHolds.values()) this.cancelTopupWatch(hold)
+		this.cancelLaneWatch()
 	}
 
 	private serialize<T>(task: () => Promise<T>): Promise<T> {
@@ -321,6 +403,386 @@ export class GasKeeper {
 		const run = this.serialize(() => this.checkPostSign(address)).finally(() => this.postSignActive.delete(key))
 		this.postSignActive.set(key, run)
 		return run
+	}
+
+	/**
+	 * Names the CL registry array whose ACTIVE members are cluster signing wallets. Without it, no cluster top-up runs.
+	 * `observeBalance` gets every balance this keeper reads for a cluster wallet, the signing and admission reads.
+	 * `topUpEnabled` is config.clSignerPool.clusterTopUp. It defaults to false: while it is false
+	 * every cluster top-up attempt defers and funds nothing. Enabling it starts no timer.
+	 */
+	enableClusterGas(arrayName: string, observeBalance?: (address: string, balanceWei: bigint) => void, topUpEnabled = false): void {
+		this.clusterArray = arrayName
+		this.clusterBalance = observeBalance
+		this.clusterTopUpEnabled = topUpEnabled
+	}
+
+	/**
+	 * Requests one top-up for a cluster wallet, without holding it out of the queue. Resolves when the balance is at least
+	 * CL_CLUSTER_GAS_THRESHOLD_WEI after confirmation. A failed or unconfirmed attempt keeps the request open for a later event.
+	 * Each call requests one attempt: the caller is an event (a signing balance read, an admission, a completion, an unlock or a request), never a timer. One open row
+	 * per wallet, so a repeated call never sends twice.
+	 */
+	holdClusterWallet(rawAddress: string): Promise<void> {
+		const address = getAddress(rawAddress).toLowerCase()
+		let hold = this.clusterHolds.get(address)
+		if (!hold) {
+			let resolve!: () => void
+			const promise = new Promise<void>((res) => { resolve = res })
+			hold = { promise, resolve, busy: false, again: false }
+			this.clusterHolds.set(address, hold)
+			this.audit.write({ event: 'cl.cluster.gas.hold', chainId: CL_CLUSTER_CHAIN_ID, address })
+		}
+		this.attemptClusterHold(address)
+		return hold.promise
+	}
+
+	/**
+	 * Event-driven retry: an admitted request, or another cluster wallet's completion, gives every held wallet one attempt. There is no timer and no
+	 * periodic balance read. `except` is the wallet whose own event this is. An event inside the sweep window is deferred, not dropped: the next
+	 * inbound event after the window runs one sweep that covers it. With no later event the deferred sweep waits, and nothing reads the chain meanwhile.
+	 */
+	retryClusterHolds(except?: string): void {
+		const skip = except === undefined ? undefined : getAddress(except).toLowerCase()
+		if (this.inSweepWindow()) {
+			const deferred = this.deferredSweep ?? (this.deferredSweep = { unscoped: false, excepts: new Set<string>() })
+			if (skip === undefined) deferred.unscoped = true
+			else deferred.excepts.add(skip)
+			return
+		}
+		this.runSweep(skip)
+	}
+
+	/**
+	 * An operator event (an unlock, or the admin `gas run`) runs one sweep over the held wallets at once, even inside the window, and so covers any
+	 * deferred event. It arms no timer.
+	 */
+	retryClusterHoldsNow(): void {
+		this.runSweep(undefined)
+	}
+
+	/**
+	 * The amount a fund step for this wallet would send when an open top-up row is reused, or undefined when the amount is the fixed top-up.
+	 * It follows the same row gate as clusterAttempt. It reads the keeper state file and memory only, never the chain.
+	 */
+	openTopupAmountWei(rawAddress: string): string | undefined {
+		const state = this.loadState()
+		if (!state) return undefined
+		const row = openRow(state, String(CL_CLUSTER_CHAIN_ID), getAddress(rawAddress).toLowerCase())
+		if (!row) return undefined
+		return this.settleOpenRow(row) === 'resume' ? row.amountWei : undefined
+	}
+
+	/** Reads one cluster wallet's Gas balance once, for admission. The read is recorded like every other cluster read; no top-up follows from it here. */
+	async readClusterBalance(rawAddress: string): Promise<bigint> {
+		const address = getAddress(rawAddress)
+		const balance = await this.readBalance(this.txm.provider(CL_CLUSTER_CHAIN_ID), address)
+		this.observeClusterBalance(address, balance)
+		return balance
+	}
+
+	/**
+	 * The first in-flight top-up row of another cluster wallet, or undefined when the PM lane is free. Only the rows of the active members of the cluster
+	 * array count: Lab and other PM rows do not. Only a row whose txManager record is `sent` (broadcast, not yet terminal) holds the lane. A stuck row and a
+	 * row with a hash but no record each raise a critical alert here and hold nothing: their own wallet keeps its state and sends nothing. A record in an unknown status raises the same kind of alert. A row never broadcast
+	 * (no hash, no record) holds nothing either. Each row is settled from its txManager record first, so a row that has turned terminal frees the lane at once.
+	 * It reads the keeper state and memory only, never the chain.
+	 */
+	private laneHolder(state: KeeperState, chainKey: string, self: string): SpendRow | undefined {
+		const reg = this.registry()
+		const members = reg ? activeArrayAddresses(reg, CL_CLUSTER_CHAIN_ID, this.clusterArray) : new Set<string>()
+		let holder: SpendRow | undefined
+		let settled = false
+		for (const row of state.spend) {
+			if (row.chainId !== chainKey || row.address === self || row.status !== 'pending' || !members.has(row.address)) continue
+			const gate = this.settleOpenRow(row)
+			if (gate === 'clear') {
+				settled = true
+				continue
+			}
+			// Never broadcast: no hash and no record. Its own wallet resumes it, and it holds nothing meanwhile.
+			if (gate === 'resume') continue
+			const record = this.lookup(row)
+			if (record?.status === 'sent') {
+				holder ??= row
+				continue
+			}
+			this.alertBlockedTopup(row, record)
+		}
+		if (settled) this.saveState(state)
+		return holder
+	}
+
+	/**
+	 * Raises the critical alert of a top-up row that holds no lane and stops its own wallet's top-ups: a hash with no transaction record, a stuck
+	 * record, or a record in a status that is neither sent nor terminal. It is called for another wallet's row in the lane check and for the wallet's
+	 * own busy row. The alerter deduplicates each code. It reads memory only.
+	 */
+	private alertBlockedTopup(row: SpendRow, record: TopupReceipt | undefined): void {
+		if (record === undefined) {
+			this.alerter.send('critical', `cl-gas-topup-unrecorded:${row.chainId}:${row.address}`, `CL top-up ${row.idempotencyKey} for ${row.address} has a hash but no transaction record. Top-ups of that wallet stop, other cluster wallets continue, and no existing command clears the row. Handle it as a PM key or journal anomaly.`)
+			return
+		}
+		if (record.status === 'stuck') {
+			this.alerter.send('critical', `cl-gas-topup-stuck:${row.chainId}:${row.address}`, `CL top-up ${row.idempotencyKey} for ${row.address} is stuck. Top-ups of that wallet stop, other cluster wallets continue, and no existing command clears the row. Handle it as a PM key anomaly.`)
+			return
+		}
+		if (record.status === 'sent' || (record.status !== undefined && TERMINAL_TOPUP_STATUSES.has(record.status))) return
+		this.alerter.send('critical', `cl-gas-topup-unknown:${row.chainId}:${row.address}`, `CL top-up ${row.idempotencyKey} for ${row.address} has a transaction record in an unknown status. Top-ups of that wallet stop, other cluster wallets continue, and no existing command clears the row. Handle it as a PM key or journal anomaly.`)
+	}
+
+	/**
+	 * The PM lane is held by `holder`, a top-up in flight: this request waits for the lane, the release watch is armed, and the lane-blocked alert is raised when due.
+	 * It sends nothing and mints nothing. A wait has no deadline and no timer.
+	 */
+	private holdForLane(self: string, holder: SpendRow): void {
+		const hold = this.clusterHolds.get(self)
+		if (hold) hold.laneWait = true
+		this.watchLane(holder)
+		// Age runs from the creation of the holding transaction record, or from the row when the record has no usable creation time. Nothing re-checks it later.
+		const createdMs = Date.parse(this.lookup(holder)?.createdAt ?? '')
+		const startedMs = Number.isNaN(createdMs) ? Date.parse(holder.recordedAt) : createdMs
+		if (this.clock() - startedMs > CL_CLUSTER_LANE_BLOCKED_MS) {
+			this.alerter.send('critical', `cl-gas-lane-blocked:${holder.chainId}:${holder.address}`, `the PM top-up lane has been held by ${holder.address} for more than ten minutes`)
+		}
+	}
+
+	/**
+	 * Waits for the top-up holding the PM lane to turn terminal, or to turn stuck. A stuck record is not terminal, but it releases its PM nonce, and the
+	 * transaction manager announces that release. One watch at a time, and no timer.
+	 */
+	private watchLane(holder: SpendRow): void {
+		if (this.laneWatchKey === holder.idempotencyKey) return
+		this.cancelLaneWatch()
+		const key = holder.idempotencyKey
+		this.laneWatchKey = key
+		const unsubscribeTerminal = this.txm.onTerminal((rec) => {
+			if (rec.client !== GAS_KEEPER_CLIENT || rec.idempotencyKey !== key) return
+			this.cancelLaneWatch()
+			this.wakeLaneWaiters()
+		})
+		const unsubscribeRelease = this.txm.onInflightRelease((chainId, address) => {
+			if (chainId !== Number(holder.chainId) || address.toLowerCase() !== this.keyring.pmAddress.toLowerCase()) return
+			if (this.lookup(holder)?.status !== 'stuck') return
+			this.cancelLaneWatch()
+			this.wakeLaneWaiters()
+		})
+		this.laneWatch = () => {
+			unsubscribeTerminal()
+			unsubscribeRelease()
+		}
+	}
+
+	private cancelLaneWatch(): void {
+		const unsubscribe = this.laneWatch
+		this.laneWatch = undefined
+		this.laneWatchKey = undefined
+		unsubscribe?.()
+	}
+
+	/** Gives every request that waits for the lane one attempt, in request order. The serialized queue lets only the first one that reaches the send. */
+	private wakeLaneWaiters(): void {
+		for (const address of [...this.clusterHolds.keys()]) {
+			const hold = this.clusterHolds.get(address)
+			if (!hold?.laneWait) continue
+			hold.laneWait = false
+			this.attemptClusterHold(address)
+		}
+	}
+
+	private inSweepWindow(): boolean {
+		if (this.lastSweepAt === undefined) return false
+		const elapsed = this.clock() - this.lastSweepAt
+		// A clock that ran backwards gives a negative difference. That is outside the window, so the event runs now instead of waiting for the clock to catch up.
+		return elapsed >= 0 && elapsed < CLUSTER_RETRY_MIN_INTERVAL_MS
+	}
+
+	/**
+	 * Runs one sweep over the held wallets. Only the wallet of the current event is skipped, and only when no deferred event named that wallet:
+	 * a deferred event still gets its retry, and a deferred unscoped event covers every wallet.
+	 */
+	private runSweep(skip: string | undefined): void {
+		const deferred = this.deferredSweep
+		this.deferredSweep = undefined
+		this.lastSweepAt = this.clock()
+		const exclude = deferred?.unscoped === true || (skip !== undefined && deferred?.excepts.has(skip) === true) ? undefined : skip
+		for (const address of [...this.clusterHolds.keys()]) {
+			if (address !== exclude) this.attemptClusterHold(address)
+		}
+	}
+
+	/** Runs at most one attempt per wallet at a time, on the serialized queue. A request that arrives meanwhile is coalesced into one follow-up. */
+	private attemptClusterHold(address: string): void {
+		const hold = this.clusterHolds.get(address)
+		if (!hold) return
+		if (hold.busy) {
+			hold.again = true
+			return
+		}
+		hold.busy = true
+		this.cancelTopupWatch(hold)
+		void this.serialize(() => this.clusterAttempt(address))
+			.then((funded) => this.settleClusterHold(address, funded))
+			.catch(() => undefined)
+			.finally(() => {
+				const current = this.clusterHolds.get(address)
+				if (!current) return
+				current.busy = false
+				if (current.again) {
+					current.again = false
+					this.attemptClusterHold(address)
+				}
+			})
+	}
+
+	private settleClusterHold(address: string, funded: boolean): void {
+		if (!funded) return
+		const hold = this.clusterHolds.get(address)
+		if (!hold) return
+		this.cancelTopupWatch(hold)
+		this.clusterHolds.delete(address)
+		this.audit.write({ event: 'cl.cluster.gas.ready', chainId: CL_CLUSTER_CHAIN_ID, address })
+		hold.resolve()
+	}
+
+	private cancelTopupWatch(hold: { watch?: () => void }): void {
+		const unsubscribe = hold.watch
+		hold.watch = undefined
+		unsubscribe?.()
+	}
+
+	/**
+	 * Waits for the txManager to save the top-up record in a terminal status. There is no deadline and no timer: the txManager
+	 * announces each terminal save from its own receipt handling, and that announcement gives one attempt. The wait reads no chain state and no
+	 * balance. A stuck or unconfirmed record is not terminal, so the wallet stays held: a later event gives it one attempt, which finds the row still busy.
+	 */
+	private watchTopupReceipt(address: string, row: SpendRow): void {
+		const hold = this.clusterHolds.get(address)
+		if (!hold) return
+		this.cancelTopupWatch(hold)
+		const idempotencyKey = row.idempotencyKey
+		hold.watch = this.txm.onTerminal((rec) => {
+			if (rec.client !== GAS_KEEPER_CLIENT || rec.idempotencyKey !== idempotencyKey) return
+			this.cancelTopupWatch(hold)
+			if (this.clusterHolds.get(address) !== hold) return
+			this.attemptClusterHold(address)
+		})
+		// A record that is already terminal when the watch starts is settled by one attempt, not by waiting for a later save.
+		const current = this.lookup({ ...row })
+		if (current?.status !== undefined && TERMINAL_TOPUP_STATUSES.has(current.status)) this.attemptClusterHold(address)
+	}
+
+	/**
+	 * One top-up step for one cluster wallet. Returns true only when the balance is at least the threshold. A pending row is waited on, never
+	 * re-sent. Every refusal or failure returns false: the request stays open for a later event, the wallet keeps signing meanwhile, and an audit event is written.
+	 */
+	private async clusterAttempt(rawAddress: string): Promise<boolean> {
+		const chainId = CL_CLUSTER_CHAIN_ID
+		const chainKey = String(chainId)
+		const address = getAddress(rawAddress)
+		const lower = address.toLowerCase()
+		const defer = (reason: string, extra: Record<string, string> = {}): false => {
+			this.audit.write({ event: 'cl.cluster.gas.defer', chainId, address: lower, reason, ...extra })
+			return false
+		}
+		try {
+			const reg = this.registry()
+			const arrayName = this.clusterArray
+			// A disabled keeper tops up no cluster wallet, so the PM funds nothing here.
+			if (!this.clusterTopUpEnabled) return defer('cluster-topup-disabled')
+			if (!arrayName || !reg || !this.keyring.pmAddress) return defer('registry-or-pm-unavailable')
+			if (!this.keyring.unlocked) return defer('signer-locked')
+			const provider = this.txm.provider(chainId)
+			const pm = getAddress(reg.pm)
+			if (pm !== getAddress(this.keyring.pmAddress)) return defer('pm-registry-binding')
+			const eligible = await isClusterArrayTarget(chainId, address, reg, pm, this.denied(), provider, arrayName)
+			if (!eligible.ok) {
+				this.alerter.send('warn', `cl-gas-refused:${chainKey}:${lower}`, `CL wallet ${address} is not eligible for a top-up (${eligible.reason})`)
+				return defer(eligible.reason ?? 'refused')
+			}
+			const state = this.loadState()
+			if (!state) return false
+			// The durable row is settled first. A busy row is watched by receipt only and reads no balance.
+			let row = openRow(state, chainKey, lower)
+			let resumable = false
+			if (row) {
+				const gate = this.settleOpenRow(row)
+				this.saveState(state)
+				if (gate === 'busy') {
+					// A pending row from before (or from a broadcast that is still unconfirmed) is watched by receipt only, never re-sent.
+					this.alertBlockedTopup(row, this.lookup(row))
+					this.watchTopupReceipt(lower, row)
+					return defer('pending-topup', { idempotencyKey: row.idempotencyKey })
+				}
+				if (gate === 'resume') resumable = true
+				else row = undefined
+			}
+			// Exactly one balance read per attempt, after the row is settled: a confirmed top-up is read once more here.
+			const balance = await this.readBalance(provider, address)
+			this.observeClusterBalance(address, balance)
+			if (!clusterTopUpNeeded(balance)) {
+				// A resumable row was never broadcast and is no longer needed: release it so no late send can follow.
+				if (resumable && row) { row.status = 'released'; this.saveState(state) }
+				return true
+			}
+			const fee = await provider.getFeeData()
+			const worstFee = worstFeeWei(fee.gasPrice, fee.maxFeePerGas)
+			if (worstFee === undefined) throw new Error('fee response unavailable')
+			if (worstFee > CL_CLUSTER_GAS_MAX_FEE_WEI) {
+				this.alerter.send('warn', `cl-gas-fee:${chainKey}:${lower}`, `CL wallet ${address} top-up waits for the fee to fall under 0.03 Gwei`)
+				return defer('fee-cap', { worstFeeWei: worstFee.toString() })
+			}
+			const amount = clusterTopUpAmountWei(row?.amountWei)
+			const gasReserve = NATIVE_TOPUP_GAS_LIMIT * worstFee
+			const pmBalance = await this.readBalance(provider, pm)
+			if (pmBalance < amount + gasReserve) {
+				this.alerter.send('critical', `pm-empty:${chainId}`, `PM cannot cover CL wallet top-up of ${address} plus gas`)
+				return defer('pm-short', { amountWei: amount.toString() })
+			}
+			// The PM sends one cluster top-up at a time. A pending row of another cluster wallet holds the lane: this request waits, mints nothing and sends nothing.
+			const holder = this.laneHolder(state, chainKey, lower)
+			if (holder) {
+				this.holdForLane(lower, holder)
+				return defer('serial-wait', { idempotencyKey: holder.idempotencyKey })
+			}
+			const own = this.clusterHolds.get(lower)
+			if (own) own.laneWait = false
+			if (!row) {
+				const attempt = nextAttempt(state, chainKey, lower)
+				row = { idempotencyKey: gasKeeperTopupIdempotencyKey(chainId, lower, attempt), chainId: chainKey, address: lower, amountWei: amount.toString(), recordedAt: new Date().toISOString(), status: 'pending', attempt }
+				state.spend.push(row)
+				// Durable before broadcast, so a restart resumes the same key and does not mint a second attempt.
+				this.saveState(state)
+			}
+			const sent = await this.broadcast(state, chainId, pm, address, row)
+			if (!sent) return defer('broadcast-failed', { idempotencyKey: row.idempotencyKey })
+			this.audit.write({ event: 'cl.cluster.gas.topup', chainId, address: lower, amountWei: row.amountWei, idempotencyKey: row.idempotencyKey })
+			if (row.status !== 'settled') {
+				// Broadcast but unconfirmed: the receipt alone is watched, with no deadline. No balance is read until it is confirmed.
+				this.watchTopupReceipt(lower, row)
+				// Requests still waiting for the lane now wait for this row: its terminal save or its stuck mark wakes them.
+				if ([...this.clusterHolds.values()].some((hold) => hold.laneWait)) this.watchLane(row)
+				return defer('topup-unconfirmed', { idempotencyKey: row.idempotencyKey })
+			}
+			const after = await this.readBalance(provider, address)
+			this.observeClusterBalance(address, after)
+			return !clusterTopUpNeeded(after)
+		} catch (e) {
+			this.alerter.send('warn', `cl-gas-unavailable:${chainKey}:${lower}`, `CL wallet top-up unavailable for ${address}: ${errorMessage(e)}`)
+			this.audit.write({ event: 'cl.cluster.gas.unavailable', chainId, address: lower, reason: errorMessage(e) })
+			return false
+		}
+	}
+
+	/** Hands one balance read of a cluster wallet to its observer. Observation only; it never changes the top-up outcome. */
+	private observeClusterBalance(address: string, balanceWei: bigint): void {
+		this.clusterBalance?.(address, balanceWei)
+	}
+
+	private async readBalance(provider: { getBalance(address: string): Promise<bigint> }, address: string): Promise<bigint> {
+		const balance = await provider.getBalance(address)
+		if (typeof balance !== 'bigint' || balance < 0n) throw new Error('balance response is not a non-negative bigint')
+		return balance
 	}
 
 	private async checkPostSign(address: string): Promise<void> {
@@ -497,7 +959,9 @@ export class GasKeeper {
 		// Post-sign-only wallets (config `postSignArray`) are not periodic targets: keep them out of the oracle-owner selection so the periodic
 		// keeper neither funds them nor writes a refusal audit and a warn alert for them every cycle.
 		const postSignOnly = activeArrayAddresses(reg, chainId, cfg.postSignArray)
-		const periodicWallets = wallets.filter((w) => !postSignOnly.has(w.toLowerCase()))
+		// CL cluster wallets have their own top-up path: outside the periodic targets and the shared caps, as the post-sign array is.
+		const clusterOnly = this.clusterArray ? activeArrayAddresses(reg, chainId, this.clusterArray) : new Set<string>()
+		const periodicWallets = wallets.filter((w) => !postSignOnly.has(w.toLowerCase()) && !clusterOnly.has(w.toLowerCase()))
 		const picked = await selectOracleOwnerRecipients(chainId, periodicWallets, reg, bad, p)
 		if (picked.owner === null) {
 			this.alerter.send('warn', `topup-owner-unread:${chainId}`, `gas keeper could not read BeamioOracle.owner on chain ${chainId}`)
@@ -523,7 +987,7 @@ export class GasKeeper {
 		// Open rows of the post-sign (Lab) array belong to the post-sign path (settleOpenRow adopts the journal record); the periodic keeper must not release them.
 		let dropped = false
 		for (const row of state.spend) {
-			if (row.chainId !== chainKey || row.status !== 'pending' || allowed.has(row.address) || postSignOnly.has(row.address) || row.hash) continue
+			if (row.chainId !== chainKey || row.status !== 'pending' || allowed.has(row.address) || postSignOnly.has(row.address) || clusterOnly.has(row.address) || row.hash) continue
 			row.status = 'released'
 			dropped = true
 			this.audit.write({ event: 'gas.topup-refused', chainId, address: row.address, reason: 'ineligible-pending' })
@@ -592,7 +1056,7 @@ export class GasKeeper {
 			}
 			const amount = target - bal
 			// Rows of the post-sign (Lab) array are outside the shared caps: they are excluded from this usage.
-			const used = gasKeeperUsage(state.spend.filter((r) => !postSignOnly.has(r.address)), chainKey, address, nowIso)
+			const used = gasKeeperUsage(state.spend.filter((r) => !postSignOnly.has(r.address) && !clusterOnly.has(r.address)), chainKey, address, nowIso)
 			if (used.addressDaily + amount > BigInt(cfg.perAddressDailyWei)) {
 				this.deferTopup(chainId, chainKey, addr, 'address-cap', { amountWei: amount.toString() })
 				continue

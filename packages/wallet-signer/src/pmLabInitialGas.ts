@@ -246,7 +246,9 @@ export function runPmLabInitialGas(deps: LabInitialGasDeps): Promise<LabInitialG
 			throw new SignerError(ErrorCode.UPSTREAM, 'Lab initial Gas returned an unknown transaction status; intent remains journaled and requires reconcile')
 		}
 		deps.audit({ event: 'pm.labInitialGas.sent', recipient: PM_LAB_INITIAL_GAS_RECIPIENT, amountWei: amount.toString(), hash: result.hash, txStatus: result.status, idempotencyKey: PM_LAB_INITIAL_GAS_IDEMPOTENCY_KEY })
-		const status = result.status === 'sent' || result.status === 'stuck' ? 'pending' : result.status
+		const status: 'pending' | 'mined' | 'reverted' | 'rejected' = result.status === 'sent' || result.status === 'stuck'
+			? 'pending'
+			: result.status as Exclude<SendResult['status'], 'cancelled' | 'sent' | 'stuck'>
 		return { status, amountWei: amount.toString(), hash: result.hash, txStatus: result.status }
 	})
 }
