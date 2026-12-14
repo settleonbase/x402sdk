@@ -3912,7 +3912,27 @@ export const getCardAaFactoryAddress = async (cardAddr: string): Promise<string>
 	const card = new ethers.Contract(cardAddr, cardAbi, provider)
 	const gateway = await card.factoryGateway()
 	const factory = new ethers.Contract(gateway, factoryAbi, provider)
-	return factory._aaFactory()
+	const LEGACY_CONET_GATEWAY = '0xe58F457Cd5674516400013E8d338054be556A730'
+	try {
+		return await factory._aaFactory()
+	} catch (e) {
+		const selector = ethers.id('_aaFactory()').slice(0, 10)
+		const legacy =
+			chain === 'conet' &&
+			String(gateway).toLowerCase() === LEGACY_CONET_GATEWAY.toLowerCase() &&
+			ethers.isError(e, 'CALL_EXCEPTION') &&
+			e.action === 'call' &&
+			typeof e.transaction?.to === 'string' &&
+			e.transaction.to.toLowerCase() === String(gateway).toLowerCase() &&
+			String(e.transaction?.data ?? '').toLowerCase() === selector &&
+			typeof e.data === 'string' &&
+			/^0x(?:[0-9a-fA-F]{2})*$/.test(e.data)
+		if (!legacy) throw e
+		if (!ethers.isAddress(CONET_AA_FACTORY) || ethers.getAddress(CONET_AA_FACTORY) === ethers.ZeroAddress) {
+			throw new Error('CONET_AA_FACTORY is invalid')
+		}
+		return ethers.getAddress(CONET_AA_FACTORY)
+	}
 }
 
 const AA_FACTORY_READ_ABI = [
@@ -9840,6 +9860,74 @@ export const resolveChargeBUnitFeePayerCardOwner = async (
 	}
 	return ethers.getAddress(owner)
 }
+// Shared pre-transfer resolution of the fee-payer card. An explicit merchantCardAddress is verified;
+// undefined keeps the legacy item-based selection unchanged.
+export const resolveVerifiedChargeFeeCard = async (
+	items: { kind: number; asset: string }[],
+	signedTo: string | undefined,
+	merchantCardAddress: string | undefined
+): Promise<{ cardAddr: string; owner: string; aaFactoryAddr: string }> => {
+	const readOwner = async (provider: ethers.Provider, cardAddr: string): Promise<string> => {
+		const card = new ethers.Contract(cardAddr, ['function owner() view returns (address)'], provider)
+		const owner = (await card.owner()) as string
+		if (!owner || owner === ethers.ZeroAddress) {
+			throw new Error(`Charge B-Unit fee: card ${cardAddr} has no owner`)
+		}
+		return ethers.getAddress(owner)
+	}
+	if (merchantCardAddress === undefined) {
+		const cardAddr = resolveChargeFeePayerCardFromOpenContainerItems(items)
+		const provider = providerForUserCardChain(await resolveUserCardChain(cardAddr))
+		const owner = await readOwner(provider, cardAddr)
+		const aaFactoryAddr = await getCardAaFactoryAddress(cardAddr)
+		return { cardAddr, owner, aaFactoryAddr }
+	}
+	if (typeof merchantCardAddress !== 'string' || !ethers.isAddress(merchantCardAddress)) {
+		throw new Error('Charge fee: merchantCardAddress must be a valid address string')
+	}
+	const cardAddr = ethers.getAddress(merchantCardAddress)
+	if (cardAddr === ethers.ZeroAddress) throw new Error('Charge fee: merchantCardAddress is the zero address')
+	if (cardAddr.toLowerCase() === BASE_CCSA_CARD_ADDRESS.toLowerCase()) {
+		throw new Error('Charge fee: merchantCardAddress must not be the CCSA card')
+	}
+	const chain = await resolveUserCardChain(cardAddr)
+	const provider = providerForUserCardChain(chain)
+	const cardFactory = new ethers.Contract(cardFactoryForUserCardChain(chain), ['function isBeamioUserCard(address) view returns (bool)'], provider)
+	if ((await cardFactory.isBeamioUserCard(cardAddr)) !== true) {
+		throw new Error(`Charge fee: ${cardAddr} is not a trusted BeamioUserCard`)
+	}
+	const owner = await readOwner(provider, cardAddr)
+	if (typeof signedTo !== 'string' || !ethers.isAddress(signedTo)) {
+		throw new Error('Charge fee: signed payee address is invalid')
+	}
+	const payee = ethers.getAddress(signedTo)
+	const conetProvider = providerForUserCardChain('conet')
+	let controller = payee
+	if ((await conetProvider.getCode(payee)) !== '0x') {
+		// Contract payee: accept only a BeamioAccount registered in the trusted CONET AA factory.
+		const aaFactory = new ethers.Contract(
+			CONET_AA_FACTORY,
+			['function isBeamioAccount(address) view returns (bool)'],
+			conetProvider
+		)
+		if ((await aaFactory.isBeamioAccount(payee)) !== true) {
+			throw new Error('Charge fee: payee contract is not a trusted BeamioAccount')
+		}
+		const aa = new ethers.Contract(payee, ['function owner() view returns (address)'], conetProvider)
+		const aaOwner = (await aa.owner()) as string
+		if (!aaOwner || aaOwner === ethers.ZeroAddress) {
+			throw new Error('Charge fee: payee BeamioAccount has no owner')
+		}
+		controller = ethers.getAddress(aaOwner)
+	}
+	const card = new ethers.Contract(cardAddr, ['function isAdmin(address) view returns (bool)'], provider)
+	const isAdmin = (await card.isAdmin(controller)) === true
+	if (controller.toLowerCase() !== owner.toLowerCase() && !isAdmin) {
+		throw new Error(`Charge fee: payee ${payee} is neither owner nor admin of card ${cardAddr}`)
+	}
+	const aaFactoryAddr = await getCardAaFactoryAddress(cardAddr)
+	return { cardAddr, owner, aaFactoryAddr }
+}
 
 /** Charge 费用承担方：检测 to（收款方）的上层 admin。若上层是卡的 owner 或 adminParent==0，则 BUint 费用由 to 负担；否则由 upperAdmin 负担。返回 feePayer 的 EOA。 */
 export const resolveChargeFeePayer = async (
@@ -9888,17 +9976,19 @@ export const resolveChargeFeePayer = async (
 export const OpenContainerRelayPreCheckBUnitFee = async (
 	payload: OpenContainerRelayPayload,
 	_currency: string | string[],
-	_currencyAmount: string | string[]
+	_currencyAmount: string | string[],
+	merchantCardAddress?: string
 ): Promise<{ success: boolean; error?: string; feeBUnits6?: bigint; feePayerEOA?: string }> => {
 	try {
 		const items = payload.items ?? []
 		if (items.length === 0) return { success: false, error: 'items required for charge fee check' }
 		const itemSlice = items.map((it) => ({ kind: Number(it.kind), asset: String(it.asset ?? '') }))
 		const { bServiceUnits6: feeBUnits6 } = calcChargeFixedBUnitFee()
-		const cardAddr = resolveChargeFeePayerCardFromOpenContainerItems(itemSlice)
+		const feeCardBound = await resolveVerifiedChargeFeeCard(itemSlice, payload.to, merchantCardAddress)
+		const cardAddr = feeCardBound.cardAddr
 		const cardProvider = providerForUserCardChain(await resolveUserCardChain(cardAddr))
-		const feePayerOwnerEoa = await resolveChargeBUnitFeePayerCardOwner(cardProvider, itemSlice)
-		const aaFactoryAddr = await getCardAaFactoryAddress(cardAddr)
+		const feePayerOwnerEoa = feeCardBound.owner
+		const aaFactoryAddr = feeCardBound.aaFactoryAddr
 		const picked = await pickBUnitFeeConsumerPreferMerchantCardThenOwner(cardAddr, feePayerOwnerEoa, feeBUnits6, {
 			aaFactoryAddress: aaFactoryAddr,
 			aaFactoryProvider: cardProvider,
@@ -9922,7 +10012,8 @@ export const OpenContainerRelayPreCheckBUnitFee = async (
 export const ContainerRelayPreCheckBUnitBalance = async (
 	containerPayload: ContainerRelayPayload,
 	currency?: string | string[],
-	currencyAmount?: string | string[]
+	currencyAmount?: string | string[],
+	merchantCardAddress?: string
 ): Promise<{ success: boolean; error?: string; feeBUnits6?: bigint; feePayerEOA?: string }> => {
 	try {
 		const items = containerPayload.items ?? []
@@ -9937,10 +10028,11 @@ export const ContainerRelayPreCheckBUnitBalance = async (
 		if (!amountOk) return { success: false, error: 'amount must be > 0 for container relay' }
 		const itemSlice = items.map((it) => ({ kind: Number(it.kind), asset: String(it.asset ?? '') }))
 		const { bServiceUnits6: feeBUnits6 } = calcChargeFixedBUnitFee()
-		const cardAddr = resolveChargeFeePayerCardFromOpenContainerItems(itemSlice)
+		const feeCardBound = await resolveVerifiedChargeFeeCard(itemSlice, containerPayload.to, merchantCardAddress)
+		const cardAddr = feeCardBound.cardAddr
 		const cardProvider = providerForUserCardChain(await resolveUserCardChain(cardAddr))
-		const feePayerOwnerEoa = await resolveChargeBUnitFeePayerCardOwner(cardProvider, itemSlice)
-		const aaFactoryAddr = await getCardAaFactoryAddress(cardAddr)
+		const feePayerOwnerEoa = feeCardBound.owner
+		const aaFactoryAddr = feeCardBound.aaFactoryAddr
 		const picked = await pickBUnitFeeConsumerPreferMerchantCardThenOwner(cardAddr, feePayerOwnerEoa, feeBUnits6, {
 			aaFactoryAddress: aaFactoryAddr,
 			aaFactoryProvider: cardProvider,
@@ -13104,6 +13196,7 @@ export const OpenContainerRelayProcess = async () => {
     const relayCtx = await merchantCardRelayContext(SC, relayCardSeed)
     const relayWallet = relayCtx.wallet
     const relayProvider = relayCtx.provider
+    const feeCardBinding = await resolveVerifiedChargeFeeCard(items.map((it) => ({ kind: it.kind, asset: it.asset })), payload.to, merchantCardRaw)
     const relayFactoryPaymaster =
       relayCtx.chain === 'conet' ? SC.conetFactoryPaymaster : SC.baseFactoryPaymaster
 
@@ -13530,13 +13623,10 @@ export const OpenContainerRelayProcess = async () => {
     }
 
     if (collectedRouteItems.length > 0) {
-      const feePayerCard = resolveChargeFeePayerCardFromOpenContainerItems(
-        items.map((it) => ({ kind: it.kind, asset: it.asset }))
-      )
-      const feePayerItems = items.map((it) => ({ kind: it.kind, asset: it.asset }))
+      const feePayerCard = feeCardBinding.cardAddr
       const { bServiceUnits6: feeBUnits6, bServiceUSDC6: feeBUsdc6 } = calcChargeFixedBUnitFee()
-      const feePayerOwnerEoa = await resolveChargeBUnitFeePayerCardOwner(relayProvider, feePayerItems)
-      const aaFactoryOpen = await getCardAaFactoryAddress(feePayerCard)
+      const feePayerOwnerEoa = feeCardBinding.owner
+      const aaFactoryOpen = feeCardBinding.aaFactoryAddr
       const feePayerPickOpen = await pickBUnitFeeConsumerPreferMerchantCardThenOwner(
         feePayerCard,
         feePayerOwnerEoa,
@@ -13945,6 +14035,7 @@ export const ContainerRelayProcess = async () => {
     const relayCtxC = await merchantCardRelayContext(SC, relayCardSeedC)
     const relayWalletC = relayCtxC.wallet
     const relayProviderC = relayCtxC.provider
+    const feeCardBindingC = await resolveVerifiedChargeFeeCard(payload.items.map((it) => ({ kind: Number(it.kind), asset: String(it.asset) })), payload.to, merchantCardRawC)
     const relayFactoryPaymasterC =
       relayCtxC.chain === 'conet' ? SC.conetFactoryPaymaster : SC.baseFactoryPaymaster
 
@@ -14108,11 +14199,10 @@ export const ContainerRelayProcess = async () => {
     }
 
     const usdcAmountRaw = obj.amountUSDC6 ? BigInt(obj.amountUSDC6) : BigInt(payload.items[0].amount)
-    const feePayerItems = payload.items.map((it) => ({ kind: Number(it.kind), asset: String(it.asset) }))
-    const feePayerOwnerEoaContainer = await resolveChargeBUnitFeePayerCardOwner(relayProviderC, feePayerItems)
-    const feePayerCardContainer = resolveChargeFeePayerCardFromOpenContainerItems(feePayerItems)
+    const feePayerOwnerEoaContainer = feeCardBindingC.owner
+    const feePayerCardContainer = feeCardBindingC.cardAddr
     const { bServiceUnits6: feeBUnits6, bServiceUSDC6: containerBUsdc6 } = calcChargeFixedBUnitFee()
-    const aaFactoryContainer = await getCardAaFactoryAddress(feePayerCardContainer)
+    const aaFactoryContainer = feeCardBindingC.aaFactoryAddr
     const feePayerPickContainer = await pickBUnitFeeConsumerPreferMerchantCardThenOwner(
       feePayerCardContainer,
       feePayerOwnerEoaContainer,

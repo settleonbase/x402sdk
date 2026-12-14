@@ -11057,7 +11057,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 				logger(Colors.red(`[AAtoEOA] server Container pre-check FAIL: ${preCheck.error}`), inspect(req.body, false, 2, true))
 				return res.status(400).json({ success: false, error: preCheck.error }).end()
 			}
-			const bunitCheck = await ContainerRelayPreCheckBUnitBalance(body.containerPayload, body.currency ?? 'USDC', body.currencyAmount ?? '0')
+			const bunitCheck = await ContainerRelayPreCheckBUnitBalance(body.containerPayload, body.currency ?? 'USDC', body.currencyAmount ?? '0', body.merchantCardAddress)
 			if (!bunitCheck.success) {
 				logger(Colors.red(`[AAtoEOA] server Container B-Unit pre-check FAIL: ${bunitCheck.error}`))
 				return res.status(400).json({ success: false, error: bunitCheck.error }).end()
@@ -11276,7 +11276,7 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 					return res.status(400).json({ success: false, error }).end()
 				}
 			}
-			const bunitCheck = await OpenContainerRelayPreCheckBUnitFee(body.openContainerPayload, body.currency ?? [], body.currencyAmount ?? [])
+			const bunitCheck = await OpenContainerRelayPreCheckBUnitFee(body.openContainerPayload, body.currency ?? [], body.currencyAmount ?? [], body.merchantCardAddress)
 			if (!bunitCheck.success) {
 				logger(Colors.red(`[AAtoEOA] server OpenContainer B-Unit pre-check FAIL: ${bunitCheck.error}`))
 				return res.status(400).json({ success: false, error: bunitCheck.error }).end()
