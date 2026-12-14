@@ -5,43 +5,71 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { Interface, getAddress, toQuantity, zeroPadValue } from 'ethers'
 import { CL_POOL_CHAIN_ID, ClSignerPool, normalizeClSignerPoolConfig, type ClSignerPoolDeps } from '../src/clSignerPool'
-import { ErrorCode } from '../src/errors'
+import { ErrorCode, SignerError } from '../src/errors'
 import type { SendRequest } from '../src/txManager'
+import { CL_CLUSTER_GAS_TOPUP_WEI } from '../src/gasKeeper'
 
 const VDR = new Interface([
 	'function redeemAdmins(address) view returns (bool)',
+	'function admins(address) view returns (bool)',
 	'function addRedeemAdmin(address)',
 	'event RedeemAdminAdded(address indexed account)',
+	'event AdminAdded(address indexed account)',
 ])
+const REDEEM_CLIENT = 'cl-pool-redeem-admin'
+const ADMIN_CLIENT = 'pm-grant-admin'
 const [PM, CONTRACT, FIRST, SECOND, STAGED, NEXT] = Array.from({ length: 6 }, (_, index) => getAddress(zeroPadValue(`0x${(index + 16).toString(16)}`, 20))) as [string, string, string, string, string, string]
 const BLOCK = `0x${'6'.repeat(64)}`
 const GRANT = `0x${'7'.repeat(64)}`
+const ADMIN_GRANT = `0x${'8'.repeat(64)}`
 
-function fixture(t: TestContext) {
+function receiptFor(hash: string, event: 'RedeemAdminAdded' | 'AdminAdded', target: string) {
+	const log = VDR.encodeEventLog(VDR.getEvent(event)!, [target])
+	return { hash, from: PM, to: CONTRACT, status: 1, blockNumber: 10, blockHash: BLOCK, logs: [{ address: CONTRACT, ...log }] }
+}
+
+/**
+ * Fixture for the enrollment engine. Queue pressure is set by the test and reported with `noteQueue()`; the pool has no timer.
+ * `mode` is the expansion mode under test. Growth uses queueAbove 1 and sustainMs 0 so that a queue of 2 or 3 counts as pressure here.
+ */
+function fixture(t: TestContext, mode: 'auto' | 'manual' = 'auto') {
 	const directory = mkdtempSync(join(tmpdir(), 'cl-pool-unit-'))
 	const path = join(directory, 'pool.jsonl')
 	const active = [FIRST, SECOND]
 	const addresses = [...active, STAGED, NEXT]
 	const latest = new Set([PM, ...active])
 	const finalized = new Set(latest)
-	const balances = new Map(active.map((address) => [address, 100n]))
+	const adminLatest = new Set(active)
+	const adminFinal = new Set(active)
+	const balances = new Map<string, bigint>([...active.map((address) => [address, 100n] as const), [PM, 10n ** 30n]])
 	const failReads = new Set<string>()
+	const failAdminReads = new Set<string>()
 	const grants: SendRequest[] = []
+	const adminGrants: string[] = []
+	const funds: string[] = []
+	const activated: string[] = []
 	const audit: string[] = []
+	const calls: string[] = []
+	let sign = 0
+	let clock = Date.now() // the kick window reads this clock through deps.now; the test advances it
 	let grant: ReturnType<ClSignerPoolDeps['getGrant']>
+	let adminGrant: ReturnType<ClSignerPoolDeps['getGrant']>
 	let receiptIsFinal = false
 	let correctGrantLog = true
+	let adminReceiptIsFinal = false
 	const config = normalizeClSignerPoolConfig({
 		client: 'vdr-payout', keyArray: 'cl_test', contract: CONTRACT,
-		minWallets: 2, maxWallets: 3, growAtPending: 2, growAfterMs: 0, cooldownMs: 1,
+		minWallets: 2, maxWallets: 3, growAtPending: 2,
 		minGasBalanceWei: '10', maxGrantGasPriceWei: '30000000',
+		expansion: { mode, queueAbove: 1, sustainMs: 0, cooldownMs: 1 },
 	})!
 	let stopped = false
 	const deps: ClSignerPoolDeps = {
-		registry: () => ({ account: 10, addresses: [...active] }),
+		now: () => clock,
+		registry: () => ({ account: 10, addresses: [...active], children: active.map((_address, index) => index) }),
 		derive: (_account, index) => addresses[index]!,
-		reserve: async (account,index) => ({ child:index,address:addresses[index]!,requestId:'cl:'+account+':'+index }),
-		confirm: (wallet) => { assert.equal(wallet.address,addresses[wallet.child ?? wallet.index]) },
+		reserve: async (account, index) => ({ child: index, address: addresses[index]!, requestId: 'cl:' + account + ':' + index }),
+		confirm: (wallet) => { assert.equal(wallet.address, addresses[wallet.child ?? wallet.index]) },
 		activate: async (wallet) => {
 			assert.equal(wallet.index, active.length)
 			assert.equal(wallet.address, addresses[wallet.index])
@@ -49,16 +77,19 @@ function fixture(t: TestContext) {
 		},
 		provider: () => ({
 			send: async (method, params) => {
+				calls.push(method)
 				if (Array.isArray(params)) {
 					switch (method) {
 						case 'eth_chainId': return toQuantity(CL_POOL_CHAIN_ID)
 						case 'eth_getBlockByNumber': return { number: '0xa', hash: BLOCK }
 						case 'eth_call': {
-							const address = getAddress(VDR.decodeFunctionData('redeemAdmins', params[0].data)[0] as string)
-							if (failReads.has(address)) throw new Error('mock read failed')
+							const parsed = VDR.parseTransaction({ data: params[0].data })!
+							const address = getAddress(parsed.args[0] as string)
+							if ((parsed.name === 'redeemAdmins' && failReads.has(address)) || (parsed.name === 'admins' && failAdminReads.has(address))) throw new Error('mock read failed')
 							if (params[1] !== 'latest') assert.deepEqual(params[1], { blockHash: BLOCK, requireCanonical: true })
-							const found = (params[1] === 'latest' ? latest : finalized).has(address)
-							return `0x${'0'.repeat(63)}${found ? '1' : '0'}`
+							const atFinal = params[1] !== 'latest'
+							const set = parsed.name === 'redeemAdmins' ? (atFinal ? finalized : latest) : (atFinal ? adminFinal : adminLatest)
+							return `0x${'0'.repeat(63)}${set.has(address) ? '1' : '0'}`
 						}
 						case 'eth_getBalance': return toQuantity(balances.get(params[0] as string) ?? 0n)
 					}
@@ -66,21 +97,32 @@ function fixture(t: TestContext) {
 				throw new Error('unexpected fixture RPC')
 			},
 			estimateGas: async () => 45_000n,
-			getTransactionReceipt: (async () => {
-				if (!receiptIsFinal) return null
-				const added = VDR.encodeEventLog(VDR.getEvent('RedeemAdminAdded')!, [correctGrantLog ? STAGED : NEXT])
-				return { hash: GRANT, from: PM, to: CONTRACT, status: 1, blockNumber: 10, blockHash: BLOCK, logs: [{ address: CONTRACT, ...added }] }
+			getTransactionReceipt: (async (hash: string) => {
+				if (hash === GRANT && receiptIsFinal) return receiptFor(GRANT, 'RedeemAdminAdded', correctGrantLog ? STAGED : NEXT)
+				if (hash === ADMIN_GRANT && adminReceiptIsFinal) return receiptFor(ADMIN_GRANT, 'AdminAdded', STAGED)
+				return null
 			}) as ReturnType<ClSignerPoolDeps['provider']>['getTransactionReceipt'],
 		}),
 		pm: () => PM,
-		getGrant: () => grant,
+		getGrant: (client) => (client === REDEEM_CLIENT ? grant : client === ADMIN_CLIENT ? adminGrant : undefined),
 		sendGrant: async (request) => {
 			grants.push(request)
 			grant = { hash: GRANT, from: PM, to: CONTRACT, chainId: request.chainId, array: request.array, method: request.method, data: request.data, value: request.value.toString() }
 			latest.add(STAGED)
 			throw new Error('test loses the grant ACK after its transaction was recorded')
 		},
-		inflight: () => 0,
+		grantAdmin: async (address) => {
+			adminGrants.push(address)
+			adminLatest.add(address)
+			adminGrant = { hash: ADMIN_GRANT, from: PM, to: CONTRACT, chainId: CL_POOL_CHAIN_ID, array: 'PM', method: 'pm.grantAdmin', data: '0x', value: '0' }
+			return { hash: ADMIN_GRANT, status: 'sent' }
+		},
+		fund: async (address) => {
+			funds.push(address)
+			balances.set(address, CL_CLUSTER_GAS_TOPUP_WEI)
+		},
+		onActive: (address) => { activated.push(address) },
+		signQueue: () => sign,
 		checkEnrollment: async () => { if (stopped) throw new Error('fixture STOP') },
 		canManage: () => true,
 		audit: (event) => { audit.push(event.event) },
@@ -93,12 +135,18 @@ function fixture(t: TestContext) {
 	}
 	t.after(() => rmSync(directory, { recursive: true, force: true }))
 	return {
-		create, path, grants, audit, active, latest, finalized, balances, failReads,
+		create, path, grants, adminGrants, funds, activated, audit, active, latest, finalized, adminLatest, adminFinal, balances, failReads, failAdminReads, calls,
+		setSign(value: number) { sign = value },
+			advance(ms: number) { clock += ms },
 		setStop(value: boolean) { stopped = value },
 		confirm(wrongTarget = false) {
 			receiptIsFinal = true
 			correctGrantLog = !wrongTarget
 			finalized.add(STAGED)
+		},
+		confirmAdmin() {
+			adminReceiptIsFinal = true
+			adminFinal.add(STAGED)
 		},
 	}
 }
@@ -115,70 +163,88 @@ function waitFor(check: () => boolean): Promise<void> {
 	})
 }
 
-function pauseRequests(pool: ClSignerPool, keys: string[]) {
-	let finish!: () => void
-	const hold = new Promise<void>((resolve) => { finish = resolve })
-	const observed: string[][] = []
-	const jobs = keys.map((key) => pool.withCandidates(key, async (addresses) => {
-		observed.push(addresses)
-		await hold
-	}))
-	return { jobs, observed, finish }
+/** What unlock does for each ACTIVE member: one redeem-role read, then the admission Gas read. */
+async function seed(pool: ClSignerPool, addresses: string[] = [FIRST, SECOND]): Promise<void> {
+	for (const address of addresses) {
+		await pool.isRedeemAdmin(address)
+		pool.noteBalance(address, 100n)
+	}
 }
 
-test('CL pool stages one grant, reconciles a lost response after restart, and waits for exact chain proof plus Gas', async (t) => {
+test('CL pool stages one grant, reconciles a lost response after restart, and admits only after exact chain proof and Gas', async (t) => {
 	const f = fixture(t)
 	const first = f.create()
-	const jobs = pauseRequests(first, ['first', 'second', 'third'])
-	await waitFor(() => f.grants.length === 1 && jobs.observed.length === 3 && f.audit.includes('cl.pool.paused'))
-	assert.deepEqual(jobs.observed, [[FIRST, SECOND], [FIRST, SECOND], [FIRST, SECOND]])
+	await seed(first)
+	f.setSign(3)
+	first.noteQueue()
+	await waitFor(() => f.grants.length === 1 && f.audit.includes('cl.pool.paused'))
+	// Old assertion (withCandidates observed [FIRST, SECOND] per request) is replaced by: the set is read with no chain access.
+	const reads = f.calls.length
+	assert.deepEqual(await first.eligibleWallets(), [FIRST, SECOND])
+	assert.equal(f.calls.length, reads, 'eligibility reads no chain state')
 	assert.equal(f.grants[0]?.from, PM)
 	assert.equal(f.grants[0]?.chainId, CL_POOL_CHAIN_ID)
 	assert.equal(f.grants[0]?.data, VDR.encodeFunctionData('addRedeemAdmin', [STAGED]))
 	assert.deepEqual(f.active, [FIRST, SECOND])
-	jobs.finish()
-	await Promise.all(jobs.jobs)
+	f.setSign(0)
 	first.stop()
 
 	const resumed = f.create()
-	f.confirm(true)
-	await waitFor(() => f.audit.filter((event) => event === 'cl.pool.paused').length >= 2)
-	assert.deepEqual(f.active, [FIRST, SECOND])
-	f.confirm()
-	await waitFor(() => f.audit.includes('cl.pool.authorized'))
-	assert.deepEqual(f.active, [FIRST, SECOND])
-	const pauses = f.audit.filter((event) => event === 'cl.pool.paused').length
+	await seed(resumed)
 	f.setStop(true)
-	f.balances.set(STAGED, 100n)
+	f.confirm(true)
+	resumed.noteQueue()
+	await waitFor(() => f.audit.filter((event) => event === 'cl.pool.paused').length >= 2)
+	assert.deepEqual(f.active, [FIRST, SECOND], 'a wrong grant log is refused before the array entry')
+	f.confirm()
+	const pauses = f.audit.filter((event) => event === 'cl.pool.paused').length
+	f.advance(5000) // 5 s after the last kick on this pool
+	resumed.noteQueue()
 	await waitFor(() => f.audit.filter((event) => event === 'cl.pool.paused').length > pauses)
-	assert.deepEqual(f.active, [FIRST, SECOND], 'a previously granted wallet cannot activate under STOP')
+	assert.deepEqual(f.active, [FIRST, SECOND], 'a granted wallet cannot enter the array under STOP')
+	assert.equal(f.adminGrants.length, 0, 'no addAdmin under STOP')
 	assert.equal(f.grants.length, 1)
 	f.setStop(false)
+	f.advance(5000) // 5 s after the last kick on this pool
+	resumed.noteQueue()
+	await waitFor(() => f.adminGrants.length === 1)
+	// Old assertion (the wallet joined the array only after readback) is replaced: the array entry now precedes addAdmin.
+	assert.deepEqual(f.active, [FIRST, SECOND, STAGED])
+	assert.deepEqual(f.adminGrants, [STAGED])
+	f.confirmAdmin()
+	f.advance(5000) // 5 s after the last kick on this pool
+	resumed.noteQueue()
 	await waitFor(() => f.audit.includes('cl.pool.active'))
-	assert.deepEqual(await resumed.withCandidates('next', async (addresses) => addresses), [FIRST, SECOND, STAGED])
+	assert.deepEqual(f.activated, [STAGED])
+	// Old assertion (withCandidates returned [FIRST, SECOND, STAGED]) is kept; activation records the new member's redeem role and Gas.
+	assert.deepEqual(await resumed.eligibleWallets(), [FIRST, SECOND, STAGED])
 	assert.equal(f.grants.length, 1)
+	assert.equal(f.adminGrants.length, 1)
 })
 
-test('CL pool counts distinct payment keys and isolates a wallet with failed role reads', async (t) => {
+test('CL pool eligibility reads no chain state and isolates a wallet with failed role reads', async (t) => {
 	const f = fixture(t)
 	const pool = f.create()
 	f.failReads.add(FIRST)
-	const jobs = pauseRequests(pool, ['same-key', 'same-key'])
-	await waitFor(() => jobs.observed.length === 2)
-	assert.deepEqual(jobs.observed, [[SECOND], [SECOND]])
-	assert.equal(f.grants.length, 0)
-	jobs.finish()
-	await Promise.all(jobs.jobs)
+	await assert.rejects(pool.isRedeemAdmin(FIRST), /mock read failed/)
+	await pool.isRedeemAdmin(SECOND)
+	pool.noteBalance(FIRST, 100n)
+	pool.noteBalance(SECOND, 100n)
+	const reads = f.calls.length
+	assert.deepEqual(await pool.eligibleWallets(), [SECOND])
+	assert.equal(f.calls.length, reads, 'eligibility reads no chain state')
 
-	f.failReads.add(SECOND)
-	await assert.rejects(pool.withCandidates('different', async () => assert.fail('unproved wallet received a task')), { code: ErrorCode.UPSTREAM })
+	// A cold pool has no recorded facts: nothing is usable and the set is incomplete, so it fails closed as UPSTREAM.
+	const cold = f.create()
+	await assert.rejects(cold.eligibleWallets(), { code: ErrorCode.UPSTREAM })
+	assert.equal(f.grants.length, 0)
 })
 
 test('CL pool refuses corrupt enrollment history without retiring the seeded registry', async (t) => {
 	const f = fixture(t)
 	appendFileSync(f.path, '{"route":')
 	const pool = f.create()
-	await assert.rejects(pool.withCandidates('first', async () => assert.fail('bad journal admitted a task')), { code: ErrorCode.UPSTREAM })
+	await assert.rejects(pool.eligibleWallets(), { code: ErrorCode.UPSTREAM })
 	assert.deepEqual(f.active, [FIRST, SECOND])
 	assert.equal(f.grants.length, 0)
 })
@@ -187,13 +253,16 @@ test('CL pool does not admit a derived address from an unrelated role grant', as
 	const f = fixture(t)
 	f.latest.add(STAGED)
 	f.finalized.add(STAGED)
-	f.balances.set(STAGED, 100n)
+	f.balances.set(STAGED, CL_CLUSTER_GAS_TOPUP_WEI)
 	const pool = f.create()
-	const jobs = pauseRequests(pool, ['first', 'second'])
-	await waitFor(() => f.audit.includes('cl.pool.planned') && jobs.observed.length === 2)
-	jobs.finish()
-	await Promise.all(jobs.jobs)
+	await seed(pool)
+	f.setSign(2)
+	pool.noteQueue()
+	await waitFor(() => f.audit.includes('cl.pool.planned'))
+	assert.deepEqual(await pool.eligibleWallets(), [FIRST, SECOND])
+	f.setSign(0)
 	assert.deepEqual(f.active, [FIRST, SECOND])
 	assert.equal(f.grants.length, 0)
 	assert.equal(f.audit.includes('cl.pool.authorized'), false)
+	pool.stop()
 })
