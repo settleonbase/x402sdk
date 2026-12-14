@@ -218,3 +218,27 @@ export function selectBatchCandidates<T>(
 	if (held.length === 0 || rest.length === 0) return { candidates: [...candidates], skipped: [] }
 	return { candidates: rest, skipped: [...new Set(held.map(keyOf))] }
 }
+
+/** RPC ids and transport authentication change on each call. The business params must not. */
+export function withdrawRequest(record: { key: string; rows: readonly WithdrawBatchRow[] }, keyArray: string, vdr: string) {
+	if (!keyArray.trim()) throw new Error('WITHDRAW_KEY_ARRAY_UNKNOWN')
+	const params = {
+		admissionVersion: 'cl-withdraw-v1',
+		keyArray,
+		chainId: CL_WITHDRAW_CHAIN_ID,
+		to: ethers.getAddress(vdr),
+		data: encodeWithdrawNativeBatch(record.rows),
+		value: '0',
+		idempotencyKey: record.key,
+		clWithdrawRows: record.rows.map((row) => ({
+			blockNumber: row.block,
+			withdrawalIndex: row.idx,
+			to: ethers.getAddress(row.to),
+			amountWei: row.amountWei.toString(),
+		})),
+	}
+	const fingerprint = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
+		['string', 'address', 'bytes'], [params.keyArray, params.to, params.data.toLowerCase()],
+	))
+	return { params, fingerprint }
+}

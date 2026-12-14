@@ -134,9 +134,9 @@ test('a signer on standby still credits a proven payment and lists its paid and 
 	assert.deepEqual(skipped.skips, [{ eventKey: 'key-b', txHash: HASH_B }])
 })
 
-test('a signer on standby holds a reoffer at wait, while without standby the same proof is a reoffer', () => {
+test('an unresolved proof waits both in and out of standby', () => {
 	assert.equal(settlementRecoveryPlan(proof('UNKNOWN'), ctx({ standby: true })).kind, 'wait')
-	assert.equal(settlementRecoveryPlan(proof('UNKNOWN'), ctx({ standby: false })).kind, 'reoffer')
+	assert.equal(settlementRecoveryPlan(proof('UNKNOWN'), ctx({ standby: false })).kind, 'wait')
 })
 
 test('a signer on standby still reads an untrusted proof as a fault and credits nothing', () => {
@@ -169,8 +169,8 @@ test('an unknown or untrusted proof is a fault and never credits a row, even a r
 	}
 })
 
-test('an empty unknown proof with no last failure is a reoffer; with a last failure it is a fault', () => {
-	assert.equal(settlementRecoveryPlan(proof('UNKNOWN'), ctx()).kind, 'reoffer')
+test('empty UNKNOWN waits; with a last failure it remains a fault', () => {
+	assert.equal(settlementRecoveryPlan(proof('UNKNOWN'), ctx()).kind, 'wait')
 	assert.equal(settlementRecoveryPlan(proof('UNKNOWN', [], { reason: 'stopped', at: 1 }), ctx()).kind, 'fault')
 })
 

@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { ethers } from 'ethers'
-import { assertStrictlyAscendingRows, CL_WITHDRAW_INTAKE_MAX_ROWS, withdrawBusinessKey, type WithdrawBatchRow } from './clWithdrawBatch'
+import { withdrawRequest, assertStrictlyAscendingRows, CL_WITHDRAW_INTAKE_MAX_ROWS, withdrawBusinessKey, type WithdrawBatchRow } from './clWithdrawBatch'
 import { withdrawalEventKey } from './vdrDualCursor'
 
 /**
@@ -14,12 +14,12 @@ import { withdrawalEventKey } from './vdrDualCursor'
  *  - CONFIRMED: the signer reported the batch mined. Written before the holds (writeHolds), so a crash after it only writes the holds.
  *  - CLOSED: the batch has left the engine. Normally the holds of every row are durable. A returned batch is CLOSED with no holds: the signer
  *    refused its request, its rows went back to the lane and are offered again under a new key. Terminal.
- *  - HELD: the engine holds the batch for a person (a rejection, a route or policy refusal, a STUCK status, or a repeated failure). Never offered again.
+ *  - HELD: legacy state read as OPEN for observation; no retry permission is reconstructed.
  *
  * The file is `<state>.withdraw-intents.jsonl`. Each line is `<sha256 of the JSON>\t<JSON>\n`, written and fsync'd. The first line is the
  * header {kind:'header', id}: the id is also recorded in the ledger metrics (laneIntentSidecarId), so a deleted or replaced sidecar is refused
  * (fail closed) instead of silently allowing a second payment. Each later line is {kind:'intent', key, rows, status, unknownRun, reverts,
- * revertHash}; the last line of a key wins. A torn last line is removed on load. A complete line that fails its checksum, its schema or its
+ * revertHash}; the last line of a key wins. A torn last line is retained and blocks writes. A complete line that fails its checksum, its schema or its
  * key makes the sidecar unusable.
  *
  * unknownRun (consecutive UNKNOWN answers after a resend), reverts (distinct REVERTED hashes counted for the key)
@@ -36,6 +36,9 @@ export const WITHDRAW_INTENTS_COMPACT_SUFFIX = '.compact.tmp'
 export type WithdrawIntentStatus = 'OPEN' | 'CONFIRMED' | 'CLOSED' | 'HELD'
 
 export type WithdrawIntentRecord = {
+	/** Absent on legacy records. Never infer a first request during recovery. */
+	first?: { canonical: string; fingerprint: string }
+	returned?: true
 	key: string
 	rows: WithdrawBatchRow[]
 	status: WithdrawIntentStatus
@@ -67,7 +70,11 @@ function checksum(json: string): string {
 /** Writes every byte of the buffer to the file descriptor (the temporary file of a compaction). */
 function writeAllBytes(fd: number, bytes: Buffer): void {
 	let off = 0
-	while (off < bytes.length) off += fs.writeSync(fd, bytes, off, bytes.length - off)
+	while (off < bytes.length) {
+		const written = fs.writeSync(fd, bytes, off, bytes.length - off)
+		if (!written) throw new Error('WITHDRAW_LOG_SHORT_WRITE')
+		off += written
+	}
 }
 
 function lineFor(record: Record<string, unknown>): Buffer {
@@ -111,14 +118,26 @@ function parseIntent(raw: Record<string, unknown>, chainId: number, vdr: string)
 	} catch {
 		return null
 	}
-	// A HELD line written by an older engine is read as OPEN: nothing holds an intent for a person any more, and the rows are offered again
-	// under the same key. Its holds (if any) are kept, so a paid row is still not offered (clWithdrawEngine.ts, advanceOpen).
+	// Legacy HELD records are observed under their original keys, without a send permit.
 	const status: WithdrawIntentStatus = raw.status === 'HELD' ? 'OPEN' : (raw.status as WithdrawIntentStatus)
-	return { key: raw.key, rows, status, unknownRun, reverts, revertHash }
+	const record: WithdrawIntentRecord = { key: raw.key, rows, status, unknownRun, reverts, revertHash }
+	if (raw.first !== undefined) {
+		try {
+			const { canonical, fingerprint } = raw.first as NonNullable<WithdrawIntentRecord['first']>
+			const rebuilt = withdrawRequest(record, JSON.parse(canonical).keyArray, vdr)
+			if (canonical !== JSON.stringify(rebuilt.params) || fingerprint !== rebuilt.fingerprint) return null
+			record.first = { canonical, fingerprint }
+		} catch { return null }
+	}
+	if (raw.returned !== undefined) {
+		if (raw.returned !== true || status !== 'CLOSED' || !record.first) return null
+		record.returned = true
+	}
+	return record
 }
 
 function copyRecord(record: WithdrawIntentRecord): WithdrawIntentRecord {
-	return { ...record, rows: record.rows.map((row) => ({ ...row })) }
+	return { ...record, ...(record.first && { first: { ...record.first } }), rows: record.rows.map((row) => ({ ...row })) }
 }
 
 /**
@@ -171,6 +190,30 @@ export function withdrawUnfinishedRows(records: readonly WithdrawIntentRecord[])
 
 export class WithdrawIntentSidecar {
 	private records = new Map<string, WithdrawIntentRecord>()
+	// Per-ledger (chain, contract). A batch key can change while the source event stays the same.
+	private owners = new Map<string, string>()
+
+	private claimRows(record: WithdrawIntentRecord): boolean {
+		for (const row of record.rows) {
+			const event = withdrawalEventKey(row.block, row.idx).toLowerCase()
+			const owner = this.owners.get(event)
+			if (owner && owner !== record.key) return false
+			if (record.returned) this.owners.delete(event)
+			else this.owners.set(event, record.key)
+		}
+		return true
+	}
+
+	assertOffer(record: WithdrawIntentRecord, keyArray: string): void {
+		this.requireUsable()
+		this.assertStable()
+		const current = this.records.get(record.key)
+		const req = withdrawRequest(record, keyArray, this.vdr)
+		if (!current?.first || current.status !== 'OPEN' || current.first.canonical !== JSON.stringify(req.params) ||
+			current.first.fingerprint !== req.fingerprint || record.rows.some(row =>
+				this.owners.get(withdrawalEventKey(row.block, row.idx).toLowerCase()) !== record.key))
+			throw new Error('WITHDRAW_FIRST_REQUEST_UNPROVEN')
+	}
 	/**
 	 * The unfinished index. A key is in it while its latest record is not CLOSED. Hot paths read the unfinished records
 	 * through it, so a pass copies the unfinished records and never every record.
@@ -178,6 +221,21 @@ export class WithdrawIntentSidecar {
 	private openKeys = new Set<string>()
 	private headerId: string | null = null
 	private bytes = 0
+	private fileStamp?: string
+	private stamp(stat: fs.BigIntStats): string {
+		if (!stat.isFile() || stat.nlink !== 1n) throw new Error('WITHDRAW_LOG_IDENTITY')
+		return [stat.dev, stat.ino, stat.size, stat.ctimeNs].join(':')
+	}
+
+	private assertStable(): void {
+		try {
+			if (!this.fileStamp || this.fileStamp !== this.stamp(fs.lstatSync(this.filePath, { bigint: true })))
+				throw new Error('WITHDRAW_LOG_IDENTITY')
+		} catch (error) {
+			this.unusable = 'withdraw log identity changed'
+			throw error
+		}
+	}
 	private unusable: string | null = null
 	private loadFailure: string | null = null
 
@@ -187,13 +245,15 @@ export class WithdrawIntentSidecar {
 		private readonly vdr: string
 	) {}
 
-	/** Loads the sidecar. A missing file is an empty sidecar. A torn tail is removed; any other defect makes the sidecar unusable. */
+	/** Loads the sidecar. A missing file is an empty sidecar. A torn tail is preserved. Unknown commits require reconciliation. */
 	static open(filePath: string, chainId: number, vdr: string): WithdrawIntentSidecar {
 		const sidecar = new WithdrawIntentSidecar(filePath, chainId, vdr)
 		if (!fs.existsSync(filePath)) return sidecar
 		let buf: Buffer
 		try {
+			sidecar.fileStamp = sidecar.stamp(fs.lstatSync(filePath, { bigint: true }))
 			buf = fs.readFileSync(filePath)
+			sidecar.assertStable()
 		} catch (e) {
 			sidecar.unusable = 'read: ' + (e as Error).message
 			sidecar.loadFailure = sidecar.unusable
@@ -204,16 +264,7 @@ export class WithdrawIntentSidecar {
 		let lineNo = 0
 		while (offset < buf.length) {
 			const nl = buf.indexOf(0x0a, offset)
-			if (nl < 0) {
-				try {
-					fs.truncateSync(filePath, offset)
-					sidecar.bytes = offset
-				} catch (e) {
-					sidecar.unusable = 'truncate: ' + (e as Error).message
-					sidecar.loadFailure = sidecar.unusable
-				}
-				break
-			}
+			if (nl < 0) return sidecar.fail('uncertain tail: preserve journal for reconciliation')
 			const line = buf.subarray(offset, nl).toString('utf8')
 			const tab = line.indexOf('\t')
 			if (tab <= 0) return sidecar.fail('line ' + lineNo + ': missing checksum')
@@ -232,6 +283,11 @@ export class WithdrawIntentSidecar {
 				if (sidecar.headerId === null) return sidecar.fail('line ' + lineNo + ': intent before header')
 				const record = parseIntent(parsed, chainId, vdr)
 				if (!record) return sidecar.fail('line ' + lineNo + ': bad intent record')
+				const prior = sidecar.records.get(record.key)
+				if (prior && (prior.first?.canonical !== record.first?.canonical || prior.status === 'CLOSED' ||
+					(prior.status === 'CONFIRMED' && record.status === 'OPEN')))
+					return sidecar.fail('line ' + lineNo + ': changed binding or invalid transition')
+				if (!sidecar.claimRows(record)) return sidecar.fail('line ' + lineNo + ': overlapping source event')
 				sidecar.records.set(record.key, record)
 				sidecar.track(record)
 			} else {
@@ -261,7 +317,7 @@ export class WithdrawIntentSidecar {
 		return this.unusable
 	}
 
-	/** The reason the file did not load in full at open (a defect, an unreadable file or a failed tail truncation), or null. Set once, at open. */
+	/** The reason the file did not load in full at open (a defect, an unreadable file or an uncertain tail), or null. Set once, at open. */
 	get loadFailed(): string | null {
 		return this.loadFailure
 	}
@@ -312,15 +368,22 @@ export class WithdrawIntentSidecar {
 	}
 
 	/** Persists a new OPEN record for these rows and returns it. Throws if the key already has a record. */
-	appendOpen(rows: readonly WithdrawBatchRow[]): WithdrawIntentRecord {
+	appendOpen(rows: readonly WithdrawBatchRow[], keyArray?: string): WithdrawIntentRecord {
 		this.requireUsable()
 		if (this.headerId === null) throw new Error('WITHDRAW_INTENT_HEADER_MISSING')
 		assertStrictlyAscendingRows(rows)
 		if (rows.length < 1 || rows.length > CL_WITHDRAW_INTAKE_MAX_ROWS) throw new Error('WITHDRAW_INTENT_ROW_COUNT')
 		const key = withdrawBusinessKey(this.chainId, this.vdr, rows)
 		if (this.records.has(key)) throw new Error('WITHDRAW_INTENT_EXISTS')
+		if (rows.some(row => this.owners.has(withdrawalEventKey(row.block, row.idx).toLowerCase())))
+			throw new Error('WITHDRAW_EVENT_ALREADY_OWNED')
 		const record: WithdrawIntentRecord = { key, rows: rows.map((row) => ({ ...row, to: ethers.getAddress(row.to) })), status: 'OPEN', unknownRun: 0, reverts: 0, revertHash: null }
+		if (keyArray !== undefined) {
+			const req = withdrawRequest(record, keyArray, this.vdr)
+			record.first = { canonical: JSON.stringify(req.params), fingerprint: req.fingerprint }
+		}
 		this.append(this.lineOf(record))
+		this.claimRows(record)
 		this.records.set(key, record)
 		this.track(record)
 		return copyRecord(record)
@@ -330,11 +393,14 @@ export class WithdrawIntentSidecar {
 	 * Moves a record to another status by appending its full line, with the counters it carries (the others are kept). The last line of a key
 	 * wins on load.
 	 */
-	setStatus(key: string, status: WithdrawIntentStatus, counters: WithdrawIntentCounters = {}): WithdrawIntentRecord {
+	setStatus(key: string, status: WithdrawIntentStatus, counters: WithdrawIntentCounters = {}, returned = false): WithdrawIntentRecord {
 		this.requireUsable()
 		const current = this.records.get(key)
 		if (!current) throw new Error('WITHDRAW_INTENT_UNKNOWN')
+		if (returned && (current.status !== 'OPEN' || status !== 'CLOSED' || !current.first)) throw new Error('WITHDRAW_RETURN_UNPROVEN')
 		const next: WithdrawIntentRecord = {
+			...(current.first && { first: current.first }),
+			...(returned && { returned: true as const }),
 			key,
 			rows: current.rows,
 			status,
@@ -344,6 +410,7 @@ export class WithdrawIntentSidecar {
 		}
 		this.append(this.lineOf(next))
 		this.records.set(key, next)
+		this.claimRows(next)
 		this.track(next)
 		return copyRecord(next)
 	}
@@ -368,6 +435,8 @@ export class WithdrawIntentSidecar {
 		if (dropped === 0) return 0
 		const body = Buffer.concat([lineFor({ kind: 'header', id: this.headerId }), ...kept.map((record) => this.lineOf(record))])
 		this.replaceFile(body)
+		this.owners.clear()
+		for (const record of kept) if (!this.claimRows(record)) throw new Error('WITHDRAW_CONFLICT_AFTER_COMPACT')
 		this.records = new Map(kept.map((record) => [record.key, record]))
 		this.openKeys = new Set(kept.filter((record) => record.status !== 'CLOSED').map((record) => record.key))
 		this.bytes = body.length
@@ -379,15 +448,22 @@ export class WithdrawIntentSidecar {
 		const dir = path.dirname(this.filePath)
 		fs.mkdirSync(dir, { recursive: true })
 		const tmp = this.filePath + WITHDRAW_INTENTS_COMPACT_SUFFIX
-		const fd = fs.openSync(tmp, 'w', 0o600)
+		this.assertStable()
+		const fd = fs.openSync(tmp, 'wx', 0o600)
 		try {
 			writeAllBytes(fd, body)
 			fs.fsyncSync(fd)
 		} finally {
 			fs.closeSync(fd)
 		}
+		const nextStamp = fs.lstatSync(tmp, { bigint: true })
+		this.assertStable()
 		fs.renameSync(tmp, this.filePath)
 		try {
+			const published = fs.lstatSync(this.filePath, { bigint: true })
+			if (published.ino !== nextStamp.ino || published.dev !== nextStamp.dev || published.size !== BigInt(body.length) ||
+				!fs.readFileSync(this.filePath).equals(body)) throw new Error('WITHDRAW_COMPACT_READBACK')
+			this.fileStamp = this.stamp(published)
 			const dfd = fs.openSync(dir, 'r')
 			try {
 				fs.fsyncSync(dfd)
@@ -405,6 +481,8 @@ export class WithdrawIntentSidecar {
 	private lineOf(record: WithdrawIntentRecord): Buffer {
 		return lineFor({
 			kind: 'intent',
+			first: record.first,
+			returned: record.returned,
 			key: record.key,
 			rows: record.rows.map((row) => ({ block: row.block, idx: row.idx, to: row.to, amountWei: row.amountWei.toString() })),
 			status: record.status,
@@ -420,14 +498,30 @@ export class WithdrawIntentSidecar {
 
 	private append(bytes: Buffer): void {
 		fs.mkdirSync(path.dirname(this.filePath), { recursive: true })
-		const fd = fs.openSync(this.filePath, 'a', 0o600)
 		try {
-			let off = 0
-			while (off < bytes.length) off += fs.writeSync(fd, bytes, off, bytes.length - off)
-			fs.fsyncSync(fd)
-			this.bytes += bytes.length
-		} finally {
-			fs.closeSync(fd)
+			const fd = fs.openSync(this.filePath, fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600)
+			try {
+				const before = fs.fstatSync(fd, { bigint: true })
+				if (this.fileStamp && this.fileStamp !== this.stamp(before)) throw new Error('WITHDRAW_LOG_IDENTITY')
+				if (!before.isFile() || before.size !== BigInt(this.bytes) || before.nlink !== 1n) throw new Error('WITHDRAW_LOG_IDENTITY')
+				writeAllBytes(fd, bytes)
+				fs.fsyncSync(fd)
+				if (this.bytes === 0) {
+					const dir = fs.openSync(path.dirname(this.filePath), 'r')
+					try { fs.fsyncSync(dir) } finally { fs.closeSync(dir) }
+				}
+				const check = Buffer.alloc(bytes.length)
+				const count = fs.readSync(fd, check, 0, bytes.length, this.bytes)
+				const pathStat = fs.lstatSync(this.filePath, { bigint: true })
+				if (count !== bytes.length || !check.equals(bytes) || pathStat.dev !== before.dev ||
+					pathStat.ino !== before.ino || pathStat.size !== BigInt(this.bytes + bytes.length))
+					throw new Error('WITHDRAW_LOG_READBACK')
+				this.fileStamp = this.stamp(pathStat)
+				this.bytes += bytes.length
+			} finally { fs.closeSync(fd) }
+		} catch (error) {
+			this.unusable = 'uncertain append: ' + (error as Error).message
+			throw error
 		}
 	}
 }

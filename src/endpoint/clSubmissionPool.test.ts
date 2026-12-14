@@ -105,7 +105,7 @@ test('four-batch flush planning expands the default two realtime plus one histor
 	assert.equal(plan.realtimeBatchCount + plan.historicalBatchCount, 4)
 })
 
-test('a timeout uncertainty can only reoffer the same idempotency key', () => {
+test('timeout and ordinary missing cannot retry; explicit terminal authorization is scoped to the original key', () => {
 	const pool = new ClSubmissionPool<string>()
 	enqueue(pool, 'settlement', 'batch-a')
 	const batchKey = key('settlement', 'batch-a')
@@ -113,8 +113,11 @@ test('a timeout uncertainty can only reoffer the same idempotency key', () => {
 	pool.bind(first, batchKey)
 	pool.markPostLeaving(first)
 	pool.finish(first, 'uncertain', 1)
-	assert.equal(pool.requestReoffer(key('settlement', 'different-key'), 'trusted_missing', 2), false)
-	assert.equal(pool.requestReoffer(batchKey, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(key('settlement', 'different-key'), 'terminal_retry_allowed', 2), false)
+	assert.equal(pool.requestReoffer(batchKey, 'trusted_missing', 2), false)
+	assert.equal(pool.pumpOne(pool.beginRound()), null)
+	assert.equal(pool.depth(), 1)
+	assert.equal(pool.requestReoffer(batchKey, 'terminal_retry_allowed', 2), true)
 	const retry = pool.pumpOne(pool.beginRound())!
 	assert.equal(retry.draft?.data, 'batch-a')
 	assert.deepEqual(retry.key, batchKey)
@@ -134,7 +137,7 @@ test('pool counts offers rather than source rows', () => {
 	pool.markPostLeaving(lease)
 	pool.finish(lease, 'uncertain', 1)
 	assert.equal(pool.depth(), 1, 'ACK uncertainty still owns the original offer')
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 2), true)
 	assert.equal(pool.depth(), 1, 'an authorized same-key retry reuses the original offer')
 	const retry = pool.pumpOne(pool.beginRound())!
 	assert.equal(retry.draft?.data, 'multi')
@@ -367,7 +370,7 @@ test('key-only outstanding ownership never becomes an undefined payload offer', 
 	const pool = new ClSubmissionPool<string>()
 	const paymentKey = outstanding(pool, 'settlement', 'key-only')
 	assert.equal(pool.depth(), 1)
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 1), false)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 1), false)
 	assert.equal(pool.pumpOne(pool.beginRound()), null)
 	assert.equal(pool.depth(), 1, 'the observed key remains held until terminal proof')
 	assert.equal(pool.observeTerminal(paymentKey, 2), true)
@@ -435,7 +438,7 @@ test('transport deadline frees the lease but retains ownership', () => {
 	pool.finish(lease, 'transport_timeout', 1)
 	assert.equal(pool.depth(), 1, 'a physical timeout is not terminal evidence')
 	assert.equal(pool.pumpOne(pool.beginRound()), null, 'the old unknown obligation is not ordinary ready work')
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 3), true)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 3), true)
 	const retry = pool.pumpOne(pool.beginRound())!
 	assert.equal(retry.draft?.data, 'deadline')
 	assert.deepEqual(retry.key, paymentKey)
@@ -450,7 +453,7 @@ test('late completion cannot release a newer lease', () => {
 	pool.bind(first, paymentKey)
 	pool.markPostLeaving(first)
 	pool.finish(first, 'transport_timeout', 1)
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 2), true)
 	const current = pool.pumpOne(pool.beginRound())!
 	pool.finish(first, 'accepted', 3)
 	assert.equal(pool.pumpOne(pool.beginRound()), null, 'stale completion did not release the live lease')
@@ -473,7 +476,7 @@ test('standby clears never-handed work and preserves an uncertain post', () => {
 	assert.equal(unhandedLease.draft?.data, 'unsent')
 	pool.clearNeverHanded(2)
 	assert.equal(pool.depth(), 1, 'an active but never-handed lease is discarded while the unknown POST stays owned')
-	assert.equal(pool.requestReoffer(unknownKey, 'trusted_missing', 3), true)
+	assert.equal(pool.requestReoffer(unknownKey, 'terminal_retry_allowed', 3), true)
 	const reoffer = pool.pumpOne(pool.beginRound())!
 	assert.equal(reoffer.draft?.data, 'unknown')
 })
@@ -488,7 +491,7 @@ test('a returning earlier offer keeps its FIFO place in an already-open round', 
 	pool.finish(first, 'accepted', 1)
 	enqueue(pool, 'settlement', 'later')
 	const round = pool.beginRound()
-	assert.equal(pool.requestReoffer(earlierKey, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(earlierKey, 'terminal_retry_allowed', 2), true)
 	assert.equal(pool.pumpOne(round), null, 'reoffering expires the old fixed candidate round')
 	const next = pool.pumpOne(pool.beginRound())!
 	assert.equal(next.draft?.data, 'earlier', 'the next round reevaluates the live FIFO with the returned original slot first')
@@ -501,7 +504,7 @@ test('a key-only outstanding slot can be hydrated without creating a second slot
 	assert.equal(typeof hydrate, 'function', 'the transition slot needs an explicit original-slot payload attachment path')
 	assert.equal(hydrate!.call(pool, paymentKey, draft('settlement', 'transition', ['source-transition']), 1), true)
 	assert.equal(pool.depth(), 1)
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 2), true)
 	const lease = pool.pumpOne(pool.beginRound())!
 	assert.equal(lease.slotId, 1)
 	assert.equal(lease.draft?.data, 'transition')
@@ -517,7 +520,7 @@ test('a key-only attachment rejects a different fingerprint and reused source', 
 	assert.equal(hydrate!.call(pool, paymentKey, { ...draft('settlement', 'bad-fingerprint', ['fresh']), contentFingerprint: 'wrong-fingerprint' }, 1), false)
 	assert.equal(hydrate!.call(pool, paymentKey, { ...draft('settlement', 'reused-source', ['already-owned']), contentFingerprint: paymentKey.fingerprint }, 2), false)
 	assert.equal(pool.depth(), 2)
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 3), false, 'a failed attachment leaves the key-only slot unpostable')
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 3), false, 'a failed attachment leaves the key-only slot unpostable')
 })
 
 test('a read-only probe does not own an offer but an obligation-bearing probe does', () => {
@@ -753,7 +756,7 @@ test('same-round reoffer invalidates the old candidate round before a later offe
 	pool.markPostLeaving(first)
 	pool.finish(first, 'accepted', 1)
 
-	assert.equal(pool.requestReoffer(keyReturning, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(keyReturning, 'terminal_retry_allowed', 2), true)
 	assert.equal(pool.pumpOne(oldRound), null, 'the stale round cannot send the later offer after A returned')
 	const newRound = pool.beginRound()
 	const returned = pool.pumpOne(newRound)!
@@ -773,7 +776,7 @@ test('a failed-before-post retry releases the lease without erasing a historical
 	pool.bind(first, paymentKey)
 	pool.markPostLeaving(first)
 	pool.finish(first, 'uncertain', 1)
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 2), true)
 	const retry = pool.pumpOne(pool.beginRound())!
 	assert.deepEqual(retry.key, paymentKey)
 	assert.doesNotThrow(() => pool.finish(retry, 'failed_before_post', 3))
@@ -791,7 +794,7 @@ test('accepted requires a POST mark from the current retry attempt', () => {
 	pool.bind(first, paymentKey)
 	pool.markPostLeaving(first)
 	pool.finish(first, 'uncertain', 1)
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 2), true)
 	const retry = pool.pumpOne(pool.beginRound())!
 	assert.throws(() => pool.finish(retry, 'accepted', 3), /POOL_NOT_HANDED_THIS_ATTEMPT/)
 	assert.equal(pool.depth(), 1)
@@ -836,13 +839,13 @@ test('clearing revokes an unposted retry ticket but retains its old uncertain ob
 	pool.bind(first, paymentKey)
 	pool.markPostLeaving(first)
 	pool.finish(first, 'uncertain', 1)
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 2), true)
 	const staleRetry = pool.pumpOne(pool.beginRound())!
 	pool.clearNeverHanded(3)
 	assert.throws(() => pool.markPostLeaving(staleRetry), /POOL_STALE_LEASE/, 'the cleared ticket cannot reach the POST fence')
 	assert.equal(pool.depth(), 1, 'clearing an unposted retry cannot clear historical payment ownership')
 	assert.equal(pool.pumpOne(pool.beginRound()), null, 'the cleared old ticket cannot be reused')
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 5), true, 'a fresh trusted authorization may create a new ticket')
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 5), true, 'a fresh trusted authorization may create a new ticket')
 	const fresh = pool.pumpOne(pool.beginRound())!
 	pool.finish(staleRetry, 'accepted', 6)
 	assert.equal(fresh.draft?.data, 'uncertain-retry')
@@ -892,7 +895,7 @@ test('clearing keeps a protected obligation but revokes its unposted ordinary ti
 	const probe = pool.tryProbe(paymentKey, draft('withdraw', 'protected-ticket', ['protected-source']), 0)!
 	pool.markPostLeaving(probe)
 	pool.finish(probe, 'uncertain', 1)
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 2), true)
 	const ticket = pool.pumpOne(pool.beginRound())!
 	assert.equal(ticket.kind, 'ordinary')
 	pool.clearNeverHanded(3)
@@ -901,7 +904,7 @@ test('clearing keeps a protected obligation but revokes its unposted ordinary ti
 	pool.finish(ticket, 'accepted', 4)
 	assert.equal(pool.depth(), 1, 'a late completion of the revoked ticket changes nothing')
 	assert.equal(pool.pumpOne(pool.beginRound()), null, 'no ordinary ticket is offered until a fresh authorization')
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 5), true)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 5), true)
 	const fresh = pool.pumpOne(pool.beginRound())!
 	assert.equal(fresh.draft?.data, 'protected-ticket')
 	assert.deepEqual(fresh.key, paymentKey)
@@ -923,12 +926,12 @@ test('clearing keeps a live probe and a protected POST that has already left', (
 	const first = pool.tryProbe(retryKey, draft('withdraw', 'posted-retry', ['posted-retry-source']), 5)!
 	pool.markPostLeaving(first)
 	pool.finish(first, 'uncertain', 6)
-	assert.equal(pool.requestReoffer(retryKey, 'trusted_missing', 7), true)
+	assert.equal(pool.requestReoffer(retryKey, 'terminal_retry_allowed', 7), true)
 	const retry = pool.pumpOne(pool.beginRound())!
 	pool.bind(retry, retryKey)
 	pool.markPostLeaving(retry)
 	pool.clearNeverHanded(8)
-	assert.equal(pool.requestReoffer(retryKey, 'trusted_missing', 8), false, 'an in-flight POST keeps its lease through the fault clear')
+	assert.equal(pool.requestReoffer(retryKey, 'terminal_retry_allowed', 8), false, 'an in-flight POST keeps its lease through the fault clear')
 	pool.finish(retry, 'accepted', 9)
 	assert.equal(pool.depth(), 2, 'a protected ordinary POST that already left is not revoked')
 	assert.equal(pool.pumpOne(pool.beginRound()), null)
@@ -943,7 +946,7 @@ test('a keyed retry may yield on price before its POST without losing its obliga
 	pool.bind(first, paymentKey)
 	pool.markPostLeaving(first)
 	pool.finish(first, 'uncertain', 1)
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 2), true)
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 2), true)
 	const round = pool.beginRound()
 	const retry = pool.pumpOne(round)!
 	assert.deepEqual(retry.key, paymentKey)
@@ -955,7 +958,7 @@ test('a keyed retry may yield on price before its POST without losing its obliga
 	assert.throws(() => pool.bind(tail, key('withdraw', 'yield-tail')), /POOL_PREPARATION_ONLY/)
 	pool.finish(tail, 'prepared', 4)
 	assert.equal(pool.pumpOne(round), null, 'the yielded round offers nothing else')
-	assert.equal(pool.requestReoffer(paymentKey, 'trusted_missing', 5), true, 'the same key returns on a fresh authorization')
+	assert.equal(pool.requestReoffer(paymentKey, 'terminal_retry_allowed', 5), true, 'the same key returns on a fresh authorization')
 	const again = pool.pumpOne(pool.beginRound())!
 	assert.equal(again.draft?.data, 'yield-retry', 'the retry returns to its original position ahead of the tail')
 	assert.deepEqual(again.key, paymentKey)
@@ -1020,7 +1023,7 @@ test('a busy head kept through fault clearing waits as observing until its own r
 	pool.clearNeverHanded(2)
 	assert.equal(pool.depth(), 1, 'the POSTed head keeps its offer through fault clearing')
 	assert.equal(pool.pumpOne(pool.beginRound()), null, 'after clearing the busy head is observing, not a draft')
-	assert.equal(pool.requestReoffer(headKey, 'trusted_missing', 3), true, 'only the same key can reoffer the kept head')
+	assert.equal(pool.requestReoffer(headKey, 'terminal_retry_allowed', 3), true, 'only the same key can reoffer the kept head')
 	const again = pool.pumpOne(pool.beginRound())!
 	assert.equal(again.draft?.data, 'busy-kept-head')
 	assert.deepEqual(again.key, headKey, 'the reoffer keeps the original key')

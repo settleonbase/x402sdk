@@ -3,7 +3,7 @@
  * is the real file, reopened to simulate a restart. Synthetic values only.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, appendFileSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test, { after } from 'node:test'
@@ -16,6 +16,7 @@ import {
 	settleWithdrawHolds,
 	startWithdrawIntent,
 	withdrawEventKeysOf,
+	withdrawObservationLine,
 	type WithdrawEngineDeps,
 	type WithdrawEngineMemo,
 	type WithdrawOfferOutcome,
@@ -23,6 +24,7 @@ import {
 	type WithdrawSignerStatus,
 } from './clWithdrawEngine'
 import { WithdrawIntentSidecar, type WithdrawIntentRecord } from './clWithdrawIntents'
+import { proofToStatus } from './clWithdrawProofStatus'
 import { CL_WITHDRAW_ADMISSION_VERSION, classifyWithdrawStatusAnswer, parseClWithdrawStatus } from './clWithdrawSigner'
 
 const VDR = '0xc71e246DD78B37C2fABc905D340932F28F503433'
@@ -115,6 +117,7 @@ function status(f: Fake, key: string, s: WithdrawSignerStatus, hash?: string): v
 function depsFor(f: Fake, sidecar: WithdrawIntentSidecar, memo: WithdrawEngineMemo): WithdrawEngineDeps {
 	return {
 		sidecar,
+		keyArray: 'test-cl',
 		offer: async (record: WithdrawIntentRecord) => {
 			f.offered.push(record.key)
 			return f.offers.shift() ?? { kind: 'accepted' }
@@ -338,7 +341,7 @@ test('an ordinary unknown answer (rate limit) does not raise the gas signal', as
 	assert.equal(f.alerts.length, 1, 'an unknown outcome alerts once, as before')
 })
 
-test('an unknown offer outcome (ACK lost or transport failure) keeps the record OPEN; the next pass offers the same batch', async () => {
+test('ACK loss leaves the original key OPEN for observation', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
@@ -346,54 +349,50 @@ test('an unknown offer outcome (ACK lost or transport failure) keeps the record 
 	f.offers.push({ kind: 'unknown', reason: 'transport: reset' })
 	const record = await startWithdrawIntent(deps, ROWS)
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN')
-	// The signer never queued it: UNKNOWN at the same epoch, and this process never got an accepted answer for the key.
 	await advanceWithdrawIntents(deps, true)
-	assert.deepEqual(f.offered, [record.key, record.key])
+	assert.deepEqual(f.offered, [record.key])
 })
 
-test('UNKNOWN is resent at once under the same key every time; the third consecutive UNKNOWN is resent too and holds nothing', async () => {
+test('three UNKNOWN reads cannot authorize another POST', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
 	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
 	const record = await startWithdrawIntent(deps, ROWS)
 	assert.equal(f.offered.length, 1)
-	// The signer has no queue item and no record for the key: resent at once (the first and second UNKNOWN).
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 2, 'first UNKNOWN: resent under the same key')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 3, 'second UNKNOWN: resent under the same key')
-	assert.equal(recordOf(sidecar, record.key).unknownRun, 2)
-	// The third consecutive UNKNOWN is resent under the same key as well: nothing holds the intent, and no critical HELD alert is raised.
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'no resend is counted')
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 4, 'third UNKNOWN: resent under the same key')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'nothing holds the intent')
-	assert.equal(recordOf(sidecar, record.key).unknownRun, 3)
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'no resend is counted')
 	assert.equal(f.holdWrites.length, 0)
 	assert.equal(f.alerts.some((a) => a.startsWith('critical: withdraw intent HELD')), false, 'no critical HELD alert')
 	assert.equal(f.observed.filter((o) => o.kind === 'unknown').length, 3, 'each UNKNOWN answer is observed')
 })
 
-test('UNKNOWN after the signer epoch changed is resent at once, and the change is alerted once; the epoch decides nothing', async () => {
+test('UNKNOWN across epochs stays query-only and raises one epoch alert', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
 	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
 	const record = await startWithdrawIntent(deps, ROWS)
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 2, 'UNKNOWN at the first epoch: resent')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	f.epoch = EPOCH2
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 3, 'UNKNOWN after the change: resent unchanged')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.equal(f.alerts.filter((a) => a.includes('signer epoch changed')).length, 1, 'one alert for the change')
-	// The change does not reset the run: the third consecutive UNKNOWN, across the change, is resent too and holds nothing.
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 4)
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN')
 	assert.equal(f.alerts.filter((a) => a.includes('signer epoch changed')).length, 1, 'still one alert for the change')
 })
 
-test('UNKNOWN after the signer epoch changed is offered again unchanged (signer restart)', async () => {
+test('signer restart does not authorize retry', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
@@ -402,7 +401,7 @@ test('UNKNOWN after the signer epoch changed is offered again unchanged (signer 
 	f.epoch = EPOCH2
 	status(f, record.key, 'UNKNOWN')
 	await advanceWithdrawIntents(deps, true)
-	assert.deepEqual(f.offered, [record.key, record.key])
+	assert.deepEqual(f.offered, [record.key])
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN')
 })
 
@@ -465,16 +464,22 @@ test('REVERTED: each new revert hash counts once and triggers one resend of the 
 	const memo = newWithdrawEngineMemo()
 	const deps = depsFor(f, sidecar, memo)
 	const record = await startWithdrawIntent(deps, ROWS)
+	status(f, record.key, 'SENT', hashOf(10))
+	await advanceWithdrawIntents(deps, true)
 	status(f, record.key, 'REVERTED', hashOf(10))
 	await advanceWithdrawIntents(deps, true)
 	assert.equal(f.offered.length, 2, 'first revert: offered again under the same key')
 	// The signer still shows the old reverted record while the new attempt is queued: no second count, no second resend.
 	await advanceWithdrawIntents(deps, true)
 	assert.equal(f.offered.length, 2)
+	status(f, record.key, 'SENT', hashOf(11))
+	await advanceWithdrawIntents(deps, true)
 	status(f, record.key, 'REVERTED', hashOf(11))
 	await advanceWithdrawIntents(deps, true)
 	assert.equal(f.offered.length, 3, 'second distinct revert: resend')
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN')
+	status(f, record.key, 'SENT', hashOf(12))
+	await advanceWithdrawIntents(deps, true)
 	status(f, record.key, 'REVERTED', hashOf(12))
 	await advanceWithdrawIntents(deps, true)
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'the third distinct revert holds nothing')
@@ -489,6 +494,8 @@ test('REVERTED waits without allowSend and resends once allowed', async () => {
 	const f = newFake()
 	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
 	const record = await startWithdrawIntent(deps, ROWS)
+	status(f, record.key, 'SENT', hashOf(20))
+	await advanceWithdrawIntents(deps, true)
 	status(f, record.key, 'REVERTED', hashOf(20))
 	await advanceWithdrawIntents(deps, false)
 	assert.equal(f.offered.length, 1)
@@ -503,7 +510,11 @@ test('a MINED batch after a revert clears the revert count, so a later revert st
 	const memo = newWithdrawEngineMemo()
 	const deps = depsFor(f, sidecar, memo)
 	const record = await startWithdrawIntent(deps, ROWS)
+	status(f, record.key, 'SENT', hashOf(30))
+	await advanceWithdrawIntents(deps, true)
 	status(f, record.key, 'REVERTED', hashOf(30))
+	await advanceWithdrawIntents(deps, true)
+	status(f, record.key, 'SENT', hashOf(31))
 	await advanceWithdrawIntents(deps, true)
 	status(f, record.key, 'REVERTED', hashOf(31))
 	await advanceWithdrawIntents(deps, true)
@@ -573,7 +584,7 @@ test('crash after the holds, before CLOSED: the restart writes CLOSED only, no s
 	assert.equal(f.holdWrites.length, 0)
 })
 
-test('a HELD line of an older sidecar is read as OPEN after a restart, and its unpaid rows are offered again under the same key', async () => {
+test('legacy HELD reopens for query only', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
@@ -584,11 +595,12 @@ test('a HELD line of an older sidecar is read as OPEN after a restart, and its u
 	const restarted = depsFor(f, reopened, newWithdrawEngineMemo())
 	const before = f.offered.length
 	await advanceWithdrawIntents(restarted, true)
-	assert.equal(f.offered.length, before + 1, 'read as OPEN: offered again under the same key')
+	assert.equal(f.offered.length, before, 'observation grants no new offer')
 	assert.equal(recordOf(reopened, held.key).status, 'OPEN')
 })
 
-test('a legacy HELD record whose rows already have holds is paid: it is closed and never offered', async () => {
+/** A reopened legacy HELD record whose rows all sit in the held set, with the signer's answer for the original key. */
+async function legacyHeldAllInHolds(answer: (f: Fake, key: string) => void) {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
@@ -596,12 +608,27 @@ test('a legacy HELD record whose rows already have holds is paid: it is closed a
 	const held = await startWithdrawIntent(deps, [ROWS[0]!])
 	sidecar.setStatus(held.key, 'HELD')
 	for (const k of withdrawEventKeysOf([ROWS[0]!])) f.holds.add(k)
+	answer(f, held.key)
 	const reopened = WithdrawIntentSidecar.open(path.join(dir, 'state.json.withdraw-intents.jsonl'), CL_WITHDRAW_CHAIN_ID, VDR)
 	const restarted = depsFor(f, reopened, newWithdrawEngineMemo())
 	const before = f.offered.length
-	await advanceWithdrawIntents(restarted, true)
+	for (let pass = 0; pass < 3; pass++) await advanceWithdrawIntents(restarted, true)
+	return { f, reopened, key: held.key, before }
+}
+
+test('rows that all sit in the held set are not proven paid by that fact: an unresolved record stays OPEN, query only, never offered or closed', async () => {
+	for (const unresolved of ['UNKNOWN', 'UNKNOWN_UNTRUSTED', 'STUCK'] as const) {
+		const { f, reopened, key, before } = await legacyHeldAllInHolds((fake, k) => status(fake, k, unresolved))
+		assert.equal(f.offered.length, before, unresolved + ': a held row is not offered')
+		assert.equal(recordOf(reopened, key).status, 'OPEN', unresolved + ': and the record does not close as paid')
+		assert.equal(f.holdWrites.length, 0, unresolved + ': nothing is written as paid')
+	}
+})
+
+test('rows in the held set are paid only on a MINED answer for the original key: it closes once and writes no holds again', async () => {
+	const { f, reopened, key, before } = await legacyHeldAllInHolds((fake, k) => status(fake, k, 'MINED', hashOf(80)))
 	assert.equal(f.offered.length, before, 'a paid row is not offered')
-	assert.equal(recordOf(reopened, held.key).status, 'CLOSED')
+	assert.equal(recordOf(reopened, key).status, 'CLOSED')
 	assert.equal(f.holdWrites.length, 0, 'the holds are already there: nothing is written again')
 })
 
@@ -612,14 +639,43 @@ test('each UNKNOWN answer is observed once; a throwing observer does not change 
 	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
 	const record = await startWithdrawIntent(deps, ROWS)
 	for (let pass = 0; pass < 5; pass++) await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 6, 'five UNKNOWN answers are resent: the intake offer and five resends')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN')
-	assert.equal(recordOf(sidecar, record.key).unknownRun, 5)
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'no resend is counted')
 	assert.equal(f.observed.filter((o) => o.kind === 'unknown').length, 5, 'each of the five UNKNOWN answers is observed once')
 	const throwing: WithdrawEngineDeps = { ...depsFor(f, sidecar, newWithdrawEngineMemo()), report: () => { throw new Error('observer down') } }
 	await advanceWithdrawIntents(throwing, true)
-	assert.equal(f.offered.length, 7, 'a throwing observer does not stop the resend')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN')
+})
+
+test('the observation line is redacted and a throwing log writer changes nothing in the pass', async () => {
+	const longKey = '0x' + 'ab'.repeat(32)
+	for (const kind of ['unknown', 'reverted', 'stuck', 'refused'] as const) {
+		const line = withdrawObservationLine({ key: longKey, kind })
+		assert.equal(line, 'withdraw observation kind=' + kind + ' key=0xabababab', 'kind and a short key prefix only')
+		assert.ok(!line.includes(longKey), 'the full key is never logged')
+	}
+	const dir = newDir()
+	const sidecar = sidecarAt(dir)
+	const f = newFake()
+	const logged: string[] = []
+	let failWrites = false
+	const report = (observation: Parameters<NonNullable<WithdrawEngineDeps['report']>>[0]) => {
+		if (failWrites) throw new Error('log writer down')
+		logged.push(withdrawObservationLine(observation))
+	}
+	const deps: WithdrawEngineDeps = { ...depsFor(f, sidecar, newWithdrawEngineMemo()), report }
+	const record = await startWithdrawIntent(deps, ROWS)
+	await advanceWithdrawIntents(deps, true)
+	assert.ok(logged.some((l) => l.includes('kind=unknown')), 'an UNKNOWN answer reaches the log writer')
+	const offeredBefore = f.offered.length
+	const statusBefore = recordOf(sidecar, record.key).status
+	failWrites = true
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(f.offered.length, offeredBefore, 'a failing log writer grants no offer')
+	assert.equal(recordOf(sidecar, record.key).status, statusBefore, 'a failing log writer changes no status')
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'no count is kept from the log')
 })
 
 test('an offer that throws is unknown: the record stays OPEN and nothing else changes', async () => {
@@ -634,7 +690,7 @@ test('an offer that throws is unknown: the record stays OPEN and nothing else ch
 
 // The signer protocol rules for the intent engine. Synthetic values only.
 
-test('a STOP refusal waits: not counted as UNKNOWN, not held, not split; each pass probes the key again', async () => {
+test('STOP and subsequent ordinary UNKNOWN cannot authorize an offer', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
@@ -644,15 +700,15 @@ test('a STOP refusal waits: not counted as UNKNOWN, not held, not split; each pa
 	for (let pass = 0; pass < 4; pass++) await advanceWithdrawIntents(deps, true)
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'four STOP passes: not held')
 	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'a STOP refusal is not counted')
-	assert.equal(f.offered.length, 5, 'one probe per pass')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.equal(sidecar.all().length, 1, 'not split')
 	status(f, record.key, 'UNKNOWN')
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(recordOf(sidecar, record.key).unknownRun, 1, 'STOP lifted: an ordinary UNKNOWN is counted from one')
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'no resend is counted')
 	assert.equal(f.alerts.filter((a) => a.startsWith('critical')).length, 0)
 })
 
-test('an UNKNOWN that carries a refusal (not STOP) counts like any UNKNOWN; the alert carries the refusal', async () => {
+test('an unresolved route refusal is reported without another offer', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
@@ -661,13 +717,13 @@ test('an UNKNOWN that carries a refusal (not STOP) counts like any UNKNOWN; the 
 	f.statuses.set(record.key, { kind: 'status', status: 'UNKNOWN', epoch: EPOCH, refusal: { code: -32602, reason: 'route' } })
 	await advanceWithdrawIntents(deps, true)
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 3)
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.ok(f.alerts.some((a) => a.includes('reason=route')), 'the alert names the refusal')
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'the third one is resent too: nothing holds')
+	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'still open for reconciliation')
 })
 
-test('An UNKNOWN whose refusal reason is outside the four known reasons is other: it counts like any UNKNOWN, the third is resent too, and the alert keeps the signer text', async () => {
+test('an unrecognized refusal keeps its reason and never authorizes retry', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
@@ -682,11 +738,11 @@ test('An UNKNOWN whose refusal reason is outside the four known reasons is other
 	f.statuses.set(record.key, parseClWithdrawStatus(raw, 'req-1', record.key))
 	await advanceWithdrawIntents(deps, true)
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 3, 'the first two UNKNOWN answers are resent under the same key')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.ok(f.alerts.some((a) => a.includes('reason=other: send refused by test')), 'the alert keeps the signer text')
 	await advanceWithdrawIntents(deps, true)
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'the third UNKNOWN holds nothing')
-	assert.equal(f.offered.length, 4, 'the third UNKNOWN is resent under the same key')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 })
 
 test('three reads in a row that cannot be read, for one OPEN key, raise one critical alert; a readable answer ends the streak', async () => {
@@ -745,14 +801,14 @@ test('an unreadable-status streak ends when its key closes: the memory entry of 
 	assert.equal(memo.statusUnreadable.has(record.key), false, 'the memory entry of a CLOSED key is cleared')
 })
 
-test('a non-UNKNOWN status clears the UNKNOWN run: the count restarts from one', async () => {
+test('QUEUED followed by UNKNOWN is still observation only', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
 	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
 	const record = await startWithdrawIntent(deps, ROWS)
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 2, 'first UNKNOWN resent')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	status(f, record.key, 'QUEUED')
 	await advanceWithdrawIntents(deps, true)
 	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'QUEUED clears the run')
@@ -760,17 +816,17 @@ test('a non-UNKNOWN status clears the UNKNOWN run: the count restarts from one',
 	await advanceWithdrawIntents(deps, true)
 	await advanceWithdrawIntents(deps, true)
 	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'two UNKNOWN after the clear: not held')
-	assert.equal(recordOf(sidecar, record.key).unknownRun, 2)
-	assert.equal(f.offered.length, 4)
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'no resend is counted')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'the third after the clear is resent too')
+	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'the third after the clear is still observed')
 })
 
-test('a QUEUE_FULL answer to a resend is a wait, not an UNKNOWN answer: the count is given back and nothing is held', async () => {
+test('explicit QUEUE_FULL allows the same key until accepted, then only observation', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
-	f.offers.push({ kind: 'accepted' }, { kind: 'waiting' }, { kind: 'waiting' }, { kind: 'waiting' })
+	f.offers.push({ kind: 'waiting' }, { kind: 'waiting' }, { kind: 'waiting' }, { kind: 'waiting' })
 	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
 	const record = await startWithdrawIntent(deps, ROWS)
 	for (let pass = 0; pass < 3; pass++) {
@@ -779,7 +835,7 @@ test('a QUEUE_FULL answer to a resend is a wait, not an UNKNOWN answer: the coun
 		assert.equal(recordOf(sidecar, record.key).status, 'OPEN')
 	}
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(recordOf(sidecar, record.key).unknownRun, 1, 'the queue has room: the resend is accepted and counted once')
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'acceptance ends the known refusal')
 	assert.equal(f.offered.length, 5)
 })
 
@@ -876,13 +932,15 @@ test('a rollback that fails keeps the record OPEN, is alerted once, and does not
 	await advanceWithdrawIntents(deps, true)
 	assert.equal(recordOf(sidecar, record.key).status, 'CLOSED', 'the sixth rollback succeeds and closes the record')
 	assert.equal(f.released.length, 1)
+	assert.equal(f.offered.length, 1)
 })
 
-test('a key conflict in a status read returns the batch; a status request that was refused never does', async () => {
+test('a key conflict after proven non-admission returns the batch; a status request that was refused never does', async () => {
 	const dir = newDir()
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
 	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
+	f.offers.push({ kind: 'waiting' })
 	const record = await startWithdrawIntent(deps, ROWS)
 	f.statuses.set(record.key, { kind: 'status', status: 'UNKNOWN', epoch: EPOCH, refusal: { code: -32003, reason: 'key_conflict' } })
 	await advanceWithdrawIntents(deps, true)
@@ -898,7 +956,7 @@ test('a key conflict in a status read returns the batch; a status request that w
 	assert.equal(f.released.length, 1, 'no rollback for a refused status request')
 })
 
-test('the status reads that return a batch are exactly those the status table classes as rows', async () => {
+test('after proven non-admission the status reads that return a batch are exactly those the status table classes as rows', async () => {
 	const answers: WithdrawStatusAnswer[] = [
 		{ kind: 'status', status: 'QUEUED', epoch: EPOCH },
 		{ kind: 'status', status: 'SIGNING', epoch: EPOCH },
@@ -917,6 +975,7 @@ test('the status reads that return a batch are exactly those the status table cl
 		const sidecar = sidecarAt(newDir())
 		const f = newFake()
 		const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
+		f.offers.push({ kind: 'waiting' })
 		const record = await startWithdrawIntent(deps, ROWS)
 		f.statuses.set(record.key, answer)
 		await advanceWithdrawIntents(deps, true)
@@ -973,7 +1032,7 @@ test('an unknown method and the unlisted refusals keep the batch OPEN; nothing i
 	assert.deepEqual(await intakeWith({ kind: 'rejected', code: -32003, message: 'unlisted text' }), { status: 'OPEN', records: 1 })
 })
 
-test('REVERTED counts survive two restarts: the third distinct revert is resent too', async () => {
+test('failure counts survive restarts without carrying a send permit', async () => {
 	const dir = newDir()
 	const file = path.join(dir, 'state.json.withdraw-intents.jsonl')
 	const sidecar = sidecarAt(dir)
@@ -982,37 +1041,39 @@ test('REVERTED counts survive two restarts: the third distinct revert is resent 
 	const record = await startWithdrawIntent(deps, ROWS)
 	status(f, record.key, 'REVERTED', hashOf(50))
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 2)
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	const second = depsFor(f, WithdrawIntentSidecar.open(file, CL_WITHDRAW_CHAIN_ID, VDR), newWithdrawEngineMemo())
 	status(f, record.key, 'REVERTED', hashOf(51))
 	await advanceWithdrawIntents(second, true)
-	assert.equal(f.offered.length, 3, 'restart one: the second revert is counted from the persisted one')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.equal(recordOf(second.sidecar, record.key).reverts, 2)
 	const third = depsFor(f, WithdrawIntentSidecar.open(file, CL_WITHDRAW_CHAIN_ID, VDR), newWithdrawEngineMemo())
 	status(f, record.key, 'REVERTED', hashOf(52))
 	await advanceWithdrawIntents(third, true)
-	assert.equal(recordOf(third.sidecar, record.key).status, 'OPEN', 'restart two: the third is resent too, nothing holds')
-	assert.equal(f.offered.length, 4)
+	assert.equal(recordOf(third.sidecar, record.key).status, 'OPEN', 'restart two: still unresolved')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.equal(recordOf(third.sidecar, record.key).reverts, 3)
 })
 
-test('a revert counted while sending was not allowed is not counted again after a restart, and its resend is offered once', async () => {
+test('restart does not convert a deferred revert to a send permit', async () => {
 	const dir = newDir()
 	const file = path.join(dir, 'state.json.withdraw-intents.jsonl')
 	const sidecar = sidecarAt(dir)
 	const f = newFake()
 	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
 	const record = await startWithdrawIntent(deps, ROWS)
+	status(f, record.key, 'SENT', hashOf(60))
+	await advanceWithdrawIntents(deps, true)
 	status(f, record.key, 'REVERTED', hashOf(60))
 	await advanceWithdrawIntents(deps, false)
 	assert.equal(f.offered.length, 1, 'counted, not resent without allowSend')
 	const restarted = depsFor(f, WithdrawIntentSidecar.open(file, CL_WITHDRAW_CHAIN_ID, VDR), newWithdrawEngineMemo())
 	await advanceWithdrawIntents(restarted, true)
-	assert.equal(f.offered.length, 2, 'the owed resend is offered once')
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	assert.equal(recordOf(restarted.sidecar, record.key).reverts, 1, 'the same hash is not counted again')
 })
 
-test('UNKNOWN runs survive two restarts: the third consecutive UNKNOWN is resent across them and holds nothing', async () => {
+test('three UNKNOWN reads across two restarts stay query only', async () => {
 	const dir = newDir()
 	const file = path.join(dir, 'state.json.withdraw-intents.jsonl')
 	const sidecar = sidecarAt(dir)
@@ -1020,13 +1081,207 @@ test('UNKNOWN runs survive two restarts: the third consecutive UNKNOWN is resent
 	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
 	const record = await startWithdrawIntent(deps, ROWS)
 	await advanceWithdrawIntents(deps, true)
-	assert.equal(f.offered.length, 2)
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	const second = depsFor(f, WithdrawIntentSidecar.open(file, CL_WITHDRAW_CHAIN_ID, VDR), newWithdrawEngineMemo())
-	assert.equal(recordOf(second.sidecar, record.key).unknownRun, 1, 'persisted before the first restart')
+	assert.equal(recordOf(second.sidecar, record.key).unknownRun, 0, 'no resend is counted')
 	await advanceWithdrawIntents(second, true)
-	assert.equal(f.offered.length, 3)
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
 	const third = depsFor(f, WithdrawIntentSidecar.open(file, CL_WITHDRAW_CHAIN_ID, VDR), newWithdrawEngineMemo())
 	await advanceWithdrawIntents(third, true)
 	assert.equal(recordOf(third.sidecar, record.key).status, 'OPEN', 'restart two: the third UNKNOWN holds nothing')
-	assert.equal(f.offered.length, 4)
+	assert.equal(f.offered.length, 1, 'observation grants no new offer')
+})
+
+test('current SENT hash and epoch are required even if the last failure changed', async () => {
+	const f = newFake()
+	const deps = depsFor(f, sidecarAt(newDir()), newWithdrawEngineMemo())
+	const { key } = await startWithdrawIntent(deps, ROWS)
+	const proof = (hash: string) => proofToStatus({ kind: 'proof', proof: {
+		status: 'UNKNOWN', epoch: f.epoch, failures: [hash], cancelledFailures: [], gasLimitRefusal: null,
+	} })
+	f.statuses.set(key, proof(hashOf(11)))
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(f.offered.length, 1)
+	status(f, key, 'SENT', hashOf(12))
+	await advanceWithdrawIntents(deps, true)
+	f.statuses.set(key, proof(hashOf(10)))
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(f.offered.length, 1)
+	f.epoch = EPOCH2
+	f.statuses.set(key, proof(hashOf(12)))
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(f.offered.length, 1)
+	assert.equal(deps.sidecar.get(key)?.status, 'OPEN')
+})
+
+test('a status-only conflict after acceptance cannot return a batch for regrouping', async () => {
+	const f = newFake()
+	const deps = depsFor(f, sidecarAt(newDir()), newWithdrawEngineMemo())
+	const { key } = await startWithdrawIntent(deps, ROWS)
+	f.statuses.set(key, { kind: 'status', status: 'UNKNOWN', epoch: EPOCH, refusal: { code: -32003, reason: 'key_conflict' } })
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(f.released.length, 0)
+	assert.equal(deps.sidecar.get(key)?.status, 'OPEN')
+})
+
+test('one paid row or overlapping event prevents a changed batch before append; compact and restart retain the boundary', async () => {
+	const dir = newDir()
+	const f = newFake()
+	const sidecar = sidecarAt(dir)
+	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
+	const paid = await startWithdrawIntent(deps, [ROWS[0]!])
+	status(f, paid.key, 'MINED', hashOf(22))
+	await advanceWithdrawIntents(deps, true)
+	const open = await startWithdrawIntent(deps, ROWS.slice(1))
+	assert.equal(sidecar.compact(record => record.key === paid.key), 1)
+	const restarted = WithdrawIntentSidecar.open(path.join(dir, 'state.json.withdraw-intents.jsonl'), CL_WITHDRAW_CHAIN_ID, VDR)
+	const next = depsFor(f, restarted, newWithdrawEngineMemo())
+	await assert.rejects(startWithdrawIntent(next, ROWS), /ALREADY_PAID/)
+	await assert.rejects(startWithdrawIntent(next, [{ ...ROWS[1]!, amountWei: 1n }]), /ALREADY_OWNED/)
+	assert.deepEqual(restarted.get(open.key)?.first, open.first)
+	assert.ok(open.first?.fingerprint)
+	assert.throws(() => restarted.assertOffer(open, 'different-array'), /UNPROVEN/)
+	assert.throws(() => restarted.assertOffer({ ...open, rows: [ROWS[0]!] }, 'test-cl'), /UNPROVEN/)
+	assert.equal(f.offered.length, 2)
+	assert.equal(restarted.count(), 1)
+})
+
+test('partial holds keep the unpaid obligation and revoke an otherwise allowed retry', async () => {
+	const f = newFake()
+	f.offers.push({ kind: 'waiting' })
+	const deps = depsFor(f, sidecarAt(newDir()), newWithdrawEngineMemo())
+	const record = await startWithdrawIntent(deps, ROWS)
+	f.holds.add(withdrawEventKeysOf(ROWS)[0]!)
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(f.offered.length, 1)
+	assert.equal(deps.sidecar.get(record.key)?.status, 'OPEN')
+	assert.equal(f.released.length, 0)
+})
+
+test('legacy OPEN without a first request can be queried but cannot be offered', async () => {
+	const f = newFake()
+	const deps = depsFor(f, sidecarAt(newDir()), newWithdrawEngineMemo())
+	const record = deps.sidecar.appendOpen(ROWS)
+	deps.memo.notAdmitted.add(record.key)
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(f.offered.length, 0)
+	status(f, record.key, 'MINED', hashOf(91))
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(f.holdWrites.length, 1)
+})
+
+test('foreign append or same-size replacement stops first send before a new record leaves', async () => {
+	for (const replace of [false, true]) {
+		const dir = newDir()
+		const f = newFake()
+		const sidecar = sidecarAt(dir)
+		const file = path.join(dir, 'state.json.withdraw-intents.jsonl')
+		if (replace) {
+			writeFileSync(file + '.other', readFileSync(file))
+			renameSync(file + '.other', file)
+		} else appendFileSync(file, 'torn')
+		await assert.rejects(startWithdrawIntent(depsFor(f, sidecar, newWithdrawEngineMemo()), ROWS), /LOG_IDENTITY/)
+		assert.ok(sidecar.unavailable)
+		assert.equal(f.offered.length, 0)
+	}
+})
+
+test('uncertain tail is preserved on reopen; no new first offer can leave', async () => {
+	const dir = newDir()
+	const sidecar = sidecarAt(dir)
+	const file = path.join(dir, 'state.json.withdraw-intents.jsonl')
+	sidecar.appendOpen(ROWS, 'test-cl')
+	appendFileSync(file, 'torn')
+	const before = readFileSync(file)
+	const reopened = WithdrawIntentSidecar.open(file, CL_WITHDRAW_CHAIN_ID, VDR)
+	assert.match(reopened.loadFailed ?? '', /uncertain tail/)
+	const f = newFake()
+	await assert.rejects(startWithdrawIntent(depsFor(f, reopened, newWithdrawEngineMemo()), rowsAt(2_300_000)), /UNUSABLE/)
+	assert.deepEqual(readFileSync(file), before)
+	assert.equal(f.offered.length, 0)
+})
+
+test('a STOP refusal on an UNKNOWN read is observation only: nothing is offered, counted, held or split', async () => {
+	const dir = newDir()
+	const sidecar = sidecarAt(dir)
+	const f = newFake()
+	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
+	const record = await startWithdrawIntent(deps, ROWS)
+	f.statuses.set(record.key, { kind: 'status', status: 'UNKNOWN', epoch: EPOCH, refusal: { code: -32003, reason: 'stop' } })
+	for (let pass = 0; pass < 4; pass++) await advanceWithdrawIntents(deps, true)
+	assert.equal(recordOf(sidecar, record.key).status, 'OPEN', 'four STOP passes: not held')
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'a STOP refusal is not counted')
+	assert.equal(f.offered.length, 1, 'only the first offer: no pass authorizes another')
+	assert.equal(sidecar.all().length, 1, 'not split')
+	status(f, record.key, 'UNKNOWN')
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(f.offered.length, 1, 'STOP lifted: an ordinary UNKNOWN still authorizes nothing')
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 0)
+	assert.equal(f.alerts.filter((a) => a.startsWith('critical')).length, 0)
+})
+
+test('a status other than UNKNOWN clears an UNKNOWN run left by an older sidecar, and offers nothing', async () => {
+	const dir = newDir()
+	const sidecar = sidecarAt(dir)
+	const f = newFake()
+	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
+	const record = await startWithdrawIntent(deps, ROWS)
+	sidecar.setStatus(record.key, 'OPEN', { unknownRun: 2 })
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 2, 'the older line carries a run')
+	status(f, record.key, 'QUEUED')
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(recordOf(sidecar, record.key).unknownRun, 0, 'QUEUED clears the run')
+	assert.equal(f.offered.length, 1, 'clearing grants no offer')
+})
+
+test('one judgement reads the holds once: a snapshot serves every row, and each pass reads it again', async () => {
+	const dir = newDir()
+	const sidecar = sidecarAt(dir)
+	const f = newFake()
+	let reads = 0
+	const deps: WithdrawEngineDeps = { ...depsFor(f, sidecar, newWithdrawEngineMemo()), holdsSnapshot: () => { reads += 1; return f.holds } }
+	const record = await startWithdrawIntent(deps, ROWS)
+	assert.equal(reads, 2, 'three rows: one read before the record is appended, one before the offer; the per-row form would read six times')
+	status(f, record.key, 'QUEUED')
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(reads, 3, 'one read for the whole record in the pass, not one per row')
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(reads, 4, 'the next pass reads again, after the awaits')
+	f.holds.add(withdrawEventKeysOf(ROWS)[0])
+	await advanceWithdrawIntents(deps, true)
+	assert.equal(reads, 5)
+	assert.equal(f.offered.length, 1, 'partial holds: query only, never a replay')
+})
+
+test('unresolved is not paid: held, partial, UNKNOWN and REVERTED states write no holds and never close; only MINED pays, once', async () => {
+	const dir = newDir()
+	const file = path.join(dir, 'state.json.withdraw-intents.jsonl')
+	const sidecar = sidecarAt(dir)
+	const f = newFake()
+	const deps = depsFor(f, sidecar, newWithdrawEngineMemo())
+	const record = await startWithdrawIntent(deps, ROWS)
+	sidecar.setStatus(record.key, 'HELD')
+	let current = depsFor(f, WithdrawIntentSidecar.open(file, CL_WITHDRAW_CHAIN_ID, VDR), newWithdrawEngineMemo())
+	const keys = withdrawEventKeysOf(ROWS)
+	const states: Array<() => void> = [
+		() => status(f, record.key, 'UNKNOWN'),
+		() => f.holds.add(keys[0]!),
+		() => { f.holds.delete(keys[0]!); status(f, record.key, 'REVERTED', hashOf(70)) },
+		() => status(f, record.key, 'UNKNOWN_UNTRUSTED'),
+		() => status(f, record.key, 'STUCK'),
+	]
+	for (const setState of states) {
+		setState()
+		for (let pass = 0; pass < 2; pass++) await advanceWithdrawIntents(current, true)
+		current = depsFor(f, WithdrawIntentSidecar.open(file, CL_WITHDRAW_CHAIN_ID, VDR), newWithdrawEngineMemo())
+		assert.equal(f.holdWrites.length, 0, 'an unresolved state is never written as paid')
+		assert.equal(recordOf(current.sidecar, record.key).status, 'OPEN', 'and the record never closes')
+		assert.equal(f.offered.length, 1, 'and nothing is offered again')
+	}
+	assert.equal(f.holds.size, 0, 'no row of the batch is held')
+	status(f, record.key, 'MINED', hashOf(71))
+	await advanceWithdrawIntents(current, true)
+	assert.equal(f.holdWrites.length, 1, 'MINED writes the holds once')
+	assert.deepEqual(f.holdWrites[0], keys)
+	assert.equal(recordOf(current.sidecar, record.key).status, 'CLOSED')
 })

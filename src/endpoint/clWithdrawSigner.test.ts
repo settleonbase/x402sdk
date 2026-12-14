@@ -67,6 +67,9 @@ const ROWS: WithdrawBatchRow[] = [
 const KEY = withdrawBusinessKey(CL_WITHDRAW_CHAIN_ID, VDR, ROWS)
 const RECORD: WithdrawIntentRecord = { key: KEY, rows: ROWS, status: 'OPEN', unknownRun: 0, reverts: 0, revertHash: null }
 const ID = 'req-1'
+const expectedFingerprint = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
+	['string', 'address', 'bytes'], ['test-key-array', VDR, JSON.parse(clWithdrawAdmissionBody(RECORD, 'test-key-array', VDR, ID).toString()).params.data]
+))
 const hashOf = (n: number) => '0x' + n.toString(16).padStart(64, '0')
 
 test('the offer observer is awaited with the class of each answer and of a transport failure; the outcome is the same as without it', async () => {
@@ -78,7 +81,7 @@ test('the offer observer is awaited with the class of each answer and of a trans
 	}
 	const accepted = (body: Buffer) => JSON.stringify({
 		jsonrpc: '2.0', id: idOf(body),
-		result: { admissionVersion: 'cl-withdraw-v1', paymentKey: RECORD.key, requestFingerprint: hashOf(1), status: 'ACCEPTED' },
+		result: { admissionVersion: 'cl-withdraw-v1', paymentKey: RECORD.key, requestFingerprint: expectedFingerprint, status: 'ACCEPTED' },
 	})
 	assert.deepEqual(await offerClWithdrawVia(async (body) => accepted(body), 'test-key-array', VDR, RECORD, undefined, observe), { kind: 'accepted' })
 	const locked = (body: Buffer) => JSON.stringify({ jsonrpc: '2.0', id: idOf(body), error: { code: -32001, message: 'locked' } })
@@ -98,7 +101,7 @@ after(() => {
 
 const reply = (body: Record<string, unknown>, id = ID): string => JSON.stringify({ jsonrpc: '2.0', id, ...body })
 const bodyOf = (body: Buffer) => JSON.parse(body.toString('utf8')) as { id: string; params: { idempotencyKey: string } }
-const withdrawAccepted = (id: string): string => reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: KEY, requestFingerprint: hashOf(9), status: 'ACCEPTED' } }, id)
+const withdrawAccepted = (id: string): string => reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: KEY, requestFingerprint: expectedFingerprint, status: 'ACCEPTED' } }, id)
 
 const SETTLE_PAYMENT: ClJobPayment = buildClJobPayment({
 	keyArray: 'test-key-array', to: VDR, guardianIds: [1n], amounts: [1n], eventKeys: [hashOf(7)],
@@ -202,9 +205,11 @@ test('admission body: exactly the fields the signer accepts, the business key, a
 	assert.deepEqual(amounts.map((a: bigint) => a.toString()), ROWS.map((r) => r.amountWei.toString()))
 })
 
-test('a reply ACCEPTED with the same key and a fingerprint is accepted', () => {
-	const ok = reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: KEY, requestFingerprint: hashOf(9), status: 'ACCEPTED' } })
-	assert.deepEqual(classifyClWithdrawOffer(ok, ID, KEY), { kind: 'accepted' })
+test('a reply ACCEPTED requires the expected fingerprint of this request', () => {
+	const ok = reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: KEY, requestFingerprint: expectedFingerprint, status: 'ACCEPTED' } })
+	assert.deepEqual(classifyClWithdrawOffer(ok, ID, KEY, false, expectedFingerprint), { kind: 'accepted' })
+	assert.equal(classifyClWithdrawOffer(ok, ID, KEY, false, hashOf(9)).kind, 'unknown')
+	assert.equal(classifyClWithdrawOffer(ok, ID, KEY).kind, 'unknown')
 })
 
 test('QUEUE_FULL is waiting; an element refusal with no reason is a refusal without a reason; INVALID_PARAMS returns the batch; other errors are unknown', () => {
@@ -886,7 +891,7 @@ test('offer is marked sent before it leaves', async () => {
 		const parsed = bodyOf(body)
 		beforePost()
 		atPost.push(offerMarkedLeaving('withdraw', withdrawRecord.key))
-		return reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: withdrawRecord.key, requestFingerprint: hashOf(9), status: 'ACCEPTED' } }, parsed.id)
+		return reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: withdrawRecord.key, requestFingerprint: expectedFingerprint, status: 'ACCEPTED' } }, parsed.id)
 	}
 	const settleSend = async (body: Buffer, beforePost: () => void): Promise<string> => {
 		const parsed = bodyOf(body)
@@ -912,7 +917,7 @@ test('the offer is marked after its generation is read and before its POST, on t
 	const payment = routeKeys()
 	const record: WithdrawIntentRecord = { ...RECORD, key: 'route-mark-sent-key' }
 	const seen: Array<{ method: 'GET' | 'POST'; marked: boolean }> = []
-	const route = scriptedRoute([JSON.stringify({ generation: GEN_A })], [(body) => reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: record.key, requestFingerprint: hashOf(9), status: 'ACCEPTED' } }, bodyOf(body).id)])
+	const route = scriptedRoute([JSON.stringify({ generation: GEN_A })], [(body) => reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: record.key, requestFingerprint: expectedFingerprint, status: 'ACCEPTED' } }, bodyOf(body).id)])
 	const recording: ClPaymentExchange = (method, key, body, headers) => {
 		seen.push({ method, marked: offerMarkedLeaving('withdraw', record.key) })
 		return route.exchange(method, key, body, headers)
@@ -1037,7 +1042,7 @@ test('locked readiness answer is accepted', () => {
 
 test('the three class tables are asserted row by row', async () => {
 	// Admission rows
-	assert.equal(classifyClWithdrawOffer(withdrawAccepted(ID), ID, KEY).kind, 'accepted')
+	assert.equal(classifyClWithdrawOffer(withdrawAccepted(ID), ID, KEY, false, expectedFingerprint).kind, 'accepted')
 	assert.equal(classifySignerError(-32012, 'queue full', undefined).category, 'busy')
 	assert.equal(classifySignerError(-32004, 'rate limited', undefined).category, 'busy')
 	assert.equal(classifySignerError(-32001, 'stopped', { reason: 'stop' }).category, 'counted')
@@ -1226,7 +1231,7 @@ test('a POST already handed off is aborted once and is never resent under the sa
 	assert.equal(posts, 1, 'an unknown POST stays observing for proof reconciliation')
 })
 
-test('settlement POST timeout stays observing across proof rounds and only UNKNOWN reoffers the original key', async () => {
+test('settlement POST timeout stays observing across proof rounds including UNKNOWN', async () => {
 	const payment = routeKeys()
 	const dir = mkdtempSync(path.join(tmpdir(), 'cl-proof-cross-round'))
 	dirs.push(dir)
@@ -1279,13 +1284,14 @@ test('settlement POST timeout stays observing across proof rounds and only UNKNO
 		assert.equal(posts, 1, 'SETTLED proof closes the original request without another POST')
 		proofStatus = 'UNKNOWN'
 		const unknown = settlementRecoveryPlan(await readClPaymentProof(socket, SETTLE_IDENTITY, ctx.eventKeys), ctx)
-		assert.equal(unknown.kind, 'reoffer')
+		assert.equal(unknown.kind, 'wait')
 		const secondPool = new ClSubmissionPool<string>()
 		secondPool.trackOutstanding(submissionKey, 3)
 		assert.equal(secondPool.hydrateOutstanding(submissionKey, { ...draft, data: 'intent' }, 3), true)
-		assert.equal(secondPool.requestReoffer(submissionKey, 'trusted_missing', 4), true)
-		const retry = secondPool.pumpOne(secondPool.beginRound())!
-		assert.deepEqual(retry.key, submissionKey, 'UNKNOWN reoffers the same paymentKey and request fingerprint')
+		assert.equal(secondPool.requestReoffer(submissionKey, 'trusted_missing', 4), false)
+		assert.equal(secondPool.pumpOne(secondPool.beginRound()), null)
+		assert.equal(secondPool.depth(), 1)
+		assert.equal(posts, 1)
 	} finally {
 		proofServer.close()
 	}

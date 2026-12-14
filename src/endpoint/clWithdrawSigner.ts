@@ -10,7 +10,7 @@
  * Parsing and classifying are pure. A reply that is not a correlated JSON-RPC answer is unknown, never a refusal.
  */
 import { ethers } from 'ethers'
-import { CL_WITHDRAW_CHAIN_ID, encodeWithdrawNativeBatch } from './clWithdrawBatch'
+import { withdrawRequest } from './clWithdrawBatch'
 import type { WithdrawIntentRecord } from './clWithdrawIntents'
 import type { WithdrawOfferOutcome, WithdrawRefusalReason, WithdrawSignerStatus, WithdrawStatusAnswer, WithdrawStatusRefusal } from './clWithdrawEngine'
 import { sendAuthenticatedClPayment, type ClPaymentHttps } from './clPaymentHttps'
@@ -57,29 +57,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
-/** The admission request body for one record. Its rows are the record's rows, in the record's order. */
+/** Bind both attempts and the reply to one snapshot, even if the caller later updates its record. */
+function prepareWithdrawOffer(record: WithdrawIntentRecord, keyArray: string, vdr: string) {
+	const { params, fingerprint } = withdrawRequest(record, keyArray, vdr)
+	if (record.first && (record.first.canonical !== JSON.stringify(params) || record.first.fingerprint !== fingerprint))
+		throw new Error('WITHDRAW_FIRST_REQUEST_MISMATCH')
+	const body = (id: string) => Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, method: SEND_METHOD, params }), 'utf8')
+	return { key: params.idempotencyKey, fingerprint, body }
+}
+
 export function clWithdrawAdmissionBody(record: WithdrawIntentRecord, keyArray: string, vdr: string, id: string): Buffer {
-	const body = {
-		jsonrpc: '2.0',
-		id,
-		method: SEND_METHOD,
-		params: {
-			admissionVersion: CL_WITHDRAW_ADMISSION_VERSION,
-			keyArray,
-			chainId: CL_WITHDRAW_CHAIN_ID,
-			to: ethers.getAddress(vdr),
-			data: encodeWithdrawNativeBatch(record.rows),
-			value: '0',
-			idempotencyKey: record.key,
-			clWithdrawRows: record.rows.map((row) => ({
-				blockNumber: row.block,
-				withdrawalIndex: row.idx,
-				to: ethers.getAddress(row.to),
-				amountWei: row.amountWei.toString(),
-			})),
-		},
-	}
-	return Buffer.from(JSON.stringify(body), 'utf8')
+	return prepareWithdrawOffer(record, keyArray, vdr).body(id)
 }
 
 /**
@@ -112,7 +100,7 @@ const notCorrelated = (message: string): OfferReplyClass => ({ category: 'counte
  * generation conflict (-32002) is generation_retry, and counted once it has been retried. Every other reply, including any other error, is
  * counted: the record stays OPEN and nothing about it changes.
  */
-export function classifyClWithdrawReply(raw: string, id: string, key: string, retried = false): OfferReplyClass {
+export function classifyClWithdrawReply(raw: string, id: string, key: string, retried = false, expectedFingerprint?: string): OfferReplyClass {
 	let reply: unknown
 	try {
 		reply = JSON.parse(raw)
@@ -133,15 +121,16 @@ export function classifyClWithdrawReply(raw: string, id: string, key: string, re
 		return notCorrelated('invalid_result')
 	}
 	if (result.admissionVersion !== CL_WITHDRAW_ADMISSION_VERSION || result.paymentKey !== key || result.status !== 'ACCEPTED' ||
-		typeof result.requestFingerprint !== 'string' || !HASH32.test(result.requestFingerprint)) {
+		typeof result.requestFingerprint !== 'string' || !HASH32.test(result.requestFingerprint) ||
+		result.requestFingerprint !== expectedFingerprint) {
 		return notCorrelated('acceptance_mismatch')
 	}
 	return { category: 'accepted', code: null, message: '', reason: undefined }
 }
 
 /** Classifies one admission reply as the withdraw engine's outcome. See classifyClWithdrawReply for the class. */
-export function classifyClWithdrawOffer(raw: string, id: string, key: string, retried = false): WithdrawOfferOutcome {
-	return legacyWithdrawOutcome(classifyClWithdrawReply(raw, id, key, retried))
+export function classifyClWithdrawOffer(raw: string, id: string, key: string, retried = false, expectedFingerprint?: string): WithdrawOfferOutcome {
+	return legacyWithdrawOutcome(classifyClWithdrawReply(raw, id, key, retried, expectedFingerprint))
 }
 
 /**
@@ -234,8 +223,10 @@ export async function offerClWithdrawVia(
 	signal?: AbortSignal,
 ): Promise<WithdrawOfferOutcome> {
 	let offer: ClOfferReply
+	let request: ReturnType<typeof prepareWithdrawOffer>
 	try {
-		offer = await postClOffer(send, 'withdraw', record.key, (id) => clWithdrawAdmissionBody(record, keyArray, vdr, id), onLeave, signal)
+		request = prepareWithdrawOffer(record, keyArray, vdr)
+		offer = await postClOffer(send, 'withdraw', request.key, request.body, onLeave, signal)
 	} catch (e) {
 		// A standby refusal is no signer answer: nothing left, so nothing is observed or counted. It reaches the caller as it is.
 		if (e instanceof SignerStandbyRefused) throw e
@@ -244,7 +235,7 @@ export async function offerClWithdrawVia(
 		await observe?.({ category: 'counted', code: null, message, reason: undefined })
 		return { kind: 'unknown', reason: 'transport: ' + message }
 	}
-	const cls = classifyClWithdrawReply(offer.raw, offer.id, record.key, offer.retried)
+	const cls = classifyClWithdrawReply(offer.raw, offer.id, request.key, offer.retried, request.fingerprint)
 	await observe?.(cls)
 	return legacyWithdrawOutcome(cls)
 }
@@ -272,21 +263,24 @@ export async function offerClWithdraw(
 
 /** The probe port of the withdraw route: exempt from the standby gate, used only by the standby driver's probes. */
 export function withdrawProbeSend(payment: ClPaymentHttps, standby: () => boolean): ClOfferSend {
-	return gatedSignerIo((body, beforePost) => sendAuthenticatedClPayment(payment, body, beforePost), standby).probe
+	return gatedSignerIo((body, beforePost, signal) => sendAuthenticatedClPayment(payment, body, beforePost, signal), standby).probe
 }
 
 /**
  * One probe POST of a withdraw admission, classed by the shared table. Nothing is thrown: the answer, or a transport failure, is the result.
  * A probe never reports to the lane; the standby driver takes the class as its probe result.
  */
-export async function postClWithdrawProbe(send: ClOfferSend, keyArray: string, vdr: string, record: WithdrawIntentRecord): Promise<OfferReply> {
+export async function postClWithdrawProbe(send: ClOfferSend, keyArray: string, vdr: string, record: WithdrawIntentRecord, signal?: AbortSignal): Promise<OfferReply> {
 	let offer: ClOfferReply
+	let request: ReturnType<typeof prepareWithdrawOffer>
 	try {
-		offer = await postClOffer(send, 'withdraw', record.key, (id) => clWithdrawAdmissionBody(record, keyArray, vdr, id))
+		request = prepareWithdrawOffer(record, keyArray, vdr)
+		offer = await postClOffer(send, 'withdraw', request.key, request.body, undefined, signal)
 	} catch (error) {
 		return { category: signerFaultCategory(error), code: null, reason: undefined }
 	}
-	const cls = classifyClWithdrawReply(offer.raw, offer.id, record.key, offer.retried)
+	if (signal?.aborted) return { category: 'counted', code: null, reason: undefined }
+	const cls = classifyClWithdrawReply(offer.raw, offer.id, request.key, offer.retried, request.fingerprint)
 	return { category: cls.category, code: cls.code, reason: cls.reason }
 }
 

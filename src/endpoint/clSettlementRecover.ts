@@ -19,8 +19,7 @@ export type SettlementRecoveryCtx = {
 export type SettlementRecoveryRow = { eventKey: string; txHash: string }
 
 /**
- * reoffer: the signer has no record of the payment, so the same key is offered again.
- * wait: nothing to credit yet, or a reoffer that standby holds back. A single held row refused for its gas limit is reported in
+ * wait: no credit yet. A missing record cannot exclude a late acceptance. A single held row refused for its gas limit is reported in
  *   singleRowGasAnomalyKeys: a protocol anomaly that is alerted, never split and never resent.
  * credit: rows the intent has not observed are paid or skipped; evidence holds the paid rows, skips the skipped rows.
  * fault: the proof is not a trusted terminal answer (unknown, untrusted, or carrying a last failure).
@@ -28,7 +27,7 @@ export type SettlementRecoveryRow = { eventKey: string; txHash: string }
  * complete: every event key of the intent is paid or skipped in this proof. Computed for every kind.
  */
 export type SettlementRecoveryPlan = {
-	kind: 'reoffer' | 'wait' | 'credit' | 'fault' | 'shrink_gas_batch'
+	kind: 'wait' | 'credit' | 'fault' | 'shrink_gas_batch'
 	evidence: SettlementRecoveryRow[]
 	skips: SettlementRecoveryRow[]
 	complete: boolean
@@ -53,14 +52,14 @@ function planOf(
 }
 
 /**
- * The plan for one settlement proof. Standby changes only a reoffer, which waits: a proven payment is still credited, so
- * the caller can record it before any restart. A no-payment record is a reoffer. An unknown, untrusted or failed proof is
+ * A recovered intent may already have left. A missing proof waits; a proven payment is still credited.
+ * An untrusted or failed proof is
  * a fault and credits nothing. Otherwise the rows the intent has not observed are credited: a paid row as evidence, a
  * skipped row as a skip. A row without a transaction hash is never credited.
  */
 export function settlementRecoveryPlan(proof: ClPaymentProof, ctx: SettlementRecoveryCtx): SettlementRecoveryPlan {
 	const complete = proof.rows.length === ctx.eventKeys.length && proof.rows.every((row) => row.status === 'PAID' || row.status === 'SKIPPED')
-	if (trustedNoPaymentRecord(proof)) return planOf(ctx.standby ? 'wait' : 'reoffer', complete)
+	if (trustedNoPaymentRecord(proof)) return planOf('wait', complete)
 	if (proof.status === 'UNKNOWN_UNTRUSTED' || proof.status === 'UNKNOWN' || proof.lastFailure !== undefined || !TERMINAL_PARENT_STATES.has(proof.status)) {
 		return planOf('fault', complete)
 	}

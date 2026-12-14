@@ -512,7 +512,8 @@ export class ClSubmissionPool<T> {
 		return true
 	}
 
-	requestReoffer(key: SubmissionKey, _permit: SameKeyPermit, nowMs: number): boolean {
+	requestReoffer(key: SubmissionKey, permit: SameKeyPermit, nowMs: number): boolean {
+		if (permit === 'trusted_missing') return false
 		const id = this.boundOwners.get(identityOf(key))
 		if (id === undefined) return false
 		const slot = this.slots.get(id)

@@ -19,6 +19,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import net from 'node:net'
 import { request as httpRequest } from 'node:http'
 import { homedir, tmpdir } from 'node:os'
@@ -548,6 +549,7 @@ import {
 	settleWithdrawHolds,
 	startWithdrawIntent,
 	withdrawEventKeysOf,
+	withdrawObservationLine,
 	type WithdrawEngineDeps,
 	type WithdrawEngineMemo,
 	type WithdrawOfferOutcome,
@@ -1162,11 +1164,23 @@ async function releaseWithdrawRows(rows: readonly WithdrawBatchRow[]): Promise<v
  * The signer transport of the withdraw engine. The offer is one signed admission on the CL payment
  * route; the status is the signer's local socket status. Each has a test seam.
  */
+function assertWithdrawSendable(record: WithdrawIntentRecord, keyArray: string): void {
+	if (!withdrawSidecarRef || stateWriteUncertain || reporterStopping || pendingStopRequests ||
+		(residentClaimStopProjection && !residentStopReleased)) throw new Error('WITHDRAW_SOURCE_UNAVAILABLE')
+	withdrawSidecarRef.assertOffer(record, keyArray)
+	const paid = explicitHoldSets(peekLatestState()).all
+	if (withdrawEventKeysOf(record.rows).some(event => paid.has(event))) throw new Error('WITHDRAW_EVENT_ALREADY_PAID')
+}
+
 async function offerWithdrawBatch(record: WithdrawIntentRecord, onLeave?: () => void, signal?: AbortSignal, context?: FlushRunContext): Promise<WithdrawOfferOutcome> {
 	const config = readVdrSignerConfig()
 	if (!config) return { kind: 'unknown', reason: 'signer_not_configured' }
 	try {
-		return await offerClWithdraw(config.guardedPayment, config.keyArray, CONET_VALIDATOR_DEPOSIT_REDEEM, record, signerFaultPauseNow, onLeave,
+		assertWithdrawSendable(record, config.keyArray)
+		return await offerClWithdraw(config.guardedPayment, config.keyArray, CONET_VALIDATOR_DEPOSIT_REDEEM, record, signerFaultPauseNow, () => {
+			assertWithdrawSendable(record, config.keyArray)
+			onLeave?.()
+		},
 			(cls) => context && (!context.isCurrent() || context.signal?.aborted) ? undefined : reportSignerFact(offerReplyEvent({ lane: 'withdraw', key: record.key }, cls)), signal)
 	} catch (error) {
 		// A standby refusal: nothing left, so the record stays OPEN and waits. It is no signer answer and is not reported.
@@ -1293,7 +1307,7 @@ async function runWithdrawSlotLease(lease: OfferLease<ClPoolDatum>, fallbackCont
 			}
 		}, ticket.leaving, () => {
 			ticket.finished = true
-			waiter?.resolve({ kind: 'waiting' })
+			waiter?.resolve(ticket.leaving ? { kind: 'unknown', reason: 'post_timeout' } : { kind: 'waiting' })
 		})
 	}
 	let outcome: WithdrawOfferOutcome = { kind: 'waiting' }
@@ -1315,10 +1329,9 @@ async function runWithdrawSlotLease(lease: OfferLease<ClPoolDatum>, fallbackCont
 		clPool.observeTerminal(key, Date.now())
 		withdrawBoundKeys.delete(record.key)
 		abandonWithdrawWaiters(record.key)
-	} else if (withdrawWaiters.some((w) => w.record.key === record.key)) {
-		// A same-key reoffer waited for this lease: it is requested now, and the pump grants it a new lease. If the pool cannot take it, the waiter is answered 'waiting'.
-		if (clPool.requestReoffer(key, 'trusted_missing', Date.now())) settlementRerunRequested = true
-		else abandonWithdrawWaiters(record.key)
+	} else {
+		// A queued duplicate is not a new authorization. Keep the original binding under observation.
+		abandonWithdrawWaiters(record.key, true)
 	}
 	waiter?.resolve(outcome)
 }
@@ -1327,10 +1340,10 @@ async function runWithdrawSlotLease(lease: OfferLease<ClPoolDatum>, fallbackCont
  * Answers the waiters not granted by the pump, with 'waiting', and removes them from the list. A waiter outlives no pump that could serve it, and a
  * waiter removed here is never posted by a later lease. The engine offers again on its next pass.
  */
-function abandonWithdrawWaiters(recordKey?: string): void {
+function abandonWithdrawWaiters(recordKey?: string, observing = false): void {
 	const kept: WithdrawWaiter[] = []
 	for (const waiter of withdrawWaiters) {
-		if (recordKey === undefined || waiter.record.key === recordKey) waiter.resolve({ kind: 'waiting' })
+		if (recordKey === undefined || waiter.record.key === recordKey) waiter.resolve(observing ? { kind: 'unknown', reason: 'already_bound' } : { kind: 'waiting' })
 		else kept.push(waiter)
 	}
 	withdrawWaiters.length = 0
@@ -1341,15 +1354,11 @@ function abandonWithdrawWaiters(recordKey?: string): void {
  * The offer of one record through the unified pool. A record not yet bound gets a slot; a bound record is reoffered under its key. The
  * caller gets the signer's outcome once its own lease has finished.
  */
-async function offerWithdrawThroughPool(record: WithdrawIntentRecord, context?: FlushRunContext): Promise<WithdrawOfferOutcome> {
+async function offerWithdrawThroughPool(record: WithdrawIntentRecord, context?: FlushRunContext, terminalRetry = false): Promise<WithdrawOfferOutcome> {
 	if (context && !context.isCurrent()) return { kind: 'waiting' }
 	if (withdrawBoundKeys.has(record.key)) {
-		// A bound record is reoffered under its key. While its lease is out, the request waits for that lease to finish (see runWithdrawSlotLease).
-		const requested = clPool.requestReoffer(withdrawKeyOf(record), 'trusted_missing', Date.now())
-		if (!requested && clPool.depth() === 0) withdrawBoundKeys.delete(record.key)
-		if (!requested && !withdrawBoundKeys.has(record.key)) {
-			const id = clPool.enqueue({ lane: 'withdraw', route: CONET_VALIDATOR_DEPOSIT_REDEEM, rowKeys: withdrawEventKeysOf(record.rows), data: { kind: 'withdraw', record }, regroupable: false }, Date.now())
-			if (id === null) return { kind: 'waiting' }
+		if (!terminalRetry || !clPool.requestReoffer(withdrawKeyOf(record), 'terminal_retry_allowed', Date.now())) {
+			return { kind: 'unknown', reason: 'already_bound' }
 		}
 	} else {
 		const id = clPool.enqueue({ lane: 'withdraw', route: CONET_VALIDATOR_DEPOSIT_REDEEM, rowKeys: withdrawEventKeysOf(record.rows), data: { kind: 'withdraw', record }, regroupable: false }, Date.now())
@@ -1367,9 +1376,10 @@ async function offerWithdrawThroughPool(record: WithdrawIntentRecord, context?: 
 	return outcome
 }
 
-async function statusWithdrawBatch(key: string): Promise<WithdrawStatusAnswer> {
+async function statusWithdrawBatch(key: string, isCurrent: () => boolean): Promise<WithdrawStatusAnswer> {
 	// The status is read from the signer's proof (signer_getClWithdrawProof). Its standby events are reported as the settlement proof's are.
 	const read = await readClWithdrawProof(readVdrSignerConfig()?.socketPath, key)
+	if (!isCurrent()) return { kind: 'unavailable', reason: 'stale_worker' }
 	await reportSignerFact(...withdrawProofEvents({ lane: 'withdraw', key }, read))
 	return proofToStatus(read)
 }
@@ -1426,20 +1436,31 @@ function raiseWithdrawGasStandby(active: boolean): void {
  * The withdraw engine's dependencies for this flush. The holds are read from the ledger, the same holds the lanes and the watermark read.
  */
 function withdrawEngineFor(sidecar: WithdrawIntentSidecar, context?: FlushRunContext): WithdrawEngineDeps {
+	const isCurrent = () => !context || context.isCurrent() && !context.signal?.aborted
 	withdrawSidecarRef = sidecar
 	return {
 		sidecar,
-		isCurrent: () => !context || context.isCurrent() && !context.signal?.aborted,
-		offer: (record) => offerWithdrawThroughPool(record, context),
-		status: statusWithdrawBatch,
+		keyArray: readVdrSignerConfig()?.keyArray ?? '',
+		isCurrent,
+		offer: (record, terminalRetry) => offerWithdrawThroughPool(record, context, terminalRetry),
+		observeOpen: (record) => {
+			if (!isCurrent() || withdrawBoundKeys.has(record.key)) return
+			const key = withdrawKeyOf(record)
+			clPool.trackOutstanding(key, Date.now())
+			withdrawBoundKeys.set(record.key, key)
+		},
+		status: (key) => statusWithdrawBatch(key, isCurrent),
 		writeHolds: writeWithdrawHolds,
 		holdsContain: (keys) => {
 			const all = explicitHoldSets(peekLatestState()).all
 			return keys.every((k) => all.has(k.toLowerCase()))
 		},
+		holdsSnapshot: () => explicitHoldSets(peekLatestState()).all,
 		releaseRows: releaseWithdrawRows,
 		gasSignal: raiseWithdrawGasStandby,
 		parentCommitted: (key) => reportSignerFact(parentCommittedEvent({ lane: 'withdraw', key })),
+		// Observation only: written to the existing log. A throw is swallowed by the engine; nothing reads it back and no count is kept.
+		report: (observation) => { logger(`[validatorClRewardPayout] ${withdrawObservationLine(observation)}`) },
 		alert: (message) => {
 			logger(Colors.red(`[validatorClRewardPayout] ALERT ${message}`))
 		},
@@ -2161,6 +2182,7 @@ const CLAIM_STOP_FENCE_BYTES = Buffer.from('CONET_CLAIM_STOP_FENCE_V1\n', 'utf8'
  * pays while it is false, whatever the cached ledger object says. It does not survive the process.
  */
 let residentStopReleased = false
+let pendingStopRequests = 0
 let stopControlServer: StopControlServer | null = null
 let residentClaimStopProjection: ClaimStopProjectionPaths | null = null
 let claimStopFenceOwned = false
@@ -2400,6 +2422,28 @@ function syncProjectionParent(paths: ClaimStopProjectionPaths): void {
 	assertStopProjectionParent(paths)
 	const fd = fs.openSync(paths.parentPath, 'r')
 	try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+}
+
+// Stable, pre-provisioned sibling, never the rotating projection or the lifetime writer lease.
+// No create, chmod or fallback. The parent descriptor owns the lock after the child exits.
+let commitLockIdentity: string | undefined
+function lockStopPublication(paths: ClaimStopProjectionPaths): number {
+	assertStopProjectionParent(paths)
+	const file = paths.filePath + '.commit.lock'
+	const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+	try {
+		const st = fs.fstatSync(fd, { bigint: true })
+		const id = st.dev + ':' + st.ino
+		if (!st.isFile() || st.nlink !== 1n || st.uid !== BigInt(currentUid()) || st.gid !== BigInt(paths.gid) ||
+			(st.mode & 0o7777n) !== 0o640n || st.dev !== BigInt(paths.parentDev) ||
+			(commitLockIdentity !== undefined && commitLockIdentity !== id)) throw new Error('CLAIM_COMMIT_LOCK_IDENTITY')
+		const result = spawnSync('/usr/bin/flock', ['-x', '-w', '2', '3'], { stdio: ['ignore','ignore','ignore',fd], timeout: 3000 })
+		const named = fs.lstatSync(file, { bigint: true })
+		if (result.error || result.status !== 0 || named.dev !== st.dev || named.ino !== st.ino || named.ctimeNs !== st.ctimeNs)
+			throw new Error('CLAIM_COMMIT_LOCK_UNAVAILABLE')
+		commitLockIdentity = id
+		return fd
+	} catch (error) { fs.closeSync(fd); throw error }
 }
 
 function installProjectionFence(paths: ClaimStopProjectionPaths): void {
@@ -3401,6 +3445,7 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 		let projectionFailure = false
 		let projectionTransitionStarted = false
 		let activeProjection: ClaimStopProjectionPaths | null = null
+		let publicationLock: number | undefined
 		try {
 			if (stateWriteUncertain) throw stateWriteUncertain
 			assertStateWriterLeaseCurrent()
@@ -3431,7 +3476,7 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			reporterCacheVersion += 1
 			const base = latestStateSync()
 			let next = fn(base)
-			if (projection && reporterStopping && next.signerControl?.stop !== true) {
+			if (projection && (reporterStopping || pendingStopRequests > 0) && next.signerControl?.stop !== true) {
 				next = { ...next, signerControl: { ...(next.signerControl ?? {}), stop: true } }
 			}
 			// Every mutation folds the watermarks before it is written (a no-op before this run's boundary is set).
@@ -3468,6 +3513,7 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			if (projectionWrite) {
 				projectionTransitionStarted = true
 				try {
+					publicationLock = lockStopPublication(projection!)
 					installProjectionFence(projection!)
 					writeStopProjection(projection!, true)
 				} catch (error) {
@@ -3497,7 +3543,7 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			if (projectionWrite) {
 				try {
 					assertStateWriterLeaseCurrent()
-					if (allowStopRelease && committed.signerControl?.stop === false) residentStopReleased = true
+					if (allowStopRelease && !pendingStopRequests && committed.signerControl?.stop === false) residentStopReleased = true
 					writeStopProjection(projection!, committed.signerControl?.stop !== false)
 					clearProjectionFence(projection!)
 					projectionTransitionStarted = false
@@ -3529,6 +3575,7 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			}
 			throw error
 		} finally {
+			if (publicationLock !== undefined) fs.closeSync(publicationLock)
 			if (transient && !preserveLease) {
 				try {
 					lease.release()
@@ -4824,6 +4871,7 @@ async function postAutonomousPayment(config: VdrSignerConfig, payment: ClJobPaym
 		await reportSignerFact(offerReplyEvent(target, settlementReplyOf(error)))
 		throw error
 	}
+	if (context && (!context.isCurrent() || context.signal?.aborted)) return
 	await reportSignerFact(offerReplyEvent(target, { category: 'accepted', code: null, reason: undefined }))
 }
 
@@ -4960,7 +5008,7 @@ function refreshSettlementPool(): void {
 	clPool.clearNeverHanded(Date.now())
 }
 
-/** Recovery asks for a same-key reoffer. The key is registered on first use and the reoffer waits for the pump. */
+/** Only newly created successors of an explicit gas-limit refusal enter here. */
 function requestSettlementReoffer(intent: SettleIntent, contractAddr: string): void {
 	const key = settlementKeyOf(intent)
 	const now = Date.now()
@@ -4969,7 +5017,7 @@ function requestSettlementReoffer(intent: SettleIntent, contractAddr: string): v
 		lane: 'settlement', route: contractAddr, rowKeys: intent.eventKeys.map((row) => row.toLowerCase()),
 		contentFingerprint: intent.requestFingerprint, data: { kind: 'reoffer', intent, contractAddr },
 	}, now)
-	if (clPool.requestReoffer(key, 'trusted_missing', now)) settlementReofferRequests.set(intent.idempotencyKey, intent)
+	if (clPool.requestReoffer(key, 'terminal_retry_allowed', now)) settlementReofferRequests.set(intent.idempotencyKey, intent)
 }
 
 /** Hands out leases one at a time. A second pump while one is out does nothing; the first pump keeps going. */
@@ -5088,7 +5136,7 @@ async function runSettlementReoffer(intent: SettleIntent, ticket: SettlementTick
 		logger(Colors.yellow(`[validatorClRewardPayout] same-key settlement resend unavailable class=${paymentProofFailureCategory(error)}; original rows remain open`))
 		return 'failed_before_post'
 	}
-	await mutatePaymentState((state) => markIntentBroadcast(state, intent.idempotencyKey, undefined), intent)
+	await mutatePaymentState((state) => !ticket.finished && (!ticket.context || (ticket.context.isCurrent() && !ticket.context.signal?.aborted)) ? markIntentBroadcast(state, intent.idempotencyKey, undefined) : state, intent)
 	return 'accepted'
 }
 
@@ -5114,7 +5162,9 @@ async function dispatchAutonomousPayment(
 			if (ticket.context && !canApplyLeaseCompletion(ticket.finished, ticket.context.isCurrent() && !ticket.context.signal?.aborted)) return 'uncertain'
 			posted = true
 		}
-		await mutatePaymentState((latest) => markIntentBroadcast(latest, intent.idempotencyKey, undefined), intent, true)
+		const current = () => !ticket.finished && (!ticket.context || (ticket.context.isCurrent() && !ticket.context.signal?.aborted))
+		await mutatePaymentState((latest) => current() ? markIntentBroadcast(latest, intent.idempotencyKey, undefined) : latest, intent, true)
+		if (!current()) return ticket.leaving ? 'uncertain' : 'state_conflict'
 		if (posted) settlementReturnRun = 0
 		return 'accepted'
 	} catch (error) {
@@ -5345,6 +5395,9 @@ async function recoverAutonomousPayment(intent: SettleIntent): Promise<'settled'
 	const config = resolveSignerConfig()
 	const job = intent.clJob
 	if (!config || !job) return 'pending'
+	const key = settlementKeyOf(intent)
+	clPool.trackOutstanding(key, Date.now())
+	settlementBoundKeys.set(intent.idempotencyKey, key)
 	let proof: ClPaymentProof
 	try {
 		proof = await readAutonomousPayment(config, intent)
@@ -5353,7 +5406,7 @@ async function recoverAutonomousPayment(intent: SettleIntent): Promise<'settled'
 		logger(Colors.yellow(`[validatorClRewardPayout] signer proof read unavailable class=${paymentProofFailureCategory(error)}; payment rows remain open`))
 		return 'pending'
 	}
-	// The proof decides the plan (settlementRecoveryPlan). Standby changes only a reoffer, which waits; a proven payment is still credited.
+	// A recovered intent retains its key even when the signer has no record. Do not schedule another POST.
 	const plan = settlementRecoveryPlan(proof, {
 		eventKeys: intent.eventKeys,
 		paidKeys: [...job.paidRows, ...(job.skippedRows ?? [])].map((row) => row.eventKey),
@@ -5361,15 +5414,6 @@ async function recoverAutonomousPayment(intent: SettleIntent): Promise<'settled'
 		handedOffKeys: job.handedOffKeys,
 	})
 	switch (plan.kind) {
-		case 'reoffer': {
-			const latest = peekLatestState()
-			const live = latest.settleIntents.find((item) => item.idempotencyKey === intent.idempotencyKey)
-			if (stateWriteUncertain || !paymentLaneOpen(latest) || !sameLiveIntent(live, intent) || !OPEN_INTENT_STATUSES.has(live.status) ||
-				(live.clJob?.handedOffKeys ?? []).length > 0) return 'pending'
-			// Same-key resend goes through the pool: it never posts beside an offer already in flight. The pump in recoverOpenIntents grants the lease.
-			requestSettlementReoffer(intent, intent.to)
-			return 'pending'
-		}
 		case 'wait':
 			if (plan.singleRowGasAnomalyKeys?.length) alertGasLimitSingleRowAnomaly(intent, plan.singleRowGasAnomalyKeys)
 			noteIntentWaiting(intent)
@@ -6324,16 +6368,18 @@ function signerProbeIo(): SignerProbeIo<SignerProbeBody> {
 				const intent = config && ticket.key !== null ? peekLatestState().settleIntents.find((item) => item.idempotencyKey === ticket.key) : undefined
 				if (!config || !intent) throw new Error('SIGNER_PROBE_NO_SOURCE')
 				const proof = await readClPaymentProof(config.socketPath, { paymentKey: intent.idempotencyKey, requestFingerprint: intent.requestFingerprint }, intent.eventKeys)
-				return settlementProbeStatus(proof, post)
+				const answer = settlementProbeStatus(proof, post)
+				return post && answer.category === 'resend' ? { category: 'wait' } : answer
 			}
 			const config = readVdrSignerConfig()
 			if (!config || ticket.key === null) throw new Error('SIGNER_PROBE_NO_SOURCE')
-			return withdrawProbeStatus(await readClWithdrawProof(config.socketPath, ticket.key), post)
+			const answer = withdrawProbeStatus(await readClWithdrawProof(config.socketPath, ticket.key), post)
+			return post && answer.category === 'resend' ? { category: 'wait' } : answer
 		},
 		readiness: () => readClLaneReadiness(readVdrSignerConfig()?.socketPath),
 		original: (ticket) => probeBodyOf(ticket),
 		rebuild: (ticket) => probeBodyOf(ticket),
-		postBody: async (body) => {
+		postBody: async (body, signal) => {
 			if (body.lane === 'settlement') {
 				const config = resolveSignerConfig()
 				if (!config) throw new Error('SIGNER_PROBE_NO_SOURCE')
@@ -6341,7 +6387,9 @@ function signerProbeIo(): SignerProbeIo<SignerProbeBody> {
 			}
 			const config = readVdrSignerConfig()
 			if (!config?.guardedPayment) throw new Error('SIGNER_PROBE_NO_SOURCE')
-			return postClWithdrawProbe(withdrawProbeSend(config.guardedPayment, signerFaultPauseNow), body.keyArray, body.vdr, body.record)
+			assertWithdrawSendable(body.record, config.keyArray)
+			if (body.keyArray !== config.keyArray || !withdrawMemo.notAdmitted.delete(body.record.key)) throw new Error('WITHDRAW_PROBE_NOT_AUTHORIZED')
+			return postClWithdrawProbe(withdrawProbeSend(config.guardedPayment, signerFaultPauseNow), body.keyArray, body.vdr, body.record, signal)
 		},
 	}
 }
@@ -6688,9 +6736,20 @@ function stopControlSummary(state: DualCursorState): Record<string, unknown> {
 }
 
 async function engageStop(): Promise<DualCursorState> {
-	return mutateState((latest) => latest.signerControl?.stop === true
-		? latest
-		: { ...latest, signerControl: { ...(latest.signerControl ?? {}), stop: true } })
+	// Intent blocks new work before yielding. The fence does not report STOP effective:
+	// the exclusive lock still has to drain earlier admissions and publish the commit.
+	pendingStopRequests++
+	residentStopReleased = false
+	try {
+		if (residentClaimStopProjection) {
+			assertStateWriterLeaseCurrent()
+			installProjectionFence(residentClaimStopProjection)
+		}
+		return await mutateState((latest) => ({ ...latest, signerControl: { ...(latest.signerControl ?? {}), stop: true } }))
+	} catch (error) {
+		stateWriteUncertain ??= new StateWriteUncertainError('STOP not confirmed; keep writer closed', false, { cause: error })
+		throw error
+	} finally { pendingStopRequests-- }
 }
 
 /** Asked for the operator's information from the resident's ops entry; the read-only call carries no payment. */
@@ -6775,7 +6834,7 @@ async function handleStopControl(command: StopControlCommand, ledgerFile: string
 		appendStopAudit(audit, { event: 'stop.engaged', ...who, ...stopControlSummary(stopped) })
 		return { lane: 'stopped', ...stopControlSummary(stopped) }
 	}
-	if (!payoutStarted || reporterStopping || stateWriteUncertain || !residentClaimStopProjection || !claimChallengeServer) {
+	if (!payoutStarted || reporterStopping || pendingStopRequests || stateWriteUncertain || !residentClaimStopProjection || !claimChallengeServer) {
 		throw new Error('CLAIM_OPS_RELEASE_REFUSED_RESIDENT_NOT_READY')
 	}
 	assertStateWriterLeaseCurrent()
@@ -6940,11 +6999,13 @@ export function startValidatorClRewardPayoutReporter(): void {
 	residentClaimStopProjection = projection
 	residentStopReleased = false
 	let startupReport: Record<string, unknown> = {}
+	let startupLock: number | undefined
 	try {
 		// The read-only state and start checks run before the fence is installed. A refusal here leaves no fence behind,
 		// so the next start is not stopped by CLAIM_STOP_FENCE_ACTIVE. The lease acquired above is held here.
 		const initialState = loadState()
 		// Startup remains stopped until the durable ledger and the external projection agree.
+		startupLock = lockStopPublication(projection)
 		installProjectionFence(projection)
 		writeStopProjection(projection, true)
 		const retired = retireAvailablePermit({ ...(initialState.signerControl ?? {}), stop: true })
@@ -6989,6 +7050,8 @@ export function startValidatorClRewardPayoutReporter(): void {
 			}
 		}
 		throw e
+	} finally {
+		if (startupLock !== undefined) fs.closeSync(startupLock)
 	}
 	const beginWorkers = (): void => {
 		startupReport = { ...startupReport, rpcSource: claimRpcSourceLabel }
@@ -7053,13 +7116,11 @@ export async function stopValidatorClRewardPayoutReporter(): Promise<void> {
 	reporterStopPromise = (async () => {
 		const ops = stopControlServer
 		stopControlServer = null
-		if (ops) await ops.close()
 		const projection = residentClaimStopProjection
-		if (projection) {
-			// Fence signer-side background work before waiting for existing reporter jobs to drain.
-			await mutateState((latest) => latest.signerControl?.stop === true
-				? latest
-				: { ...latest, signerControl: { ...(latest.signerControl ?? {}), stop: true } })
+		try {
+			if (projection) await engageStop()
+		} finally {
+			if (ops) await ops.close()
 		}
 		// a follow tick in flight ends before the reporter's writer is released.
 		await settleGuardianFollow()

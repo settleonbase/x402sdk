@@ -17,10 +17,8 @@
  * Each pass (advanceWithdrawIntents) reads the signer's status of every OPEN record and acts on it:
  *  - QUEUED, SIGNING, SENT: wait. No timer; the next pass reads again. The UNKNOWN run of the key is cleared.
  *  - MINED: the batch is booked from the answer. Nothing is read from the chain.
- *  - REVERTED: the same key is offered again. Each distinct hash counts once; the count is persisted and nothing holds the intent.
- *  - UNKNOWN (neither queued nor recorded): offered again at once, under the same key. Consecutive UNKNOWN answers are counted in the
- *    sidecar, and never holds: the same key is offered again. The epoch plays no part: a change of epoch is alerted once, for reconciliation.
- *    UNKNOWN with the refusal key_conflict returns the batch at once, without counting it.
+ *  - REVERTED: only a failure matching the current accepted attempt and its observed SENT hash can permit another offer.
+ *  - UNKNOWN: query only unless the current run knows the last attempt was not admitted. A recovered OPEN alone is not proof.
  *  - STUCK: waits, as QUEUED does: no hold, no resend, not counted. UNKNOWN_UNTRUSTED: alert, no resend.
  * At intake nothing is queued or signed. A waiting answer keeps the key. A refusal with reason route or policy keeps the record OPEN and waits. A refusal
  * without a reason (an older signer) is retried, and the count has no limit and holds nothing. A returned answer closes the record without
@@ -79,9 +77,8 @@ export const WITHDRAW_STATUS_UNREADABLE_ALERT = 3
 
 /**
  * Per-process memory (never persisted). The counts that must survive a restart are in the sidecar: unknownRun, reverts and revertHash.
- *  - epoch: the signer epoch last read. A change is alerted once and decides nothing.
- *  - resent: keys whose resend after a counted revert was accepted by this process. The same reverted hash is not offered again while the
- *    signer still shows it (its new attempt is queued). A restart clears it, so an owed resend is offered once more; the key is the same.
+ *  - epoch: the signer epoch last read. A change clears retry evidence.
+ *  - acceptedAfter: last failure hash (or null) at local acceptance. The same failure cannot authorize a second retry.
  *  - noReasonRefusals: consecutive refusals without a reason, per key. The UNKNOWN answer that follows such a refusal is the same event, so
  *    the refusal count governs it and the UNKNOWN run is not counted.
  *  - statusUnreadable: consecutive status reads of one OPEN key that gave no answer. Reset by any readable answer.
@@ -90,7 +87,11 @@ export const WITHDRAW_STATUS_UNREADABLE_ALERT = 3
  */
 export type WithdrawEngineMemo = {
 	epoch: string | null
-	resent: Set<string>
+	acceptedAfter: Map<string, string | null>
+	sent: Map<string, { hash: string; epoch: string }>
+	/** Positive evidence of non-admission. Never inferred from a missing status or restored after restart. */
+	notAdmitted: Set<string>
+	pendingReturns: Map<string, string | null>
 	noReasonRefusals: Map<string, number>
 	statusUnreadable: Map<string, number>
 	/** Alerts already raised, so a standing condition is reported once. */
@@ -102,7 +103,10 @@ export type WithdrawEngineMemo = {
 export function newWithdrawEngineMemo(): WithdrawEngineMemo {
 	return {
 		epoch: null,
-		resent: new Set(),
+		acceptedAfter: new Map(),
+		sent: new Map(),
+		notAdmitted: new Set(),
+		pendingReturns: new Map(),
 		noReasonRefusals: new Map(),
 		statusUnreadable: new Map(),
 		alerted: new Set(),
@@ -113,16 +117,24 @@ export function newWithdrawEngineMemo(): WithdrawEngineMemo {
 
 export type WithdrawEngineDeps = {
 	sidecar: WithdrawIntentSidecar
+	keyArray: string
 	/** Stops work owned by an expired reporter generation before it applies a late answer. */
 	isCurrent?: () => boolean
 	/** Offers the record's batch under its key. Only called for OPEN records. */
-	offer: (record: WithdrawIntentRecord) => Promise<WithdrawOfferOutcome>
+	offer: (record: WithdrawIntentRecord, terminalRetry?: boolean) => Promise<WithdrawOfferOutcome>
+	/** Recover the observation slot, never a send permission. */
+	observeOpen?: (record: WithdrawIntentRecord) => void
 	/** The signer's status of one key. */
 	status: (key: string) => Promise<WithdrawStatusAnswer>
 	/** Writes the holds of these event keys in one atomic write. Throws when the write is not certain. */
 	writeHolds: (eventKeys: readonly string[]) => Promise<void>
 	/** Whether the ledger already holds every one of these event keys (the state after writeHolds). */
 	holdsContain: (eventKeys: readonly string[]) => boolean
+	/**
+	 * Optional: one read of the held event keys (lower case). One judgement reads it once; the next judgement after an await reads it again.
+	 * Without it each key is asked through holdsContain, one read per key.
+	 */
+	holdsSnapshot?: () => ReadonlySet<string>
 	/**
 	 * Returns these rows to the lane: the scan is rolled back so the rows are read again. Called for a returned record while it is OPEN, and
 	 * the record is CLOSED only after it returns. Throws when the rollback does not happen.
@@ -147,6 +159,14 @@ export type WithdrawEngineDeps = {
 /** A fact the engine observed in a pass: an UNKNOWN answer, a new REVERTED hash, a STUCK answer, or an intake refusal. */
 export type WithdrawObservation = { key: string; kind: 'unknown' | 'reverted' | 'stuck' | 'refused' }
 
+/**
+ * The redacted log line for one observation: the kind and a short prefix of the intent key, nothing else (no rows, addresses, amounts or hashes).
+ * It is a record for readers of the log. No decision reads it, and no count is kept from it.
+ */
+export function withdrawObservationLine(observation: WithdrawObservation): string {
+	return 'withdraw observation kind=' + observation.kind + ' key=' + String(observation.key).slice(0, 10)
+}
+
 export type WithdrawAdvanceReport = { offered: number; settled: number; held: number; returned: number }
 
 /** The event keys of a batch's rows: the holds keys, the same keys the lane and the ledger use. */
@@ -154,10 +174,20 @@ export function withdrawEventKeysOf(rows: readonly WithdrawBatchRow[]): string[]
 	return rows.map((row) => withdrawalEventKey(row.block, row.idx).toLowerCase())
 }
 
+/** The held state of these keys from one read: every key held, and at least one key held. An empty list is neither. */
+function holdsOf(deps: WithdrawEngineDeps, keys: readonly string[]): { all: boolean, some: boolean } {
+	if (keys.length === 0) return { all: false, some: false }
+	const snapshot = deps.holdsSnapshot?.()
+	const held = (key: string): boolean => snapshot ? snapshot.has(key.toLowerCase()) : deps.holdsContain([key])
+	return { all: keys.every(held), some: keys.some(held) }
+}
+
 /** appendOpen, then offer, for a newly assembled batch. Throws, before any offer, when the record cannot be made durable. */
 export async function startWithdrawIntent(deps: WithdrawEngineDeps, rows: readonly WithdrawBatchRow[]): Promise<WithdrawIntentRecord> {
 	if (deps.isCurrent?.() === false) throw new Error('CL_WORKER_GENERATION_STALE')
-	const record = deps.sidecar.appendOpen(rows)
+	if (!deps.keyArray?.trim()) throw new Error('WITHDRAW_ROUTE_UNKNOWN')
+	if (holdsOf(deps, withdrawEventKeysOf(rows)).some) throw new Error('WITHDRAW_EVENT_ALREADY_PAID')
+	const record = deps.sidecar.appendOpen(rows, deps.keyArray)
 	await offerRecord(deps, record)
 	return deps.sidecar.get(record.key) ?? record
 }
@@ -188,18 +218,25 @@ async function reportParentCommitted(deps: WithdrawEngineDeps, key: string): Pro
 }
 
 /** One offer under the record's key, and the answer's effect. Nothing is sent again from here. Returns the outcome. */
-async function offerRecord(deps: WithdrawEngineDeps, record: WithdrawIntentRecord): Promise<WithdrawOfferOutcome> {
+async function offerRecord(deps: WithdrawEngineDeps, record: WithdrawIntentRecord, terminalRetry = false): Promise<WithdrawOfferOutcome> {
 	if (deps.isCurrent?.() === false) return { kind: 'waiting' }
 	const key = record.key
 	let outcome: WithdrawOfferOutcome
+	deps.sidecar.assertOffer(record, deps.keyArray)
+	if (holdsOf(deps, withdrawEventKeysOf(record.rows)).some) throw new Error('WITHDRAW_EVENT_ALREADY_PAID')
+	deps.memo.sent.delete(key)
 	try {
-		outcome = await deps.offer(record)
+		deps.memo.notAdmitted.delete(key)
+		deps.memo.acceptedAfter.delete(key)
+		outcome = await deps.offer(record, terminalRetry)
 	} catch {
 		outcome = { kind: 'unknown', reason: 'offer_threw' }
 	}
 	if (deps.isCurrent?.() === false) return { kind: 'waiting' }
+	if (outcome.kind === 'waiting' || outcome.kind === 'gas' || outcome.kind === 'refused') deps.memo.notAdmitted.add(key)
 	switch (outcome.kind) {
 		case 'accepted':
+			deps.memo.acceptedAfter.set(key, record.revertHash ?? null)
 			deps.memo.noReasonRefusals.delete(key)
 			deps.memo.returnRun = 0
 			// An accepted offer never lowers the gas standby: only the readiness read ends it.
@@ -242,7 +279,7 @@ function refuseAtIntake(deps: WithdrawEngineDeps, record: WithdrawIntentRecord, 
 
 /**
  * A returned batch: its rows go back to the lane. releaseRows rolls the scan back first, so the rows are read again, and only then is the
- * record CLOSED, with no holds, and its per-key counts cleared. A failed rollback keeps the record OPEN; it is alerted once and offered again.
+ * record CLOSED, with no holds, and its per-key counts cleared. A failed rollback keeps the record OPEN; only the local release is retried after a trusted missing status.
  * The returns in a row are alerted on the first three and then on every fifteenth (1, 2, 3, 18, 33, ...). Returns whether the record was closed.
  */
 async function returnRecord(deps: WithdrawEngineDeps, record: WithdrawIntentRecord, reason: string | null): Promise<boolean> {
@@ -250,15 +287,19 @@ async function returnRecord(deps: WithdrawEngineDeps, record: WithdrawIntentReco
 	try {
 		await deps.releaseRows(record.rows)
 	} catch (e) {
+		deps.memo.pendingReturns.set(key, reason)
 		alertOnce(deps, key, 'return_failed', 'critical: withdraw batch could not be returned to the lane (' + (e as Error).message + '); the record stays OPEN and is returned again key=' + key)
 		return false
 	}
 	if (deps.isCurrent?.() === false) return false
-	deps.sidecar.setStatus(key, 'CLOSED')
+	deps.sidecar.setStatus(key, 'CLOSED', {}, true)
+	deps.memo.pendingReturns.delete(key)
+	deps.memo.notAdmitted.delete(key)
 	deps.memo.noReasonRefusals.delete(key)
-	deps.memo.resent.delete(key)
+	deps.memo.acceptedAfter.delete(key)
 	clearStatusUnreadable(deps, key)
 	await reportParentCommitted(deps, key)
+	if (deps.isCurrent?.() === false) return true
 	const run = deps.memo.returnRun + 1
 	deps.memo.returnRun = run
 	if (run <= 3 || (run - 3) % 15 === 0) {
@@ -319,12 +360,16 @@ export async function settleConfirmed(deps: WithdrawEngineDeps, record: Withdraw
 	return closed
 }
 
-/** A change of the signer epoch is alerted once, for reconciliation. No resend decision depends on it. */
+/** An epoch change revokes in-memory retry evidence. */
 function noteEpoch(deps: WithdrawEngineDeps, epoch: string): void {
 	const previous = deps.memo.epoch
 	deps.memo.epoch = epoch
 	if (previous !== null && previous !== epoch) {
-		deps.alert('signer epoch changed (' + previous + ' -> ' + epoch + '): the signer restarted and its queue is gone; the open intents are reconciled by status, and no decision changes')
+		deps.memo.sent.clear()
+		deps.memo.pendingReturns.clear()
+		deps.memo.acceptedAfter.clear()
+		deps.memo.notAdmitted.clear()
+		deps.alert('signer epoch changed (' + previous + ' -> ' + epoch + '): query open intents without carrying send permissions forward')
 	}
 }
 
@@ -342,7 +387,7 @@ function refusalText(refusal: WithdrawStatusRefusal | undefined): string {
 
 /**
  * REVERTED: a distinct hash counts once and is persisted before any resend; nothing holds the intent. The same hash is not counted
- * again. It is offered again unless this process has already had the resend accepted.
+ * again. A disabled pass may defer a proven retry; an old hash alone never authorizes a new send.
  */
 async function advanceReverted(deps: WithdrawEngineDeps, record: WithdrawIntentRecord, hash: string, allowSend: boolean): Promise<'offered' | null> {
 	const key = record.key
@@ -351,45 +396,36 @@ async function advanceReverted(deps: WithdrawEngineDeps, record: WithdrawIntentR
 	if (record.revertHash !== hash) {
 		const reverts = record.reverts + 1
 		current = deps.sidecar.setStatus(key, 'OPEN', { reverts, revertHash: hash, unknownRun: 0 })
-		memo.resent.delete(key)
 		observe(deps, key, 'reverted')
 	} else {
 		clearUnknownRun(deps, record)
 	}
-	if (!allowSend || memo.resent.has(key)) return null
-	const outcome = await offerRecord(deps, current)
+	// A failure hash already recorded before a send cannot clear uncertainty about that later send.
+	const sent = memo.sent.get(key)
+	if (!allowSend || !memo.acceptedAfter.has(key) || memo.acceptedAfter.get(key) === hash ||
+		!sent || sent.epoch !== memo.epoch || sent.hash !== hash) return null
+	await offerRecord(deps, current, true)
 	if (deps.isCurrent?.() === false) return null
-	if (outcome.kind === 'accepted') memo.resent.add(key)
 	return 'offered'
 }
 
-/**
- * UNKNOWN: neither queued nor recorded. Resent at once under the same key; the third consecutive UNKNOWN (each after a resend) holds the
- * intent. A STOP refusal waits: it is not counted and not held, and the next pass offers the key again, which is how a lifted STOP is seen.
- * A key_conflict refusal returns the batch at once, without a resend and without a count.
- */
+// A status read cannot disprove a late acceptance. Only a known non-admission can resume the original offer.
 async function advanceUnknown(deps: WithdrawEngineDeps, record: WithdrawIntentRecord, refusal: WithdrawStatusRefusal | undefined, allowSend: boolean): Promise<'offered' | 'returned' | null> {
-	const key = record.key
+	observe(deps, record.key, 'unknown')
 	if (!allowSend) return null
+	if (deps.memo.pendingReturns.has(record.key)) {
+		return await returnRecord(deps, record, deps.memo.pendingReturns.get(record.key) ?? null) ? 'returned' : null
+	}
+	if (!deps.memo.notAdmitted.has(record.key)) {
+		alertOnce(deps, record.key, 'unknown_observe', 'withdraw admission unresolved (' + refusalText(refusal) + '); observing original key=' + record.key)
+		return null
+	}
 	if (refusal?.reason === 'key_conflict') {
 		return (await returnRecord(deps, record, refusal.reason)) ? 'returned' : null
 	}
-	if (refusal?.reason === 'stop' || deps.memo.noReasonRefusals.has(key)) {
-		await offerRecord(deps, record)
-		return 'offered'
-	}
-	const run = record.unknownRun + 1
-	// Counted and persisted before the resend. Nothing holds the intent: the same key is offered again, however long the run.
-	const counted = deps.sidecar.setStatus(key, 'OPEN', { unknownRun: run })
-	observe(deps, key, 'unknown')
-	deps.alert('signer reports UNKNOWN (nothing queued, nothing recorded): resent under the same key, run ' + run + ' refusal=' + refusalText(refusal) + ' key=' + key)
-	const outcome = await offerRecord(deps, counted)
+	const outcome = await offerRecord(deps, record)
 	if (deps.isCurrent?.() === false) return null
-	// QUEUE_FULL, an intake refusal and a return are not an UNKNOWN answer to our resend: the count is given back, while the record is still OPEN.
-	if ((outcome.kind === 'waiting' || outcome.kind === 'refused' || outcome.kind === 'returned') && deps.sidecar.get(key)?.status === 'OPEN') {
-		deps.sidecar.setStatus(key, 'OPEN', { unknownRun: record.unknownRun })
-	}
-	if (outcome.kind === 'returned' && deps.sidecar.get(key)?.status === 'CLOSED') return 'returned'
+	if (outcome.kind === 'returned' && deps.sidecar.get(record.key)?.status === 'CLOSED') return 'returned'
 	return 'offered'
 }
 
@@ -397,14 +433,23 @@ async function advanceUnknown(deps: WithdrawEngineDeps, record: WithdrawIntentRe
 async function advanceOpen(deps: WithdrawEngineDeps, record: WithdrawIntentRecord, allowSend: boolean): Promise<'offered' | 'settled' | 'returned' | null> {
 	const key = record.key
 	const memo = deps.memo
-	// A record whose rows already have holds is paid: the holds are written only after a MINED answer and survive a restart. It is closed
-	// and never offered again. An OPEN record with no holds is read as usual.
+	// The holds list is the lane's whole held set, not a ledger of payments: it also carries historical frozen and held keys that were never paid.
+	// A record whose rows all sit in it is therefore NOT paid by that fact. Only a MINED answer for the original key pays (it closes through
+	// settleConfirmed, which writes no holds that are already there). Until then the record is query-only: nothing is offered, held or closed.
 	const keys = withdrawEventKeysOf(record.rows)
-	if (keys.length > 0 && deps.holdsContain(keys)) {
-		const confirmed = deps.sidecar.setStatus(key, 'CONFIRMED', { unknownRun: 0, reverts: 0, revertHash: null })
-		await settleConfirmed(deps, confirmed)
-		return 'settled'
+	// One read of the holds serves both judgements below; it is read again on the next pass, after the awaits.
+	const holds = holdsOf(deps, keys)
+	if (holds.all) {
+		allowSend = false
+		alertOnce(deps, key, 'held_unproven', 'withdraw rows all sit in the held set but are not proven paid; query only, never offered or closed without a MINED answer key=' + key)
 	}
+	// Partial holds are not a verdict on the other rows. Query the original batch but never replay it.
+	const partial = holds.some
+	if (partial || !record.first) {
+		allowSend = false
+		alertOnce(deps, key, 'unproven', 'withdraw rows partially held or first request not bound; query only key=' + key)
+	}
+	if (!memo.notAdmitted.has(key)) deps.observeOpen?.(record)
 	const answer = await readStatus(deps, key)
 	if (deps.isCurrent?.() === false) return null
 	if (answer.kind === 'unavailable') {
@@ -413,25 +458,37 @@ async function advanceOpen(deps: WithdrawEngineDeps, record: WithdrawIntentRecor
 	}
 	clearStatusUnreadable(deps, key)
 	noteEpoch(deps, answer.epoch)
+	if (answer.status !== 'UNKNOWN') {
+		memo.notAdmitted.delete(key)
+		memo.pendingReturns.delete(key)
+	}
 	switch (answer.status) {
 		case 'QUEUED':
 		case 'SIGNING':
+			memo.sent.delete(key)
+			clearUnknownRun(deps, record)
+			return null
 		case 'SENT':
+			if (answer.hash && memo.acceptedAfter.has(key)) memo.sent.set(key, { hash: answer.hash, epoch: answer.epoch })
+			else memo.sent.delete(key)
 			clearUnknownRun(deps, record)
 			return null
 		case 'STUCK':
+			memo.sent.delete(key)
 			// STUCK waits, as QUEUED does: no hold, no resend, not counted; the next pass reads it again.
 			observe(deps, key, 'stuck')
 			clearUnknownRun(deps, record)
 			return null
 		case 'UNKNOWN_UNTRUSTED':
+			memo.sent.delete(key)
 			clearUnknownRun(deps, record)
 			alertOnce(deps, key, 'untrusted', 'signer journal is not trusted (UNKNOWN_UNTRUSTED); no resend key=' + key)
 			return null
 		case 'MINED': {
 			// Booked from the signer's answer alone: no chain read, and no block number or hash is stored. The counts end with a settled
 			// batch, so a crash after this line writes only the holds on restart.
-			memo.resent.delete(key)
+			memo.acceptedAfter.delete(key)
+			memo.sent.delete(key)
 			const confirmed = deps.sidecar.setStatus(key, 'CONFIRMED', { unknownRun: 0, reverts: 0, revertHash: null })
 			await settleConfirmed(deps, confirmed)
 			return 'settled'
