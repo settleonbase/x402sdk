@@ -1893,7 +1893,7 @@ const MERCHANT_CARD_STRIPE_SESSIONS_TABLE = `CREATE TABLE IF NOT EXISTS beamio_s
 	buyer_eoa TEXT NOT NULL,
 	amount_fiat6 TEXT NOT NULL,
 	currency TEXT NOT NULL,
-	kind TEXT NOT NULL CHECK (kind IN ('topup', 'membership', 'gift')),
+	kind TEXT NOT NULL CHECK (kind IN ('topup', 'membership', 'gift', 'charge')),
 	membership_tier_index INT,
 	membership_fee_fiat6 TEXT,
 	redeem_hash TEXT,
@@ -1947,24 +1947,72 @@ export async function ensureMerchantCardStripeSchema(db: Client): Promise<void> 
 	await db.query('ALTER TABLE beamio_cards ADD COLUMN IF NOT EXISTS stripe_refresh_token TEXT')
 	await db.query('ALTER TABLE beamio_cards ADD COLUMN IF NOT EXISTS stripe_oauth_scope TEXT')
 	await db.query(MERCHANT_CARD_STRIPE_SESSIONS_TABLE)
-	// Historical installs created the narrower topup/membership constraint.
-	// Replace it additively so Connected Stripe Gift sessions can be reconciled.
+	// Historical installs created the topup/membership constraint, or the topup/membership/gift one.
+	// Replace only those exact canonical shapes with topup/membership/gift/charge; fail closed on anything else.
 	await db.query(`SELECT pg_advisory_lock(hashtext('beamio_stripe_card_sessions_gift_kind_migration'))`)
 	try {
 		await db.query(`DO $$
-			DECLARE constraint_def TEXT;
+			DECLARE
+				rel_oid OID;
+				con_count INT;
+				con_oid OID;
+				con_def TEXT;
+				con_contype "char";
+				con_validated BOOLEAN;
+				con_islocal BOOLEAN;
+				recheck_oid OID;
+				recheck_def TEXT;
+				canon_two TEXT := $canon_two$CHECK ((kind = ANY (ARRAY['topup'::text, 'membership'::text])))$canon_two$;
+				canon_three TEXT := $canon_three$CHECK ((kind = ANY (ARRAY['topup'::text, 'membership'::text, 'gift'::text])))$canon_three$;
+				canon_four TEXT := $canon_four$CHECK ((kind = ANY (ARRAY['topup'::text, 'membership'::text, 'gift'::text, 'charge'::text])))$canon_four$;
 			BEGIN
-				SELECT pg_get_constraintdef(oid) INTO constraint_def
-				  FROM pg_constraint
-				 WHERE conname = 'beamio_stripe_card_sessions_kind_check';
-				IF constraint_def IS NOT NULL AND constraint_def NOT LIKE '%gift%' THEN
-					ALTER TABLE beamio_stripe_card_sessions DROP CONSTRAINT beamio_stripe_card_sessions_kind_check;
-					constraint_def := NULL;
+				rel_oid := to_regclass('beamio_stripe_card_sessions')::oid;
+				IF rel_oid IS NULL THEN
+					RAISE EXCEPTION 'beamio_stripe_card_sessions: relation missing';
 				END IF;
-				IF constraint_def IS NULL THEN
-					ALTER TABLE beamio_stripe_card_sessions
-					ADD CONSTRAINT beamio_stripe_card_sessions_kind_check
-					CHECK (kind IN ('topup', 'membership', 'gift'));
+				IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = rel_oid AND relkind = 'r' AND NOT relispartition) THEN
+					RAISE EXCEPTION 'beamio_stripe_card_sessions: not an ordinary table';
+				END IF;
+				IF EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent = rel_oid OR inhrelid = rel_oid) THEN
+					RAISE EXCEPTION 'beamio_stripe_card_sessions: table participates in inheritance; aborting';
+				END IF;
+				SELECT count(*) INTO con_count
+				  FROM pg_constraint
+				 WHERE conrelid = rel_oid
+				   AND conname = 'beamio_stripe_card_sessions_kind_check';
+				IF con_count <> 1 THEN
+					RAISE EXCEPTION 'beamio_stripe_card_sessions_kind_check: missing or ambiguous';
+				END IF;
+				SELECT oid, pg_get_constraintdef(oid, false), contype, convalidated, conislocal
+				  INTO con_oid, con_def, con_contype, con_validated, con_islocal
+				  FROM pg_constraint
+				 WHERE conrelid = rel_oid
+				   AND conname = 'beamio_stripe_card_sessions_kind_check';
+				IF con_contype <> 'c' OR NOT con_validated OR NOT con_islocal THEN
+					RAISE EXCEPTION 'beamio_stripe_card_sessions_kind_check: unexpected constraint shape';
+				END IF;
+				IF con_def = canon_four THEN
+					NULL;
+				ELSIF con_def = canon_two OR con_def = canon_three THEN
+					EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', rel_oid::regclass);
+					IF NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = rel_oid AND relkind = 'r' AND NOT relispartition) THEN
+						RAISE EXCEPTION 'beamio_stripe_card_sessions: not an ordinary table';
+					END IF;
+					IF EXISTS (SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent = rel_oid OR inhrelid = rel_oid) THEN
+						RAISE EXCEPTION 'beamio_stripe_card_sessions: table participates in inheritance; aborting';
+					END IF;
+					SELECT oid, pg_get_constraintdef(oid, false) INTO recheck_oid, recheck_def
+					  FROM pg_constraint
+					 WHERE conrelid = rel_oid
+					   AND conname = 'beamio_stripe_card_sessions_kind_check';
+					IF to_regclass('beamio_stripe_card_sessions')::oid IS DISTINCT FROM rel_oid
+					   OR recheck_oid IS DISTINCT FROM con_oid
+					   OR recheck_def IS DISTINCT FROM con_def THEN
+						RAISE EXCEPTION 'beamio_stripe_card_sessions_kind_check: changed before migration; aborting';
+					END IF;
+					EXECUTE format($ddl$ALTER TABLE ONLY %s DROP CONSTRAINT beamio_stripe_card_sessions_kind_check, ADD CONSTRAINT beamio_stripe_card_sessions_kind_check CHECK (kind IN ('topup', 'membership', 'gift', 'charge'))$ddl$, rel_oid::regclass);
+				ELSE
+					RAISE EXCEPTION 'beamio_stripe_card_sessions_kind_check: unrecognized definition: %', con_def;
 				END IF;
 			END $$`)
 	} finally {
