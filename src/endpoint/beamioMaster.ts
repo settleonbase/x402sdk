@@ -7222,8 +7222,13 @@ const initialize = async (reactBuildFolder: string, PORT: number) => {
 			if (typeof req.body?.cardAddress !== 'string') return res.status(400).json({ error: 'cardAddress required' }).end()
 			return res.json(await createMerchantCardStripeTerminalConnectionToken({
 				cardAddress: req.body.cardAddress,
+				...(req.body.kind === 'charge' ? { charge: req.body } : {}),
 			})).end()
 		} catch (e: any) {
+			if (req.body?.kind === 'charge') {
+				const code = ['POS_LOCATION_UNVERIFIED', 'POS_PAYMENT_CONFLICT'].includes(e?.errorCode) ? e.errorCode : 'POS_PAYMENT_UNRESOLVED'
+				return res.status(409).json({ errorCode: code }).end()
+			}
 			logger(Colors.red('[merchantCardStripe] connectionToken failed'), e?.message ?? e)
 			return res.status(400).json({ error: e?.message ?? String(e) }).end()
 		}

@@ -1,3 +1,4 @@
+import { writeCardPrivateStore } from '../db'
 import express, { Request, Response, Router} from 'express'
 import { getClientIp, oracleBackoud, checkSign, BeamioTransfer, settleBeamioX402ToCardOwner, setOracleSnapshot, isOracleFresh, submitUsdcChargeSettleIndexer, resolveBeamioConetHttpRpcUrl, TX_CATEGORY_TERMINAL_RESET } from '../util'
 import { nfcTopupValidateMintLimit } from '../MemberCard'
@@ -2268,6 +2269,9 @@ const truncateValue = (value: unknown, maxLen = 600): unknown => {
 
 const logInboundDebug = (req: Request) => {
 	if (!DEBUG_INBOUND) return
+	const guardPath = String(req.path ?? '')
+	const guardBody = JSON.stringify(req.body ?? null)
+	if (/(updatecardsharemetadata|createcard)\/?$/i.test(guardPath) || guardBody.includes('"privateStore"')) return
 	const body = truncateValue(req.body)
 	const query = truncateValue(req.query)
 	logger(
@@ -10484,6 +10488,81 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 	 * Cluster 做格式预检后转发 Master；Master 负责写 metadata 文件与 beamio_cards.metadata_json。
 	 */
 	router.post('/updateCardShareMetadata', async (req, res) => {
+		const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+		const keysOf = (o: Record<string, unknown>) => Object.keys(o).sort().join(',')
+		const nowSec = () => Math.floor(Date.now() / 1000)
+		const fail = (status: 400 | 403 | 409 | 503, error: string) => res.status(status).json({ success: false, error })
+		const isChecksum = (v: unknown): v is string => {
+			try {
+				return typeof v === 'string' && v !== ethers.ZeroAddress && ethers.getAddress(v) === v
+			} catch {
+				return false
+			}
+		}
+		const isText = (v: unknown): v is string =>
+			typeof v === 'string' && v === v.normalize('NFC').trim() && v.length >= 1 && v.length <= 128 && !/[\u0000-\u001F\u007F-\u009F]/.test(v)
+		const isStoreAddress = (a: Record<string, unknown>): a is Record<string, string> =>
+			['line1', 'city', 'state', 'postal_code'].every((k) => isText(a[k])) && typeof a.country === 'string' && /^[A-Z]{2}$/.test(a.country)
+		const BANNED = new Set(['privatestore', 'streetaddress', 'postalcode'])
+		const hasBanned = (v: unknown): boolean => {
+			if (Array.isArray(v)) return v.some(hasBanned)
+			if (!isObj(v)) return false
+			const o = v
+			return Object.keys(o).some((k) => BANNED.has(k.toLowerCase()) || hasBanned(o[k]))
+		}
+		const reqBody: unknown = req.body
+
+		if (isObj(reqBody) && Object.prototype.hasOwnProperty.call(reqBody, 'privateStore')) {
+			if (!req.is('application/json') || Object.keys(req.query).length > 0 || keysOf(reqBody) !== 'cardAddress,privateStore') {
+				return fail(400, 'invalid_request')
+			}
+			const ps = reqBody.privateStore
+			if (!isObj(ps) || keysOf(ps) !== 'address,deadline,owner,signature,version') return fail(400, 'invalid_request')
+			const addr = ps.address
+			if (!isObj(addr) || !isStoreAddress(addr) || keysOf(addr) !== 'city,country,line1,postal_code,state') {
+				return fail(400, 'invalid_request')
+			}
+			const { owner, version, deadline, signature } = ps
+			const cardAddress = reqBody.cardAddress
+			if (
+				!isChecksum(cardAddress) ||
+				!isChecksum(owner) ||
+				typeof version !== 'number' ||
+				!Number.isSafeInteger(version) ||
+				version <= 0 ||
+				version > Date.now() ||
+				typeof deadline !== 'number' ||
+				deadline !== Math.floor(version / 1000) + 120 ||
+				typeof signature !== 'string' ||
+				!/^0x[0-9a-fA-F]{130}$/.test(signature)
+			) {
+				return fail(400, 'invalid_request')
+			}
+			if (nowSec() > deadline) return fail(409, 'stale')
+			const hash = ethers.keccak256(ethers.toUtf8Bytes(JSON.stringify([addr.line1, addr.city, addr.state, addr.postal_code, addr.country])))
+			const message = JSON.stringify(['BeamioCardStore/v1', cardAddress, owner, version, deadline, hash])
+			let signer = ''
+			try {
+				signer = ethers.getAddress(ethers.verifyMessage(message, signature))
+			} catch {
+				return fail(403, 'forbidden')
+			}
+			if (signer !== owner) return fail(403, 'forbidden')
+			let chainOwner = ''
+			try {
+				const card = new ethers.Contract(cardAddress, ['function owner() view returns (address)'], providerForUserCardChain(await resolveUserCardChain(cardAddress)))
+				chainOwner = ethers.getAddress(String(await card.owner()))
+			} catch {
+				return fail(503, 'unavailable')
+			}
+			if (chainOwner !== owner) return fail(403, 'forbidden')
+			if (nowSec() > deadline) return fail(409, 'stale')
+			const stored = await writeCardPrivateStore(cardAddress, owner, version, deadline, addr).then((v) => v, () => undefined)
+			if (stored === undefined) return fail(503, 'unavailable')
+			if (stored !== true) return fail(409, 'stale')
+			return res.status(200).json({ success: true, cardAddress, version })
+		}
+		if (hasBanned(isObj(reqBody) ? reqBody.shareTokenMetadata : undefined)) return fail(400, 'invalid_request')
 		const body = req.body as {
 			cardAddress?: unknown
 			shareTokenMetadata?: unknown
@@ -14797,7 +14876,8 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 			return res.status(503).json({ error: 'Stripe Terminal is not configured on server' }).end()
 		}
 		try {
-			await verifyStripeTerminalAdminAuthorization(body)
+			const verified = await verifyStripeTerminalAdminAuthorization(body)
+			if (body.kind === 'charge') body.posAdmin = verified.posAdmin
 			const terminalCharge = await resolveMerchantCardStripeTerminalCharge({
 				cardAddress: body.cardAddress,
 				amountFiat6: body.amountFiat6,
@@ -14900,7 +14980,14 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 			return res.status(503).json({ error: 'Stripe Terminal is not configured on server' }).end()
 		}
 		try {
-			await verifyStripeTerminalAdminAuthorization(body)
+			const verified = await verifyStripeTerminalAdminAuthorization(body)
+			if (body.kind === 'charge') {
+				return postLocalhostBufferResponse('/api/merchantCardStripe/connectionToken', {
+					kind: 'charge', cardAddress: verified.cardAddress, posAdmin: verified.posAdmin,
+					buyerEoa: ethers.getAddress(body.buyerEoa), amountFiat6: body.amountFiat6,
+					currency: body.currency, businessIdempotencyKey: body.businessIdempotencyKey,
+				}, res)
+			}
 		} catch (error: any) {
 			return res.status(403).json({ error: error?.message ?? String(error) }).end()
 		}

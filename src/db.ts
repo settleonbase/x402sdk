@@ -6184,7 +6184,7 @@ export const registerCardToDb = async (params: {
 		await db.query(BEAMIO_CARDS_TABLE)
 		const addrLower = params.cardAddress.toLowerCase()
 		const existingRes = await db.query<{ metadata_json: Record<string, unknown> | null }>(
-			`SELECT metadata_json FROM beamio_cards WHERE card_address = $1 LIMIT 1`,
+			`SELECT CASE WHEN jsonb_typeof(metadata_json) = 'object' THEN metadata_json - 'privateStore'::text ELSE metadata_json END AS metadata_json FROM beamio_cards WHERE card_address = $1 LIMIT 1`,
 			[addrLower]
 		)
 		const existingMeta = existingRes.rows[0]?.metadata_json ?? null
@@ -6210,7 +6210,7 @@ export const registerCardToDb = async (params: {
 				currency = EXCLUDED.currency,
 				price_in_currency_e6 = EXCLUDED.price_in_currency_e6,
 				uri = EXCLUDED.uri,
-				metadata_json = EXCLUDED.metadata_json,
+				metadata_json = CASE WHEN jsonb_typeof(beamio_cards.metadata_json) = 'object' AND beamio_cards.metadata_json ? 'privateStore' THEN (CASE WHEN jsonb_typeof(EXCLUDED.metadata_json) = 'object' THEN EXCLUDED.metadata_json - 'privateStore'::text ELSE '{}'::jsonb END) || jsonb_build_object('privateStore', beamio_cards.metadata_json -> 'privateStore') WHEN jsonb_typeof(EXCLUDED.metadata_json) = 'object' THEN EXCLUDED.metadata_json - 'privateStore'::text ELSE EXCLUDED.metadata_json END,
 				tx_hash = EXCLUDED.tx_hash
 			`,
 			[
@@ -6271,7 +6271,7 @@ export const getBeamioCardRowForMetadataSync = async (
 			tx_hash: string | null
 			metadata_json: unknown
 		}>(
-			`SELECT card_owner, currency, price_in_currency_e6, uri, tx_hash, metadata_json FROM beamio_cards WHERE card_address = $1 LIMIT 1`,
+			`SELECT card_owner, currency, price_in_currency_e6, uri, tx_hash, CASE WHEN jsonb_typeof(metadata_json) = 'object' THEN metadata_json - 'privateStore'::text ELSE metadata_json END AS metadata_json FROM beamio_cards WHERE card_address = $1 LIMIT 1`,
 			[addr]
 		)
 		if (rows.length === 0) return null
@@ -6336,7 +6336,7 @@ export const listReferralMerchantCandidates = async (limit = 500): Promise<Refer
 			card_address: string
 			metadata_json: unknown
 		}>(
-			`SELECT card_owner, card_address, metadata_json
+			`SELECT card_owner, card_address, CASE WHEN jsonb_typeof(metadata_json)='object' THEN metadata_json - 'privateStore'::text ELSE NULL END AS metadata_json
 			 FROM beamio_cards
 			 WHERE card_owner IS NOT NULL
 			   AND TRIM(card_owner) <> ''
@@ -6419,7 +6419,7 @@ export const getCardByAddress = async (cardAddress: string): Promise<{
 		const addr = cardAddress.toLowerCase()
 		logger(Colors.cyan(`[getCardByAddress] SELECT WHERE card_address = '${addr}'`))
 		const { rows } = await db.query(
-			`SELECT card_owner, currency, price_in_currency_e6, uri, tx_hash, created_at, metadata_json FROM beamio_cards WHERE card_address = $1 LIMIT 1`,
+			`SELECT card_owner, currency, price_in_currency_e6, uri, tx_hash, created_at, CASE WHEN jsonb_typeof(metadata_json) = 'object' THEN metadata_json - 'privateStore'::text ELSE metadata_json END AS metadata_json FROM beamio_cards WHERE card_address = $1 LIMIT 1`,
 			[addr]
 		)
 		logger(Colors.cyan(`[getCardByAddress] rows=${rows.length}`))
@@ -6689,7 +6689,7 @@ export const getLatestCards = async (limit = 20): Promise<BeamioLatestCardItem[]
 		await db.connect()
 		const { rows } = await db.query(
 			`
-			SELECT card_address, card_owner, currency, price_in_currency_e6, uri, metadata_json, tx_hash, total_points_minted_6, holder_count, created_at
+			SELECT card_address, card_owner, currency, price_in_currency_e6, uri, CASE WHEN jsonb_typeof(metadata_json)='object' THEN metadata_json - 'privateStore'::text ELSE NULL END AS metadata_json, tx_hash, total_points_minted_6, holder_count, created_at
 			FROM beamio_cards
 			ORDER BY created_at DESC
 			LIMIT $1
@@ -6746,7 +6746,7 @@ export const getRecentCategorizedBeamioCards = async (limit = 800): Promise<Beam
 		await db.query(BEAMIO_CARDS_TABLE)
 		const { rows } = await db.query(
 			`
-			SELECT card_address, card_owner, currency, price_in_currency_e6, uri, metadata_json, tx_hash, total_points_minted_6, holder_count, created_at
+			SELECT card_address, card_owner, currency, price_in_currency_e6, uri, CASE WHEN jsonb_typeof(metadata_json)='object' THEN metadata_json - 'privateStore'::text ELSE NULL END AS metadata_json, tx_hash, total_points_minted_6, holder_count, created_at
 			FROM beamio_cards
 			WHERE jsonb_typeof(COALESCE(metadata_json->'shareTokenMetadata'->'categories', '[]'::jsonb)) = 'array'
 			  AND jsonb_array_length(COALESCE(metadata_json->'shareTokenMetadata'->'categories', '[]'::jsonb)) > 0
@@ -8438,3 +8438,176 @@ const img = `https://beamio.app/favicon.ico`
 // }
 
 // addUserAdmin()
+
+type CardPrivateStore = { owner: string; version: number; address: Record<string, string> };
+
+const CARD_PRIVATE_STORE_KEYS = ['city', 'country', 'line1', 'postal_code', 'state'];
+
+function checkCardEvmAddress(value: string): string {
+  if (ethers.getAddress(value) !== value || /^0x0{40}$/.test(value)) throw new Error('invalid address');
+  return value;
+}
+
+function checkCardPrivateAddress(address: unknown): Record<string, string> {
+  if (typeof address !== 'object' || address === null || Array.isArray(address)) throw new Error('invalid address');
+  const obj = address as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  if (keys.length !== CARD_PRIVATE_STORE_KEYS.length || keys.some((k, i) => k !== CARD_PRIVATE_STORE_KEYS[i])) {
+    throw new Error('invalid address');
+  }
+  for (const k of CARD_PRIVATE_STORE_KEYS) {
+    const v = obj[k];
+    if (typeof v !== 'string' || v.normalize('NFC') !== v || v !== v.trim() || v.length < 1 || v.length > 128 || /[\u0000-\u001F\u007F-\u009F]/.test(v)) {
+      throw new Error('invalid address');
+    }
+    if (k === 'country' && !/^[A-Z]{2}$/.test(v)) throw new Error('invalid address');
+  }
+  return obj as Record<string, string>;
+}
+
+// Single atomic UPDATE: owner match, DB-clock expiry, no future versions, strictly newer,
+// malformed existing privateStore or non-object metadata fails closed (0 rows).
+const CARD_PRIVATE_STORE_WRITE_SQL = `UPDATE beamio_cards SET metadata_json = jsonb_set(COALESCE(metadata_json, '{}'::jsonb), '{privateStore}', jsonb_build_object('owner', $2::text, 'version', $3::bigint, 'address', $5::jsonb), true) WHERE lower(card_address) = $1::text AND lower(card_owner) = lower($2::text) AND $3::bigint <= floor(extract(epoch from clock_timestamp()) * 1000) AND floor(extract(epoch from clock_timestamp())) <= $4::bigint AND CASE WHEN metadata_json IS NULL THEN true WHEN jsonb_typeof(metadata_json) <> 'object' THEN false WHEN NOT (metadata_json ? 'privateStore') THEN true WHEN jsonb_typeof(metadata_json -> 'privateStore') <> 'object' THEN false WHEN jsonb_typeof(metadata_json #> '{privateStore,version}') IS DISTINCT FROM 'number' THEN false WHEN (metadata_json #>> '{privateStore,version}') !~ '^[0-9]{1,16}$' THEN false ELSE (metadata_json #>> '{privateStore,version}')::bigint < $3::bigint END`;
+
+const CARD_PRIVATE_STORE_READ_SQL = `SELECT card_owner, metadata_json FROM beamio_cards WHERE lower(card_address) = $1::text LIMIT 1`;
+
+export async function writeCardPrivateStore(cardAddress: string, owner: string, version: number, deadline: number, address: Record<string, string>): Promise<boolean> {
+  const card = checkCardEvmAddress(cardAddress);
+  const own = checkCardEvmAddress(owner);
+  if (!Number.isSafeInteger(version) || version <= 0 || !Number.isSafeInteger(deadline) || deadline <= 0) {
+    throw new Error('invalid version or deadline');
+  }
+  const addr = checkCardPrivateAddress(address);
+  const client = new Client({ connectionString: DB_URL });
+  await client.connect();
+  try {
+    const r = await client.query(CARD_PRIVATE_STORE_WRITE_SQL, [card.toLowerCase(), own, version, deadline, JSON.stringify(addr)]);
+    return (r.rowCount ?? 0) === 1;
+  } finally {
+    await client.end();
+  }
+}
+
+export async function readCardPrivateStore(cardAddress: string): Promise<{ owner: string; version: number; address: Record<string, string> } | null> {
+  const card = checkCardEvmAddress(cardAddress);
+  const client = new Client({ connectionString: DB_URL });
+  await client.connect();
+  try {
+    const r = await client.query<{ card_owner: unknown; metadata_json: unknown }>(CARD_PRIVATE_STORE_READ_SQL, [card.toLowerCase()]);
+    const row = r.rows[0];
+    if (!row) throw new Error('card private store unavailable');
+    const meta = row.metadata_json;
+    if (meta === null) return null;
+    if (typeof meta !== 'object' || Array.isArray(meta)) throw new Error('malformed metadata');
+    const ps = (meta as Record<string, unknown>).privateStore;
+    if (ps === undefined) return null;
+    if (typeof ps !== 'object' || ps === null || Array.isArray(ps)) throw new Error('malformed privateStore');
+    const p = ps as Record<string, unknown>;
+    if (Object.keys(p).sort().join(',') !== 'address,owner,version') throw new Error('malformed privateStore');
+    if (typeof p.owner !== 'string' || typeof row.card_owner !== 'string' || p.owner.toLowerCase() !== row.card_owner.toLowerCase()) {
+      throw new Error('owner mismatch');
+    }
+    if (typeof p.version !== 'number' || !Number.isSafeInteger(p.version) || p.version <= 0) throw new Error('malformed privateStore');
+    return { owner: p.owner, version: p.version, address: checkCardPrivateAddress(p.address) };
+  } finally {
+    await client.end();
+  }
+}
+export async function bindFirstChargeStore(
+  card: string,
+  account: string,
+  store: { owner: string; version: number; address: Record<string, string> },
+  resolve: () => Promise<string>,
+): Promise<string> {
+  const client = new Client({ connectionString: DB_URL });
+  let state: 'open' | 'committing' | 'committed' = 'open';
+  const storeJson = JSON.stringify(store);
+  function reject(): never {
+    throw new Error('first charge binding rejected');
+  }
+  async function verify(): Promise<string> {
+    const { rows } = await client.query<{
+      id: string;
+      card_address: string;
+      card_owner: string;
+      stripe_account_id: string;
+      stripe_charges_enabled: boolean | null;
+      stripe_details_submitted: boolean | null;
+      stripe_terminal_location_id: string | null;
+      store_match: boolean | null;
+    }>(
+      `SELECT id::text AS id, card_address, card_owner, stripe_account_id,
+              stripe_charges_enabled, stripe_details_submitted,
+              stripe_terminal_location_id,
+              (metadata_json -> 'privateStore') = $3::jsonb AS store_match
+         FROM beamio_cards
+        WHERE lower(card_address) = lower($1) OR stripe_account_id = $2
+        FOR UPDATE NOWAIT`,
+      [card, account, storeJson],
+    );
+    const row = rows[0];
+    if (rows.length !== 1 || !row) reject();
+    if (
+      row.stripe_terminal_location_id !== null ||
+      ethers.getAddress(row.card_address) !== ethers.getAddress(card) ||
+      ethers.getAddress(row.card_owner) !== ethers.getAddress(store.owner) ||
+      row.stripe_account_id !== account ||
+      row.stripe_charges_enabled !== true ||
+      row.stripe_details_submitted !== true ||
+      row.store_match !== true
+    ) {
+      reject();
+    }
+    const sessions = await client.query<{ status: unknown; fulfillment_status: unknown }>(
+      'SELECT status, fulfillment_status FROM beamio_stripe_card_sessions WHERE lower(card_address) = lower($1)',
+      [card],
+    );
+    for (const s of sessions.rows) {
+      if (s.status !== 'succeeded' || s.fulfillment_status !== 'fulfillment_succeeded') reject();
+    }
+    return row.id;
+  }
+  try {
+    await client.connect();
+    await client.query('BEGIN');
+    const lock = await client.query<{ locked: boolean }>(
+      'SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked',
+      [account],
+    );
+    if (lock.rows[0]?.locked !== true) reject();
+    const id = await verify();
+    const location = await resolve();
+    if (typeof location !== 'string' || location.length === 0) reject();
+    if ((await verify()) !== id) reject();
+    const upd = await client.query<{ id: string }>(
+      `UPDATE beamio_cards
+          SET stripe_terminal_location_id = $1
+        WHERE id = $2 AND lower(card_address) = lower($3)
+          AND stripe_terminal_location_id IS NULL
+        RETURNING id::text AS id`,
+      [location, id, card],
+    );
+    if (upd.rowCount !== 1 || upd.rows[0]?.id !== id) reject();
+    state = 'committing';
+    await client.query('COMMIT');
+    state = 'committed';
+    const back = await client.query<{ loc: string | null }>(
+      'SELECT stripe_terminal_location_id AS loc FROM beamio_cards WHERE id = $1',
+      [id],
+    );
+    if (back.rows.length !== 1 || back.rows[0]?.loc !== location) reject();
+    return location;
+  } catch {
+    if (state === 'open') await client.query('ROLLBACK').catch(() => undefined);
+    throw new Error(
+      state === 'committing'
+        ? 'first charge binding outcome unknown'
+        : state === 'committed'
+          ? 'first charge binding readback failed'
+          : 'first charge binding rejected',
+    );
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}
+

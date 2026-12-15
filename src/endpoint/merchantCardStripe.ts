@@ -1,3 +1,4 @@
+import { readCardPrivateStore, bindFirstChargeStore } from '../db'
 import Stripe from 'stripe'
 import { ethers } from 'ethers'
 import Colors from 'colors/safe'
@@ -253,6 +254,241 @@ type StripeBusinessAddress = {
 	state?: string
 	postal_code?: string
 	country: string
+}
+
+function verifiedChargeStore(
+	savedId: string | null,
+	country: string | null | undefined,
+	listed: {has_more: boolean; data: Array<{id: string; deleted?: boolean | void; address?: Stripe.Address | null}>}
+): string | null {
+	if (typeof savedId !== 'string' || savedId.length === 0) return null
+	if (typeof country !== 'string' || !/^[A-Z]{2}$/.test(country)) return null
+	if (!Array.isArray(listed.data) || listed.has_more !== false) return null
+	if (listed.data.length !== 1) return null
+	const item = listed.data[0]
+	if (!item || item.id !== savedId || !savedId.trim() || savedId !== savedId.trim()) return null
+	if (item.deleted !== undefined && item.deleted !== false) return null
+	const address = item.address
+	if (!address) return null
+	const present = (v: string | null | undefined): boolean => typeof v === 'string' && v.trim().length > 0
+	if (!present(address.line1) || !present(address.city) || !present(address.state) || !present(address.postal_code)) return null
+	if (address.country !== country) return null
+	return item.id
+}
+
+function chargeFailure(errorCode: 'POS_LOCATION_UNVERIFIED' | 'POS_PAYMENT_CONFLICT' | 'POS_PAYMENT_UNRESOLVED'): never {
+	throw Object.assign(new Error(errorCode), { statusCode: 409, errorCode })
+}
+
+// A saved card binding is required. An empty list is not evidence of first use.
+async function requireChargeLocation(stripe: Stripe, cardAddress: string, accountId: string, savedId: string | null, allowAddressHint = false): Promise<string> {
+	const addressHintSentinel = new Error('POS_LOCATION_ADDRESS_HINT')
+	const isConfirmedIncompleteStore = (accountCountry: unknown, result: unknown, expectedId: string): boolean => {
+		try {
+			if (expectedId.trim() !== expectedId || expectedId === '') return false
+			if (typeof accountCountry !== 'string' || !/^[A-Z]{2}$/.test(accountCountry)) return false
+			const list = result as { data?: unknown; has_more?: unknown } | null
+			if (!list || !Array.isArray(list.data) || list.data.length !== 1 || list.has_more !== false) return false
+			const location = list.data[0] as { id?: unknown; deleted?: unknown; metadata?: { card_address?: unknown } | null; address?: Record<string, unknown> | null } | null
+			if (!location || location.id !== expectedId) return false
+			if (location.deleted !== undefined && location.deleted !== false) return false
+			const owner = location.metadata?.card_address
+			if (typeof owner !== 'string' || owner.trim() === '') return false
+			if (normalizeCardAddress(owner) !== cardAddress) return false
+			const address = location.address
+			if (!address || typeof address !== 'object') return false
+			if (address.country !== accountCountry) return false
+			const populated = (value: unknown) => typeof value === 'string' && value.trim() !== ''
+			if (!populated(address.city) || !populated(address.state)) return false
+			if (!Object.prototype.hasOwnProperty.call(address, 'line1') || !Object.prototype.hasOwnProperty.call(address, 'postal_code')) return false
+			const street = address.line1
+			const postal = address.postal_code
+			const nullOrString = (value: unknown) => value === null || typeof value === 'string'
+			if (!nullOrString(street) || !nullOrString(postal)) return false
+			const blankOrNull = (value: unknown) => value === null || (typeof value === 'string' && value.trim() === '')
+			return blankOrNull(street) || blankOrNull(postal)
+		} catch {
+			return false
+		}
+	}
+	if (!savedId) return chargeFailure('POS_LOCATION_UNVERIFIED')
+	try {
+		const account = await stripe.accounts.retrieve(accountId)
+		if (!account || account.deleted !== undefined || account.id !== accountId) return chargeFailure('POS_LOCATION_UNVERIFIED')
+		const listed = await stripe.terminal.locations.list({ limit: 2 }, { stripeAccount: accountId })
+		const priv = await readCardPrivateStore(cardAddress)
+		if (priv === null && allowAddressHint === true && isConfirmedIncompleteStore(account.country, listed, savedId)) throw addressHintSentinel
+		const id = verifiedChargeStore(savedId, account.country, listed)
+		const owner = listed.data[0]?.metadata?.card_address
+		const ownerOk = typeof owner === 'string' && owner.trim() !== '' && normalizeCardAddress(owner) === cardAddress
+		if (priv === null && allowAddressHint === true && id && ownerOk) throw addressHintSentinel
+		if (!id || priv === null) return chargeFailure('POS_LOCATION_UNVERIFIED')
+		if (!ownerOk) throw chargeFailure('POS_LOCATION_UNVERIFIED')
+		if (typeof priv.owner !== 'string' || !Number.isSafeInteger(priv.version) || priv.version <= 0) return chargeFailure('POS_LOCATION_UNVERIFIED')
+		const site = listed.data[0].address
+		if (!site || (site.line2 ?? '').trim() !== '' || Object.keys(priv.address).sort().join(',') !== 'city,country,line1,postal_code,state') return chargeFailure('POS_LOCATION_UNVERIFIED')
+		const live = await new ethers.Contract(cardAddress, ['function owner() view returns (address)'], providerForUserCardChain(await resolveUserCardChain(cardAddress))).owner()
+		if (ethers.getAddress(live) !== ethers.getAddress(priv.owner)) return chargeFailure('POS_LOCATION_UNVERIFIED')
+		for (const f of ['line1', 'city', 'state', 'postal_code', 'country'] as const) {
+			const a = priv.address[f]
+			const b = site[f]
+			if (typeof a !== 'string' || typeof b !== 'string' || a.trim() === '' || b.trim() === '') return chargeFailure('POS_LOCATION_UNVERIFIED')
+			const same = f === 'country' ? a === b && /^[A-Z]{2}$/.test(b) && b === account.country : a.normalize('NFC').trim().toLowerCase() === b.normalize('NFC').trim().toLowerCase()
+			if (!same) return chargeFailure('POS_LOCATION_UNVERIFIED')
+		}
+		return id
+	} catch (error) {
+			if (error === addressHintSentinel) {
+				throw Object.assign(new Error('Please complete your store address on the Biz website.'), { statusCode: 409, errorCode: 'POS_LOCATION_REQUIRED' })
+			}
+		return chargeFailure('POS_LOCATION_UNVERIFIED')
+	}
+}
+
+function firstChargeFail(): never {
+	return chargeFailure('POS_LOCATION_UNVERIFIED')
+}
+
+function firstChargeIdempotencyKey(accountId: string, cardAddress: string): string {
+	return `beamio-pos-location-v1:${ethers.id(`${accountId}|${cardAddress.toLowerCase()}`)}`
+}
+
+function assertFirstChargeList(list: { object?: unknown; data?: unknown; has_more?: unknown }): void {
+	if (list.object !== 'list' || !Array.isArray(list.data) || list.has_more !== false) firstChargeFail()
+}
+
+async function assertFirstChargeOwner(cardAddress: string, storeOwner: string): Promise<void> {
+	const expected = ethers.getAddress(storeOwner)
+	if (expected === ethers.ZeroAddress) firstChargeFail()
+	const chain = await resolveUserCardChain(cardAddress)
+	const card = new ethers.Contract(cardAddress, ['function owner() view returns (address)'], providerForUserCardChain(chain))
+	const live: unknown = await card.owner()
+	if (typeof live !== 'string' || ethers.getAddress(live) !== expected) firstChargeFail()
+}
+
+async function assertFirstChargeAccount(stripe: Stripe, cardAddress: string, accountId: string, country: string): Promise<void> {
+	const account = await stripe.accounts.retrieve(accountId)
+	const deleted: unknown = 'deleted' in account ? account.deleted : undefined
+	const metaCard: string | undefined = account.metadata?.card_address
+	if (
+		account.id !== accountId ||
+		deleted === true ||
+		account.charges_enabled !== true ||
+		account.details_submitted !== true ||
+		account.country !== country ||
+		(metaCard !== undefined && metaCard !== '' && metaCard.toLowerCase() !== cardAddress.toLowerCase())
+	) firstChargeFail()
+}
+
+async function assertFirstChargeNoActivity(stripe: Stripe, opts: { stripeAccount: string }): Promise<void> {
+	const intents = await stripe.paymentIntents.list({ limit: 100 }, opts)
+	assertFirstChargeList(intents)
+	for (const intent of intents.data) {
+		if (typeof intent.id !== 'string' || intent.id === '') firstChargeFail()
+		if (intent.status !== 'succeeded' && intent.status !== 'canceled') firstChargeFail()
+	}
+	const sessions = await stripe.checkout.sessions.list({ status: 'open', limit: 1 }, opts)
+	assertFirstChargeList(sessions)
+	if (sessions.data.length !== 0) firstChargeFail()
+}
+
+async function firstChargeLocation(stripe: Stripe, cardAddress: string, accountId: string): Promise<string> {
+	try {
+		const store = await readCardPrivateStore(cardAddress)
+		if (!store) firstChargeFail()
+		const { line1, city, state, postal_code: postalCode, country } = store.address
+		if (!line1 || !city || !state || !postalCode || !country) firstChargeFail()
+			if ([line1, city, state, postalCode, country].some((v) => v.normalize('NFC').trim().toLowerCase() === 'unknown')) firstChargeFail()
+		const opts = { stripeAccount: accountId }
+
+		const boundId = await bindFirstChargeStore(cardAddress, accountId, store, async () => {
+			await assertFirstChargeOwner(cardAddress, store.owner)
+			await assertFirstChargeAccount(stripe, cardAddress, accountId, country)
+			const existing = await stripe.terminal.locations.list({ limit: 2 }, opts)
+			assertFirstChargeList(existing)
+			await assertFirstChargeNoActivity(stripe, opts)
+			let locationId: string
+			if (existing.data.length === 1) {
+				const only = existing.data[0]
+				const metaCard: unknown = only?.metadata?.card_address
+				if (!only || typeof only.id !== 'string' || only.id.trim() === '') firstChargeFail()
+				const fold = (v: string): string => v.normalize('NFC').trim().toLowerCase()
+				const rec = only as unknown as Record<string, unknown>
+				if (typeof metaCard !== 'string' || metaCard.trim() === '' || normalizeCardAddress(metaCard) !== normalizeCardAddress(cardAddress)) firstChargeFail()
+				if (rec.deleted !== undefined && rec.deleted !== false) firstChargeFail()
+				if (typeof rec.address !== 'object' || rec.address === null || typeof store.address !== 'object' || store.address === null) firstChargeFail()
+				const la = rec.address as Record<string, unknown>
+				const sa = store.address as Record<string, unknown>
+				const FIELDS = ['line1', 'city', 'state', 'postal_code', 'country'] as const
+				if (Object.keys(sa).length !== FIELDS.length || FIELDS.some((f) => typeof sa[f] !== 'string')) firstChargeFail()
+				if (Object.keys(la).some((k) => k !== 'line2' && !(FIELDS as readonly string[]).includes(k))) firstChargeFail()
+				if (la.line2 !== undefined && la.line2 !== null && (typeof la.line2 !== 'string' || la.line2.trim() !== '')) firstChargeFail()
+				if (FIELDS.some((f) => typeof la[f] !== 'string')) firstChargeFail()
+				if (FIELDS.some((f) => fold(la[f] as string) === 'unknown')) firstChargeFail()
+				const same = (f: 'line1' | 'city' | 'state' | 'postal_code'): boolean => fold(la[f] as string) === fold(sa[f] as string)
+				if (!same('line1') || !same('city') || !same('state') || !same('postal_code') || la.country !== sa.country) firstChargeFail()
+				locationId = only.id
+				await requireChargeLocation(stripe, cardAddress, accountId, locationId, false)
+			} else if (existing.data.length === 0) {
+				const created = await stripe.terminal.locations.create(
+					{
+						display_name: 'Beamio POS',
+						address: { line1, city, state, postal_code: postalCode, country },
+						metadata: { card_address: cardAddress },
+					},
+					{ stripeAccount: accountId, idempotencyKey: firstChargeIdempotencyKey(accountId, cardAddress), maxNetworkRetries: 0 },
+				)
+				locationId = created.id
+				await requireChargeLocation(stripe, cardAddress, accountId, locationId, false)
+			} else {
+				firstChargeFail()
+			}
+			await assertFirstChargeNoActivity(stripe, opts)
+			return locationId
+		})
+		return await requireChargeLocation(stripe, cardAddress, accountId, boundId, false)
+	} catch {
+		firstChargeFail()
+	}
+}
+type ChargeKeyRow = NonNullable<Awaited<ReturnType<typeof getMerchantCardStripeSessionByBusinessKey>>>
+
+async function loadChargeIntent(
+	stripe: Stripe, accountId: string, row: ChargeKeyRow, params: MerchantCardStripeTerminalPaymentParams,
+): Promise<Stripe.PaymentIntent> {
+	if (!row.paymentIntentId || row.sessionId !== row.paymentIntentId || row.fulfillmentStatus !== 'payment_pending') {
+		return chargeFailure('POS_PAYMENT_UNRESOLVED')
+	}
+	const boundCard = await getMerchantCardStripeSessionCardAddress(row.sessionId)
+		.catch(() => chargeFailure('POS_PAYMENT_UNRESOLVED'))
+	if (!boundCard || !ethers.isAddress(boundCard) || normalizeCardAddress(boundCard) !== normalizeCardAddress(params.cardAddress)) {
+		return chargeFailure('POS_PAYMENT_CONFLICT')
+	}
+	const intent = await stripe.paymentIntents.retrieve(row.paymentIntentId, { stripeAccount: accountId })
+		.catch(() => chargeFailure('POS_PAYMENT_UNRESOLVED'))
+	if (intent?.id !== row.paymentIntentId) return chargeFailure('POS_PAYMENT_CONFLICT')
+	return intent
+}
+
+function validateChargeIntent(
+	intent: Stripe.PaymentIntent, params: MerchantCardStripeTerminalPaymentParams, locationId: string,
+): void {
+	if (!intent?.id || !intent.client_secret || intent.status !== 'requires_payment_method' ||
+		intent.amount_received !== 0 || intent.payment_method !== null || intent.latest_charge !== null ||
+		intent.last_payment_error !== null) return chargeFailure('POS_PAYMENT_UNRESOLVED')
+	const m = intent.metadata
+	if (!m?.terminal_location_id) return chargeFailure('POS_PAYMENT_UNRESOLVED')
+	if (m.product !== 'merchantCardStripe' || m.payment_mode !== 'terminal' || m.kind !== 'charge' ||
+		m.terminal_location_id !== locationId || m.card_address !== normalizeCardAddress(params.cardAddress) ||
+		m.buyer_eoa !== normalizeEoa(params.buyerEoa) || m.pos_admin_eoa !== params.posAdmin ||
+		m.amount_fiat6 !== params.amountFiat6 || m.currency !== params.currency.trim().toUpperCase() ||
+		!Array.isArray(intent.payment_method_types) || !intent.payment_method_types.includes('card_present') ||
+		typeof intent.currency !== 'string' ||
+		m.charge_currency !== intent.currency.toUpperCase() ||
+		!Number.isSafeInteger(intent.amount) || intent.amount <= 0 ||
+		!/^\d+$/.test(m.charge_amount_fiat6) || BigInt(m.charge_amount_fiat6) !== BigInt(intent.amount) * 10_000n) {
+		return chargeFailure('POS_PAYMENT_CONFLICT')
+	}
 }
 
 function readStripeBusinessAddress(account: Stripe.Account): StripeBusinessAddress | null {
@@ -1134,7 +1370,25 @@ export async function createMerchantCardStripeTerminalPaymentIntent(
 	const publishableKey = getStripeBeamioPublishableKey()
 	if (!publishableKey) throw new Error('Stripe publishable key is not configured on server')
 	const stripe = stripeClient()
+	const charge = params.kind === 'charge'
+	if (charge && local.cardAddress !== cardAddress) return chargeFailure('POS_LOCATION_UNVERIFIED')
 	const existingByKey = await getMerchantCardStripeSessionByBusinessKey(params.businessIdempotencyKey.trim())
+		.catch((err) => {
+			if (charge) return chargeFailure('POS_PAYMENT_UNRESOLVED')
+			throw err
+		})
+	// Charge uses only the saved, verified store. Never enter the legacy create/update path.
+	const chargeStore = charge
+		? await (existingByKey === null && local.stripeTerminalLocationId === null
+			? firstChargeLocation(stripe, cardAddress, local.stripeAccountId)
+			: requireChargeLocation(stripe, cardAddress, local.stripeAccountId, local.stripeTerminalLocationId, existingByKey === null))
+		: null
+	if (chargeStore && existingByKey) {
+		const intent = await loadChargeIntent(stripe, local.stripeAccountId, existingByKey, params)
+		validateChargeIntent(intent, params, chargeStore)
+		if (intent.amount !== amount || intent.currency !== terminalCharge.chargeCurrency) return chargeFailure('POS_PAYMENT_CONFLICT')
+		return { paymentIntentId: intent.id, clientSecret: intent.client_secret!, publishableKey, locationId: chargeStore }
+	}
 	if (existingByKey?.paymentIntentId) {
 		const existingIntent = await stripe.paymentIntents.retrieve(existingByKey.paymentIntentId, {
 			stripeAccount: local.stripeAccountId,
@@ -1161,6 +1415,7 @@ export async function createMerchantCardStripeTerminalPaymentIntent(
 	const metadata: Stripe.MetadataParam = {
 		product: 'merchantCardStripe',
 		payment_mode: 'terminal',
+		...(chargeStore ? { terminal_location_id: chargeStore } : {}),
 		card_address: cardAddress,
 		buyer_eoa: buyerEoa,
 		pos_admin_eoa: params.posAdmin,
@@ -1189,6 +1444,7 @@ export async function createMerchantCardStripeTerminalPaymentIntent(
 		idempotencyKey: params.businessIdempotencyKey.trim(),
 		stripeAccount: local.stripeAccountId,
 	})
+	if (chargeStore) validateChargeIntent(paymentIntent, params, chargeStore)
 	if (!paymentIntent.client_secret) throw new Error('Stripe PaymentIntent has no client secret')
 	const inserted = await createMerchantCardStripeSession({
 		sessionId: paymentIntent.id,
@@ -1202,7 +1458,9 @@ export async function createMerchantCardStripeTerminalPaymentIntent(
 		businessIdempotencyKey: params.businessIdempotencyKey.trim(),
 		paymentIntentId: paymentIntent.id,
 	})
+	if (!inserted && chargeStore) return chargeFailure('POS_PAYMENT_UNRESOLVED')
 	if (!inserted) throw new Error('Stripe Terminal payment already exists')
+	if (chargeStore) return { paymentIntentId: paymentIntent.id, clientSecret: paymentIntent.client_secret, publishableKey, locationId: chargeStore }
 	const locationId = await ensureMerchantStripeTerminalLocation(
 		stripe,
 		local.stripeAccountId,
@@ -1221,6 +1479,7 @@ export async function createMerchantCardStripeTerminalPaymentIntent(
 
 export async function createMerchantCardStripeTerminalConnectionToken(params: {
 	cardAddress: string
+	charge?: MerchantCardStripeTerminalPaymentParams
 }): Promise<{ secret: string; locationId: string }> {
 	const cardAddress = normalizeCardAddress(params.cardAddress)
 	const local = await getMerchantCardStripeStatusFromDb(cardAddress)
@@ -1228,6 +1487,18 @@ export async function createMerchantCardStripeTerminalConnectionToken(params: {
 		throw new Error('Merchant Stripe account is not ready')
 	}
 	const stripe = stripeClient()
+	if (params.charge) {
+		const charge = params.charge
+		if (local.cardAddress !== cardAddress) return chargeFailure('POS_LOCATION_UNVERIFIED')
+		if (charge.kind !== 'charge' || normalizeCardAddress(charge.cardAddress) !== cardAddress) return chargeFailure('POS_PAYMENT_CONFLICT')
+		const row = await getMerchantCardStripeSessionByBusinessKey(charge.businessIdempotencyKey)
+		if (!row) return chargeFailure('POS_PAYMENT_UNRESOLVED')
+		const locationId = await requireChargeLocation(stripe, cardAddress, local.stripeAccountId, local.stripeTerminalLocationId)
+		const intent = await loadChargeIntent(stripe, local.stripeAccountId, row, charge)
+		validateChargeIntent(intent, charge, locationId)
+		const token = await stripe.terminal.connectionTokens.create({ location: locationId }, { stripeAccount: local.stripeAccountId })
+		return { secret: token.secret, locationId }
+	}
 	const locationId = await ensureMerchantStripeTerminalLocation(
 		stripe,
 		local.stripeAccountId,
