@@ -14819,6 +14819,79 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 
 	router.post('/merchantCardStripe/connectionToken', async (req, res) => {
 		const body = req.body ?? {}
+		if (['purpose', 'admin', 'requestId', 'deadline', 'setupSignature'].some((key) => Object.prototype.hasOwnProperty.call(body, key))) {
+			const unavailable = () => res.status(403).json({ error: 'unavailable' }).end()
+			try {
+				if (typeof body !== 'object' || body === null || Array.isArray(body)) return unavailable()
+				const expectedKeys = ['admin', 'cardAddress', 'deadline', 'purpose', 'requestId', 'setupSignature']
+				const keys = Object.keys(body).sort()
+				if (keys.length !== expectedKeys.length || keys.some((key, i) => key !== expectedKeys[i])) return unavailable()
+				if (!merchantCardStripeConfigured()) return unavailable()
+				const { purpose, cardAddress, admin, requestId, deadline, setupSignature } = body
+				const strictAddress = (value: unknown): value is string =>
+					typeof value === 'string' && /^0x[0-9a-fA-F]{40}$/.test(value) && ethers.isAddress(value) && BigInt(value) !== 0n
+				const deadlineValid = (): boolean => {
+					const now = Math.floor(Date.now() / 1000)
+					return typeof deadline === 'number' && Number.isSafeInteger(deadline) && now < deadline && deadline <= now + 120
+				}
+				if (
+					purpose !== 'tap_to_pay_setup' ||
+					!strictAddress(cardAddress) ||
+					!strictAddress(admin) ||
+					typeof requestId !== 'string' ||
+					!/^0x[0-9a-f]{64}$/.test(requestId) ||
+					BigInt(requestId) === 0n ||
+					!ethers.isHexString(setupSignature, 65) ||
+					!deadlineValid()
+				) return unavailable()
+				const signer = ethers.verifyTypedData(
+					stripeTerminalAuthorizationDomain,
+					{
+						StripeTerminalSetup: [
+							{ name: 'purpose', type: 'string' },
+							{ name: 'cardAddress', type: 'address' },
+							{ name: 'admin', type: 'address' },
+							{ name: 'requestId', type: 'bytes32' },
+							{ name: 'deadline', type: 'uint256' },
+						],
+					},
+					{ purpose, cardAddress, admin, requestId, deadline },
+					setupSignature,
+				)
+				if (ethers.getAddress(signer) !== ethers.getAddress(admin)) return unavailable()
+				const provider = providerForUserCardChain(await resolveUserCardChain(cardAddress))
+				const card = new ethers.Contract(cardAddress, ['function isAdmin(address) view returns (bool)'], provider)
+				if ((await card.isAdmin(signer)) !== true) return unavailable()
+				const status: any = await getMerchantCardStripeStatusFromDb(cardAddress)
+				if (
+					typeof status?.stripeAccountId !== 'string' ||
+					status.stripeAccountId.length === 0 ||
+					status.chargesEnabled !== true ||
+					status.detailsSubmitted !== true
+				) return unavailable()
+				const root = process.env.STRIPE_TERMINAL_SETUP_NONCE_DIR
+				if (!root || resolve(root) !== root || (await fs.promises.realpath(root)) !== root) return unavailable()
+				const rootStat = await fs.promises.lstat(root)
+				const uid = process.getuid?.()
+				if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || uid === undefined || rootStat.uid !== uid || (rootStat.mode & 0o777) !== 0o700) return unavailable()
+				if (!deadlineValid()) return unavailable()
+				const marker = join(root, 'tap_to_pay_setup-' + ethers.keccak256(requestId))
+				const handle = await fs.promises.open(marker, 'wx', 0o600)
+				await handle.close()
+				if (!deadlineValid()) return unavailable()
+				const upstream = await postLocalhostBuffer('/api/merchantCardStripe/connectionToken', {
+					cardAddress: ethers.getAddress(cardAddress),
+				})
+				if (upstream.statusCode !== 200) return unavailable()
+				const parsed: unknown = JSON.parse(upstream.body)
+				if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return unavailable()
+				const { secret, locationId } = parsed as Record<string, unknown>
+				if (typeof secret !== 'string' || secret.length === 0 || typeof locationId !== 'string' || locationId.length === 0) return unavailable()
+				return res.status(200).json({ secret, locationId }).end()
+			} catch {
+				return unavailable()
+			}
+		}
 		const { cardAddress } = body
 		if (typeof cardAddress !== 'string' || !ethers.isAddress(cardAddress)) {
 			return res.status(400).json({ error: 'Valid cardAddress required' }).end()
