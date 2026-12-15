@@ -2622,7 +2622,7 @@ function startClaimChallengeServer(paths: ClaimStopProjectionPaths, onReady: () 
 			try {
 				const request = JSON.parse(raw.slice(0, end)) as Record<string, unknown>
 				if (request.v !== 1 || typeof request.nonce !== 'string' || !/^[0-9a-f]{48}$/.test(request.nonce)) throw new Error('challenge request invalid')
-				if (reporterStopping || stateWriteUncertain) throw new Error('challenge reporter unavailable')
+				if (reporterStopping || stateWriteUncertain || pendingStopRequests || !residentStopReleased) throw new Error('challenge reporter unavailable')
 				assertStateWriterLeaseCurrent()
 				const writer = currentClaimWriterIdentity()
 				const projection = residentClaimStopProjection
@@ -2695,9 +2695,10 @@ async function stopClaimChallengeServer(paths: ClaimStopProjectionPaths): Promis
 	}
 }
 
-function clearProjectionFence(paths: ClaimStopProjectionPaths): void {
+function clearProjectionFence(paths: ClaimStopProjectionPaths, beforeRemove?: () => boolean): boolean {
 	assertStopProjectionParent(paths)
 	if (!claimStopFenceOwned || !projectionFencePresent(paths)) throw new Error('CLAIM_STOP_FENCE_OWNERSHIP_UNKNOWN')
+	if (beforeRemove && !beforeRemove()) return false
 	fs.unlinkSync(paths.fencePath)
 	try {
 		syncProjectionParent(paths)
@@ -2722,6 +2723,7 @@ function clearProjectionFence(paths: ClaimStopProjectionPaths): void {
 	}
 	if (projectionFencePresent(paths)) throw new Error('CLAIM_STOP_FENCE_STILL_PRESENT')
 	claimStopFenceOwned = false
+	return true
 }
 
 /** Removes temporary files left by a crashed ledger write (atomicWriteState naming only). Call only while the state-writer lease is held. */
@@ -3345,7 +3347,7 @@ function enqueueStateJob<T>(job: () => T): Promise<T> {
  * outside and merge the result here, so no state is held across an await.
  */
 export function mutateState(fn: (latest: DualCursorState) => DualCursorState): Promise<DualCursorState> {
-	return commitStateMutation(fn, false)
+	return commitStateMutation(fn)
 }
 
 /**
@@ -3409,7 +3411,6 @@ function scanDiscardStatus(): { alert: boolean; redAfter: number; historical: Li
 	return { alert: historical.inARow >= SCAN_DISCARD_RED_AFTER || realtime.inARow >= SCAN_DISCARD_RED_AFTER, redAfter: SCAN_DISCARD_RED_AFTER, historical: { ...historical }, realtime: { ...realtime } }
 }
 
-/** allowStopRelease is passed only by the ops entry's release command. */
 /** The persisted view last written or loaded for a ledger file. A commit whose view is unchanged does not write. */
 let durableDiskView: { file: string; view: string } | null = null
 
@@ -3433,8 +3434,25 @@ function noteLedgerBytes(bytes: number): void {
 	if (status === 'warn') logger(Colors.yellow(`[validatorClRewardPayout] ledger is ${bytes} bytes, above ${CL_LEDGER_WARN_BYTES}: compact it before it reaches ${CL_LEDGER_REFUSE_SCAN_BYTES}`))
 }
 
-function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, allowStopRelease: boolean): Promise<DualCursorState> {
+// Server-local monotonic time only. Never trust a timestamp supplied by the peer.
+type ReleaseTiming = { receivedAt: number; stages: Record<string, number> }
+
+function releaseAllowed(release: ReleaseTiming): boolean {
+	const age = performance.now() - release.receivedAt
+	return Number.isFinite(age) && age >= 0 && age < 30_000 && !pendingStopRequests &&
+		!reporterStopping && !stateWriteUncertain && payoutStarted && !!claimChallengeServer && !!residentClaimStopProjection
+}
+
+function checkRelease(release: ReleaseTiming): void {
+	if (!releaseAllowed(release)) throw new Error('CLAIM_OPS_RELEASE_REFUSED_RESIDENT_NOT_READY')
+}
+
+function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, release?: ReleaseTiming): Promise<DualCursorState> {
 	return enqueueStateJob(() => {
+		if (release) {
+			release.stages.writerMs = Math.round(performance.now() - release.receivedAt) - release.stages.queueMs
+			checkRelease(release)
+		}
 		const resident = residentStateWriterLease
 		if (resident && !residentWriterAcceptingMutations) throw new Error('STATE_WRITER_DRAINING')
 		const transient = resident === null
@@ -3475,6 +3493,12 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			reporterCacheHasDurableWriteProof = false
 			reporterCacheVersion += 1
 			const base = latestStateSync()
+			if (release) {
+				Object.assign(release.stages, {
+					intents: base.settleIntents.length, pending: base.pending.length,
+					exceptions: base.exceptions?.length ?? 0, ranges: base.followPaidRanges?.length ?? 0,
+				})
+			}
 			let next = fn(base)
 			if (projection && (reporterStopping || pendingStopRequests > 0) && next.signerControl?.stop !== true) {
 				next = { ...next, signerControl: { ...(next.signerControl ?? {}), stop: true } }
@@ -3483,9 +3507,18 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			// unpaid pool / project-wallet lane blocks also keep watermark B from advancing.
 			// While the intent record did not load in full, the fold is not run: its unfinished rows are unknown, so the watermark stays where it is.
 			if (next.version === 3 && !withdrawIntentLoadFailed()) {
+				const started = release ? performance.now() : 0
 				const newlyConfirmedProofs = next.settleIntents.filter((item) => item.status === 'confirmed' && item.clJob &&
 					!base.settleIntents.some((prior) => prior.idempotencyKey === item.idempotencyKey && prior.status === 'confirmed'))
+				if (release) {
+					release.stages.compareMs = Math.round(performance.now() - started)
+					checkRelease(release)
+				}
 				next = foldStateV3(next, unpaidLaneBlocks())
+				if (release) {
+					release.stages.foldMs = Math.round(performance.now() - started) - release.stages.compareMs
+					checkRelease(release)
+				}
 				if (newlyConfirmedProofs.length > 0) {
 					const retained = new Set(next.settleIntents.map((item) => item.idempotencyKey))
 					const proofRowsToPersist = newlyConfirmedProofs.filter((item) => !retained.has(item.idempotencyKey))
@@ -3494,6 +3527,11 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			}
 			if (next === base) return base
 			assertHoldsNotShrunk(base, next)
+			if (release) {
+				const stats = release.stages
+				stats.computeMs = Math.round(performance.now() - release.receivedAt) - stats.queueMs - stats.writerMs
+				checkRelease(release)
+			}
 			// Every ledger write passes here. Counted before the write: a failed write only costs one more reading of a range.
 			if (next.historicalCursor < base.historicalCursor || next.realtimeCursor < base.realtimeCursor) {
 				cursorRollbacks++
@@ -3501,7 +3539,7 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			// In the resident only the ops entry opens the business STOP; no other writer can, directly or by
 			// first editing the cached object.
 			const opensStop = next.signerControl?.stop === false
-			if (projection && residentClaimStopProjection && opensStop && !residentStopReleased && !allowStopRelease) {
+			if (projection && residentClaimStopProjection && opensStop && !residentStopReleased && !release) {
 				throw new Error('CLAIM_STOP_RELEASE_ONLY_VIA_OPS_ENTRY')
 			}
 			if (!opensStop) residentStopReleased = false
@@ -3521,8 +3559,11 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 					throw error
 				}
 			}
+			if (release && !releaseAllowed(release)) {
+				next = { ...next, signerControl: { ...base.signerControl, stop: true } }
+			}
 			const file = lease.filePath
-			const committed: DualCursorState = {
+			let committed: DualCursorState = {
 				...next,
 				lastProcessedBlock: next.historicalCursor,
 				updatedAt: new Date().toISOString(),
@@ -3543,9 +3584,32 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			if (projectionWrite) {
 				try {
 					assertStateWriterLeaseCurrent()
-					if (allowStopRelease && !pendingStopRequests && committed.signerControl?.stop === false) residentStopReleased = true
-					writeStopProjection(projection!, committed.signerControl?.stop !== false)
-					clearProjectionFence(projection!)
+					if (release && committed.signerControl?.stop === false) {
+						// The external projection is fenced and the publication lock is
+						// still held. An expired write must never expose an open lane.
+						const current = () => releaseAllowed(release)
+						let opened = false
+						if (current()) {
+							writeStopProjection(projection!, false)
+							opened = clearProjectionFence(projection!, current)
+						}
+						if (!opened || !current()) {
+							residentStopReleased = false
+							installProjectionFence(projection!)
+							writeStopProjection(projection!, true)
+							committed = { ...committed, signerControl: { ...base.signerControl, stop: true } }
+							writeLedgerIfChanged(file, committed)
+							lease.updateLedgerIdentity()
+							clearProjectionFence(projection!)
+						} else {
+							residentStopReleased = true
+						}
+						release.stages.publishMs = Math.round(performance.now() - release.receivedAt) -
+							release.stages.queueMs - release.stages.writerMs - release.stages.computeMs
+					} else {
+						writeStopProjection(projection!, committed.signerControl?.stop !== false)
+						clearProjectionFence(projection!)
+					}
 					projectionTransitionStarted = false
 				} catch (error) {
 					projectionFailure = true
@@ -3558,7 +3622,7 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, a
 			return committed
 		} catch (error) {
 			primaryError = error
-			if (allowStopRelease) residentStopReleased = false
+			if (release) residentStopReleased = false
 			if (projectionFailure || projectionTransitionStarted) {
 				stateWriteUncertain = stateWriteUncertain ?? new StateWriteUncertainError('Claim STOP projection or ledger ordering is uncertain; writer lease retained', false, { cause: error })
 				preserveLease = true
@@ -6735,9 +6799,9 @@ function stopControlSummary(state: DualCursorState): Record<string, unknown> {
 	}
 }
 
-async function engageStop(): Promise<DualCursorState> {
-	// Intent blocks new work before yielding. The fence does not report STOP effective:
-	// the exclusive lock still has to drain earlier admissions and publish the commit.
+// This guard covers the wait for the serial ops queue. The fence is
+// idempotent when owned by this resident. Only the commit confirms STOP.
+function holdStop(): () => void {
 	pendingStopRequests++
 	residentStopReleased = false
 	try {
@@ -6745,11 +6809,22 @@ async function engageStop(): Promise<DualCursorState> {
 			assertStateWriterLeaseCurrent()
 			installProjectionFence(residentClaimStopProjection)
 		}
+		return () => { pendingStopRequests-- }
+	} catch (cause) {
+		pendingStopRequests--
+		stateWriteUncertain ??= new StateWriteUncertainError('STOP fence not confirmed', false, { cause })
+		throw cause
+	}
+}
+
+async function engageStop(): Promise<DualCursorState> {
+	const unhold = holdStop()
+	try {
 		return await mutateState((latest) => ({ ...latest, signerControl: { ...(latest.signerControl ?? {}), stop: true } }))
 	} catch (error) {
 		stateWriteUncertain ??= new StateWriteUncertainError('STOP not confirmed; keep writer closed', false, { cause: error })
 		throw error
-	} finally { pendingStopRequests-- }
+	} finally { unhold() }
 }
 
 /** Asked for the operator's information from the resident's ops entry; the read-only call carries no payment. */
@@ -6819,7 +6894,7 @@ function scheduleRetainedBatchObservation(state: DualCursorState): void {
 }
 
 /** The ops entry: status, release of the business STOP, and engaging it again. */
-async function handleStopControl(command: StopControlCommand, ledgerFile: string): Promise<Record<string, unknown>> {
+async function handleStopControl(command: StopControlCommand, ledgerFile: string, receivedAt: number): Promise<Record<string, unknown>> {
 	const audit = stopAuditFile(ledgerFile)
 	if (command.cmd === 'status') {
 		if (command.paymentKey) {
@@ -6834,9 +6909,16 @@ async function handleStopControl(command: StopControlCommand, ledgerFile: string
 		appendStopAudit(audit, { event: 'stop.engaged', ...who, ...stopControlSummary(stopped) })
 		return { lane: 'stopped', ...stopControlSummary(stopped) }
 	}
-	if (!payoutStarted || reporterStopping || pendingStopRequests || stateWriteUncertain || !residentClaimStopProjection || !claimChallengeServer) {
-		throw new Error('CLAIM_OPS_RELEASE_REFUSED_RESIDENT_NOT_READY')
+	const release: ReleaseTiming = { receivedAt, stages: { queueMs: Math.round(performance.now() - receivedAt) } }
+	try {
+		checkRelease(release)
+		return await releaseStop(audit, who, release)
+	} finally {
+		logger('[validatorClRewardPayout] release timing ' + JSON.stringify({ ...release.stages, totalMs: Math.round(performance.now() - receivedAt) }))
 	}
+}
+
+async function releaseStop(audit: string, who: Record<string, unknown>, release: ReleaseTiming): Promise<Record<string, unknown>> {
 	assertStateWriterLeaseCurrent()
 	if (paymentLaneOpen(peekLatestState())) return { lane: 'open', alreadyReleased: true, ...stopControlSummary(peekLatestState()) }
 	// No release without a durable line saying who asked for it and why.
@@ -6846,7 +6928,8 @@ async function handleStopControl(command: StopControlCommand, ledgerFile: string
 		const cleared = retireAvailablePermit({ ...(latest.signerControl ?? {}), stop: false })
 		retired = cleared.permit
 		return { ...latest, signerControl: cleared.control }
-	}, true)
+	}, release)
+	if (released.signerControl?.stop !== false) throw new Error('CLAIM_OPS_RELEASE_REFUSED_RESIDENT_NOT_READY')
 	try {
 		if (!paymentLaneOpen(released) || readStopProjection(residentClaimStopProjection!) !== false) throw new Error('CLAIM_OPS_RELEASE_NOT_VISIBLE')
 		appendStopAudit(audit, { event: 'release.applied', ...who, retiredPermit: retired, ...stopControlSummary(released) })
@@ -6855,9 +6938,13 @@ async function handleStopControl(command: StopControlCommand, ledgerFile: string
 		throw new Error(`CLAIM_OPS_RELEASE_ROLLED_BACK: ${(e as Error).message}`)
 	}
 	clearSignerBackoff()
-	logger(Colors.yellow(`[validatorClRewardPayout] business STOP released through the ops entry operator=${command.operator} reason=${command.reason}`))
+	logger(Colors.yellow(`[validatorClRewardPayout] business STOP released through the ops entry`))
 	// Reported to the operator. A signer that is not ready does not block the release: each round checks it again.
-	return { lane: 'open', signer: await operatorSignerReadiness(), ...stopControlSummary(released) }
+	const signer = await operatorSignerReadiness()
+	if (!paymentLaneOpen(peekLatestState()) || pendingStopRequests || stateWriteUncertain) {
+		throw new Error('CLAIM_OPS_RELEASE_NOT_VISIBLE')
+	}
+	return { lane: 'open', signer, ...stopControlSummary(released) }
 }
 
 export type GuardianStartAssessment =
@@ -7066,7 +7153,7 @@ export function startValidatorClRewardPayoutReporter(): void {
 		logger(Colors.cyan(`[validatorClRewardPayout] STOP engaged at startup ${JSON.stringify(startupReport)}`))
 		if (opsSocket) {
 			try {
-				stopControlServer = startStopControlServer(opsSocket, (command) => handleStopControl(command, lease.filePath), (error) => {
+				stopControlServer = startStopControlServer(opsSocket, (command, receivedAt) => handleStopControl(command, lease.filePath, receivedAt), holdStop, (error) => {
 					logger(Colors.red(`[validatorClRewardPayout] ops entry unavailable; STOP stays: ${(error as Error)?.message ?? error}`))
 				})
 			} catch (e) {

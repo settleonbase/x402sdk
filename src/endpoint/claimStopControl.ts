@@ -6,6 +6,7 @@
  */
 import fs from 'node:fs'
 import net from 'node:net'
+import { performance } from 'node:perf_hooks'
 import path from 'node:path'
 
 export const OPS_SOCKET_ENV = 'CONET_VALIDATOR_CL_REWARD_PAYOUT_OPS_SOCKET'
@@ -89,7 +90,8 @@ export type StopControlServer = { isReady(): boolean; close(): Promise<void> }
  */
 export function startStopControlServer(
 	socketPath: string,
-	handle: (command: StopControlCommand) => Promise<Record<string, unknown>>,
+	handle: (command: StopControlCommand, receivedAt: number) => Promise<Record<string, unknown>>,
+	holdStop: () => () => void,
 	onFailure: (error: unknown) => void
 ): StopControlServer {
 	try {
@@ -106,25 +108,37 @@ export function startStopControlServer(
 		socket.on('error', () => undefined)
 		let raw = ''
 		let taken = false
+		let receivedAt: number | undefined
 		const idle = setTimeout(() => socket.destroy(), IDLE_MS)
 		socket.on('close', () => clearTimeout(idle))
 		socket.on('data', (chunk: string) => {
 			if (taken) return
+			const start = receivedAt ??= performance.now()
 			raw += chunk
 			if (raw.length > MAX_REQUEST_BYTES) { socket.destroy(); return }
 			const end = raw.indexOf('\n')
 			if (end < 0) return
 			taken = true
 			clearTimeout(idle)
-			const line = raw.slice(0, end)
+			// Validate before admission. A valid STOP must block the lane even while
+			// another command is waiting. Its durable commit still uses the same writer.
+			let command: StopControlCommand
+			let unhold: (() => void) | undefined
+			try {
+				command = parseStopControlRequest(raw.slice(0, end))
+				if (command.cmd === 'stop') unhold = holdStop()
+			} catch (error) {
+				socket.end(JSON.stringify({ ok: false, error: String((error as Error)?.message ?? error).slice(0, 200) }) + '\n')
+				return
+			}
 			chain = chain.then(async () => {
 				let reply: Record<string, unknown>
 				try {
-					reply = { ok: true, ...(await handle(parseStopControlRequest(line))) }
+					reply = { ok: true, ...(await handle(command, start)) }
 				} catch (e) {
 					reply = { ok: false, error: String((e as Error)?.message ?? e).slice(0, 200) }
-				}
-				socket.end(`${JSON.stringify(reply)}\n`)
+				} finally { unhold?.() }
+				if (!socket.destroyed) socket.end(`${JSON.stringify(reply)}\n`)
 			})
 		})
 	})
