@@ -6893,58 +6893,138 @@ function scheduleRetainedBatchObservation(state: DualCursorState): void {
 	void job.then(() => activeReporterJobs.delete(job), () => activeReporterJobs.delete(job))
 }
 
+/** Internal marker for the signer wait after a committed release. Same key as the server's Symbol.for('claimOps.stopControl.tail'). */
+const STOP_CONTROL_TAIL = Symbol.for('claimOps.stopControl.tail')
+
+/** Timing line with fixed labels and milliseconds only. A logging failure never blocks the control queue. */
+function logStopTiming(label: string, fields: Record<string, unknown>): void {
+	try { logger(`[validatorClRewardPayout] ${label} timing ` + JSON.stringify(fields)) } catch { /* ignored */ }
+}
+
+/** Startup-only warm of the withdraw-intent index. Read-only; never throws; warms only when every gate holds. */
+let sidecarWarmReport: { lease: StateWriterLease; generation: StateWriterLease['generation']; sidecar: WithdrawIntentSidecar; ms: number } | null = null
+const sidecarStopHeld = (): boolean => residentClaimStopProjection != null && readStopProjection(residentClaimStopProjection) === true && peekLatestState().signerControl?.stop === true
+function warmWithdrawIntentSidecarAtStartup(): void {
+	sidecarWarmReport = null
+	withdrawIntentCache = null
+	const started = performance.now()
+	try {
+		const lease = residentStateWriterLease
+		if (!lease || stateWriteUncertain || !sidecarStopHeld()) return
+		assertStateWriterLeaseCurrent()
+		const sidecar = WithdrawIntentSidecar.open(withdrawIntentsPath(lease.filePath), CL_WITHDRAW_CHAIN_ID, CONET_VALIDATOR_DEPOSIT_REDEEM)
+		if (sidecar.unavailable !== null || sidecar.loadFailed !== null) return
+		const binding = decideWithdrawBinding({ usable: true, headerId: sidecar.header, recordCount: sidecar.count(), ledgerId: peekLatestState().metrics.laneIntentSidecarId })
+		if (binding.verdict !== 'ok') return
+		assertStateWriterLeaseCurrent()
+		if (!sidecarStopHeld()) return
+		if (residentStateWriterLease !== lease || stateWriteUncertain) return
+		withdrawIntentCache = { file: withdrawIntentsPath(lease.filePath), sidecar, bound: false }
+		sidecarWarmReport = { lease, generation: lease.generation, sidecar, ms: Math.max(0, performance.now() - started) }
+	} catch {
+		sidecarWarmReport = null
+		withdrawIntentCache = null
+	}
+}
+/** Hot only for the same resident generation, a still-valid cache and a certain write state. */
+function sidecarWarmNow(): boolean {
+	try {
+		const lease = residentStateWriterLease
+		const warm = sidecarWarmReport
+		if (!lease || !warm || lease !== warm.lease || lease.generation !== warm.generation || stateWriteUncertain) return false
+		assertStateWriterLeaseCurrent()
+		const cache = withdrawIntentCache
+		return cache !== null && cache.sidecar === warm.sidecar && cache.file === withdrawIntentsPath(lease.filePath) && warm.sidecar.unavailable === null && warm.sidecar.loadFailed === null
+	} catch {
+		return false
+	}
+}
+/** Read-only status. Nothing is written. The lane is checked again before the reply, so a stale answer is refused. */
+async function statusReply(paymentKey: string | undefined): Promise<Record<string, unknown>> {
+	const laneAtStart = paymentLaneOpen(peekLatestState()) ? 'open' : 'stopped'
+	const writeAtStart = stateWriteUncertain
+	const body: Record<string, unknown> = paymentKey
+		? { lane: laneAtStart, p4SignerObservation: await inspectRetainedBatchIntent(paymentKey) }
+		: { lane: laneAtStart, signer: await operatorSignerReadiness(), writeUncertain: Boolean(stateWriteUncertain), rpcSource: claimRpcSource(), ...stopControlSummary(peekLatestState()), scanDiscards: scanDiscardStatus() }
+	const laneNow = paymentLaneOpen(peekLatestState()) ? 'open' : 'stopped'
+	if (laneNow !== laneAtStart || pendingStopRequests || stateWriteUncertain !== writeAtStart) throw new Error('CLAIM_OPS_STATUS_STALE')
+	const warmNow = sidecarWarmNow()
+	body.sidecarWarm = warmNow
+	body.sidecarWarmMs = warmNow && sidecarWarmReport ? sidecarWarmReport.ms : null
+	return body
+}
+
 /** The ops entry: status, release of the business STOP, and engaging it again. */
 async function handleStopControl(command: StopControlCommand, ledgerFile: string, receivedAt: number): Promise<Record<string, unknown>> {
 	const audit = stopAuditFile(ledgerFile)
-	if (command.cmd === 'status') {
-		if (command.paymentKey) {
-			const batchSignerObservation = await inspectRetainedBatchIntent(command.paymentKey)
-			return { lane: paymentLaneOpen(peekLatestState()) ? 'open' : 'stopped', p4SignerObservation: batchSignerObservation }
-		}
-		return { lane: paymentLaneOpen(peekLatestState()) ? 'open' : 'stopped', writeUncertain: Boolean(stateWriteUncertain), signer: await operatorSignerReadiness(), rpcSource: claimRpcSource(), ...stopControlSummary(peekLatestState()), scanDiscards: scanDiscardStatus() }
-	}
+	if (command.cmd === 'status') return statusReply(command.paymentKey)
 	const who = { operator: command.operator, reason: command.reason, ...writerAuditIdentity() }
+	const marks: Record<string, number> = {}
 	if (command.cmd === 'stop') {
-		const stopped = await engageStop()
-		appendStopAudit(audit, { event: 'stop.engaged', ...who, ...stopControlSummary(stopped) })
-		return { lane: 'stopped', ...stopControlSummary(stopped) }
+		let outcome = 'error'
+		try {
+			const commitStart = performance.now()
+			const stopped = await engageStop()
+			marks.commitMs = Math.round(performance.now() - commitStart)
+			const auditStart = performance.now()
+			appendStopAudit(audit, { event: 'stop.engaged', ...who, ...stopControlSummary(stopped) })
+			marks.auditMs = Math.round(performance.now() - auditStart)
+			outcome = 'ok'
+			return { lane: 'stopped', ...stopControlSummary(stopped) }
+		} finally {
+			logStopTiming('stop', { ...marks, outcome })
+		}
 	}
 	const release: ReleaseTiming = { receivedAt, stages: { queueMs: Math.round(performance.now() - receivedAt) } }
 	try {
 		checkRelease(release)
-		return await releaseStop(audit, who, release)
+		return await releaseStop(audit, who, release, marks)
 	} finally {
-		logger('[validatorClRewardPayout] release timing ' + JSON.stringify({ ...release.stages, totalMs: Math.round(performance.now() - receivedAt) }))
+		logStopTiming('release', { ...release.stages, ...marks, totalMs: Math.round(performance.now() - receivedAt) })
 	}
 }
 
-async function releaseStop(audit: string, who: Record<string, unknown>, release: ReleaseTiming): Promise<Record<string, unknown>> {
+async function releaseStop(audit: string, who: Record<string, unknown>, release: ReleaseTiming, marks: Record<string, number>): Promise<Record<string, unknown>> {
 	assertStateWriterLeaseCurrent()
 	if (paymentLaneOpen(peekLatestState())) return { lane: 'open', alreadyReleased: true, ...stopControlSummary(peekLatestState()) }
 	// No release without a durable line saying who asked for it and why.
+	const requestStart = performance.now()
 	appendStopAudit(audit, { event: 'release.requested', ...who, ...stopControlSummary(peekLatestState()) })
+	marks.requestAuditMs = Math.round(performance.now() - requestStart)
 	let retired: ReturnType<typeof retireAvailablePermit>['permit'] = null
+	const commitStart = performance.now()
 	const released = await commitStateMutation((latest) => {
 		const cleared = retireAvailablePermit({ ...(latest.signerControl ?? {}), stop: false })
 		retired = cleared.permit
 		return { ...latest, signerControl: cleared.control }
 	}, release)
+	marks.commitMs = Math.round(performance.now() - commitStart)
 	if (released.signerControl?.stop !== false) throw new Error('CLAIM_OPS_RELEASE_REFUSED_RESIDENT_NOT_READY')
 	try {
 		if (!paymentLaneOpen(released) || readStopProjection(residentClaimStopProjection!) !== false) throw new Error('CLAIM_OPS_RELEASE_NOT_VISIBLE')
+		const appliedStart = performance.now()
 		appendStopAudit(audit, { event: 'release.applied', ...who, retiredPermit: retired, ...stopControlSummary(released) })
+		marks.appliedAuditMs = Math.round(performance.now() - appliedStart)
 	} catch (e) {
 		await engageStop()
 		throw new Error(`CLAIM_OPS_RELEASE_ROLLED_BACK: ${(e as Error).message}`)
 	}
 	clearSignerBackoff()
 	logger(Colors.yellow(`[validatorClRewardPayout] business STOP released through the ops entry`))
+	// The signer report is sent after the control queue is free. Non-enumerable, so it never serialises.
+	const reply: Record<string, unknown> = { lane: 'open', ...stopControlSummary(released) }
+	Object.defineProperty(reply, STOP_CONTROL_TAIL, { value: releaseReadinessTail })
+	return reply
+}
+
+/** The signer wait after a committed release. The server runs it outside the control queue, under its deadline. */
+async function releaseReadinessTail(): Promise<Record<string, unknown>> {
 	// Reported to the operator. A signer that is not ready does not block the release: each round checks it again.
 	const signer = await operatorSignerReadiness()
 	if (!paymentLaneOpen(peekLatestState()) || pendingStopRequests || stateWriteUncertain) {
 		throw new Error('CLAIM_OPS_RELEASE_NOT_VISIBLE')
 	}
-	return { lane: 'open', signer, ...stopControlSummary(released) }
+	return { signer }
 }
 
 export type GuardianStartAssessment =
@@ -7141,6 +7221,7 @@ export function startValidatorClRewardPayoutReporter(): void {
 		if (startupLock !== undefined) fs.closeSync(startupLock)
 	}
 	const beginWorkers = (): void => {
+		warmWithdrawIntentSidecarAtStartup()
 		startupReport = { ...startupReport, rpcSource: claimRpcSourceLabel }
 		residentWriterAcceptingMutations = true
 		payoutStarted = true

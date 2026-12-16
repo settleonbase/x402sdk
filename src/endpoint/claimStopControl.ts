@@ -101,6 +101,63 @@ export function startStopControlServer(
 	} catch (e) {
 		if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
 	}
+	const STATUS_DEADLINE_MS = 5_000
+	const RELEASE_DEADLINE_MS = 30_000
+	const MAX_CONCURRENT_READS = 8
+	const TAIL_KEY = Symbol.for('claimOps.stopControl.tail')
+	// Bumped by every validated STOP. Work admitted before a bump is stale.
+	let stopEpoch = 0
+	// Read-only work still running. A timed-out read keeps its slot until it really settles.
+	let readSlots = 0
+	const errorText = (error: unknown) => String((error as Error)?.message ?? error).slice(0, 200)
+	const outcomeOf = (error: unknown) => {
+		const text = errorText(error)
+		if (text.startsWith('CLAIM_OPS_READ_DEADLINE')) return 'deadline'
+		if (text.startsWith('CLAIM_OPS_READ_STALE')) return 'stale'
+		return 'error'
+	}
+	// Fixed keys and milliseconds only. A logging failure never blocks the control queue.
+	const logTiming = (fields: Record<string, unknown>) => {
+		try { console.log('[claimStopControl] timing ' + JSON.stringify(fields)) } catch { /* ignored */ }
+	}
+	// Writes one reply line while the client is connected. replied=false means nothing was written.
+	const respond = (socket: net.Socket, reply: Record<string, unknown>, start: number, timing: Record<string, unknown>) => {
+		let replied = false
+		try {
+			if (!socket.destroyed) { socket.end(`${JSON.stringify(reply)}\n`); replied = true }
+		} catch { /* a dead socket gets no reply */ }
+		logTiming({ ...timing, replyAtMs: Math.round(performance.now() - start), replied })
+	}
+	// One hard deadline counted from the first byte. A late or stale result is discarded.
+	const settleBy = (work: Promise<Record<string, unknown>>, start: number, budgetMs: number, admittedEpoch: number) =>
+		new Promise<Record<string, unknown>>((resolve, reject) => {
+			let done = false
+			let timer: ReturnType<typeof setTimeout> | undefined
+			const settle = (finish: () => void) => {
+				if (done) return
+				done = true
+				if (timer !== undefined) clearTimeout(timer)
+				finish()
+			}
+			timer = setTimeout(() => settle(() => reject(new Error('CLAIM_OPS_READ_DEADLINE'))), Math.max(0, budgetMs - (performance.now() - start)))
+			work.then(
+				(value) => settle(() => {
+					// Checked again at success: the timer can be late even when the clock has passed the deadline.
+					const age = performance.now() - start
+					if (!Number.isFinite(age) || age < 0 || age >= budgetMs || admittedEpoch !== stopEpoch) reject(new Error('CLAIM_OPS_READ_STALE'))
+					else resolve(value)
+				}),
+				(error) => settle(() => reject(error))
+			)
+		})
+	// Read-only work runs beside the control queue, in one of MAX_CONCURRENT_READS slots.
+	const runRead = (command: StopControlCommand, start: number) => {
+		readSlots++
+		const work = Promise.resolve().then(() => handle(command, start))
+		const free = () => { readSlots-- }
+		work.then(free, free)
+		return settleBy(work, start, STATUS_DEADLINE_MS, stopEpoch)
+	}
 	let chain: Promise<unknown> = Promise.resolve()
 	let ready = false
 	const server = net.createServer((socket) => {
@@ -126,20 +183,53 @@ export function startStopControlServer(
 			let unhold: (() => void) | undefined
 			try {
 				command = parseStopControlRequest(raw.slice(0, end))
-				if (command.cmd === 'stop') unhold = holdStop()
+				if (command.cmd === 'stop') { stopEpoch++; unhold = holdStop() }
 			} catch (error) {
 				socket.end(JSON.stringify({ ok: false, error: String((error as Error)?.message ?? error).slice(0, 200) }) + '\n')
 				return
 			}
+			const validatedAt = performance.now()
+			const admitted = stopEpoch
+			const timing = { cmd: command.cmd, validateMs: Math.round(validatedAt - start) }
+			if (command.cmd === 'status') {
+				if (readSlots >= MAX_CONCURRENT_READS) {
+					respond(socket, { ok: false, error: 'CLAIM_OPS_STATUS_BUSY' }, start, { ...timing, outcome: 'busy' })
+					return
+				}
+				runRead(command, start).then(
+					(value) => respond(socket, { ok: true, ...value }, start, { ...timing, outcome: 'ok' }),
+					(error) => respond(socket, { ok: false, error: errorText(error) }, start, { ...timing, outcome: outcomeOf(error) })
+				)
+				return
+			}
 			chain = chain.then(async () => {
+				const dequeuedAt = performance.now()
 				let reply: Record<string, unknown>
+				let tail: (() => Promise<Record<string, unknown>>) | undefined
+				let failure: unknown
+				let failed = false
 				try {
-					reply = { ok: true, ...(await handle(command, start)) }
+					const result = await handle(command, start)
+					const deferred: unknown = Reflect.get(result, TAIL_KEY)
+					if (typeof deferred === 'function') tail = deferred as () => Promise<Record<string, unknown>>
+					reply = { ok: true, ...result }
 				} catch (e) {
-					reply = { ok: false, error: String((e as Error)?.message ?? e).slice(0, 200) }
+					failed = true
+					failure = e
+					reply = { ok: false, error: errorText(e) }
 				} finally { unhold?.() }
-				if (!socket.destroyed) socket.end(`${JSON.stringify(reply)}\n`)
-			})
+				const handled = { ...timing, queueMs: Math.round(dequeuedAt - validatedAt), handleMs: Math.round(performance.now() - dequeuedAt) }
+				if (!failed && tail) {
+					// Commit and audit are done and the queue is free. The signer wait runs outside it, still bounded from the first byte.
+					const tailStart = performance.now()
+					settleBy(Promise.resolve().then(tail), start, RELEASE_DEADLINE_MS, admitted).then(
+						(extra) => respond(socket, { ...reply, ...extra }, start, { ...handled, tailMs: Math.round(performance.now() - tailStart), outcome: 'ok' }),
+						(error) => respond(socket, { ok: false, error: errorText(error) }, start, { ...handled, outcome: outcomeOf(error) })
+					)
+					return
+				}
+				respond(socket, reply, start, { ...handled, outcome: failed ? outcomeOf(failure) : 'ok' })
+			}).catch(() => undefined)
 		})
 	})
 	server.on('error', (error) => { ready = false; onFailure(error) })
