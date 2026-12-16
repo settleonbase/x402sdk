@@ -8516,16 +8516,19 @@ export async function readCardPrivateStore(cardAddress: string): Promise<{ owner
 export async function bindFirstChargeStore(
   card: string,
   account: string,
-  store: { owner: string; version: number; address: Record<string, string> },
-  resolve: () => Promise<string>,
+  store: { owner: string; version: number; address: Record<string, string> } | null,
+  resolve: (owner: string) => Promise<string>,
+  savedId: string | null = null,
+  missing?: Error,
 ): Promise<string> {
   const client = new Client({ connectionString: DB_URL });
   let state: 'open' | 'committing' | 'committed' = 'open';
-  const storeJson = JSON.stringify(store);
+  let sentinelThrown = false;
+  const storeJson = store === null ? null : JSON.stringify(store);
   function reject(): never {
     throw new Error('first charge binding rejected');
   }
-  async function verify(): Promise<string> {
+  async function verify(): Promise<{ id: string; owner: string }> {
     const { rows } = await client.query<{
       id: string;
       card_address: string;
@@ -8534,12 +8537,18 @@ export async function bindFirstChargeStore(
       stripe_charges_enabled: boolean | null;
       stripe_details_submitted: boolean | null;
       stripe_terminal_location_id: string | null;
-      store_match: boolean | null;
+      private_match: boolean | null;
     }>(
       `SELECT id::text AS id, card_address, card_owner, stripe_account_id,
               stripe_charges_enabled, stripe_details_submitted,
               stripe_terminal_location_id,
-              (metadata_json -> 'privateStore') = $3::jsonb AS store_match
+              CASE
+                WHEN $3::jsonb IS NULL THEN
+                  (metadata_json IS NULL
+                    OR (jsonb_typeof(metadata_json) = 'object'
+                        AND NOT (metadata_json ? 'privateStore')))
+                ELSE (metadata_json -> 'privateStore') = $3::jsonb
+              END AS private_match
          FROM beamio_cards
         WHERE lower(card_address) = lower($1) OR stripe_account_id = $2
         FOR UPDATE NOWAIT`,
@@ -8547,25 +8556,24 @@ export async function bindFirstChargeStore(
     );
     const row = rows[0];
     if (rows.length !== 1 || !row) reject();
+    const owner = ethers.getAddress(row.card_owner);
+    if (owner === ethers.ZeroAddress) reject();
+    const locationOk =
+      savedId === null
+        ? row.stripe_terminal_location_id === null
+        : row.stripe_terminal_location_id === savedId;
     if (
-      row.stripe_terminal_location_id !== null ||
+      !locationOk ||
       ethers.getAddress(row.card_address) !== ethers.getAddress(card) ||
-      ethers.getAddress(row.card_owner) !== ethers.getAddress(store.owner) ||
       row.stripe_account_id !== account ||
       row.stripe_charges_enabled !== true ||
       row.stripe_details_submitted !== true ||
-      row.store_match !== true
+      row.private_match !== true ||
+      (store !== null && ethers.getAddress(store.owner) !== owner)
     ) {
       reject();
     }
-    const sessions = await client.query<{ status: unknown; fulfillment_status: unknown }>(
-      'SELECT status, fulfillment_status FROM beamio_stripe_card_sessions WHERE lower(card_address) = lower($1)',
-      [card],
-    );
-    for (const s of sessions.rows) {
-      if (s.status !== 'succeeded' || s.fulfillment_status !== 'fulfillment_succeeded') reject();
-    }
-    return row.id;
+    return { id: row.id, owner };
   }
   try {
     await client.connect();
@@ -8575,30 +8583,48 @@ export async function bindFirstChargeStore(
       [account],
     );
     if (lock.rows[0]?.locked !== true) reject();
-    const id = await verify();
-    const location = await resolve();
+    if (savedId !== null && (typeof savedId !== 'string' || savedId.length === 0)) reject();
+    const first = await verify();
+    let location: string;
+    try {
+      location = await resolve(first.owner);
+    } catch (err) {
+      if (missing !== undefined && err === missing) sentinelThrown = true;
+      throw err;
+    }
     if (typeof location !== 'string' || location.length === 0) reject();
-    if ((await verify()) !== id) reject();
-    const upd = await client.query<{ id: string }>(
-      `UPDATE beamio_cards
-          SET stripe_terminal_location_id = $1
-        WHERE id = $2 AND lower(card_address) = lower($3)
-          AND stripe_terminal_location_id IS NULL
-        RETURNING id::text AS id`,
-      [location, id, card],
-    );
-    if (upd.rowCount !== 1 || upd.rows[0]?.id !== id) reject();
+    if (savedId !== null && location !== savedId) reject();
+    const second = await verify();
+    if (second.id !== first.id || second.owner !== first.owner) reject();
+    if (savedId === null) {
+      const upd = await client.query<{ id: string }>(
+        `UPDATE beamio_cards
+            SET stripe_terminal_location_id = $1
+          WHERE id = $2 AND lower(card_address) = lower($3)
+            AND stripe_terminal_location_id IS NULL
+          RETURNING id::text AS id`,
+        [location, first.id, card],
+      );
+      if (upd.rowCount !== 1 || upd.rows[0]?.id !== first.id) reject();
+    }
     state = 'committing';
     await client.query('COMMIT');
     state = 'committed';
     const back = await client.query<{ loc: string | null }>(
       'SELECT stripe_terminal_location_id AS loc FROM beamio_cards WHERE id = $1',
-      [id],
+      [first.id],
     );
     if (back.rows.length !== 1 || back.rows[0]?.loc !== location) reject();
     return location;
   } catch {
-    if (state === 'open') await client.query('ROLLBACK').catch(() => undefined);
+    let rolledBack = false;
+    if (state === 'open') {
+      rolledBack = await client.query('ROLLBACK').then(
+        () => true,
+        () => false,
+      );
+    }
+    if (sentinelThrown && rolledBack && missing !== undefined) throw missing;
     throw new Error(
       state === 'committing'
         ? 'first charge binding outcome unknown'
