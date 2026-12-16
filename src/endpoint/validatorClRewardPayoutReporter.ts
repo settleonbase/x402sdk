@@ -6637,7 +6637,7 @@ async function scanLineStep(
 				return s
 			}
 			return kind === 'historical' ? { ...s, historicalCursor: plan.historicalCursor } : { ...s, realtimeCursor: plan.realtimeCursor }
-		}, 'scanLineStep')
+		})
 		if (ticket.refused) {
 			// Report the paid-range jump interval, not the following read window; the latter was never started.
 			return noteScanDiscarded(kind, cursorBefore + 1, cursorAfter, ticket.refused, true)
