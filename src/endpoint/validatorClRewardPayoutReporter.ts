@@ -6802,7 +6802,7 @@ function flushHasImmediateWork(): boolean {
 	if (!paymentLaneOpen(state) || signerFaultPauseNow()) return false
 	if (signableKeySet(state).size > 0 || state.settleIntents.some((intent) => intent.status !== 'review_hold' && OPEN_INTENT_STATUSES.has(intent.status))) return true
 	if (poolLaneQueue.size > 0 || projectLaneQueue.size > 0 || clPool.depth() > 0 || withdrawWaiters.length > 0) return true
-	return (withdrawSidecarRef?.unfinishedStatusCount('OPEN') ?? 0) + (withdrawSidecarRef?.unfinishedStatusCount('CONFIRMED') ?? 0) > 0
+	return withdrawSidecarRef?.someUnfinishedStatus((record) => record.status === 'OPEN' || record.status === 'CONFIRMED') === true
 }
 
 function scheduleWorker(kind: WorkerKind): void {

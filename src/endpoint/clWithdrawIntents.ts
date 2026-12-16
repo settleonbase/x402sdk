@@ -436,6 +436,19 @@ export class WithdrawIntentSidecar {
 		return this.unfinishedStatusCounts.get(status) ?? 0
 	}
 
+	/**
+	 * True when test returns true for the status of some unfinished record. The test sees only the status. The method walks the
+	 * status counts (one key per status that has unfinished records; zero counts are never stored) and never reads the records,
+	 * copies or computes a keccak.
+	 * With a test that looks only at status, it gives the same answer as unfinished().some(test).
+	 */
+	someUnfinishedStatus(test: (record: { status: WithdrawIntentStatus }) => boolean): boolean {
+		for (const status of this.unfinishedStatusCounts.keys()) {
+			if (test({ status })) return true
+		}
+		return false
+	}
+
 	/** Records whose latest status is CLOSED: the compaction candidates (compact). */
 	closedCount(): number {
 		return this.records.size - this.openKeys.size
