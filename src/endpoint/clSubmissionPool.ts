@@ -784,7 +784,14 @@ export class ClSubmissionPool<T> {
 	}
 
 	private refreshCurrentPressure(nowMs: number): void {
-		this.refreshPressure(this.depth(), nowMs)
+		this.refreshPressure(this.pressureWatermark(), nowMs)
+	}
+
+	/** Slots that carry source rows or hold a lease. Key-only history slots are excluded; each slot counts once. */
+	private pressureWatermark(): number {
+		let count = 0
+		for (const slot of this.slots.values()) if (slot.rowKeys.length > 0 || slot.leaseId !== null) count++
+		return count
 	}
 
 	private refreshPressure(depth: number, nowMs: number): void {

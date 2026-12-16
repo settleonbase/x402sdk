@@ -47,7 +47,7 @@ export type ClLaneReadinessRead = { kind: 'ready'; readiness: ClLaneReadiness } 
 
 /** The fields the protocol draft's readiness answer carries. Any other field, missing or extra, is a malformed answer. */
 const READINESS_REQUIRED = ['epoch', 'fullyReady', 'wallets', 'withdrawMaxItems', 'withdrawReady']
-const READINESS_OPTIONAL = ['cluster', 'expansion', 'reasons']
+const READINESS_OPTIONAL = ['cluster', 'expansion', 'reasons', 'replenish']
 const WALLET_FIELDS = 'address,balance,roles'
 const ROLE_FIELDS = 'admin,redeemAdmin'
 

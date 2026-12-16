@@ -167,7 +167,18 @@ test('five hundred and one pauses', () => {
 test('four hundred stays paused', () => {
 	const pool = new ClSubmissionPool<string>()
 	const keys: SubmissionKey[] = []
-	for (let i = 0; i < 501; i++) keys.push(outstanding(pool, 'settlement', `k-${i}`))
+	for (let i = 0; i < 501; i++) {
+		enqueue(pool, 'settlement', `k-${i}`)
+		keys.push(key('settlement', `k-${i}`))
+	}
+	assert.equal(pool.pauseState().paused, true, 'the 501 row-carrying offers have paused intake before any reduction')
+	const round = pool.beginRound()
+	for (const k of keys.slice(0, 101)) {
+		const lease = pool.pumpOne(round)!
+		pool.bind(lease, k)
+		pool.markPostLeaving(lease)
+		pool.finish(lease, 'accepted', 1)
+	}
 	for (const k of keys.slice(0, 101)) assert.equal(pool.observeTerminal(k, 1), true)
 	assert.equal(pool.depth(), 400)
 	assert.equal(pool.pauseState().paused, true)
@@ -176,7 +187,18 @@ test('four hundred stays paused', () => {
 test('three hundred and ninety nine resumes', () => {
 	const pool = new ClSubmissionPool<string>()
 	const keys: SubmissionKey[] = []
-	for (let i = 0; i < 501; i++) keys.push(outstanding(pool, 'settlement', `k-${i}`))
+	for (let i = 0; i < 501; i++) {
+		enqueue(pool, 'settlement', `k-${i}`)
+		keys.push(key('settlement', `k-${i}`))
+	}
+	assert.equal(pool.pauseState().paused, true, 'the 501 row-carrying offers are paused before the reduction, so the recovery below is real')
+	const round = pool.beginRound()
+	for (const k of keys.slice(0, 102)) {
+		const lease = pool.pumpOne(round)!
+		pool.bind(lease, k)
+		pool.markPostLeaving(lease)
+		pool.finish(lease, 'accepted', 1)
+	}
 	for (const k of keys.slice(0, 102)) assert.equal(pool.observeTerminal(k, 1), true)
 	assert.equal(pool.depth(), 399)
 	assert.equal(pool.pauseState().paused, false)
@@ -185,7 +207,10 @@ test('three hundred and ninety nine resumes', () => {
 test('queue pause alerts at entry ten minutes and recovery', () => {
 	const pool = new ClSubmissionPool<string>()
 	const keys: SubmissionKey[] = []
-	for (let i = 0; i < 501; i++) keys.push(outstanding(pool, 'settlement', `k-${i}`))
+	for (let i = 0; i < 501; i++) {
+		enqueue(pool, 'settlement', `k-${i}`)
+		keys.push(key('settlement', `k-${i}`))
+	}
 	assert.deepEqual(pool.takeNotices(), ['paused'])
 	pool.tick(599_999)
 	assert.deepEqual(pool.takeNotices(), [])
@@ -195,6 +220,13 @@ test('queue pause alerts at entry ten minutes and recovery', () => {
 	assert.deepEqual(pool.takeNotices(), [])
 	pool.tick(1_200_000)
 	assert.deepEqual(pool.takeNotices(), ['still_paused'])
+	const round = pool.beginRound()
+	for (const k of keys.slice(0, 102)) {
+		const lease = pool.pumpOne(round)!
+		pool.bind(lease, k)
+		pool.markPostLeaving(lease)
+		pool.finish(lease, 'accepted', 1_200_001)
+	}
 	for (const k of keys.slice(0, 102)) assert.equal(pool.observeTerminal(k, 1_200_001), true)
 	assert.deepEqual(pool.takeNotices(), ['resumed'])
 })
@@ -341,17 +373,38 @@ test('pressure uses the projected offer count', () => {
 	const extraId = pool.enqueue(draft('withdraw', 'two-rows', ['row-399-a', 'row-399-b']), 0)
 	assert.notEqual(extraId, null)
 	assert.equal(pool.depth(), 501)
+	assert.equal(pool.pauseState().paused, false, 'key-only history slots are not counted, so 400 row-carrying slots do not pause')
 	for (const k of tracked) assert.equal(pool.observeTerminal(k, 1), true)
 	assert.equal(pool.depth(), 400)
-	assert.equal(pool.pauseState().paused, true)
+	assert.equal(pool.pauseState().paused, false, 'with no key-only slots left, 400 row-carrying slots do not pause')
+
+	for (let i = 400; i < 500; i++) enqueue(pool, 'withdraw', `row-${i}`)
+	assert.equal(pool.depth(), 500)
+	assert.equal(pool.pauseState().paused, false, '500 row-carrying slots do not pause')
+	enqueue(pool, 'withdraw', 'row-500')
+	assert.equal(pool.depth(), 501)
+	assert.equal(pool.pauseState().paused, true, '501 row-carrying slots pause intake')
 
 	const snapshot = pool.snapshotUnbound()
 	const entries = snapshot.entries
+	assert.equal(entries.length, 501)
 	const plan: SubmissionDraft<string>[] = []
-	plan.push({ lane: 'withdraw', route: 'route-1', rowKeys: [...entries[0]!.draft.rowKeys, ...entries[1]!.draft.rowKeys], data: 'projected-pair' })
-	for (const entry of entries.slice(2)) plan.push(entry.draft)
-	assert.equal(plan.length, 399)
+	for (let i = 0; i < 202; i += 2) {
+		plan.push({ lane: 'withdraw', route: 'route-1', rowKeys: [...entries[i]!.draft.rowKeys, ...entries[i + 1]!.draft.rowKeys], data: `projected-pair-${i}` })
+	}
+	for (const entry of entries.slice(202)) plan.push(entry.draft)
+	assert.equal(plan.length, 400)
 	assert.equal(pool.replaceUnbound(snapshot, plan, 2), true)
+	assert.equal(pool.depth(), 400)
+	assert.equal(pool.pauseState().paused, true, 'the projected 400 offers stay paused: resuming needs a count below 400')
+
+	const second = pool.snapshotUnbound()
+	const plan2: SubmissionDraft<string>[] = [{
+		lane: 'withdraw', route: 'route-1', rowKeys: [...second.entries[0]!.draft.rowKeys, ...second.entries[1]!.draft.rowKeys], data: 'projected-pair-final'
+	}]
+	for (const entry of second.entries.slice(2)) plan2.push(entry.draft)
+	assert.equal(plan2.length, 399)
+	assert.equal(pool.replaceUnbound(second, plan2, 2), true)
 	assert.equal(pool.depth(), 399)
 	assert.equal(pool.pauseState().paused, false, 'the atomic plan is evaluated at its projected offer count')
 	assert.deepEqual(pool.takeNotices(), ['paused', 'resumed'])
@@ -640,7 +693,8 @@ test('a paused projection to four hundred stays paused and three hundred ninety 
 
 test('missed pressure-alert periods do not generate a catch-up burst', () => {
 	const pool = new ClSubmissionPool<string>()
-	for (let i = 0; i < 501; i++) outstanding(pool, 'settlement', `alert-${i}`)
+	for (let i = 0; i < 501; i++) enqueue(pool, 'settlement', `alert-${i}`)
+	assert.equal(pool.pauseState().paused, true, 'the 501 row-carrying offers have paused intake')
 	pool.takeNotices()
 	pool.tick(3_600_000)
 	assert.deepEqual(pool.takeNotices(), ['still_paused'])
