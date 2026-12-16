@@ -562,7 +562,6 @@ import {
 	decideWithdrawBinding,
 	WithdrawIntentSidecar,
 	withdrawIntentsPath,
-	withdrawUnfinishedRows,
 	type WithdrawIntentRecord,
 } from './clWithdrawIntents'
 import {
@@ -714,21 +713,21 @@ function withdrawIntentSidecarRaw(): WithdrawIntentSidecar {
 	return sidecar
 }
 
+const NO_UNFINISHED_KEYS: ReadonlySet<string> = new Set()
+
 /**
- * Rows of withdraw intents that are not closed (OPEN, CONFIRMED or HELD). They replace the receipted-row map of the earlier design. They
- * count in Q, keep their blocks above the watermark and never join a lane. An unusable sidecar answers none (its lanes stay closed).
+ * Event keys of withdraw intents that are not closed (OPEN, CONFIRMED or HELD). They count in Q, keep their blocks above the watermark and
+ * never join a lane. An unusable sidecar still answers the keys it holds in memory: after a failed compaction that index matches the renamed
+ * file, so the watermark keeps those blocks. A sidecar that cannot be read answers none. The result is a snapshot, not to be changed.
  */
-function withdrawUnfinishedRowsNow(): Array<{ eventKey: string; block: number; idx: number; amountWei: bigint; to: string }> {
+function withdrawUnfinishedKeySet(): ReadonlySet<string> {
 	let sidecar: WithdrawIntentSidecar
 	try {
 		sidecar = withdrawIntentSidecarRaw()
 	} catch {
-		return []
+		return NO_UNFINISHED_KEYS
 	}
-	// An unusable sidecar still answers the unfinished rows it holds in memory: after a failed compaction that index matches the renamed
-	// file, so the watermark keeps those blocks. A sidecar that failed to load holds no rows and answers none.
-	// the unfinished index, so a CLOSED record is never copied.
-	return withdrawUnfinishedRows(sidecar.unfinished())
+	return sidecar.unfinishedEventKeys()
 }
 
 /**
@@ -783,19 +782,14 @@ function withdrawUnfinishedBlocksNow(): number[] {
 	return sidecar.unfinishedBlocks()
 }
 
-function withdrawUnfinishedKeySet(): Set<string> {
-	return new Set(withdrawUnfinishedRowsNow().map((row) => row.eventKey))
-}
-
 /**
  * The event keys of the unfinished withdraw intents, read synchronously from the bound sidecar. null when the sidecar is unbound or
  * unusable, so every caller that gets null writes nothing and signs nothing (fail closed).
  */
-function unfinishedWithdrawKeysOrNull(): Set<string> | null {
+function unfinishedWithdrawKeysOrNull(): ReadonlySet<string> | null {
 	const cached = withdrawIntentCache
 	if (!cached?.bound || cached.sidecar.unavailable) return null
-	const { sidecar } = cached
-	return new Set(withdrawUnfinishedRows(sidecar.unfinished()).map((row) => row.eventKey))
+	return cached.sidecar.unfinishedEventKeys()
 }
 
 /**
@@ -803,7 +797,7 @@ function unfinishedWithdrawKeysOrNull(): Set<string> | null {
  * from the cached sidecar when it is bound and usable. It throws otherwise, so a settle path that calls it writes nothing: a sidecar it cannot
  * read is never an empty set (fail closed). Synchronous, so it may run inside a state mutation and see the latest intents.
  */
-function unfinishedWithdrawKeysBoundOrThrow(): Set<string> {
+function unfinishedWithdrawKeysBoundOrThrow(): ReadonlySet<string> {
 	const keys = unfinishedWithdrawKeysOrNull()
 	if (keys === null) throw new Error('withdraw_intent_sidecar_not_bound: settle path paused')
 	return keys
@@ -813,7 +807,7 @@ function unfinishedWithdrawKeysBoundOrThrow(): Set<string> {
  * Binds the intent sidecar (once per file) before a settle path writes a bound row. null when it is unusable or unbound: the caller
  * leaves the row where it is and writes nothing.
  */
-async function unfinishedWithdrawKeysForSettle(): Promise<Set<string> | null> {
+async function unfinishedWithdrawKeysForSettle(): Promise<ReadonlySet<string> | null> {
 	if (!(await bindWithdrawIntentSidecar())) return null
 	return unfinishedWithdrawKeysBoundOrThrow()
 }
@@ -1113,7 +1107,7 @@ export function countPayQueue(state: DualCursorState = peekLatestState()): numbe
 	for (const row of poolLaneQueue.values()) units.add(row.eventKey.toLowerCase())
 	for (const row of projectLaneQueue.values()) units.add(row.eventKey.toLowerCase())
 	// A row of an unfinished withdraw intent is still an unpaid lane row (unpaidLaneBlocks), so it counts in Q as well.
-	for (const row of withdrawUnfinishedRowsNow()) units.add(row.eventKey)
+	for (const key of withdrawUnfinishedKeySet()) units.add(key)
 	const sidecar = (() => {
 		try {
 			return sidecarForState()
@@ -1675,7 +1669,7 @@ async function flushLaneQueuesPass(
 	if (sidecar && !settlementLeaseActive) reconcileWithdrawPool(sidecar)
 	if (sidecar) await settleWithdrawHolds(withdrawEngineFor(sidecar, { isCurrent, signal }))
 	if (!paymentLaneOpen(peekLatestState())) return
-	const offerPending = sidecar !== null && sidecar.unfinished().some((r) => r.status === 'OPEN')
+	const offerPending = sidecar !== null && sidecar.unfinishedStatusCount('OPEN') > 0
 	if (batchesLeft < 1 || (!poolLaneQueue.size && !projectLaneQueue.size && !offerPending)) return
 	// A key that became blocked (held, pending, exception or intent) is dropped whatever the readiness says: its home is durable.
 	const blockedNow = laneBlockedKeySet(peekLatestState())
@@ -4129,7 +4123,7 @@ async function collectPayoutEntriesForBlock(
 	absorbGuardianChanges()
 	const chainPass: ChainReadPass = new Map()
 	// the unfinished withdraw intents, read once per block when the first bound row needs them (undefined: not read yet).
-	let owned: Set<string> | null | undefined
+	let owned: ReadonlySet<string> | null | undefined
 	for (const w of block.withdrawals ?? []) {
 		if (String(w.address ?? '').toLowerCase() !== proxyLower) continue
 		const amountWei = BigInt(String(w.amount ?? '0')) * 1_000_000_000n
@@ -4653,7 +4647,7 @@ async function promoteUnresolved(readContract: ethers.Contract, provider: ethers
 	const signerSkipped: string[] = []
 	const laneDeferred = new Set<string>()
 	// the unfinished withdraw intents, read once per pass when the first bound row needs them (undefined: not read yet).
-	let ownedW: Set<string> | null | undefined
+	let ownedW: ReadonlySet<string> | null | undefined
 	for (const key of sidecar.keys()) {
 		const loc = sidecar.locator(key)
 		if (!loc || !Number.isSafeInteger(loc.validatorIndex) || loc.validatorIndex < 0) continue
@@ -5588,12 +5582,19 @@ async function recoverOpenIntents(): Promise<boolean> {
 	const batch = selectCursorBatch(open, openIntentRecoveryCursor, OPEN_INTENT_RECOVERY_BATCH_SIZE)
 	openIntentRecoveryCursor = batch.nextCursor
 	const startedAt = Date.now()
+	// The frozen set of this batch. A new holds object is written whenever the holds change (withHolds, vdrDualCursor.ts), so the set is
+	// reused while the object is the same one, and rebuilt when it is not. Each callback reads the latest state, so a later intent sees a
+	// frozen list that an earlier intent of the batch changed.
+	let frozenMemo: { holds: unknown; frozen: ReadonlySet<string> } | null = null
 	await runWithConcurrency(batch.items, OPEN_INTENT_RECOVERY_CONCURRENCY, async (snapshot) => {
 		const latest = peekLatestState()
 		const intent = latest.settleIntents.find((item) => item.idempotencyKey === snapshot.idempotencyKey)
 		if (!intent || !OPEN_INTENT_STATUSES.has(intent.status) || !paymentLaneOpen(latest)) return
 		if (intent.status === 'review_hold') return
-		if (explicitHoldSets(latest).frozen && intent.eventKeys.some((key) => explicitHoldSets(latest).frozen.has(key.toLowerCase()))) return
+		const holds = latest.metrics?.explicitHolds
+		if (frozenMemo === null || frozenMemo.holds !== holds) frozenMemo = { holds, frozen: explicitHoldSets(latest).frozen }
+		const frozen = frozenMemo.frozen
+		if (intent.eventKeys.some((key) => frozen.has(key.toLowerCase()))) return
 		if (!intent.clJob) return
 		await recoverAutonomousPayment(intent)
 	})
@@ -5719,7 +5720,7 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract, pa
 	const laneBlocked = laneBlockedKeySet(peekLatestState())
 	const commitBlocked = commitBlockedKeySet(peekLatestState())
 	// the unfinished withdraw intents, read once per pass when the first bound row needs them (undefined: not read yet).
-	let owned: Set<string> | null | undefined
+	let owned: ReadonlySet<string> | null | undefined
 	const nowMs = Date.now()
 	// A row with no stored amount or validator index (a legacy overcap row) is listed and stays listed: it is never judged or paid.
 	for (const row of rows) {
@@ -5957,8 +5958,10 @@ async function flushPendingBatches(
 	)
 
 	alertRowsAboveSingleLimit(recorded)
+	// The signable set is read once, by the first planned batch that is mapped. The mapping below writes no state, so it holds for the pass.
+	let signable: Set<string> | undefined
 	const work = (batchBudget > 0 ? flushPlan.batches : []).flatMap((batchJson) => {
-		const live = signableKeySet(peekLatestState())
+		const live = (signable ??= signableKeySet(peekLatestState()))
 		const batch = batchJson.flatMap((row) => {
 			const entry = entryFromJson(row)
 			return entry && live.has(entry.eventKey) && (!issueAllowSet || issueAllowSet.has(entry.eventKey.toLowerCase())) ? [entry] : []
@@ -6799,7 +6802,7 @@ function flushHasImmediateWork(): boolean {
 	if (!paymentLaneOpen(state) || signerFaultPauseNow()) return false
 	if (signableKeySet(state).size > 0 || state.settleIntents.some((intent) => intent.status !== 'review_hold' && OPEN_INTENT_STATUSES.has(intent.status))) return true
 	if (poolLaneQueue.size > 0 || projectLaneQueue.size > 0 || clPool.depth() > 0 || withdrawWaiters.length > 0) return true
-	return withdrawSidecarRef?.unfinished().some((record) => record.status === 'OPEN' || record.status === 'CONFIRMED') === true
+	return (withdrawSidecarRef?.unfinishedStatusCount('OPEN') ?? 0) + (withdrawSidecarRef?.unfinishedStatusCount('CONFIRMED') ?? 0) > 0
 }
 
 function scheduleWorker(kind: WorkerKind): void {

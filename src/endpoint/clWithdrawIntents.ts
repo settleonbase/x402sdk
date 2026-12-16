@@ -188,6 +188,15 @@ export function withdrawUnfinishedRows(records: readonly WithdrawIntentRecord[])
 	return out
 }
 
+/** One unfinished record in the sidecar's index: its rows (the same array as the record's), its status and its row event keys. */
+type UnfinishedEntry = { rows: WithdrawIntentRecord['rows']; status: WithdrawIntentStatus; eventKeys: string[] }
+
+function bumpCount<K>(counts: Map<K, number>, key: K, delta: 1 | -1): void {
+	const next = (counts.get(key) ?? 0) + delta
+	if (next > 0) counts.set(key, next)
+	else counts.delete(key)
+}
+
 export class WithdrawIntentSidecar {
 	private records = new Map<string, WithdrawIntentRecord>()
 	// Per-ledger (chain, contract). A batch key can change while the source event stays the same.
@@ -219,6 +228,12 @@ export class WithdrawIntentSidecar {
 	 * through it, so a pass copies the unfinished records and never every record.
 	 */
 	private openKeys = new Set<string>()
+	// The unfinished index, kept in step with openKeys: per unfinished key its rows (by reference), status and event keys. The event keys
+	// are computed once, when the record enters the unfinished set. The counts give the event key set and the records per status.
+	private unfinishedEntries = new Map<string, UnfinishedEntry>()
+	private unfinishedEventCounts = new Map<string, number>()
+	private unfinishedStatusCounts = new Map<WithdrawIntentStatus, number>()
+	private unfinishedEventKeySnapshot: ReadonlySet<string> | null = null
 	private headerId: string | null = null
 	private bytes = 0
 	private fileStamp?: string
@@ -304,13 +319,51 @@ export class WithdrawIntentSidecar {
 		this.loadFailure = reason
 		this.records.clear()
 		this.openKeys.clear()
+		this.unfinishedEntries.clear()
+		this.unfinishedEventCounts.clear()
+		this.unfinishedStatusCounts.clear()
+		this.unfinishedEventKeySnapshot = null
 		return this
 	}
 
-	/** Keeps the unfinished index in step with the latest record of a key. */
+	/**
+	 * Keeps the unfinished index in step with the latest record of a key. A record that stays unfinished keeps its event keys while its rows
+	 * are the same array, so a status change computes no keccak again.
+	 */
 	private track(record: WithdrawIntentRecord): void {
-		if (record.status === 'CLOSED') this.openKeys.delete(record.key)
-		else this.openKeys.add(record.key)
+		const prior = this.unfinishedEntries.get(record.key)
+		if (prior) {
+			this.unfinishedEntries.delete(record.key)
+			this.countEntry(prior, -1)
+		}
+		if (record.status === 'CLOSED') {
+			this.openKeys.delete(record.key)
+			return
+		}
+		this.openKeys.add(record.key)
+		const eventKeys = prior && prior.rows === record.rows
+			? prior.eventKeys
+			: record.rows.map((row) => withdrawalEventKey(row.block, row.idx).toLowerCase())
+		const entry: UnfinishedEntry = { rows: record.rows, status: record.status, eventKeys }
+		this.unfinishedEntries.set(record.key, entry)
+		this.countEntry(entry, 1)
+	}
+
+	private countEntry(entry: UnfinishedEntry, delta: 1 | -1): void {
+		for (const eventKey of entry.eventKeys) bumpCount(this.unfinishedEventCounts, eventKey, delta)
+		bumpCount(this.unfinishedStatusCounts, entry.status, delta)
+		this.unfinishedEventKeySnapshot = null
+	}
+
+	/** Rebuilds the counts from the entries kept for the unfinished keys (no keccak). Used after compact reassigns openKeys. */
+	private reindexUnfinished(): void {
+		this.unfinishedEventCounts.clear()
+		this.unfinishedStatusCounts.clear()
+		this.unfinishedEventKeySnapshot = null
+		for (const [key, entry] of this.unfinishedEntries) {
+			if (!this.openKeys.has(key)) this.unfinishedEntries.delete(key)
+			else this.countEntry(entry, 1)
+		}
 	}
 
 	get unavailable(): string | null {
@@ -365,6 +418,22 @@ export class WithdrawIntentSidecar {
 			for (const row of record.rows) out.push(row.block)
 		}
 		return out
+	}
+
+	/**
+	 * The event keys of the unfinished records (OPEN, CONFIRMED or HELD), as a snapshot. It is the same set as
+	 * new Set(withdrawUnfinishedRows(unfinished()).map((row) => row.eventKey)) in every state. The snapshot is never changed after it is
+	 * returned: a change of the sidecar makes the next read a new set, and an unchanged sidecar returns the same object. Nothing is copied
+	 * from the records and no keccak is computed by a read.
+	 */
+	unfinishedEventKeys(): ReadonlySet<string> {
+		if (this.unfinishedEventKeySnapshot === null) this.unfinishedEventKeySnapshot = new Set(this.unfinishedEventCounts.keys())
+		return this.unfinishedEventKeySnapshot
+	}
+
+	/** The number of unfinished records with this status. Equal to unfinished().filter((r) => r.status === status).length. */
+	unfinishedStatusCount(status: WithdrawIntentStatus): number {
+		return this.unfinishedStatusCounts.get(status) ?? 0
 	}
 
 	/** Records whose latest status is CLOSED: the compaction candidates (compact). */
@@ -453,6 +522,7 @@ export class WithdrawIntentSidecar {
 		for (const record of kept) if (!this.claimRows(record)) throw new Error('WITHDRAW_CONFLICT_AFTER_COMPACT')
 		this.records = new Map(kept.map((record) => [record.key, record]))
 		this.openKeys = new Set(kept.filter((record) => record.status !== 'CLOSED').map((record) => record.key))
+		this.reindexUnfinished()
 		this.bytes = body.length
 		return dropped
 	}
