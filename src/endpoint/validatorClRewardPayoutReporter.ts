@@ -772,6 +772,17 @@ function noteSidecarStopped(state: DualCursorState): void {
 	)
 }
 
+/** The blocks of the unfinished withdraw rows, in the order withdrawUnfinishedRowsNow gives them. An unusable read answers none, as there. */
+function withdrawUnfinishedBlocksNow(): number[] {
+	let sidecar: WithdrawIntentSidecar
+	try {
+		sidecar = withdrawIntentSidecarRaw()
+	} catch {
+		return []
+	}
+	return sidecar.unfinishedBlocks()
+}
+
 function withdrawUnfinishedKeySet(): Set<string> {
 	return new Set(withdrawUnfinishedRowsNow().map((row) => row.eventKey))
 }
@@ -995,7 +1006,7 @@ async function rejudgeLaneRows(readContract: ethers.Contract, pass: ChainReadPas
 				scanLine: row.scanLine,
 			}))
 		return { ...s, pending: [...s.pending, ...add] }
-	})
+	}, 'rejudgeLaneRows')
 	for (const { row } of movable) {
 		poolLaneQueue.delete(row.eventKey.toLowerCase())
 		projectLaneQueue.delete(row.eventKey.toLowerCase())
@@ -1021,7 +1032,7 @@ function unpaidLaneBlocks(): number[] {
 	const blocks: number[] = []
 	for (const row of poolLaneQueue.values()) blocks.push(row.blockNumber)
 	for (const row of projectLaneQueue.values()) blocks.push(row.blockNumber)
-	for (const row of withdrawUnfinishedRowsNow()) blocks.push(row.block)
+	for (const block of withdrawUnfinishedBlocksNow()) blocks.push(block)
 	return blocks
 }
 
@@ -1129,7 +1140,7 @@ export function countPayQueue(state: DualCursorState = peekLatestState()): numbe
 async function recordLaneHolds(eventKeys: readonly string[]): Promise<void> {
 	const keys = [...new Set(eventKeys.map((k) => k.toLowerCase()).filter((k) => /^0x[0-9a-f]{64}$/.test(k)))]
 	if (!keys.length) return
-	await mutateState((s) => holdEventKeys(s, keys))
+	await mutateState((s) => holdEventKeys(s, keys), 'recordLaneHolds')
 }
 
 /**
@@ -1155,7 +1166,7 @@ async function writeWithdrawHolds(keys: readonly string[]): Promise<void> {
 async function releaseWithdrawRows(rows: readonly WithdrawBatchRow[]): Promise<void> {
 	if (!rows.length) throw new Error('WITHDRAW_RETURN_ROWS_EMPTY')
 	const cut = Math.min(...rows.map((row) => row.block)) - 1
-	await mutateState((state) => rollbackScanToV3(state, cut))
+	await mutateState((state) => rollbackScanToV3(state, cut), 'releaseWithdrawRows')
 	scanInvalidations++
 	for (const key of withdrawEventKeysOf(rows)) withdrawMemo.returnedSkip.add(key)
 }
@@ -1493,7 +1504,7 @@ async function bindWithdrawIntentSidecar(): Promise<WithdrawIntentSidecar | null
 		const id = sidecar.header
 		if (id === null) return null
 		if (decision.verdict !== 'ok') {
-			await mutateState((s) => ({ ...s, metrics: { ...s.metrics, laneIntentSidecarId: id } }))
+			await mutateState((s) => ({ ...s, metrics: { ...s.metrics, laneIntentSidecarId: id } }), 'bindWithdrawIntentSidecar')
 		}
 	} catch (e) {
 		logger(Colors.red(`[validatorClRewardPayout] ALERT withdraw_intent_binding_failed: ${(e as Error).message}; lane payments stay closed`))
@@ -3333,11 +3344,31 @@ export function peekLatestState(): DualCursorState {
 	return latestStateSync()
 }
 
-/** Run one job after every earlier job has settled; a rejected job does not block the queue. */
+/** Jobs enqueued and not yet started. Incremented on enqueue, decremented when a job starts (the slow-commit log reads it). */
+let queuedStateJobs = 0
+/**
+ * Run one job after every earlier job has settled; a rejected job does not block the queue. Each job first yields one macrotask,
+ * so timers and socket callbacks run between queued writes. Jobs still run strictly in enqueue order.
+ */
 function enqueueStateJob<T>(job: () => T): Promise<T> {
-	const run = stateQueue.then(job)
+	queuedStateJobs += 1
+	const run = stateQueue
+		.then(() => new Promise<void>((resolve) => setImmediate(resolve)))
+		.then(() => {
+			queuedStateJobs -= 1
+			return job()
+		})
 	stateQueue = run.catch(() => undefined)
 	return run
+}
+
+/** One line for a slow state commit (1000 ms or more): fixed labels and numbers only. A logging failure never blocks the commit. */
+function logSlowStateCommit(label: string, startedAt: number, blocksMs: number, foldMs: number, writeMs: number, changed: boolean): void {
+	const totalMs = Math.round(performance.now() - startedAt)
+	if (totalMs < 1000) return
+	try {
+		logger(`[validatorClRewardPayout] slow state commit label=${label} totalMs=${totalMs} blocksMs=${blocksMs} foldMs=${foldMs} writeMs=${writeMs} queued=${queuedStateJobs} changed=${changed}`)
+	} catch { /* ignored */ }
 }
 
 /**
@@ -3346,8 +3377,8 @@ function enqueueStateJob<T>(job: () => T): Promise<T> {
  * Returning the same object means "no change" and skips the write. Callers do RPC / sign / broadcast
  * outside and merge the result here, so no state is held across an await.
  */
-export function mutateState(fn: (latest: DualCursorState) => DualCursorState): Promise<DualCursorState> {
-	return commitStateMutation(fn)
+export function mutateState(fn: (latest: DualCursorState) => DualCursorState, label?: string): Promise<DualCursorState> {
+	return commitStateMutation(fn, undefined, label)
 }
 
 /**
@@ -3447,8 +3478,12 @@ function checkRelease(release: ReleaseTiming): void {
 	if (!releaseAllowed(release)) throw new Error('CLAIM_OPS_RELEASE_REFUSED_RESIDENT_NOT_READY')
 }
 
-function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, release?: ReleaseTiming): Promise<DualCursorState> {
+function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, release?: ReleaseTiming, label = 'unlabelled'): Promise<DualCursorState> {
 	return enqueueStateJob(() => {
+		const commitStart = performance.now()
+		let blocksMs = 0
+		let foldMs = 0
+		let writeMs = 0
 		if (release) {
 			release.stages.writerMs = Math.round(performance.now() - release.receivedAt) - release.stages.queueMs
 			checkRelease(release)
@@ -3514,7 +3549,12 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, r
 					release.stages.compareMs = Math.round(performance.now() - started)
 					checkRelease(release)
 				}
-				next = foldStateV3(next, unpaidLaneBlocks())
+				const blocksStart = performance.now()
+				const laneBlocks = unpaidLaneBlocks()
+				const foldStart = performance.now()
+				blocksMs = Math.round(foldStart - blocksStart)
+				next = foldStateV3(next, laneBlocks)
+				foldMs = Math.round(performance.now() - foldStart)
 				if (release) {
 					release.stages.foldMs = Math.round(performance.now() - started) - release.stages.compareMs
 					checkRelease(release)
@@ -3525,7 +3565,10 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, r
 					if (proofRowsToPersist.length > 0) next = { ...next, settleIntents: [...next.settleIntents, ...proofRowsToPersist] }
 				}
 			}
-			if (next === base) return base
+			if (next === base) {
+				logSlowStateCommit(label, commitStart, blocksMs, foldMs, 0, false)
+				return base
+			}
 			assertHoldsNotShrunk(base, next)
 			if (release) {
 				const stats = release.stages
@@ -3547,6 +3590,7 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, r
 			// projection that remains OPEN while an ordinary cursor/queue write is
 			// in progress could otherwise authorize a background send across a
 			// failed or interrupted commit.
+			const writeStart = performance.now()
 			const projectionWrite = projection !== null
 			if (projectionWrite) {
 				projectionTransitionStarted = true
@@ -3616,9 +3660,11 @@ function commitStateMutation(fn: (latest: DualCursorState) => DualCursorState, r
 					throw error
 				}
 			}
+			writeMs = Math.round(performance.now() - writeStart)
 			stateCache = { file, state: committed }
 			reporterCacheVersion += 1
 			reporterCacheHasDurableWriteProof = true
+			logSlowStateCommit(label, commitStart, blocksMs, foldMs, writeMs, true)
 			return committed
 		} catch (error) {
 			primaryError = error
@@ -3682,7 +3728,7 @@ async function mutatePaymentState(
 		if (requirePreparedDispatch && !stillPreparedForDispatch(latest, intent)) return latest
 		allowed = true
 		return fn(latest)
-	})
+	}, 'payment')
 	return { state, allowed }
 }
 
@@ -3868,7 +3914,7 @@ async function persistIntentBeforeSign(
 				eligible = false
 				return latest
 			}
-		})
+		}, 'persistIntentBeforeSign')
 	} catch (error) {
 		if (stateWriteUncertain || error instanceof StateWriteUncertainError) return 'uncertain'
 		throw error
@@ -4100,7 +4146,7 @@ async function collectPayoutEntriesForBlock(
 			await mutateState((s) => ({
 				...s,
 				metrics: { ...s.metrics, unusableIndexRows: { count: (s.metrics.unusableIndexRows?.count ?? 0) + 1, lastBlock: blockNumber, lastAt } },
-			}))
+			}), 'collectPayoutEntriesForBlock')
 			throw new Error('withdrawal_without_usable_indexes')
 		}
 		const eventKey = withdrawalEventKey(blockNumber, withdrawalIndex).toLowerCase()
@@ -4300,7 +4346,7 @@ async function ignoreBlockCapRows(refused: ReadonlyArray<{ entry: PayoutEntry; v
 			scanLine: entry.scanLine ?? 'historical',
 		})
 	}
-	await mutateState((s) => ({ ...s, pending: s.pending.filter((p) => !keys.has(p.eventKey.toLowerCase())) }))
+	await mutateState((s) => ({ ...s, pending: s.pending.filter((p) => !keys.has(p.eventKey.toLowerCase())) }), 'ignoreBlockCapRows')
 }
 
 /**
@@ -4336,7 +4382,7 @@ async function moveLegacyOvercapRows(): Promise<void> {
 		logger(Colors.red(`[validatorClRewardPayout] ALERT legacy_overcap_listed_failed: ${(err as Error).message}; the old rows keep holding B until the sidecar is usable`))
 		return
 	}
-	await mutateState((s) => ({ ...s, exceptions: (s.exceptions ?? []).filter((e) => e.reason !== 'overcap') }))
+	await mutateState((s) => ({ ...s, exceptions: (s.exceptions ?? []).filter((e) => e.reason !== 'overcap') }), 'moveLegacyOvercapRows')
 }
 
 /** Judging passes so far (one per steady tick). A held row is asked again once the pass counter reaches its mark. */
@@ -4707,12 +4753,12 @@ async function promoteUnresolved(readContract: ethers.Contract, provider: ethers
 				const pending = [...s.pending, ...outside.filter((p) => !present.has(p.eventKey.toLowerCase()))]
 				const exceptions = (s.exceptions ?? []).filter((e) => e.reason !== 'parked' || !leaving.has(e.eventKey.toLowerCase()))
 				return { ...s, pending, exceptions }
-			})
+			}, 'promoteUnresolved')
 		} else if (leaving.size) {
 			await mutateState((s) => {
 				const exceptions = (s.exceptions ?? []).filter((e) => e.reason !== 'parked' || !leaving.has(e.eventKey.toLowerCase()))
 				return exceptions === s.exceptions ? s : { ...s, exceptions }
-			})
+			}, 'promoteUnresolved')
 		}
 	}
 	if (moved.length) logger(Colors.cyan(`[validatorClRewardPayout] unresolved rows bound and queued=${moved.length}`))
@@ -5751,7 +5797,7 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract, pa
 			// read inside the mutation, so an intent opened since the judgement is not paid again here.
 			const outside = pendingOutsideWithdrawIntents(moved)
 			return { ...s, pending: [...s.pending, ...outside.filter((p) => !present.has(p.eventKey.toLowerCase()))] }
-		})
+		}, 'reclassifyIgnoredAboveWatermark')
 		logger(Colors.cyan(`[validatorClRewardPayout] ignored rows above B re-judged into the payment array=${moved.length}`))
 	}
 	if (parked.length) parkRows(parked)
@@ -6013,7 +6059,7 @@ async function commitScanRange(
 		const next = commitScanProgressV3(recorded, { line, okThrough, entries: pendingOutsideWithdrawIntents(rows), okThroughHash })
 		added = next.pending.length - s.pending.length
 		return next
-	})
+	}, 'commitScanRange')
 	if (ticket.refused) return null
 	return added
 }
@@ -6175,7 +6221,7 @@ async function verifyPaidLedgerAtStart(provider: ethers.JsonRpcProvider): Promis
 			logger(Colors.yellow(`[validatorClRewardPayout] paid prefix step-down to ${cut}: hash unavailable or height mismatch; UNKNOWN, rollback deferred`))
 			return false
 		}
-		await mutateState((s) => reorgRollbackV3(s, { blockNumber: cut, blockHash: cutHash }))
+		await mutateState((s) => reorgRollbackV3(s, { blockNumber: cut, blockHash: cutHash }), 'verifyPaidLedgerAtStart')
 		logger(Colors.red(`[validatorClRewardPayout] ALERT paid prefix B=${paid.block} hash mismatch; stepped down to ${cut} hash=${cutHash.slice(0, 14)}… (audit)`))
 	}
 	for (const range of peekLatestState().followPaidRanges ?? []) {
@@ -6190,7 +6236,7 @@ async function verifyPaidLedgerAtStart(provider: ethers.JsonRpcProvider): Promis
 		await mutateState((s) => ({
 			...s,
 			followPaidRanges: (s.followPaidRanges ?? []).filter((r) => r.from !== range.from || r.to !== range.to),
-		}))
+		}), 'verifyPaidLedgerAtStart')
 		logger(Colors.red(`[validatorClRewardPayout] ALERT follow range ${range.from}..${range.to} hash mismatch; dropped and rescanned (audit)`))
 	}
 	return true
@@ -6219,7 +6265,7 @@ async function fixBoundaryFromLiveHead(
 		const started = startRunV3(s, { blockNumber: n, blockHash: hash })
 		held = started.held
 		return started.state
-	})
+	}, 'fixBoundaryFromLiveHead')
 	if (held) {
 		logger(
 			Colors.yellow(
@@ -6283,7 +6329,7 @@ async function checkAndLockBoundary(provider: ethers.JsonRpcProvider, liveHead: 
 					cursorRollbacks++
 					rollbackApplied = true
 					return rolledBack
-				})
+				}, 'checkAndLockBoundary')
 				if (rollbackApplied) {
 					logger(
 						Colors.yellow(
@@ -6505,7 +6551,7 @@ async function writePositionsOnSignerStandbyEntry(): Promise<void> {
 	if (signerStandbyEntryWritten) return
 	if (!signerStandbyEntryWrite) {
 		signerStandbyEntryWrite = (async () => {
-			const committed = await mutateState((s) => ({ ...s }))
+			const committed = await mutateState((s) => ({ ...s }), 'writePositionsOnSignerStandbyEntry')
 			signerStandbyEntryWritten = true
 			logger(Colors.yellow(`[validatorClRewardPayout] signer standby entry: positions written historicalCursor=${committed.historicalCursor} realtimeCursor=${committed.realtimeCursor}`))
 		})().finally(() => {
@@ -6591,7 +6637,7 @@ async function scanLineStep(
 				return s
 			}
 			return kind === 'historical' ? { ...s, historicalCursor: plan.historicalCursor } : { ...s, realtimeCursor: plan.realtimeCursor }
-		})
+		}, 'scanLineStep')
 		if (ticket.refused) {
 			// Report the paid-range jump interval, not the following read window; the latter was never started.
 			return noteScanDiscarded(kind, cursorBefore + 1, cursorAfter, ticket.refused, true)
@@ -6820,7 +6866,7 @@ function holdStop(): () => void {
 async function engageStop(): Promise<DualCursorState> {
 	const unhold = holdStop()
 	try {
-		return await mutateState((latest) => ({ ...latest, signerControl: { ...(latest.signerControl ?? {}), stop: true } }))
+		return await mutateState((latest) => ({ ...latest, signerControl: { ...(latest.signerControl ?? {}), stop: true } }), 'engageStop')
 	} catch (error) {
 		stateWriteUncertain ??= new StateWriteUncertainError('STOP not confirmed; keep writer closed', false, { cause: error })
 		throw error
@@ -6997,7 +7043,7 @@ async function releaseStop(audit: string, who: Record<string, unknown>, release:
 		const cleared = retireAvailablePermit({ ...(latest.signerControl ?? {}), stop: false })
 		retired = cleared.permit
 		return { ...latest, signerControl: cleared.control }
-	}, release)
+	}, release, 'release')
 	marks.commitMs = Math.round(performance.now() - commitStart)
 	if (released.signerControl?.stop !== false) throw new Error('CLAIM_OPS_RELEASE_REFUSED_RESIDENT_NOT_READY')
 	try {

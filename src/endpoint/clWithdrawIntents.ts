@@ -353,6 +353,20 @@ export class WithdrawIntentSidecar {
 		return out
 	}
 
+	/**
+	 * The block of every row of the unfinished records (OPEN, CONFIRMED or HELD), in the order unfinished() reads them.
+	 * It copies nothing: the same blocks withdrawUnfinishedRows(unfinished()) gives, without the records or the event keys.
+	 */
+	unfinishedBlocks(): number[] {
+		const out: number[] = []
+		for (const key of this.openKeys) {
+			const record = this.records.get(key)
+			if (!record || record.status === 'CLOSED') continue
+			for (const row of record.rows) out.push(row.block)
+		}
+		return out
+	}
+
 	/** Records whose latest status is CLOSED: the compaction candidates (compact). */
 	closedCount(): number {
 		return this.records.size - this.openKeys.size
