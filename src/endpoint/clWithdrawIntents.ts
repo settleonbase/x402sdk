@@ -191,6 +191,11 @@ export function withdrawUnfinishedRows(records: readonly WithdrawIntentRecord[])
 /** One unfinished record in the sidecar's index: its rows (the same array as the record's), its status and its row event keys. */
 type UnfinishedEntry = { rows: WithdrawIntentRecord['rows']; status: WithdrawIntentStatus; eventKeys: string[] }
 
+/** The event keys of rows, in row order. Used only where the claim result is not checked (the claim cannot conflict there). */
+function eventKeysOf(rows: WithdrawIntentRecord['rows']): string[] {
+	return rows.map((row) => withdrawalEventKey(row.block, row.idx).toLowerCase())
+}
+
 function bumpCount<K>(counts: Map<K, number>, key: K, delta: 1 | -1): void {
 	const next = (counts.get(key) ?? 0) + delta
 	if (next > 0) counts.set(key, next)
@@ -202,15 +207,21 @@ export class WithdrawIntentSidecar {
 	// Per-ledger (chain, contract). A batch key can change while the source event stays the same.
 	private owners = new Map<string, string>()
 
-	private claimRows(record: WithdrawIntentRecord): boolean {
+	/**
+	 * Claims the event of every row for the record. Returns the event keys of the rows, in row order, or null when another record
+	 * owns one of them (the rows claimed before the conflict stay as they are).
+	 */
+	private claimRows(record: WithdrawIntentRecord): string[] | null {
+		const keys: string[] = []
 		for (const row of record.rows) {
 			const event = withdrawalEventKey(row.block, row.idx).toLowerCase()
+			keys.push(event)
 			const owner = this.owners.get(event)
-			if (owner && owner !== record.key) return false
+			if (owner && owner !== record.key) return null
 			if (record.returned) this.owners.delete(event)
 			else this.owners.set(event, record.key)
 		}
-		return true
+		return keys
 	}
 
 	assertOffer(record: WithdrawIntentRecord, keyArray: string): void {
@@ -302,9 +313,10 @@ export class WithdrawIntentSidecar {
 				if (prior && (prior.first?.canonical !== record.first?.canonical || prior.status === 'CLOSED' ||
 					(prior.status === 'CONFIRMED' && record.status === 'OPEN')))
 					return sidecar.fail('line ' + lineNo + ': changed binding or invalid transition')
-				if (!sidecar.claimRows(record)) return sidecar.fail('line ' + lineNo + ': overlapping source event')
+				const keys = sidecar.claimRows(record)
+				if (keys === null) return sidecar.fail('line ' + lineNo + ': overlapping source event')
 				sidecar.records.set(record.key, record)
-				sidecar.track(record)
+				sidecar.track(record, keys)
 			} else {
 				return sidecar.fail('line ' + lineNo + ': unknown kind')
 			}
@@ -327,10 +339,10 @@ export class WithdrawIntentSidecar {
 	}
 
 	/**
-	 * Keeps the unfinished index in step with the latest record of a key. A record that stays unfinished keeps its event keys while its rows
-	 * are the same array, so a status change computes no keccak again.
+	 * Keeps the unfinished index in step with the latest record of a key. The keys are the ones claimRows computed for this record, so
+	 * no keccak is computed here. A record that stays unfinished keeps the event keys it had while its rows are the same array.
 	 */
-	private track(record: WithdrawIntentRecord): void {
+	private track(record: WithdrawIntentRecord, keys: string[]): void {
 		const prior = this.unfinishedEntries.get(record.key)
 		if (prior) {
 			this.unfinishedEntries.delete(record.key)
@@ -341,9 +353,7 @@ export class WithdrawIntentSidecar {
 			return
 		}
 		this.openKeys.add(record.key)
-		const eventKeys = prior && prior.rows === record.rows
-			? prior.eventKeys
-			: record.rows.map((row) => withdrawalEventKey(row.block, row.idx).toLowerCase())
+		const eventKeys = prior && prior.rows === record.rows ? prior.eventKeys : keys
 		const entry: UnfinishedEntry = { rows: record.rows, status: record.status, eventKeys }
 		this.unfinishedEntries.set(record.key, entry)
 		this.countEntry(entry, 1)
@@ -479,9 +489,9 @@ export class WithdrawIntentSidecar {
 			record.first = { canonical: JSON.stringify(req.params), fingerprint: req.fingerprint }
 		}
 		this.append(this.lineOf(record))
-		this.claimRows(record)
+		const keys = this.claimRows(record)
 		this.records.set(key, record)
-		this.track(record)
+		this.track(record, keys ?? eventKeysOf(record.rows))
 		return copyRecord(record)
 	}
 
@@ -505,9 +515,9 @@ export class WithdrawIntentSidecar {
 			revertHash: counters.revertHash !== undefined ? counters.revertHash : current.revertHash,
 		}
 		this.append(this.lineOf(next))
+		const keys = this.claimRows(next)
 		this.records.set(key, next)
-		this.claimRows(next)
-		this.track(next)
+		this.track(next, keys ?? eventKeysOf(next.rows))
 		return copyRecord(next)
 	}
 
@@ -532,7 +542,7 @@ export class WithdrawIntentSidecar {
 		const body = Buffer.concat([lineFor({ kind: 'header', id: this.headerId }), ...kept.map((record) => this.lineOf(record))])
 		this.replaceFile(body)
 		this.owners.clear()
-		for (const record of kept) if (!this.claimRows(record)) throw new Error('WITHDRAW_CONFLICT_AFTER_COMPACT')
+		for (const record of kept) if (this.claimRows(record) === null) throw new Error('WITHDRAW_CONFLICT_AFTER_COMPACT')
 		this.records = new Map(kept.map((record) => [record.key, record]))
 		this.openKeys = new Set(kept.filter((record) => record.status !== 'CLOSED').map((record) => record.key))
 		this.reindexUnfinished()
