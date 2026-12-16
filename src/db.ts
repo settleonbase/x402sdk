@@ -8469,19 +8469,29 @@ function checkCardPrivateAddress(address: unknown): Record<string, string> {
 // malformed existing privateStore or non-object metadata fails closed (0 rows).
 const CARD_PRIVATE_STORE_WRITE_SQL = `UPDATE beamio_cards SET metadata_json = jsonb_set(COALESCE(metadata_json, '{}'::jsonb), '{privateStore}', jsonb_build_object('owner', $2::text, 'version', $3::bigint, 'address', $5::jsonb), true) WHERE lower(card_address) = $1::text AND lower(card_owner) = lower($2::text) AND $3::bigint <= floor(extract(epoch from clock_timestamp()) * 1000) AND floor(extract(epoch from clock_timestamp())) <= $4::bigint AND CASE WHEN metadata_json IS NULL THEN true WHEN jsonb_typeof(metadata_json) <> 'object' THEN false WHEN NOT (metadata_json ? 'privateStore') THEN true WHEN jsonb_typeof(metadata_json -> 'privateStore') <> 'object' THEN false WHEN jsonb_typeof(metadata_json #> '{privateStore,version}') IS DISTINCT FROM 'number' THEN false WHEN (metadata_json #>> '{privateStore,version}') !~ '^[0-9]{1,16}$' THEN false ELSE (metadata_json #>> '{privateStore,version}')::bigint < $3::bigint END`;
 
+// Fill-only UPDATE: same owner, DB-clock and no-future-version checks; only SQL NULL or object metadata without a privateStore key;
+// exactly one card row; valid Stripe account unique across cards; charges and details enabled; all required admins present (case-insensitive).
+const CARD_PRIVATE_STORE_FILL_SQL = `UPDATE beamio_cards SET metadata_json = jsonb_set(COALESCE(metadata_json, '{}'::jsonb), '{privateStore}', jsonb_build_object('owner', $2::text, 'version', $3::bigint, 'address', $5::jsonb), true) WHERE lower(card_address) = $1::text AND lower(card_owner) = lower($2::text) AND $3::bigint <= floor(extract(epoch from clock_timestamp()) * 1000) AND floor(extract(epoch from clock_timestamp())) <= $4::bigint AND (metadata_json IS NULL OR (jsonb_typeof(metadata_json) = 'object' AND NOT (metadata_json ? 'privateStore'))) AND stripe_account_id ~ '^acct_[A-Za-z0-9]+$' AND stripe_charges_enabled IS TRUE AND stripe_details_submitted IS TRUE AND CASE WHEN jsonb_typeof(stripe_fulfillment_admins) IS DISTINCT FROM 'array' THEN false ELSE NOT EXISTS (SELECT 1 FROM unnest($6::text[]) AS req(a) WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(beamio_cards.stripe_fulfillment_admins) AS el(v) WHERE lower(el.v) = lower(req.a))) END AND (SELECT count(*) FROM beamio_cards x WHERE lower(x.card_address) = $1::text) = 1 AND (SELECT count(*) FROM beamio_cards z WHERE lower(z.card_owner) = lower($2::text)) = 1 AND NOT EXISTS (SELECT 1 FROM beamio_cards y WHERE y.stripe_account_id = beamio_cards.stripe_account_id AND lower(y.card_address) <> $1::text)`;
+
 const CARD_PRIVATE_STORE_READ_SQL = `SELECT card_owner, metadata_json FROM beamio_cards WHERE lower(card_address) = $1::text LIMIT 1`;
 
-export async function writeCardPrivateStore(cardAddress: string, owner: string, version: number, deadline: number, address: Record<string, string>): Promise<boolean> {
+export async function writeCardPrivateStore(cardAddress: string, owner: string, version: number, deadline: number, address: Record<string, string>, options?: { fillMissing: boolean; requiredAdmins: string[] }): Promise<boolean> {
   const card = checkCardEvmAddress(cardAddress);
   const own = checkCardEvmAddress(owner);
   if (!Number.isSafeInteger(version) || version <= 0 || !Number.isSafeInteger(deadline) || deadline <= 0) {
     throw new Error('invalid version or deadline');
   }
   const addr = checkCardPrivateAddress(address);
+  let fillAdmins: string[] = [];
+  if (options) {
+    if (options.fillMissing !== true || !Array.isArray(options.requiredAdmins) || options.requiredAdmins.length === 0) throw new Error('invalid fill options');
+    fillAdmins = options.requiredAdmins.map((a) => checkCardEvmAddress(a));
+  }
   const client = new Client({ connectionString: DB_URL });
   await client.connect();
   try {
-    const r = await client.query(CARD_PRIVATE_STORE_WRITE_SQL, [card.toLowerCase(), own, version, deadline, JSON.stringify(addr)]);
+    const params: unknown[] = [card.toLowerCase(), own, version, deadline, JSON.stringify(addr)];
+    const r = options ? await client.query(CARD_PRIVATE_STORE_FILL_SQL, [...params, fillAdmins]) : await client.query(CARD_PRIVATE_STORE_WRITE_SQL, params);
     return (r.rowCount ?? 0) === 1;
   } finally {
     await client.end();

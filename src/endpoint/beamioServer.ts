@@ -1,4 +1,5 @@
 import { writeCardPrivateStore } from '../db'
+import { getStripeCardFulfillmentAdminAddresses } from '../MemberCard'
 import express, { Request, Response, Router} from 'express'
 import { getClientIp, oracleBackoud, checkSign, BeamioTransfer, settleBeamioX402ToCardOwner, setOracleSnapshot, isOracleFresh, submitUsdcChargeSettleIndexer, resolveBeamioConetHttpRpcUrl, TX_CATEGORY_TERMINAL_RESET } from '../util'
 import { nfcTopupValidateMintLimit } from '../MemberCard'
@@ -10517,9 +10518,14 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 				return fail(400, 'invalid_request')
 			}
 			const ps = reqBody.privateStore
-			if (!isObj(ps) || keysOf(ps) !== 'address,deadline,owner,signature,version') return fail(400, 'invalid_request')
+			const hasMode = isObj(ps) && Object.prototype.hasOwnProperty.call(ps, 'mode')
+			if (!isObj(ps) || (keysOf(ps) !== 'address,deadline,owner,signature,version' && (!hasMode || keysOf(ps) !== 'address,deadline,mode,owner,signature,version')) || (hasMode && ps.mode !== 'fillMissing')) return fail(400, 'invalid_request')
+			const fillMissing = hasMode
 			const addr = ps.address
 			if (!isObj(addr) || !isStoreAddress(addr) || keysOf(addr) !== 'city,country,line1,postal_code,state') {
+				return fail(400, 'invalid_request')
+			}
+			if (fillMissing && ['line1', 'city', 'state', 'postal_code', 'country'].some((k) => addr[k].normalize('NFC').trim().toLowerCase() === 'unknown')) {
 				return fail(400, 'invalid_request')
 			}
 			const { owner, version, deadline, signature } = ps
@@ -10540,7 +10546,9 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 			}
 			if (nowSec() > deadline) return fail(409, 'stale')
 			const hash = ethers.keccak256(ethers.toUtf8Bytes(JSON.stringify([addr.line1, addr.city, addr.state, addr.postal_code, addr.country])))
-			const message = JSON.stringify(['BeamioCardStore/v1', cardAddress, owner, version, deadline, hash])
+			const signed: (string | number)[] = ['BeamioCardStore/v1', cardAddress, owner, version, deadline, hash]
+			if (fillMissing) signed.push('fillMissing')
+			const message = JSON.stringify(signed)
 			let signer = ''
 			try {
 				signer = ethers.getAddress(ethers.verifyMessage(message, signature))
@@ -10557,7 +10565,18 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 			}
 			if (chainOwner !== owner) return fail(403, 'forbidden')
 			if (nowSec() > deadline) return fail(409, 'stale')
-			const stored = await writeCardPrivateStore(cardAddress, owner, version, deadline, addr).then((v) => v, () => undefined)
+			let requiredAdmins: string[] = []
+			if (fillMissing) {
+				try {
+					const adminList: unknown = await getStripeCardFulfillmentAdminAddresses()
+					const admins = Array.isArray(adminList) ? adminList.map((a) => (typeof a === 'string' && ethers.isAddress(a) ? ethers.getAddress(a) : '')) : []
+					if (admins.length === 0 || admins.some((a) => a === '' || a === ethers.ZeroAddress)) return fail(503, 'unavailable')
+					requiredAdmins = admins
+				} catch {
+					return fail(503, 'unavailable')
+				}
+			}
+			const stored = await writeCardPrivateStore(cardAddress, owner, version, deadline, addr, fillMissing ? { fillMissing: true, requiredAdmins } : undefined).then((v) => v, () => undefined)
 			if (stored === undefined) return fail(503, 'unavailable')
 			if (stored !== true) return fail(409, 'stale')
 			return res.status(200).json({ success: true, cardAddress, version })
