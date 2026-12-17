@@ -44,6 +44,7 @@ import { stripeTopupOrderCapDecision } from '../cardTopupLimit'
 import { stripeFulfillmentTopupDecision } from '../cardTopupLimit'
 import { classifyStripeFulfillmentPreflightError } from '../stripeTopupRejectCodes'
 import { CONET_RPC_URL } from '../chainAddresses'
+import { STATUS_CHAIN_READ_TIMEOUT_MS, elapsedMs, newStatusRid, runStatusStage, statusLog, statusErrorKind, withStatusTimeout } from './merchantCardStripeStatusSupport'
 import {
 	purchaseMerchantGiftRedeemPreCheck,
 	purchaseMerchantGiftRedeemPool,
@@ -903,25 +904,121 @@ export async function getMerchantCardStripeAdminLimitStatus(params: {
 	}
 }
 
-export async function getMerchantCardStripeStatus(cardAddressRaw: string) {
+async function openMerchantCardStatusContract(cardAddress: string): Promise<ethers.Contract> {
+	const provider = providerForUserCardChain(await resolveUserCardChain(cardAddress))
+	return new ethers.Contract(cardAddress, [
+		'function getAdminAirdropLimit(address) view returns (tuple(address admin, address parent, uint256 limit, uint256 usedFromClear, uint256 remainingAvailable, bool unlimited))',
+	], provider)
+}
+
+function merchantCardStripeStatusAdminLimitEntry(adminAddress: string, row: any): MerchantCardStripeAdminLimitStatus {
+	const admin = ethers.getAddress(String(row.admin))
+	const limit = BigInt(row.limit)
+	const usedFromClear = BigInt(row.usedFromClear)
+	// Same mapping as getMerchantCardStripeAdminLimitStatus: the governance view
+	// marks only the card owner as `unlimited=true`; delegated admins carry the
+	// uint256 max sentinel.
+	const unlimited = Boolean(row.unlimited) || limit === ethers.MaxUint256
+	const isCardAdmin = admin !== ethers.ZeroAddress
+	return {
+		admin: adminAddress,
+		isCardAdmin,
+		limit: limit.toString(),
+		usedFromClear: usedFromClear.toString(),
+		unlimited,
+		requiresOwnerAuthorization: isCardAdmin && !unlimited && limit === 0n,
+	}
+}
+
+/**
+ * Status-only read of the admin allowances on the card. Each on-chain step has
+ * its own time limit. A failed or late read marks that admin as unknown: it is
+ * never reported as zero or as absent from the card, and it does not fail the
+ * whole status call.
+ */
+async function readMerchantCardStripeStatusAdminLimits(params: {
+	cardAddress: string
+	adminAddresses: string[]
+	rid: string
+	timeoutMs: number
+}): Promise<{
+	admins: MerchantCardStripeAdminLimitStatus[]
+	unknownAdmins: string[]
+	zeroLimitAdmins: string[]
+	nonCardAdmins: string[]
+}> {
+	const addresses = params.adminAddresses
+		.map(normalizeEoa)
+		.filter((address, index, all) => all.findIndex((candidate) => candidate.toLowerCase() === address.toLowerCase()) === index)
+	let card: ethers.Contract
+	try {
+		card = await runStatusStage(params.rid, 'chain_getcode', () =>
+			withStatusTimeout(openMerchantCardStatusContract(params.cardAddress), params.timeoutMs),
+		)
+	} catch {
+		return { admins: [], unknownAdmins: addresses, zeroLimitAdmins: [], nonCardAdmins: [] }
+	}
+	const startedAt = Date.now()
+	const outcomes = await Promise.all(addresses.map(async (adminAddress): Promise<{
+		adminAddress: string
+		entry: MerchantCardStripeAdminLimitStatus | null
+		failure: string
+	}> => {
+		try {
+			const row = await withStatusTimeout(Promise.resolve(card.getAdminAirdropLimit(adminAddress)), params.timeoutMs)
+			return { adminAddress, entry: merchantCardStripeStatusAdminLimitEntry(adminAddress, row), failure: '' }
+		} catch (e) {
+			return { adminAddress, entry: null, failure: statusErrorKind(e) }
+		}
+	}))
+	const admins: MerchantCardStripeAdminLimitStatus[] = []
+	const unknownAdmins: string[] = []
+	let firstFailure = 'error'
+	let sawFailure = false
+	for (const outcome of outcomes) {
+		if (outcome.entry) {
+			admins.push(outcome.entry)
+		} else {
+			unknownAdmins.push(outcome.adminAddress)
+			if (!sawFailure) {
+				sawFailure = true
+				firstFailure = outcome.failure
+			}
+		}
+	}
+	if (admins.length === 0 && unknownAdmins.length > 0) {
+		statusLog(params.rid, `stage=chain_admin_limits result=fail kind=${firstFailure} ms=${elapsedMs(startedAt)}`)
+	} else {
+		statusLog(params.rid, `stage=chain_admin_limits result=ok read=${admins.length} unknown=${unknownAdmins.length} ms=${elapsedMs(startedAt)}`)
+	}
+	return {
+		admins,
+		unknownAdmins,
+		zeroLimitAdmins: admins.filter((entry) => entry.requiresOwnerAuthorization).map((entry) => entry.admin),
+		nonCardAdmins: admins.filter((entry) => !entry.isCardAdmin).map((entry) => entry.admin),
+	}
+}
+
+export async function getMerchantCardStripeStatus(cardAddressRaw: string, rid: string = newStatusRid()) {
 	const cardAddress = normalizeCardAddress(cardAddressRaw)
-	const local = await getMerchantCardStripeStatusFromDb(cardAddress)
+	const local = await runStatusStage(rid, 'db_read', () => getMerchantCardStripeStatusFromDb(cardAddress))
 	const fulfillmentAdmins = getStripeCardFulfillmentAdminAddresses()
 	const fulfillmentAdmin = fulfillmentAdmins[0] ?? null
 	if (!fulfillmentAdmin) throw new Error('Stripe card fulfillment admin pool is not configured')
 	if (!local?.stripeAccountId) {
 		return { connected: false, linked: false, topupEnabled: false, cardAddress, fulfillmentAdmin, fulfillmentAdmins }
 	}
-	const account = await stripeClient().accounts.retrieve(local.stripeAccountId)
+	const stripeAccountId = local.stripeAccountId
+	const account = await runStatusStage(rid, 'stripe_retrieve', () => stripeClient().accounts.retrieve(stripeAccountId))
 	if ('deleted' in account && account.deleted) {
 		// Stripe has authoritatively removed this Connected Account, so clear
 		// the stale local mapping and let the merchant start a new OAuth flow.
-		await disconnectMerchantCardStripeAccount(cardAddress)
+		await runStatusStage(rid, 'db_disconnect', () => disconnectMerchantCardStripeAccount(cardAddress))
 		return { connected: false, linked: false, topupEnabled: false, cardAddress, fulfillmentAdmin, fulfillmentAdmins }
 	}
 	const chargesEnabled = account.charges_enabled === true
 	const detailsSubmitted = account.details_submitted === true
-	await updateMerchantCardStripeAccount({
+	await runStatusStage(rid, 'db_write', () => updateMerchantCardStripeAccount({
 		cardAddress,
 		stripeAccountId: account.id,
 		chargesEnabled,
@@ -929,15 +1026,19 @@ export async function getMerchantCardStripeStatus(cardAddressRaw: string) {
 		stripeFulfillmentAdmin: fulfillmentAdmin,
 		stripeFulfillmentAdmins: fulfillmentAdmins,
 		stripeBusinessAddress: readStripeBusinessAddress(account),
-	})
-	const adminLimitStatus = await getMerchantCardStripeAdminLimitStatus({
+	}))
+	const adminLimitStatus = await readMerchantCardStripeStatusAdminLimits({
 		cardAddress,
 		adminAddresses: fulfillmentAdmins,
+		rid,
+		timeoutMs: STATUS_CHAIN_READ_TIMEOUT_MS,
 	})
+	const adminLimitVerified = adminLimitStatus.unknownAdmins.length === 0
 	const topupEnabled =
 		local.stripeTopupEnabled &&
 		adminLimitStatus.zeroLimitAdmins.length === 0 &&
-		adminLimitStatus.nonCardAdmins.length === 0
+		adminLimitStatus.nonCardAdmins.length === 0 &&
+		adminLimitVerified
 	return {
 		connected: true,
 		linked: chargesEnabled && detailsSubmitted && fulfillmentAdmins.every(
@@ -958,6 +1059,8 @@ export async function getMerchantCardStripeStatus(cardAddressRaw: string) {
 		adminLimitStatus: adminLimitStatus.admins,
 		adminLimitAuthorizationRequired: adminLimitStatus.zeroLimitAdmins,
 		adminNotOnCard: adminLimitStatus.nonCardAdmins,
+		adminLimitUnknown: adminLimitStatus.unknownAdmins,
+		adminLimitVerified,
 	}
 }
 

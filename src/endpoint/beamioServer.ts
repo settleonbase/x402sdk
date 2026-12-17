@@ -14,6 +14,7 @@ import { resolveAaUserOpRelayChainFromRequest } from '../aaTransferRelayChain'
 import { join, resolve } from 'node:path'
 import fs from 'node:fs'
 import {logger} from '../logger'
+import { forwardMerchantCardStripeStatus, newStatusRid, STATUS_FORWARD_TIMEOUT_MS } from './merchantCardStripeStatusSupport'
 
 export function renderMerchantCardStripeOAuthCompletionHtml(params: {
 	status: 'success' | 'error'
@@ -14610,7 +14611,14 @@ IMPORTANT: Reply in the SAME language as the user. If user asks in English, use 
 		if (!merchantCardStripeConfigured()) {
 			return res.status(503).json({ error: 'Stripe is not configured on server' }).end()
 		}
-		return postLocalhost('/api/merchantCardStripe/status', { cardAddress: ethers.getAddress(cardAddress) }, res)
+		return forwardMerchantCardStripeStatus({
+			port: masterServerPort,
+			path: '/api/merchantCardStripe/status',
+			body: { cardAddress: ethers.getAddress(cardAddress) },
+			res,
+			rid: newStatusRid(),
+			timeoutMs: STATUS_FORWARD_TIMEOUT_MS,
+		})
 	})
 
 	/** A card owner may remove only this card's local Stripe Connect mapping. */

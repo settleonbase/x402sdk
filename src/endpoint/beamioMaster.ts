@@ -42,6 +42,7 @@ import {
 	pollMerchantCardStripeSession,
 	cancelMerchantCardStripeSession,
 } from './merchantCardStripe'
+import { normalizeStatusRid, statusErrorKind, statusLog, statusRouteEndLog } from './merchantCardStripeStatusSupport'
 import {
 	createFuelPackCheckoutSession,
 	getFuelPackSessionStatus,
@@ -7147,11 +7148,20 @@ const initialize = async (reactBuildFolder: string, PORT: number) => {
 	})
 
 	router.post('/merchantCardStripe/status', async (req, res) => {
+		const rid = normalizeStatusRid(req.headers['x-beamio-status-rid'])
+		const startedAt = Date.now()
+		statusLog(rid, 'begin')
 		try {
 			const cardAddress = req.body?.cardAddress
-			if (typeof cardAddress !== 'string') return res.status(400).json({ error: 'cardAddress required' }).end()
-			return res.json(await getMerchantCardStripeStatus(cardAddress)).end()
+			if (typeof cardAddress !== 'string') {
+				statusRouteEndLog(rid, startedAt, 400, 'error')
+				return res.status(400).json({ error: 'cardAddress required' }).end()
+			}
+			const status = await getMerchantCardStripeStatus(cardAddress, rid)
+			statusRouteEndLog(rid, startedAt, 200)
+			return res.json(status).end()
 		} catch (e: any) {
+			statusRouteEndLog(rid, startedAt, 400, statusErrorKind(e))
 			return res.status(400).json({ error: e?.message ?? String(e) }).end()
 		}
 	})
