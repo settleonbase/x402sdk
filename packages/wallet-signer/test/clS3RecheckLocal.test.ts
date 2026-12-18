@@ -201,3 +201,67 @@ test('negative: a missing record keeps the line held', async () => {
 		assert.deepEqual(ctx.providerCalls, [])
 	} finally { ctx.cleanup() }
 })
+
+test('PA2c positive: a non-reservation terminal record with an undefined handoff flag releases through releaseClS3Fault', async () => {
+	const ctx = await build({ status: 'mined', withReservation: false, mined: true })
+	try {
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 0)
+		assert.deepEqual(ctx.providerCalls, [])
+	} finally { ctx.cleanup() }
+})
+
+test('PA2c negative: a non-reservation record that is not terminal stays held', async () => {
+	const ctx = await build({ status: 'sent', withReservation: false })
+	try {
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.deepEqual(ctx.providerCalls, [])
+	} finally { ctx.cleanup() }
+})
+
+test('PA2c: replayed cancelled handoff calls refreshUnpriced once, and a second tick is a no-op', async () => {
+	const ctx = await build({ status: 'cancelled', clHandoffComplete: false, feeWei: '42', withCancel: true })
+	try {
+		let refreshed = 0
+		ctx.internals.refreshUnpriced = () => { refreshed++ }
+		const keysBefore = [...ctx.internals.records.values()].map((r: any) => `${r.idempotencyKey}|${r.clReservation?.paymentKey}`).sort()
+		await tick(ctx, 1)
+		assert.equal(refreshed, 1)
+		assert.equal(holds(ctx.gate), 0)
+		const keysAfter = [...ctx.internals.records.values()].map((r: any) => `${r.idempotencyKey}|${r.clReservation?.paymentKey}`).sort()
+		assert.deepEqual(keysAfter, keysBefore)
+		// Second tick: the entry is gone, so nothing is replayed, saved or charged again.
+		await tick(ctx, 60_001)
+		assert.equal(refreshed, 1)
+		assert.deepEqual(ctx.handoffCalls, ['parentRetryable'])
+		assert.deepEqual(ctx.saves, ['cancelled'])
+		assert.deepEqual(ctx.providerCalls, [])
+	} finally { ctx.cleanup() }
+})
+
+test('PA2c: after a release the line reasons no longer include line, and the readiness reasons follow the gate', async () => {
+	const ctx = await build({ status: 'mined', clHandoffComplete: true })
+	try {
+		assert.deepEqual(ctx.gate.readinessReasons('cl-unified'), ['line'])
+		await tick(ctx, 1)
+		assert.deepEqual(ctx.gate.readinessReasons('cl-unified'), [])
+	} finally { ctx.cleanup() }
+})
+
+test('PA2c audit de-noise: the same hold reason over five minute ticks is audited once, with the count still accumulating', async () => {
+	const ctx = await build({ status: 'stuck', clHandoffComplete: true })
+	try {
+		const written: Array<{ event: string; reason: string; count: number }> = []
+		const realWrite = ctx.internals.audit.write.bind(ctx.internals.audit)
+		ctx.internals.audit.write = (event: { event: string; reason: string; count: number }) => {
+			if (event.event === 'cl.line.s3_recheck_hold') written.push(event)
+			return realWrite(event)
+		}
+		for (let i = 0; i < 5; i++) await tick(ctx, 1 + i * 60_000)
+		assert.equal(written.length, 1)
+		assert.equal(written[0]!.reason, 'hold_not_terminal')
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_not_terminal'), 5)
+		assert.deepEqual(ctx.providerCalls, [])
+	} finally { ctx.cleanup() }
+})
