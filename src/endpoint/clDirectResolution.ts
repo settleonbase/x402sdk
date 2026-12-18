@@ -184,13 +184,6 @@ export function directResolveWithBinding(validatorIndex: number, blockNumber: nu
 	return { resolution: { kind: 'unknown', reason: 'not_prefetched' }, binding: null, chain: null }
 }
 
-/** Test seam: empties the snapshot. Production never calls this. */
-export function resetDirectSnapshotForTest(): void {
-	answers.clear()
-	faults.clear()
-	conflicts.clear()
-}
-
 /**
  * The judgement of one row for the synchronous sections: the snapshot answer (directResolveWithBinding) classified by the lane rules.
  * inProjectList is the pubkey hash of the row against the project list (projectHashes, lowercase keccak256 hashes). A key the snapshot
