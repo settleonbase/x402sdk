@@ -15,7 +15,7 @@ import { appendDurableJournalLine } from './txJournal'
 import type { ClaimStopObservationLease } from './claimStopObservation'
 import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation, type ClSettlementObservation, type ClObservedTransactionIdentity, type ClObservationRecordIdentity } from './clAdmission'
 import { isFixedClPoolGrant } from './clSignerPool'
-import { CL_PAYMENT_LINE, ClLineGate, LINE_REASON_PAYMENT_EVIDENCE, type CancelReleaseEvidence, type FaultEvidence, type GateAction, type RecheckVerdict, type SettlementCause, type WithdrawCause } from './clLineGate'
+import { CL_PAYMENT_LINE, ClLineGate, LINE_RECHECK_INTERVAL_MS, LINE_REASON_CANCEL_UNPROVEN, LINE_REASON_PAYMENT_EVIDENCE, type CancelReleaseEvidence, type FaultEvidence, type GateAction, type LineFaultView, type RecheckVerdict, type SettlementCause, type WithdrawCause } from './clLineGate'
 
 import {
 	claimRewardLibOperation, makeRewardLibTransaction, persistRewardLibRaw, PM_REWARD_LIB_CHAIN, PM_REWARD_LIB_FROM,
@@ -439,6 +439,9 @@ export class TxManager {
 	private readonly clPriorS3Alerted = new Set<string>()
 	/** Called when the line reopens so the cluster re-evaluates its queue (protocol 49). */
 	private clLineReopened?: () => void
+	/** FIX-A PA2b: next local S3 check per entry key (minute cadence), and hold and silent-return counters. Memory only. */
+	private readonly s3RecheckNext = new Map<string, number>()
+	private readonly s3HoldCounts = new Map<string, number>()
 	/** Unpriced CL rows are day-scoped; non-CL legacy rows retain the original wallet-scoped gate. */
 	private unpriced = new Set<string>()
 	private timer?: ReturnType<typeof setInterval>
@@ -613,6 +616,7 @@ export class TxManager {
 	private async runClLineRechecks(now: number): Promise<void> {
 		const gate = this.clLineGate
 		if (!gate) return
+		this.recheckClS3Local(now)
 		for (const key of gate.dueFaultKeys(now)) {
 			const fault = gate.views(CL_PAYMENT_LINE).find((view) => view.key === key)
 			const ticket = gate.beginCheck(key, now)
@@ -640,6 +644,79 @@ export class TxManager {
 			const cleared = gate.confirmSaved(ticket)
 			if (cleared.kind === 'cleared' && cleared.lineReopened) this.clLineReopened?.()
 		}
+	}
+
+	/**
+	 * FIX-A PA2b (protocol 47 S3, minute cadence, same tick as the payment rechecks). Releases an S3 entry only from evidence already
+	 * persisted locally, never from a chain read: (i) the terminal handoff is complete and the entry is left over; (ii) a cancelled
+	 * record with a recorded fee whose cancelled handoff can be replayed locally. Every other case keeps the line held and is counted.
+	 */
+	private recheckClS3Local(now: number): void {
+		const gate = this.clLineGate
+		if (!gate) return
+		const views = gate.views(CL_PAYMENT_LINE).filter((view) => view.reason === LINE_REASON_CANCEL_UNPROVEN)
+		const live = new Set(views.map((view) => view.key))
+		for (const key of [...this.s3RecheckNext.keys()]) {
+			if (!live.has(key)) this.s3RecheckNext.delete(key)
+		}
+		for (const view of views) {
+			const due = this.s3RecheckNext.get(view.key)
+			if (due !== undefined && now < due) continue
+			this.s3RecheckNext.set(view.key, now + LINE_RECHECK_INTERVAL_MS)
+			const hold = this.releaseClS3Local(view)
+			if (hold) this.noteClS3Hold(hold)
+		}
+	}
+
+	/** Returns null when the entry was released; otherwise the hold reason. Never calls the provider. */
+	private releaseClS3Local(view: LineFaultView): string | null {
+		const gate = this.clLineGate
+		if (!gate) return 'hold_missing'
+		const rec = this.records.get(view.recordId)
+		if (!rec || view.identity !== `${rec.from.toLowerCase()}:${rec.nonce}`) return 'hold_missing'
+		if (!this.clJournalTrusted) return 'hold_journal_untrusted'
+		const original = (rec.status === 'mined' || rec.status === 'reverted') &&
+			rec.hashes.some((hash) => hash.toLowerCase() === rec.hash.toLowerCase()) && rec.hash.toLowerCase() !== rec.cancel?.hash.toLowerCase()
+		const evidence: CancelReleaseEvidence | undefined = rec.status === 'cancelled' ? 'own_cancel_final' : original ? 'original_final' : undefined
+		if (!evidence) return 'hold_not_terminal'
+		const stillHeld = (): boolean => gate.views(CL_PAYMENT_LINE).some((candidate) => candidate.key === view.key)
+		if (rec.clHandoffComplete === true) {
+			// Case (i): the handoff was saved; only the leftover S3 entry remains. releaseClS3Fault applies the existing terminalPersisted check.
+			this.releaseClS3Fault(rec, evidence)
+			return stillHeld() ? 'hold_conflict' : null
+		}
+		if (rec.clHandoffComplete !== false) return 'hold_other'
+		if (rec.status !== 'cancelled' || rec.feeWei === undefined) return 'hold_needs_chain_read'
+		if (!rec.clReservation) return 'hold_other'
+		// Case (ii): replay the cancelled handoff with local evidence only (same checks and writes as reconcileTerminalRecord, no provider call).
+		if (!this.clAdmission || !this.signedClCancellation(rec)) return 'hold_conflict'
+		try {
+			if (rec.clReservation.childId) this.clAdmission.recordChildCancelled(rec.clReservation, rec.from, rec.nonce, rec.hash)
+			else this.clAdmission.recordParentRetryableFailure(rec.clReservation, rec.from, rec.nonce, rec.hash, true)
+		} catch {
+			return 'hold_conflict'
+		}
+		const prior = rec
+		const handedOff: TxRecord = { ...rec, clHandoffComplete: true, updatedAt: new Date().toISOString() }
+		try {
+			this.save(handedOff, false)
+		} catch {
+			return 'hold_journal_commit_failed'
+		}
+		this.completeClTerminalHandoff(handedOff, 'own_cancel_final', { previous: prior })
+		return stillHeld() ? 'hold_conflict' : null
+	}
+
+	private noteClS3Hold(reason: string): void {
+		const count = (this.s3HoldCounts.get(reason) ?? 0) + 1
+		this.s3HoldCounts.set(reason, count)
+		this.audit.write({ event: 'cl.line.s3_recheck_hold', reason, count })
+	}
+
+	/** Counts a silent return in reconcileTerminalRecord. Observability only; it changes no decision. */
+	private noteClSilentReturn(reason: string): void {
+		const key = `silent:${reason}`
+		this.s3HoldCounts.set(key, (this.s3HoldCounts.get(key) ?? 0) + 1)
 	}
 
 	/** Settlement: the S4 classification of this record's own transaction. Proven only when S4 commits a proven row; the commit is the save. */
@@ -3397,9 +3474,9 @@ export class TxManager {
 			// The row observation is published only after the handoff's journal save (S4's publish-after-journal order).
 			let handoffObservation: ClSettlementObservation | undefined = options.pendingObservation
 			const recordIdentity = options.recordIdentity ?? this.clObservationRecordIdentity(rec)
-			if (!this.clAdmission || !this.clJournalTrusted) return
+			if (!this.clAdmission || !this.clJournalTrusted) { this.noteClSilentReturn('admission_or_journal_untrusted'); return }
 			if (rec.status === 'cancelled') {
-				if (!this.signedClCancellation(rec)) return
+				if (!this.signedClCancellation(rec)) { this.noteClSilentReturn('cancel_signature_mismatch'); return }
 				try {
 					if (rec.clReservation.childId) this.clAdmission.recordChildCancelled(rec.clReservation, rec.from, rec.nonce, rec.hash)
 					else this.clAdmission.recordParentRetryableFailure(rec.clReservation, rec.from, rec.nonce, rec.hash, true)
@@ -3427,10 +3504,10 @@ export class TxManager {
 				}
 			} else if (rec.status === 'mined') {
 				const receipt = observedReceipt ?? await ctx.provider.getTransactionReceipt(rec.hash)
-				if (!receipt || receipt.status !== 1 || !receiptPassesChecks(rec, rec.hash, receipt)) return
+				if (!receipt || receipt.status !== 1 || !receiptPassesChecks(rec, rec.hash, receipt)) { this.noteClSilentReturn('mined_receipt_unproven'); return }
 				if (!observedReceipt) {
 					const canonical = await ctx.provider.getBlock(receipt.blockNumber)
-					if (canonical?.number !== receipt.blockNumber || canonical.hash !== receipt.blockHash) return
+					if (canonical?.number !== receipt.blockNumber || canonical.hash !== receipt.blockHash) { this.noteClSilentReturn('mined_block_not_canonical'); return }
 				}
 				const signed = this.signedClTransaction(rec, rec.hash)
 				if (!signed?.matches) {
@@ -3483,7 +3560,7 @@ export class TxManager {
 					}
 					handoffObservation = outcome
 				}
-			} else return
+			} else { this.noteClSilentReturn('status_not_handled'); return }
 			const handoffPrevious = this.records.get(rec.id)
 			const handedOff: TxRecord = { ...rec, clHandoffComplete: true, updatedAt: new Date().toISOString() }
 			try {
