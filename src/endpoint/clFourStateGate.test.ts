@@ -44,9 +44,9 @@ function foldAfterScan(s: DualCursorState): DualCursorState {
 	return foldStateV3(scanned)
 }
 
-test('a parked exceptions row holds B just below its block', () => {
+test('a parked exceptions row no longer holds B (CL-SIMPLE: legacy parked rows are ignored)', () => {
 	const folded = foldAfterScan(load([{ eventKey: KEY(7), blockNumber: SEED + 20, withdrawalIndex: 0, reason: 'parked' }]))
-	assert.equal(folded.catchupPaidThrough?.block, SEED + 19)
+	assert.equal(folded.catchupPaidThrough?.block, SEED + 50)
 	assert.equal(folded.exceptions?.length, 1)
 })
 

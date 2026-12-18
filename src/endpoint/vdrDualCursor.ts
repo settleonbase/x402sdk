@@ -1407,8 +1407,9 @@ export function foldStateV3(state: DualCursorState, extraUnsettledBlocks?: reado
 		}
 	}
 	const unsettled: number[] = pending.map((p) => p.blockNumber)
-	// An exceptions row is an unpaid row. Parked, held and frozen rows keep B and the follow run below their block (a legacy overcap row is moved out at the next pass).
-	unsettled.push(...exceptions.map((e) => e.blockNumber))
+	// Held, frozen and overcap exceptions keep B and the follow run below their block. A parked row no longer holds B
+	// (CL-SIMPLE, Peter 2026-12-17 「旧留置全部忽视」): legacy parked rows are ignored, never replayed and never pay.
+	unsettled.push(...exceptions.filter((e) => e.reason !== 'parked').map((e) => e.blockNumber))
 	if (extraUnsettledBlocks?.length) unsettled.push(...extraUnsettledBlocks)
 	for (const intent of state.settleIntents) {
 		if (V3_OPEN_STATUSES.has(intent.status)) unsettled.push(...unsettledIntentBlocks(intent, state.catchupPaidThrough.block))
