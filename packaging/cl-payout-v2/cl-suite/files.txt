@@ -60,3 +60,4 @@ src/endpoint/clSignerStandbyStatus.test.ts
 src/endpoint/clSignerStatusWiring.test.ts
 src/endpoint/clBlockLoop.test.ts
 src/endpoint/clLightState.test.ts
+src/endpoint/clBlockBatches.test.ts
