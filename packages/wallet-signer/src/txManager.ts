@@ -3522,6 +3522,8 @@ export class TxManager {
 					return
 				}
 			} else if (rec.status === 'reverted') {
+				// FIX-A PA5: S3 replay holds before any admission write when the fee is still unrecorded after the fee block.
+				if (options.holdOnFeeError && rec.feeWei === undefined) { this.noteClSilentReturn('fee_unproven'); return }
 				try {
 					if (rec.clReservation.childId) {
 						this.clAdmission.recordChildReverted(rec.clReservation, rec.from, rec.nonce, rec.hash)
@@ -3551,6 +3553,8 @@ export class TxManager {
 						chainId: signed?.identity.chainId, from: signed?.identity.from, to: signed?.identity.to, nonce: signed?.identity.nonce, value: signed?.identity.value })
 					return
 				}
+				// FIX-A PA5: S3 replay holds before any admission write when the fee is still unrecorded after the mined-specific checks above.
+				if (options.holdOnFeeError && rec.feeWei === undefined) { this.noteClSilentReturn('fee_unproven'); return }
 				if (rec.clReservation.childId) {
 					// The child's result goes only through the S4 row model (cl_request_rows), with the signed transaction as its evidence.
 					const payees = this.clAdmission.childPayees(rec.clReservation)
@@ -4360,6 +4364,7 @@ const CL_S3_SILENT_HOLD: Record<string, string> = {
 	cancel_signature_mismatch: 'hold_conflict',
 	admission_or_journal_untrusted: 'hold_journal_untrusted',
 	fee_receipt_error: 'hold_rpc_error',
+	fee_unproven: 'hold_fee_unproven',
 	status_not_handled: 'hold_other',
 }
 

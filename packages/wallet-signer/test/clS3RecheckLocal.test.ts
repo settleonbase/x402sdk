@@ -298,10 +298,10 @@ const minedReceipt = (overrides: Record<string, unknown> = {}) => ({
 test('PA3 positive: mined awaiting handoff is replayed through the original handoff and released', async () => {
 	const ctx = await build({ status: 'mined', clHandoffComplete: false, mined: true })
 	try {
-		serve(ctx, { receipt: () => minedReceipt(), block: () => ({ number: 10, hash: '0x' + 'b1'.repeat(32) }) })
+		serve(ctx, { receipt: () => minedReceipt({ gasPrice: 1n }), block: () => ({ number: 10, hash: '0x' + 'b1'.repeat(32) }) })
 		await tick(ctx, 1)
 		assert.equal(holds(ctx.gate), 0)
-		assert.deepEqual(ctx.saves, ['mined'])
+		assert.deepEqual(ctx.saves, ['mined', 'mined', 'mined'])  // PA5: fee record, fee settle, handoff
 		assert.ok(ctx.providerCalls.every((m) => ALLOWED_PROVIDER_METHODS.has(m)))
 	} finally { ctx.cleanup() }
 })
@@ -413,5 +413,86 @@ test('PA3 amendment 1: cancelled without a recorded fee stays held after a tick,
 		assert.deepEqual(ctx.providerCalls, [])
 		assert.deepEqual(ctx.saves, [])
 		assert.equal(JSON.stringify(ctx.internals.records.get('rec-1')), before)
+	} finally { ctx.cleanup() }
+})
+
+
+// PA5: fee still unrecorded after the fee block holds before any admission write. Every clAdmission call is recorded in handoffCalls.
+function recordingAdmission(ctx: { handoffCalls: string[] }) {
+	return new Proxy({}, { get: (_target, name) => (...args: unknown[]) => { void args; ctx.handoffCalls.push(String(name)); return undefined } })
+}
+const blockCanonical = () => ({ number: 10, hash: '0x' + 'b1'.repeat(32) })
+
+test('PA5 negative: reverted without a recorded fee holds when the fee receipt is null, with no admission write', async () => {
+	const ctx = await build({ status: 'reverted', clHandoffComplete: false, mined: true })
+	try {
+		ctx.internals.clAdmission = recordingAdmission(ctx)
+		serve(ctx, { receipt: () => null })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_fee_unproven'), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('silent:fee_unproven'), 1)
+		assert.deepEqual(ctx.handoffCalls, [])
+		assert.deepEqual(ctx.saves, [])
+		assert.equal(ctx.internals.records.get('rec-1').clHandoffComplete, false)
+	} finally { ctx.cleanup() }
+})
+
+test('PA5 negative: reverted without a recorded fee holds when the receipt gasPrice is null, with no admission write', async () => {
+	const ctx = await build({ status: 'reverted', clHandoffComplete: false, mined: true })
+	try {
+		ctx.internals.clAdmission = recordingAdmission(ctx)
+		serve(ctx, { receipt: () => minedReceipt({ status: 0, gasPrice: null }), block: blockCanonical })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_fee_unproven'), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('silent:fee_unproven'), 1)
+		assert.deepEqual(ctx.handoffCalls, [])
+		assert.deepEqual(ctx.saves, [])
+		assert.equal(ctx.internals.records.get('rec-1').clHandoffComplete, false)
+	} finally { ctx.cleanup() }
+})
+
+test('PA5 negative: reverted without a recorded fee holds when the receipt status is not reverted, with no admission write', async () => {
+	const ctx = await build({ status: 'reverted', clHandoffComplete: false, mined: true })
+	try {
+		ctx.internals.clAdmission = recordingAdmission(ctx)
+		serve(ctx, { receipt: () => minedReceipt({ status: 1, gasPrice: 1n }), block: blockCanonical })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_fee_unproven'), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('silent:fee_unproven'), 1)
+		assert.deepEqual(ctx.handoffCalls, [])
+		assert.deepEqual(ctx.saves, [])
+		assert.equal(ctx.internals.records.get('rec-1').clHandoffComplete, false)
+	} finally { ctx.cleanup() }
+})
+
+test('PA5 negative: mined without a recorded fee holds when the receipt gasPrice is null, with no admission write', async () => {
+	const ctx = await build({ status: 'mined', clHandoffComplete: false, mined: true })
+	try {
+		ctx.internals.clAdmission = recordingAdmission(ctx)
+		serve(ctx, { receipt: () => minedReceipt(), block: blockCanonical })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_fee_unproven'), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('silent:fee_unproven'), 1)
+		assert.deepEqual(ctx.handoffCalls, [])
+		assert.deepEqual(ctx.saves, [])
+		assert.equal(ctx.internals.records.get('rec-1').clHandoffComplete, false)
+	} finally { ctx.cleanup() }
+})
+
+test('PA5 positive: reverted without a recorded fee records the fee from a valid canonical receipt, then releases through the original handoff', async () => {
+	const ctx = await build({ status: 'reverted', clHandoffComplete: false, mined: true })
+	try {
+		ctx.internals.clAdmission = { recordParentRetryableFailure: () => { ctx.handoffCalls.push('parentRetryable') }, recordChildReverted: () => { ctx.handoffCalls.push('childReverted') }, recordChildCancelled: () => {} }
+		serve(ctx, { receipt: () => minedReceipt({ status: 0, gasPrice: 1n }), block: blockCanonical })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 0)
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_fee_unproven'), undefined)
+		assert.deepEqual(ctx.handoffCalls, ['parentRetryable'])
+		assert.equal(ctx.internals.records.get('rec-1').feeWei, '21000')
+		assert.ok(ctx.providerCalls.every((m) => ALLOWED_PROVIDER_METHODS.has(m)))
 	} finally { ctx.cleanup() }
 })
