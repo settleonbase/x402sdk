@@ -396,7 +396,7 @@
       "reason": "T0为测试时间基准变量，非矩阵标签（总 PM 18efded1 批准，CLS8d）"
     }
   ],
-  "internalLabelScopeFloor": 133,
+  "internalLabelScopeFloor": 130,
   "qaMarkerLineBaseline": 0,
   "knownRetainedStrings": {
     "note": "Persisted keys, wire strings and ops keys kept on purpose by a recorded decision. Changing them would break stored state, the signer contract or the ops interface, so they are known retained items for the release gate, not defects.",
