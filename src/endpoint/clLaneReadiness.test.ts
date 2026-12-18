@@ -3,10 +3,15 @@
  * endpoint sources. The sources are read from this directory: the suite copies the .ts files next to the compiled tests.
  */
 import assert from 'node:assert/strict'
-import { readdirSync, readFileSync } from 'node:fs'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { classifyLaneReadiness, gasStandbyOf, laneMaySend, laneMayWithdraw, parseClLaneReadiness, readClLaneReadiness, type ClLaneReadinessRead } from './clLaneReadiness'
+import { probeIntakeStep } from './clSignerProbe'
+import { readinessEvents, readinessReadOf } from './clSignerReplyMap'
+import { initialStandby, reduceStandby, type StandbyState, type Target } from './clSignerStandby'
 import { ClSignerReplyError } from './vdrPayoutSigner'
 
 test('readClLaneReadiness: the production stub answers unavailable, so every lane stays closed until the transport is wired', async () => {
@@ -92,4 +97,160 @@ test('a malformed cluster gas standby makes the readiness answer unavailable: a 
 	assert.throws(parse({ gasStandby: { active: 'yes', since: null } }))
 	assert.throws(parse({ gasStandby: { active: true, since: null } }), 'an active standby needs its since')
 	assert.throws(parse({ gasStandby: { active: false, since: 5 } }), 'an idle standby has a null since')
+})
+
+// Late-answer cases: a local Unix socket stub answers after a real delay. Every read is bounded by the test itself.
+
+type Answer = { status: number; body: (id: string) => string }
+type Behaviour = (req: IncomingMessage, res: ServerResponse) => void
+
+const READINESS_EPOCH = 'ab'.repeat(16)
+const TRUSTED = { withdrawReady: true, fullyReady: true, reasons: [] }
+const NOT_READY_LOCKED = { withdrawReady: false, fullyReady: false, reasons: ['locked'] }
+const NOT_READY_LINE = { withdrawReady: false, fullyReady: false, reasons: ['line'] }
+
+function replyWith(result: Record<string, unknown>): Answer {
+	return {
+		status: 200,
+		body: (id) => JSON.stringify({ jsonrpc: '2.0', id, result: { epoch: READINESS_EPOCH, fullyReady: false, wallets: [], withdrawMaxItems: 40, ...result } }),
+	}
+}
+
+async function bounded<T>(ms: number, run: () => Promise<T>): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined = undefined
+	try {
+		return await Promise.race([
+			run(),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new assert.AssertionError({ message: `the read was not bounded within ${ms} ms` })), ms)
+			}),
+		])
+	} finally {
+		if (timer !== undefined) clearTimeout(timer)
+	}
+}
+
+function answerAfter(answer: Answer | 'silent', delayMs: number): Behaviour {
+	return (req, res) => {
+		const chunks: Buffer[] = []
+		req.on('data', (chunk: Buffer) => chunks.push(chunk))
+		req.on('end', () => {
+			if (answer === 'silent') return
+			const reply: Answer = answer
+			const id = (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: string }).id
+			const send = () => {
+				if (res.destroyed || res.writableEnded) return
+				res.statusCode = reply.status
+				res.setHeader('content-type', 'application/json')
+				res.end(reply.body(id))
+			}
+			if (delayMs === 0) send()
+			else setTimeout(send, delayMs).unref()
+		})
+	}
+}
+
+async function withReadinessStub<T>(behaviour: Behaviour, run: (socketPath: string) => Promise<T>): Promise<T> {
+	const dir = mkdtempSync(path.join(tmpdir(), 's56-'))
+	const socketPath = path.join(dir, 'vdr.sock')
+	const server: Server = createServer(behaviour)
+	await new Promise<void>((resolve) => server.listen(socketPath, resolve))
+	try {
+		return await run(socketPath)
+	} finally {
+		server.closeAllConnections()
+		await new Promise<void>((resolve) => server.close(() => resolve()))
+		rmSync(dir, { recursive: true, force: true })
+	}
+}
+
+async function readFrom(answer: Answer | 'silent', delayMs: number): Promise<{ read: ClLaneReadinessRead; elapsedMs: number }> {
+	return withReadinessStub(answerAfter(answer, delayMs), async (socketPath) => {
+		const started = performance.now()
+		const read = await bounded(15_000, () => readClLaneReadiness(socketPath))
+		return { read, elapsedMs: performance.now() - started }
+	})
+}
+
+function intakeStep(read: ClLaneReadinessRead): 'trusted_ready' | 'wait' {
+	const step = probeIntakeStep(read)
+	if (step === 'trusted_ready' || step === 'wait') return step
+	throw new Error(`the intake probe answered ${String(step)}`)
+}
+
+function standbyAfterThreeFailures(target: Target): StandbyState {
+	let state = initialStandby()
+	for (const nowMs of [0, 10_000, 20_000]) {
+		state = reduceStandby(state, { type: 'failure', target, kind: 'cannot_pay', reason: 'readiness unreadable' }, nowMs).state
+	}
+	return reduceStandby(state, { type: 'entryCommitted', epoch: state.epoch }, 20_001).state
+}
+
+function dueProbe(state: StandbyState, nowMs: number) {
+	const issued = reduceStandby(state, { type: 'tick', permitted: true }, nowMs)
+	const action = issued.actions[0]
+	if (action?.type !== 'probe') assert.fail('a due standby obligation must receive a probe ticket')
+	return { state: issued.state, action }
+}
+
+function finishProbe(due: ReturnType<typeof dueProbe>, step: 'trusted_ready' | 'wait', nowMs: number): StandbyState {
+	const started = reduceStandby(due.state, { type: 'probeStarted', epoch: due.action.epoch, attemptId: due.action.attemptId, fault: due.action.fault }, nowMs)
+	return reduceStandby(started.state, { type: 'probeResult', epoch: due.action.epoch, attemptId: due.action.attemptId, fault: due.action.fault, result: step }, nowMs).state
+}
+
+test('readiness read: a trusted answer delayed about 3 s stays inside the 10 s deadline, is read as ready and releases the intake probe', async () => {
+	const { read } = await readFrom(replyWith(TRUSTED), 3_000)
+	assert.equal(read.kind, 'ready')
+	assert.equal(intakeStep(read), 'trusted_ready')
+})
+
+test('readiness read: a signer that never answers is unavailable after the 10 s deadline with no category, and the intake probe waits', async () => {
+	const { read, elapsedMs } = await readFrom('silent', 0)
+	assert.deepEqual(read, { kind: 'unavailable', reason: 'readiness: CL job RPC timed out' })
+	assert.ok(elapsedMs >= 9_500 && elapsedMs < 12_000, `the deadline took ${Math.round(elapsedMs)} ms`)
+	assert.equal(intakeStep(read), 'wait')
+})
+
+test('readiness read: a not-ready answer delayed about 3 s without the line reason gives the same events as an undelayed one and keeps the probe waiting', async () => {
+	const late = await readFrom(replyWith(NOT_READY_LOCKED), 3_000)
+	const prompt = await readFrom(replyWith(NOT_READY_LOCKED), 0)
+	assert.equal(late.read.kind === 'ready' && late.read.readiness.withdrawReady, false)
+	assert.equal(intakeStep(late.read), 'wait')
+	assert.deepEqual(readinessEvents('withdraw', readinessReadOf(late.read, 'withdraw')), readinessEvents('withdraw', readinessReadOf(prompt.read, 'withdraw')))
+})
+
+test('readiness read: a not-ready answer that names the line, delayed about 3 s, gives the same line events as an undelayed one and keeps the probe waiting', async () => {
+	const late = await readFrom(replyWith(NOT_READY_LINE), 3_000)
+	const prompt = await readFrom(replyWith(NOT_READY_LINE), 0)
+	assert.equal(intakeStep(late.read), 'wait')
+	assert.deepEqual(readinessEvents('withdraw', readinessReadOf(late.read, 'withdraw')), readinessEvents('withdraw', readinessReadOf(prompt.read, 'withdraw')))
+})
+
+test('readiness read: late malformed answers (an extra field, HTTP 500, a body that is not JSON) are unavailable with the undelayed reason and keep the probe waiting', async () => {
+	const malformed: Answer[] = [
+		replyWith({ ...TRUSTED, unregistered: 1 }),
+		{ status: 500, body: () => '{}' },
+		{ status: 200, body: () => 'not json' },
+	]
+	for (const bad of malformed) {
+		const late = await readFrom(bad, 3_000)
+		const prompt = await readFrom(bad, 0)
+		assert.equal(late.read.kind, 'unavailable')
+		assert.deepEqual(late.read, prompt.read)
+		assert.equal(intakeStep(late.read), 'wait')
+	}
+})
+
+test('keyless intake: a trusted answer that arrives late releases the standby after recovery; late not-ready, line or malformed answers keep the obligation', async () => {
+	const target: Target = { lane: 'withdraw', key: null }
+	const due = dueProbe(standbyAfterThreeFailures(target), 80_000)
+	const keep: Answer[] = [replyWith(NOT_READY_LOCKED), replyWith(NOT_READY_LINE), { status: 200, body: () => 'not json' }]
+	for (const reply of keep) {
+		const late = await readFrom(reply, 3_000)
+		assert.equal(finishProbe(due, intakeStep(late.read), 80_001).obligations.length, 1)
+	}
+	const trusted = await readFrom(replyWith(TRUSTED), 3_000)
+	const cleared = finishProbe(due, intakeStep(trusted.read), 80_001)
+	assert.equal(cleared.obligations.length, 0)
+	assert.equal(cleared.mode, 'running')
 })

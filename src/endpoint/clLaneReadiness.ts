@@ -117,7 +117,7 @@ export function parseClLaneReadiness(raw: string, id: string): ClLaneReadiness {
 export async function readClLaneReadiness(socketPath?: string): Promise<ClLaneReadinessRead> {
 	if (!socketPath) return { kind: 'unavailable', reason: 'signer_socket_not_configured' }
 	try {
-		const readiness = await callClJobRpc(socketPath, CL_READINESS_METHOD, {}, parseClLaneReadiness, 2_000)
+		const readiness = await callClJobRpc(socketPath, CL_READINESS_METHOD, {}, parseClLaneReadiness, 10_000)
 		return { kind: 'ready', readiness }
 	} catch (e) {
 		if (e instanceof ClSignerReplyError && e.category === 'signer_at_once') {
