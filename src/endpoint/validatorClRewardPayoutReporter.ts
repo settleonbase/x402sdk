@@ -518,6 +518,7 @@ import { regroupSettlementDrafts } from './clRegroupWiring'
 import { createSignerStandbyRuntime, SignerStandbyRefused, type SignerStandbyRuntime } from './clSignerStandbyRuntime'
 import { createSignerProbes, isPostFault, settlementProbeStatus, type SignerProbeIo } from './clSignerProbe'
 import {
+	createProofTooLargeGate,
 	offerReplyEvent,
 	parentCommittedEvent,
 	proofFailureEvents,
@@ -4308,6 +4309,8 @@ function stillPreparedForDispatch(state: DualCursorState, expected: SettleIntent
 /** A retained intent's proof read that failed with no signer answer is read again once a minute; it does not trigger standby on its own. */
 const PROOF_REREAD_MS = 60_000
 const proofRereadAt = new Map<string, number>()
+// S53-A addendum: a retained read refused with exactly proof_too_large alerts once per intent and rereads at PROOF_REREAD_MS (no standby event).
+const proofTooLargeGate = createProofTooLargeGate(PROOF_REREAD_MS)
 
 /** Decision counts of the standby and settlement paths, written as one summary line a minute (counts and point names only). */
 const diagTally = new Map<string, number>()
@@ -4913,6 +4916,11 @@ async function recoverAutonomousPayment(intent: SettleIntent): Promise<'settled'
 		if (readClass === 'transport') {
 			// No signer answer: observation only, no standby (the events were empty). Read again after PROOF_REREAD_MS, rows stay open.
 			proofRereadAt.set(intent.idempotencyKey, Date.now() + PROOF_REREAD_MS)
+		} else if (readClass === 'too_large') {
+			// S53-A addendum: exact -32603 proof_too_large. Alert once (class name only), reread after PROOF_REREAD_MS, no standby, rows stay OPEN.
+			const gate = proofTooLargeGate.note(intent.idempotencyKey, Date.now())
+			if (gate.alertNow) logger(Colors.yellow('[validatorClRewardPayout] ALERT retained proof read class=proof_too_large; rows stay open, reread on the interval, no standby'))
+			proofRereadAt.set(intent.idempotencyKey, gate.rereadAt)
 		} else {
 			// Structure, the signer's own answer, or a parse failure: the standby events were reported above, as before.
 			logger(Colors.yellow(`[validatorClRewardPayout] signer proof read unavailable class=${paymentProofFailureCategory(error)} read=${readClass}; payment rows remain open`))

@@ -151,8 +151,37 @@ export function isProofTransportFailure(error: unknown): boolean {
 	return typeof code === 'string' && PROOF_TRANSPORT_SOCKET_CODES.has(code)
 }
 
-/** The class of a failed retained proof read, for the observation count: transport, structure, the signer's own answer, or other. */
-export function retainedReadCategory(error: unknown): 'transport' | 'structure' | 'signer_answer' | 'parse_or_other' {
+/**
+ * S53-A addendum (Peter 2026-12-18, d85cc9d2「批准这一窄项，仅本地验证」): a retained settlement proof read that the signer refuses with
+ * exactly -32603 and data.reason 'proof_too_large'. The signer's answer is parsed by parseClPaymentProof (vdrPayoutSigner.ts:505), which
+ * calls statusErrorClass (:313), then classifyStatusRequestError (:261-273) that takes reason from data (:262), into ClSignerReplyError
+ * (:282-294), whose `code` and `reason` fields carry both values. Only the three together match. Nothing else is covered.
+ */
+export const PROOF_TOO_LARGE_CODE = -32603
+export const PROOF_TOO_LARGE_REASON = 'proof_too_large'
+
+export function isRetainedProofTooLarge(error: unknown): boolean {
+	return error instanceof ClSignerReplyError && error.code === PROOF_TOO_LARGE_CODE && error.reason === PROOF_TOO_LARGE_REASON
+}
+
+/**
+ * Alert once per intent and a reread time that is interval ms after each read. The reporter keeps the reread time in proofRereadAt and
+ * refuses to read before it. Only the key is used internally; the alert carries the class name, never the key.
+ */
+export function createProofTooLargeGate(intervalMs: number): { note(key: string, now: number): { alertNow: boolean; rereadAt: number } } {
+	const seen = new Set<string>()
+	return {
+		note(key, now) {
+			const alertNow = !seen.has(key)
+			seen.add(key)
+			return { alertNow, rereadAt: now + intervalMs }
+		},
+	}
+}
+
+/** The class of a failed retained proof read, for the observation count: proof_too_large, transport, structure, the signer's own answer, or other. */
+export function retainedReadCategory(error: unknown): 'too_large' | 'transport' | 'structure' | 'signer_answer' | 'parse_or_other' {
+	if (isRetainedProofTooLarge(error)) return 'too_large'
 	if (error instanceof ClPaymentProofStructureError) return 'structure'
 	if (error instanceof ClSignerReplyError) return 'signer_answer'
 	if (isProofTransportFailure(error)) return 'transport'
@@ -166,6 +195,7 @@ export function retainedReadCategory(error: unknown): 'transport' | 'structure' 
  */
 export function retainedProofFailureEvents(target: Target, error: unknown): SignerEvent[] {
 	if (isProofTransportFailure(error)) return []
+	if (isRetainedProofTooLarge(error)) return []
 	return proofFailureEvents(target, error)
 }
 

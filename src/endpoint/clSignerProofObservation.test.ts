@@ -83,11 +83,13 @@ test('the signer own error answer keeps standby (INTERNAL counted code)', () => 
 	assert.equal(feed(steps).state.entry, 'pending')
 })
 
-test('the signer own error answer proof_too_large (INTERNAL with reason) keeps standby', () => {
+// S53-A addendum (r3, Peter d85cc9d2): the exact -32603 + reason proof_too_large is no longer standby on a retained read. The full
+// proof is in clProofTooLargeR3.test.ts. This line records the change; the reverse cases there keep standby.
+test('exact -32603 proof_too_large on a retained read: no standby (addendum), class too_large', () => {
 	const error = signerError(-32603, { reason: 'proof_too_large' })
-	assert.equal(retainedReadCategory(error), 'signer_answer')
+	assert.equal(retainedReadCategory(error), 'too_large')
 	const steps = THREE_SPACED.map((at) => ({ at, events: retainedProofFailureEvents(RETAINED, error) }))
-	assert.equal(feed(steps).state.entry, 'pending')
+	assert.equal(feed(steps).state.entry, 'none')
 })
 
 test('a successful read that carries lastFailure is a fault at once (unchanged)', () => {
