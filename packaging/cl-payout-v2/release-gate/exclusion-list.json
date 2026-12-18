@@ -393,7 +393,7 @@
       "literal": "T0",
       "sha256": "43bae998fd451e3afbf9aca81b81a5d91e4d572a457e7cdcf5b3a85c798dcf74",
       "count": 89,
-      "reason": "T0 为测试时间基准变量，非矩阵标签（总 PM 18efded1 批准，CLS8d）"
+      "reason": "T0为测试时间基准变量，非矩阵标签（总 PM 18efded1 批准，CLS8d）"
     }
   ],
   "internalLabelScopeFloor": 133,
