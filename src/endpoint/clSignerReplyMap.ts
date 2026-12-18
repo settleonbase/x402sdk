@@ -126,14 +126,36 @@ export function proofFailureEvents(target: Target, error: unknown): SignerEvent[
 }
 
 /**
- * The events of one failed read of a retained settlement intent (an intent already sent, read again for its outcome). A read that fails
- * with no signer answer (a timeout, a socket error, a malformed reply: a plain error, not a signer reply) is observation only: it raises no
- * standby obligation and the caller retries it on its own minute. A structural proof failure, or the signer's own answer, keeps the class
- * proofFailureEvents gives it, so a real signer fault still stands the line by.
+ * Transport failures of a proof read in which the signer sent no answer at all. Source: vdrPayoutSigner.ts callClJobRpc (about :596–630):
+ * 'CL job RPC timed out' (the deadline destroys the request), 'incomplete CL job response' (the response ended or was aborted before
+ * its end), and a Node socket error, which carries a string `code` (ECONNREFUSED, ENOENT, ECONNRESET, EPIPE, …). A non-200 HTTP
+ * status, an oversized body and every parse or correlation failure are not transport failures: the signer answered.
+ */
+export const PROOF_TRANSPORT_MESSAGES: ReadonlySet<string> = new Set(['CL job RPC timed out', 'incomplete CL job response'])
+
+export function isProofTransportFailure(error: unknown): boolean {
+	if (!(error instanceof Error)) return false
+	if (error instanceof ClSignerReplyError || error instanceof ClPaymentProofStructureError) return false
+	if (PROOF_TRANSPORT_MESSAGES.has(error.message)) return true
+	return typeof (error as { code?: unknown }).code === 'string'
+}
+
+/** The class of a failed retained proof read, for the observation count: transport, structure, the signer's own answer, or other. */
+export function retainedReadCategory(error: unknown): 'transport' | 'structure' | 'signer_answer' | 'parse_or_other' {
+	if (error instanceof ClPaymentProofStructureError) return 'structure'
+	if (error instanceof ClSignerReplyError) return 'signer_answer'
+	if (isProofTransportFailure(error)) return 'transport'
+	return 'parse_or_other'
+}
+
+/**
+ * The events of one failed read of a retained settlement intent (an intent already sent, read again for its outcome). Only a transport
+ * failure with no signer answer is observation: no standby obligation, read again on the next minute. Every other failure keeps the class
+ * proofFailureEvents gives it (structure stands by at once; the signer's own answer keeps its class; a parse failure counts).
  */
 export function retainedProofFailureEvents(target: Target, error: unknown): SignerEvent[] {
-	if (error instanceof ClPaymentProofStructureError || error instanceof ClSignerReplyError) return proofFailureEvents(target, error)
-	return []
+	if (isProofTransportFailure(error)) return []
+	return proofFailureEvents(target, error)
 }
 
 /** The class, the code and the data reason of one failed settlement post. A signer answer keeps its class; any other failure counts, with no code. */

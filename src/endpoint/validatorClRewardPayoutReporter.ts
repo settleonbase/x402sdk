@@ -511,7 +511,7 @@ import {
 } from './claimStopControl'
 import { CL_SOURCE_BLOCK_CAP_WEI } from './clLimits'
 import { ClSubmissionPool, gasState, noteGasSignal, type OfferLease, type PoolOfferOutcome, type SubmissionDraft, type SubmissionKey } from './clSubmissionPool'
-import { signerFaultStandby, type DriverDeps, type SignerEvent, type SignerStandbyDriver } from './clSignerStandbyDriver'
+import { signerFaultStandby, standbyCounts, type DriverDeps, type SignerEvent, type SignerStandbyDriver } from './clSignerStandbyDriver'
 import { blockCapAdmittedIndexes, CL_BLOCK_CAP_REASON, type BlockCapRow } from './clBlockCap'
 import { gasStandbyOf, laneMaySend, readClLaneReadiness, type ClLaneReadinessRead } from './clLaneReadiness'
 import { regroupSettlementDrafts } from './clRegroupWiring'
@@ -525,6 +525,7 @@ import {
 	readinessEvents,
 	readinessReadOf,
 	retainedProofFailureEvents,
+	retainedReadCategory,
 	settlementReplyOf,
 	trustedNoPaymentRecord,
 } from './clSignerReplyMap'
@@ -4907,13 +4908,14 @@ async function recoverAutonomousPayment(intent: SettleIntent): Promise<'settled'
 		proof = await readAutonomousPayment(config, intent, true)
 	} catch (error) {
 		noteIntentWaiting(intent, signerFaultCategory(error))
-		if (error instanceof ClSignerReplyError || error instanceof ClPaymentProofStructureError) {
-			noteDiag('proof_read.signer_answer')
-			logger(Colors.yellow(`[validatorClRewardPayout] signer proof read unavailable class=${paymentProofFailureCategory(error)}; payment rows remain open`))
-		} else {
-			// No signer answer: observation only, no standby. The intent is read again after PROOF_REREAD_MS, its rows stay open.
-			noteDiag('proof_read.observed')
+		const readClass = retainedReadCategory(error)
+		noteDiag(`proof_read.${readClass}`)
+		if (readClass === 'transport') {
+			// No signer answer: observation only, no standby (the events were empty). Read again after PROOF_REREAD_MS, rows stay open.
 			proofRereadAt.set(intent.idempotencyKey, Date.now() + PROOF_REREAD_MS)
+		} else {
+			// Structure, the signer's own answer, or a parse failure: the standby events were reported above, as before.
+			logger(Colors.yellow(`[validatorClRewardPayout] signer proof read unavailable class=${paymentProofFailureCategory(error)} read=${readClass}; payment rows remain open`))
 		}
 		return 'pending'
 	}
@@ -5179,27 +5181,27 @@ async function flushPendingBatches(
 	if (!paymentLaneOpen(peekLatestState())) {
 		noteDiag('flush.early_return.stop')
 		await judgeWhileStopped(readContract)
-		return
+		{ noteDiag('flush.return.l5184'); return }
 	}
 	// A signer fault standby pauses the pass: no batch is assembled and nothing is offered. The STOP branch above keeps its own bookkeeping.
 	if (signerFaultPauseNow()) {
 		noteDiag('flush.early_return.standby')
-		return
+		{ noteDiag('flush.return.l5189'); return }
 	}
 	advanceJudgingPass()
 	await reclassifyIgnoredAboveWatermark(readContract)
-	if (!isCurrent()) return
+	if (!isCurrent()) { noteDiag('flush.return.l5193'); return }
 	await rejudgeLaneRows(readContract)
-	if (!isCurrent()) return
+	if (!isCurrent()) { noteDiag('flush.return.l5195'); return }
 	const readinessRefreshed = await flushLaneQueues(provider, contractAddr, readContract, budget, isCurrent, context.signal)
-	if (!isCurrent()) return
+	if (!isCurrent()) { noteDiag('flush.return.l5197'); return }
 	flushRoundStopped = false
 	noteSidecarStopped(peekLatestState())
-	if (Date.now() < signerBackoffUntil) return
+	if (Date.now() < signerBackoffUntil) { noteDiag('flush.return.l5200'); return }
 
 	// The settlement lane's readiness is read here, unless this pass already read the cluster readiness above.
 	if (peekLatestState().pending.length > 0 && !readinessRefreshed) await refreshLaneReadiness('settlement')
-	if (signerFaultPauseNow()) return
+	if (signerFaultPauseNow()) { noteDiag('flush.return.l5204'); return }
 
 	// Pack-hash allowlist: out-of-list keys stay in pending unchanged (not issued).
 	const allowGate = loadRuntimeAllowlistOrAbort()
@@ -5211,7 +5213,7 @@ async function flushPendingBatches(
 					`[validatorClRewardPayout] allowlist abort flush (${allowGate.reason}); leave all pending unchanged`
 				)
 			)
-			return
+			{ noteDiag('flush.return.l5216'); return }
 		}
 		if ('allowSet' in allowGate) {
 			issueAllowSet = allowGate.allowSet
@@ -5231,7 +5233,7 @@ async function flushPendingBatches(
 	const autonomous = usesAutonomousSigner()
 	const maxEntries = resolveMaxEntriesPerTx()
 	const batchBudget = Math.max(0, resolveMaxBatchesPerFlush() - budget.batchesOffered)
-	if (!isCurrent()) return
+	if (!isCurrent()) { noteDiag('flush.return.l5236'); return }
 	const flushPlan = planFlushOrder(stateForFlushPlan(peekLatestState()), {
 		maxEntriesPerTx: autonomous ? Math.min(maxEntries, SETTLE_ENTRY_MAX) : maxEntries,
 		realtimeQuota: resolveRealtimeFlushQuota(),
@@ -5265,7 +5267,7 @@ async function flushPendingBatches(
 	}).slice(0, batchBudget)
 	// One runner per flush. A lease grants the batch to it: it re-validates the rows, then sends them under that lease.
 	const runBatch = async (sub: PayoutEntry[], ticket: SettlementTicket, afterReturned: boolean): Promise<PoolOfferOutcome> => {
-		if (!isCurrent()) return 'failed_before_post'
+		if (!isCurrent()) { noteDiag('flush.return.l5270'); return 'failed_before_post' }
 		const state = peekLatestState()
 		const pendingKeys = new Set(state.pending.map((row) => row.eventKey.toLowerCase()))
 		for (const key of settlementReturnedSkip) if (!pendingKeys.has(key)) settlementReturnedSkip.delete(key)
@@ -5277,18 +5279,18 @@ async function flushPendingBatches(
 			// Rows outside this lease's batch are never sent under it: the pool owns each row through one slot only.
 			if (candidates.length === 0) {
 				for (const key of returnedKeys) settlementReturnedSkip.delete(key)
-				return 'failed_before_post'
+				{ noteDiag('flush.return.l5282'); return 'failed_before_post' }
 			}
 		}
 		const admitted = await validateSettlementSources(candidates, provider, contractAddr, readContract)
-		if (!isCurrent()) return 'failed_before_post'
+		if (!isCurrent()) { noteDiag('flush.return.l5286'); return 'failed_before_post' }
 		const ready = await populateSettlementBeneficiaries(admitted, readContract)
-		if (!isCurrent()) return 'failed_before_post'
+		if (!isCurrent()) { noteDiag('flush.return.l5288'); return 'failed_before_post' }
 		const sourceFence = ready.length ? captureSettlementSourceFence(ready, contractAddr) : null
-		if (!ready.length || flushRoundStopped) return 'failed_before_post'
+		if (!ready.length || flushRoundStopped) { noteDiag('flush.return.l5290'); return 'failed_before_post' }
 		if (!sourceFence) {
 			logger(Colors.yellow('[validatorClRewardPayout] local finalized source admission is unavailable or changed; candidate remains pending'))
-			return 'failed_before_post'
+			{ noteDiag('flush.return.l5293'); return 'failed_before_post' }
 		}
 		if (returnedKeys.size > 0) for (const key of returnedKeys) settlementReturnedSkip.delete(key)
 		const outcome = await submitPayableBatch(contractAddr, ready, sourceFence, ticket, isCurrent)
@@ -5313,7 +5315,7 @@ async function flushPendingBatches(
 		if (sub.length === 0) continue
 		if (enqueueSettlementBatch(contractAddr, sub, false, runBatch)) budget.batchesOffered += 1
 	}
-	if (!isCurrent()) return
+	if (!isCurrent()) { noteDiag('flush.return.l5318'); return }
 	if (work.length > 0) await regroupSettlementForGas(readContract, runBatch, () => (autonomous ? Math.min(maxEntries, SETTLE_ENTRY_MAX) : maxEntries))
 	await pumpSettlementPool(() => flushRoundStopped || signerFaultPauseNow() || !isCurrent(), context)
 
@@ -5859,6 +5861,12 @@ async function scanLineStep(
 	if (!signerFault) signerStandbyEntryWritten = false
 	if (pause === 'signer_fault_standby') {
 		noteDiag('standby.scan_pass')
+		const counts = signerStandbyDriver ? standbyCounts(signerStandbyDriver.current()) : null
+		if (counts) {
+			noteDiag(`standby.mode.${counts.mode}`)
+			noteDiag(`standby.obligations.${counts.obligations}`)
+			for (const [mode, count] of Object.entries(counts.byMode)) if (count > 0) noteDiag(`standby.obligation_mode.${mode}`)
+		}
 		try {
 			await writePositionsOnSignerStandbyEntry()
 		} catch (e) {

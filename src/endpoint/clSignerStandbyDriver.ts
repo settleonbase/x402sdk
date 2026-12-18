@@ -2,6 +2,7 @@ import {
 	initialStandby,
 	reduceStandby,
 	type Fault,
+	type Mode,
 	type ProbeTicket,
 	type StandbyAction,
 	type StandbyEvent,
@@ -223,5 +224,13 @@ export function createSignerStandbyDriver(deps: DriverDeps): SignerStandbyDriver
 // reducer clears it. Gas standby is not an input: it never pauses scans.
 export function signerFaultStandby(state: StandbyState): boolean {
 	return state.entry !== 'none'
+}
+
+// Read-only counts for the decision log (S53-A): the mode the standby is in, the number of its obligations, and the obligations per mode.
+// It reads the state and writes nothing; the log line carries these counts only, never a key, an address or an amount.
+export function standbyCounts(state: StandbyState): { mode: Mode; obligations: number; byMode: Readonly<Record<Mode, number>> } {
+	const byMode: Record<Mode, number> = { running: 0, intakeProbe: 0, paymentHook: 0, statusProbe: 0, lineProofProbe: 0 }
+	for (const fault of state.obligations) byMode[fault.mode] += 1
+	return { mode: state.mode, obligations: state.obligations.length, byMode }
 }
 
