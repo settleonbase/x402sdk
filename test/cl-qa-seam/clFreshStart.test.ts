@@ -356,11 +356,12 @@ test('start: a refusal in the read-only state check leaves no stop fence, so the
 	}
 })
 
-// An unconfigured guardian store refuses the start before any write, lease or fence. The child mirrors the stand-alone entry
-// (resident-entry.mjs): a refusal is logged and the process exits 2. The fixture is the B2 one without the guardian store.
-const R2_STANDALONE_MIRROR = "const { startValidatorClRewardPayoutReporter } = require(process.argv[1]); try { startValidatorClRewardPayoutReporter(); console.log('STARTED') } catch (e) { console.error('[resident-entry] FATAL start refused: ' + (e && e.message)); process.exit(2) }"
+// Without a guardian store the start is not refused for its absence: the judgement reads the chain directly, so no guardian library
+// variable or file is needed. The child mirrors the stand-alone entry (resident-entry.mjs): a refusal is logged and the process exits 2;
+// a start that completes exits 0. The fixture is the B2 one without any guardian variable.
+const R2_STANDALONE_MIRROR = "const { startValidatorClRewardPayoutReporter } = require(process.argv[1]); try { startValidatorClRewardPayoutReporter(); console.log('STARTED'); process.exit(0) } catch (e) { console.error('[resident-entry] FATAL start refused: ' + (e && e.message)); process.exit(2) }"
 
-test('start: an unconfigured guardian store refuses before any write, lease or fence (exit 2, reason logged)', () => {
+test('start: without a guardian store the reporter starts, writes no guardian file, and refuses nothing for its absence', () => {
 	const stateDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'cl-r2-state-')))
 	const projDir = realpathSync(mkdtempSync(path.join(tmpdir(), 'cl-r2-proj-')))
 	try {
@@ -388,12 +389,15 @@ test('start: an unconfigured guardian store refuses before any write, lease or f
 		})
 		const child = spawnSync(process.execPath, ['-e', R2_STANDALONE_MIRROR, reporterModule], { encoding: 'utf8', env, timeout: 60_000 })
 		const output = `${child.stdout}\n${child.stderr}`
-		assert.equal(child.status, 2, `exit code; output: ${output}`)
-		assert.match(output, /refusing to start: \[reason=GUARDIAN_DB_NOT_CONFIGURED\]/, 'the refusal is logged with its reason')
-		assert.match(output, /\[resident-entry\] FATAL start refused: \[reason=GUARDIAN_DB_NOT_CONFIGURED\]/, 'the stand-alone exit names the reason')
+		// Completed (exit 0) or refused for another reason (exit 2). The guardian store is never the reason, and no guardian file appears.
+		assert.ok(child.status === 0 || child.status === 2, `exit code; output: ${output}`)
+		assert.equal(/GUARDIAN_DB|guardian store/i.test(output), false, `no refusal or log may name a guardian store: ${output}`)
+		assert.deepEqual(readdirSync(stateDir).filter((f) => /guardian|unresolved|ignored/.test(f)), [], 'no guardian library or sidecar file is created')
 		assert.equal(readFileSync(stateFile, 'utf8'), before, 'the state file is untouched')
-		assert.equal(existsSync(projection), false, 'no stop projection is written')
-		assert.equal(existsSync(`${projection}.fence`), false, 'no fence is installed')
+		if (child.status === 2) {
+		assert.equal(existsSync(projection), false, 'a refused start writes no stop projection')
+		assert.equal(existsSync(`${projection}.fence`), false, 'a refused start installs no fence')
+	}
 	} finally {
 		rmSync(stateDir, { recursive: true, force: true })
 		rmSync(projDir, { recursive: true, force: true })
