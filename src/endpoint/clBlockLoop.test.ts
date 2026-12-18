@@ -372,9 +372,11 @@ test('L7 read null, read throw and build throw each keep the same block and back
 		const g = guard()
 		const delays: number[] = []
 		const seenBlocks: number[] = []
+		const logs: string[] = []
 		let advanceCount = 0
 		await runBlockLine(
 			deps({
+				log: (line) => logs.push(line),
 				nextBlock: () => 800,
 				readBlock: async (n) => {
 					seenBlocks.push(n)
@@ -398,6 +400,14 @@ test('L7 read null, read throw and build throw each keep the same block and back
 		assert.deepEqual(delays, [2_000, 4_000, 8_000], mode)
 		assert.ok(seenBlocks.length >= 3, mode)
 		assert.ok(seenBlocks.every((n) => n === 800), mode)
+		// A read that returns null is not logged; a throw logs one line per attempt with the block number and message.
+		assert.equal(logs.length, mode === 'read-null' ? 0 : 3, mode)
+		if (mode === 'read-throws') {
+			assert.ok(logs.every((l) => l === '[clBlockLoop] line=catchup stage=read block=800 error=rpc down'), mode)
+		}
+		if (mode === 'build-throws') {
+			assert.ok(logs.every((l) => l === '[clBlockLoop] line=catchup stage=build block=800 error=bad block'), mode)
+		}
 	}
 })
 
@@ -506,4 +516,36 @@ test('L10 throughput line has the fixed format and per-interval numbers', async 
 	assert.deepEqual(logs, [
 		'[clBlockLoop] line=follow blocks=2 withBatches=2 batches=2 readMs=600 buildMs=0 sendMs=100 advanceMs=800 last=1201',
 	])
+})
+
+test('L11 sendBatch throws: counted as not accepted, one log line with at most 120 message characters, then resent', async () => {
+	const g = guard()
+	const logs: string[] = []
+	const advanced: number[] = []
+	const delays: number[] = []
+	let calls = 0
+	await runBlockLine(
+		deps({
+			nextBlock: () => (advanced.length === 0 ? 1300 : null),
+			finished: () => advanced.length >= 1,
+			batchesOf: async () => [{ tag: 'P' }],
+			sendBatch: async () => {
+				calls += 1
+				if (calls === 1) throw new Error('x'.repeat(200))
+				return 'accepted'
+			},
+			advance: async (n) => {
+				advanced.push(n)
+			},
+			sleep: recordingSleep(delays, 5, g.ac),
+			log: (line) => logs.push(line),
+		}),
+		g.ac.signal,
+		{ sendRetryMs: 3_000 }
+	)
+	g.finish()
+	assert.equal(calls, 2)
+	assert.deepEqual(delays, [3_000])
+	assert.deepEqual(advanced, [1300])
+	assert.deepEqual(logs, [`[clBlockLoop] line=catchup stage=send block=1300 error=${'x'.repeat(120)}`])
 })

@@ -4,7 +4,7 @@
  * Real files live in a mkdtemp directory that each test removes.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as realFsp from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -257,6 +257,24 @@ test('S7 v3 import keeps B, the ranges and the signer control only; the output l
 	assert.equal(outA.includes('settleIntents'), false)
 	assert.equal(outA.includes('exceptions'), false)
 	assert.throws(() => lightStateFromV3Ledger({ ...v3(0), version: 4 }, MIN, 'x'), /CL_LIGHT_STATE_IMPORT_NOT_V3/)
+})
+
+// S9 load
+
+test('S9 load of a malformed file throws the parse error and leaves the file in place; a missing file loads as null', async () => {
+	const dir = tmpDir()
+	try {
+		const file = path.join(dir, 'light.json')
+		const bad = '{"version":1,"extra":true}\n'
+		writeFileSync(file, bad)
+		const store = createLightStateStore({ path: file, minBlock: MIN })
+		await assert.rejects(store.load(), (e: Error) => e.message.startsWith('CL_LIGHT_STATE_INVALID: '))
+		assert.equal(readFileSync(file, 'utf8'), bad)
+		assert.equal(store.lastWritten(), null)
+		assert.equal(await createLightStateStore({ path: path.join(dir, 'absent.json'), minBlock: MIN }).load(), null)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
 })
 
 // S8 source check
