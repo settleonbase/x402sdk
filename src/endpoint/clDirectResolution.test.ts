@@ -356,3 +356,58 @@ test('CLS6 reporter: a judged retry in the scan throws (holds B) and is never pu
 	assert.equal(body.includes('unresolvedOut.push'), false, 'no retry is parked or written to an exception')
 	assert.equal(body.includes('unconfirmedUnbound'), false, 'the unconfirmed route is gone')
 })
+
+// ---- CLS6 addendum: real data conflicts (never paid, never parked, B held), and the in-list stale control ----
+
+const LATER = T0 + CL_DIRECT_RESOLUTION_TTL_MS + 1
+const PKH2 = ethers.keccak256(PUBKEY2).toLowerCase()
+
+test('CLS6 conflict (beacon pubkey hash): a block read twice with different pubkey hashes is data_conflict, retry in list and out of list, B does not pass', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ now: now(T0) }))
+	await prefetchDirectResolutions([KEY1], stub({ pubkey: PUBKEY2, node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(LATER) }))
+	const inList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set([PKH2]), LATER)
+	const outList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), LATER)
+	assert.deepEqual(inList, { lane: 'retry', reason: 'data_conflict' }, 'positive: a real conflict in the list is retry, not pool')
+	assert.deepEqual(outList, { lane: 'retry', reason: 'data_conflict' }, 'positive: a real conflict outside the list is retry, not project wallet')
+	const SEED = 2_009_199
+	const X = KEY1.blockNumber
+	const base: DualCursorState = fromDiskV3({
+		version: 3,
+		catchupPaidThrough: { block: SEED },
+		followPaidRanges: [],
+		settleIntents: [],
+		exceptions: [],
+		metrics: { historicalBlocksScannedTotal: 0, realtimeBlocksScannedTotal: 0, historicalPendingFlushed: 0, realtimePendingFlushed: 0, lastHistoryCursor: SEED, lastRealtimeCursor: SEED, updatedAt: 'x' },
+		updatedAt: 'x',
+	}, SEED)
+	const started = startRunV3(base, { blockNumber: X + 30, blockHash: ethers.zeroPadValue('0x01', 32) })
+	const held = foldStateV3(commitScanProgressV3(started.state, { line: 'historical', okThrough: X - 1, entries: [], okThroughHash: ethers.zeroPadValue('0x02', 32) }))
+	assert.equal(held.catchupPaidThrough?.block, X - 1, 'the retried block holds B below it')
+	assert.deepEqual(held.exceptions, [], 'nothing is written to exceptions')
+})
+
+test('CLS6 legitimate change: a node beneficiary that changes between rounds is followed (bound with the new beneficiary), not held as a conflict', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ now: now(T0) }))
+	const NEW = `0x${'44'.repeat(20)}`
+	await prefetchDirectResolutions([KEY1], stub({ node: { pubkey: PUBKEY, beneficiary: NEW }, now: now(LATER) }))
+	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), LATER), { lane: 'bound', guardianId: 7n, beneficiary: NEW })
+})
+
+test('CLS6 conflict is sticky for the process: a later healthy read does not clear it (negative: no pay after a conflict)', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ now: now(T0) }))
+	await prefetchDirectResolutions([KEY1], stub({ pubkey: PUBKEY2, node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(LATER) }))
+	const after = stub({ now: now(LATER + CL_DIRECT_RESOLUTION_TTL_MS + 1) })
+	await prefetchDirectResolutions([KEY1], after)
+	assert.equal(after.reads, 0, 'a conflicted key is not read again in this process')
+	assert.deepEqual(directResolveWithBinding(KEY1.validatorIndex, KEY1.blockNumber, LATER + CL_DIRECT_RESOLUTION_TTL_MS + 1).resolution, { kind: 'unknown', reason: 'data_conflict' })
+})
+
+test('CLS6 control: a block read twice with an identical answer is not a conflict and pays (bound)', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ now: now(T0) }))
+	await prefetchDirectResolutions([KEY1], stub({ now: now(LATER) }))
+	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), LATER), { lane: 'bound', guardianId: 7n, beneficiary: BENE.toLowerCase() })
+})

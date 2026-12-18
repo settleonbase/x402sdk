@@ -43,6 +43,12 @@ type FaultEntry = { reason: UnknownReason; fetchedAtMs: number }
 const answers = new Map<string, SnapshotEntry>()
 /** Faults of the latest prefetch. Visible to the synchronous lookup for the TTL, never served as an answer, and re-read next time. */
 const faults = new Map<string, FaultEntry>()
+/**
+ * Keys whose validator pubkey hash changed between two reads (CLS6). A validator index maps to one beacon pubkey for good, so a change
+ * is an integrity failure: sticky for the process, never re-read, never answered, always retry. Other changes between rounds (a stale
+ * binding that becomes bound, a node beneficiary that changes) are legitimate state and are followed, not held.
+ */
+const conflicts = new Set<string>()
 
 const BYTES48_RE = /^0x[0-9a-fA-F]{96}$/
 const BYTES20_RE = /^0x[0-9a-fA-F]{40}$/
@@ -120,6 +126,7 @@ export async function prefetchDirectResolutions(keys: readonly DirectKey[], deps
 		const key = keyOf(k.validatorIndex, k.blockNumber)
 		if (seen.has(key)) continue
 		seen.add(key)
+		if (conflicts.has(key)) continue
 		const a = answers.get(key)
 		if (a && now() - a.fetchedAtMs < CL_DIRECT_RESOLUTION_TTL_MS) continue
 		todo.push(k)
@@ -128,6 +135,14 @@ export async function prefetchDirectResolutions(keys: readonly DirectKey[], deps
 		const key = keyOf(k.validatorIndex, k.blockNumber)
 		try {
 			const entry = await withBudget(readOne(deps, k), budget)
+			const prior = answers.get(key)
+			if (prior && prior.binding && entry.binding && prior.binding.pubkeyHash !== entry.binding.pubkeyHash) {
+				// CLS6: the beacon pubkey of this validator index changed. Hold the key as a data conflict; nothing is paid for it.
+				conflicts.add(key)
+				answers.delete(key)
+				faults.set(key, { reason: 'data_conflict', fetchedAtMs: now() })
+				return
+			}
 			answers.set(key, entry)
 			faults.delete(key)
 		} catch {
@@ -150,6 +165,7 @@ export interface DirectJudgement {
 export function directResolveWithBinding(validatorIndex: number, blockNumber: number, nowMs: number = Date.now()): DirectJudgement {
 	if (!validKey({ validatorIndex, blockNumber })) return { resolution: { kind: 'unknown', reason: 'malformed' }, binding: null, chain: null }
 	const key = keyOf(validatorIndex, blockNumber)
+	if (conflicts.has(key)) return { resolution: { kind: 'unknown', reason: 'data_conflict' }, binding: null, chain: null }
 	const a = answers.get(key)
 	if (a && nowMs - a.fetchedAtMs < CL_DIRECT_RESOLUTION_TTL_MS) {
 		return { resolution: a.resolution, binding: a.binding ? { ...a.binding } : null, chain: a.chain ? { ...a.chain } : null }
@@ -165,6 +181,7 @@ export function directResolveWithBinding(validatorIndex: number, blockNumber: nu
 export function resetDirectSnapshotForTest(): void {
 	answers.clear()
 	faults.clear()
+	conflicts.clear()
 }
 
 /**

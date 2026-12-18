@@ -63,6 +63,9 @@ export function classifyClPay(input: ClPayClassifyInput): ClPayLane {
 
 	if (resolution.kind === 'unknown') {
 		switch (resolution.reason) {
+			case 'data_conflict':
+				// CLS6: a real data conflict (two reads of one key disagree) is retried in and out of the list, never paid, never parked.
+				return { lane: 'retry', reason: 'data_conflict' }
 			case 'chain_read_failed':
 			case 'not_prefetched':
 				// Direct-path faults (clDirectResolution.ts): retried, never paid. The store gates db_unavailable and db_not_synced are gone.

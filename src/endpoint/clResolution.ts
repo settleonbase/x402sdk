@@ -17,6 +17,11 @@ export type UnknownReason =
 	| 'chain_read_failed'
 	/** Direct path: the key was not prefetched, or its snapshot answer expired. Retry, never paid. */
 	| 'not_prefetched'
+	/**
+	 * Direct path (CLS6): two successful reads of the same (validatorIndex, blockNumber) disagreed, or the beacon pubkey hash changed
+	 * between reads. A real data conflict, not a stale binding: retry in or out of the project list, never paid, sticky for the process.
+	 */
+	| 'data_conflict'
 
 export type Resolution =
 	| { kind: 'bound'; guardianId: bigint; beneficiary: string }
