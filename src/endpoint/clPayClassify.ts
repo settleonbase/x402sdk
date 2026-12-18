@@ -43,12 +43,6 @@ export type ClPayClassifyInput = {
 	/** The chain answer for resolution.guardianId. Used only when resolution is bound. null = the read failed → retry. */
 	chain: ClPayChainRead | null
 	amountWei: bigint
-	/**
-	 * Set only when the chain check (guardianChainVerify.ts) confirmed that the validator's pubkey has no guardian
-	 * binding at the finalized block AND the local store is still unknown. Only then does validator_pubkey_unknown route to the
-	 * project wallet. Absent or false: the row is unconfirmed and retried.
-	 */
-	unconfirmedUnbound?: boolean
 }
 
 function poolOrFloor(amountWei: bigint): ClPayLane {
@@ -84,10 +78,6 @@ export function classifyClPay(input: ClPayClassifyInput): ClPayLane {
 				return poolOrFloor(amountWei)
 			case 'zero_beneficiary':
 				return poolOrFloor(amountWei)
-			case 'validator_pubkey_unknown':
-				// Replaces the old "unknown → pool" rule: not pooled. Unconfirmed until the chain check confirms no binding;
-				// then the project wallet. An unconfirmed row is retried and sits in no lane.
-				return input.unconfirmedUnbound === true ? projectOrFloor(amountWei) : { lane: 'retry', reason: 'unconfirmed' }
 			default:
 				// Every UnknownReason is handled above; a reason outside the union is never paid.
 				return { lane: 'retry', reason: 'unclassified' }
@@ -95,7 +85,9 @@ export function classifyClPay(input: ClPayClassifyInput): ClPayLane {
 	}
 
 	if (resolution.kind === 'validUnbound') {
-		return poolOrFloor(amountWei)
+		// CLS6: gid 0 is decided by the pinned 2000-pubkey list. In the list → mining pool; outside it → project wallet.
+		// The list must be loaded: a missing list never reaches here (clDirectResolution.judgeDirectRow retries it first).
+		return input.inProjectList ? poolOrFloor(amountWei) : projectOrFloor(amountWei)
 	}
 
 	// bound: the DB says the reverse mapping points here. The chain answer taken now decides.

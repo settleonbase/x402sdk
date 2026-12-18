@@ -100,31 +100,23 @@ test('inListStalePaysPool', () => {
 	assert.deepEqual(lane, { lane: 'pool' })
 })
 
-// Replaces the old assertion "validator_pubkey_unknown → pool": an unknown validator is unconfirmed (retry, in no lane).
-test('outOfListNoBeneficiaryIsUnconfirmedNotPooled', () => {
-	const lane = classify(
-		base({
-			resolution: { kind: 'unknown', reason: 'validator_pubkey_unknown' },
-			binding: binding({ pubkeyHash: PKH_OUT }),
-			inProjectList: false,
-			active: null,
-			amountWei: 10n ** 17n,
-		})
-	)
-	assert.deepEqual(lane, { lane: 'retry', reason: 'unconfirmed' })
+// CLS6 gid 0 (validUnbound, unregistered_gid0): decided by the pinned 2000-pubkey list. In list → pool; out of list → project wallet.
+const GID0 = { kind: 'validUnbound', reason: 'unregistered_gid0' } as const
+test('gid0 in the project list pays the mining pool; the 1 CNET floor ignores a whole CNET or more', () => {
+	const pay = classifyClPay({ resolution: GID0, rowPubkeyHash: PKH_IN, inProjectList: true, chain: null, amountWei: 10n ** 17n })
+	assert.deepEqual(pay, { lane: 'pool' }, 'positive: in list is the pool')
+	const floor = classifyClPay({ resolution: GID0, rowPubkeyHash: PKH_IN, inProjectList: true, chain: null, amountWei: CL_CNET_1E18 })
+	assert.deepEqual(floor, { lane: 'ignore', reason: 'pool_exit_floor' })
 })
 
-// Only a chain check that confirmed "no binding at the finalized block" routes the unknown validator to the project wallet.
-test('unknownConfirmedUnboundPaysProjectWallet, and an unconfirmed unknown never pays the pool', () => {
-	const unknown = { kind: 'unknown', reason: 'validator_pubkey_unknown' } as const
-	const confirmed = classifyClPay({ resolution: unknown, rowPubkeyHash: null, inProjectList: false, chain: null, amountWei: 10n ** 17n, unconfirmedUnbound: true })
-	assert.deepEqual(confirmed, { lane: 'project_wallet' })
-	// MUTATION kill: sending the confirmed-unbound row to the pool (the old route) would fail this assertion.
-	assert.notEqual((confirmed as { lane: string }).lane, 'pool')
-	const floor = classifyClPay({ resolution: unknown, rowPubkeyHash: null, inProjectList: false, chain: null, amountWei: CL_CNET_1E18, unconfirmedUnbound: true })
-	assert.deepEqual(floor, { lane: 'ignore', reason: 'project_exit_floor' }, 'one whole CNET or more is not paid to the project wallet either')
-	const open = classifyClPay({ resolution: unknown, rowPubkeyHash: null, inProjectList: false, chain: null, amountWei: 10n ** 17n })
-	assert.deepEqual(open, { lane: 'retry', reason: 'unconfirmed' }, 'without the chain confirmation the row waits')
+test('gid0 outside the project list pays the project wallet (the same validator in list vs out of list lands in different lanes)', () => {
+	const out = classifyClPay({ resolution: GID0, rowPubkeyHash: PKH_OUT, inProjectList: false, chain: null, amountWei: 10n ** 17n })
+	assert.deepEqual(out, { lane: 'project_wallet' }, 'positive: out of list is the project wallet')
+	const inList = classifyClPay({ resolution: GID0, rowPubkeyHash: PKH_OUT, inProjectList: true, chain: null, amountWei: 10n ** 17n })
+	assert.deepEqual(inList, { lane: 'pool' }, 'control: the same key flips lane when its list membership flips')
+	assert.notDeepEqual(out, inList)
+	const floor = classifyClPay({ resolution: GID0, rowPubkeyHash: PKH_OUT, inProjectList: false, chain: null, amountWei: CL_CNET_1E18 })
+	assert.deepEqual(floor, { lane: 'ignore', reason: 'project_exit_floor' }, 'a whole CNET is ignored on the project wallet lane too')
 })
 
 test('outOfListActiveBeneficiaryPaysBound', () => {
@@ -172,7 +164,7 @@ test('poolAtLeast1CnetIgnoredNotQueued', () => {
 	const lane = classify(
 		base({
 			resolution: { kind: 'validUnbound', reason: 'unregistered_gid0' },
-			inProjectList: false,
+			inProjectList: true,
 			active: null,
 			amountWei: CL_CNET_1E18,
 		})
@@ -231,13 +223,7 @@ test('noDefaultWalletBranch: non-project-wallet classes never select project wal
 	const samples: Case[] = [
 		base({
 			resolution: { kind: 'validUnbound', reason: 'unregistered_gid0' },
-			inProjectList: false,
-			active: null,
-			amountWei: 10n ** 17n,
-		}),
-		base({
-			resolution: { kind: 'unknown', reason: 'validator_pubkey_unknown' },
-			inProjectList: false,
+			inProjectList: true,
 			active: null,
 			amountWei: 10n ** 17n,
 		}),

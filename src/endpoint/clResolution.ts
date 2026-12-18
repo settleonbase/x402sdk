@@ -1,14 +1,14 @@
 /**
  * CL 判定所用的类型与零地址常量（CLS5 自旧守护库模块迁出，旧模块已删除）。
  * 判定来源为直读快照（clDirectResolution.ts），本文件不含任何库读写。
- * UnknownReason 中的 db_unavailable、db_not_synced、validator_pubkey_unknown、binding_conflict 保留，供 clPayClassify.ts 既有 lane 规则使用，本单不改。
+ * UnknownReason 中的 db_unavailable、db_not_synced、binding_conflict 保留，供 clPayClassify.ts 既有 lane 规则使用，本单不改。
+ * validator_pubkey_unknown 已于 CLS6 删除：直读路径不产生该理由，旧库判定随之删除。
  */
 export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 
 export type UnknownReason =
 	| 'db_unavailable'
 	| 'db_not_synced'
-	| 'validator_pubkey_unknown'
 	| 'zero_beneficiary'
 	| 'stale_reverse_mapping'
 	| 'binding_conflict'

@@ -6,6 +6,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { judgeDirectRow } from './clDirectResolution'
 import { ethers } from 'ethers'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import {
 	CL_DIRECT_RESOLUTION_TTL_MS,
 	directResolveWithBinding,
@@ -240,9 +242,9 @@ test('inProjectList (direct path): a stale binding whose row pubkey is in the pr
 	resetDirectSnapshotForTest()
 	await prefetchDirectResolutions([KEY1], stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(T0) }))
 	const rowHash = ethers.keccak256(PUBKEY).toLowerCase()
-	const inList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set([rowHash]), false, T0)
+	const inList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set([rowHash]), T0)
 	assert.equal(inList.lane, 'pool', 'in-list stale row goes to the pool lane')
-	const outList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set<string>(), false, T0)
+	const outList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set<string>(), T0)
 	assert.deepEqual(outList, { lane: 'retry', reason: 'stale_reverse_mapping' })
 })
 
@@ -250,8 +252,107 @@ test('inProjectList (direct path): a bound row is judged from the snapshot chain
 	resetDirectSnapshotForTest()
 	await prefetchDirectResolutions([KEY1], stub({ now: now(T0) }))
 	const rowHash = ethers.keccak256(PUBKEY).toLowerCase()
-	const bound = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set([rowHash]), false, T0)
+	const bound = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set([rowHash]), T0)
 	assert.deepEqual(bound, { lane: 'bound', guardianId: 7n, beneficiary: BENE.toLowerCase() })
-	const over = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 18n * 2n, new Set([rowHash]), false, T0)
+	const over = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 18n * 2n, new Set([rowHash]), T0)
 	assert.equal(over.lane, 'ignore')
+})
+
+// ---- CLS6: gid 0 by the project list, retry that holds B, and the list-unavailable retry ----
+
+const PKH = ethers.keccak256(PUBKEY).toLowerCase()
+const SMALL = 10n ** 17n
+
+test('CLS6 gid0: a snapshot gid 0 is validUnbound; in the list pays the pool, outside the list pays the project wallet (same key, two lists)', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ gid: 0n, now: now(T0) }))
+	assert.deepEqual(directResolveWithBinding(KEY1.validatorIndex, KEY1.blockNumber, T0).resolution, { kind: 'validUnbound', reason: 'unregistered_gid0' })
+	const inList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set([PKH]), T0)
+	const outList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), T0)
+	assert.deepEqual(inList, { lane: 'pool' }, 'positive: in list is the pool')
+	assert.deepEqual(outList, { lane: 'project_wallet' }, 'positive: out of list is the project wallet')
+	assert.notDeepEqual(inList, outList, 'control: the lane follows the list membership of the same key')
+})
+
+test('CLS6 gid0: a whole CNET or more is ignored on either gid0 lane (floor)', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ gid: 0n, now: now(T0) }))
+	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 18n, new Set([PKH]), T0), { lane: 'ignore', reason: 'pool_exit_floor' })
+	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 18n, new Set<string>(), T0), { lane: 'ignore', reason: 'project_exit_floor' })
+})
+
+test('CLS6 negative: an unloaded or failed project list (null) retries every row of the key with project_list_unavailable, bound or gid0', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ gid: 0n, now: now(T0) }))
+	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, null, T0), { lane: 'retry', reason: 'project_list_unavailable' })
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ now: now(T0) }))
+	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, null, T0), { lane: 'retry', reason: 'project_list_unavailable' })
+})
+
+test('CLS6 same block, same validator: repeated judgement in one round gives the same lane and never a stale memo', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ gid: 0n, now: now(T0) }))
+	const a = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set([PKH]), T0)
+	const b = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set([PKH]), T0)
+	assert.deepEqual(a, b)
+	const c = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), T0)
+	assert.deepEqual(c, { lane: 'project_wallet' }, 'a changed list is read at once, not replayed from the earlier answer')
+})
+
+test('CLS6 negative: a stale row outside the list is retry (stale_reverse_mapping), never a lane that pays', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(T0) }))
+	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), T0), { lane: 'retry', reason: 'stale_reverse_mapping' })
+})
+
+test('CLS6 positive: the stale row outside the list pays once the chain judges it bound again (next round, the TTL expired)', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(T0) }))
+	assert.equal(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), T0).lane, 'retry')
+	const later = T0 + CL_DIRECT_RESOLUTION_TTL_MS + 1
+	await prefetchDirectResolutions([KEY1], stub({ now: now(later) }))
+	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), later), { lane: 'bound', guardianId: 7n, beneficiary: BENE.toLowerCase() })
+})
+
+test('CLS6 control: a stale row inside the list is pool and does not hold B (it is not a retry)', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(T0) }))
+	const inList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set([PKH]), T0)
+	assert.deepEqual(inList, { lane: 'pool' })
+	assert.notEqual(inList.lane, 'retry')
+})
+
+test('CLS6 B hold: a block whose row is retried is not committed, so B stays below it; the same block once paid moves B past it', () => {
+	const SEED = 2_009_199
+	const A = SEED + 50
+	const X = SEED + 20
+	const base: DualCursorState = fromDiskV3({
+		version: 3,
+		catchupPaidThrough: { block: SEED },
+		followPaidRanges: [],
+		settleIntents: [],
+		exceptions: [],
+		metrics: { historicalBlocksScannedTotal: 0, realtimeBlocksScannedTotal: 0, historicalPendingFlushed: 0, realtimePendingFlushed: 0, lastHistoryCursor: SEED, lastRealtimeCursor: SEED, updatedAt: 'x' },
+		updatedAt: 'x',
+	}, SEED)
+	const started = startRunV3(base, { blockNumber: A, blockHash: ethers.zeroPadValue('0x01', 32) })
+	// the scan stops before X (a retry throws), so the commit reaches X - 1 only
+	const stopped = commitScanProgressV3(started.state, { line: 'historical', okThrough: X - 1, entries: [], okThroughHash: ethers.zeroPadValue('0x02', 32) })
+	const held = foldStateV3(stopped)
+	assert.equal(held.catchupPaidThrough?.block, X - 1, 'a retried row holds B below its block')
+	assert.deepEqual(held.exceptions, [], 'no exception row is written for a retried row')
+	const reread = commitScanProgressV3(held, { line: 'historical', okThrough: A, entries: [], okThroughHash: ethers.zeroPadValue('0x03', 32) })
+	assert.equal(foldStateV3(reread).catchupPaidThrough?.block, A, 'once the row is judged and paid, B moves past it')
+})
+
+test('CLS6 reporter: a judged retry in the scan throws (holds B) and is never pushed to the unresolved list or an exception', () => {
+	const src = readFileSync(path.join(__dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
+	const start = src.indexOf('async function collectPayoutEntriesForBlock(')
+	const end = src.indexOf('\n}\n', start)
+	assert.ok(start > 0 && end > start, 'collect is located')
+	const body = src.slice(start, end)
+	assert.match(body, /throw new Error\(`direct_read_retry reason=\$\{lane\.reason\}`\)/, 'every retry throws, so B holds')
+	assert.equal(body.includes('unresolvedOut.push'), false, 'no retry is parked or written to an exception')
+	assert.equal(body.includes('unconfirmedUnbound'), false, 'the unconfirmed route is gone')
 })

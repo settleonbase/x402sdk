@@ -611,11 +611,6 @@ type LaneQueueRow = {
 	validatorIndex: number
 	scanLine: ScanLine
 	enqueuedAtMs: number
-	/**
-	 * The chain check confirmed this unknown validator unbound when the row joined the project wallet lane. The
-	 * pre-send recheck and the rejudgement keep that verdict, so the row is not dropped while its validator stays unknown in the store.
-	 */
-	unconfirmedUnbound?: boolean
 }
 const poolLaneQueue = new Map<string, LaneQueueRow>()
 const projectLaneQueue = new Map<string, LaneQueueRow>()
@@ -800,8 +795,8 @@ function pendingOutsideWithdrawIntents<T extends { eventKey: string }>(rows: rea
  * The judgement of one row, synchronous: the direct snapshot answer (clDirectResolution.ts) classified by the lane rules. Callers await
  * prefetchJudgements for their keys first. A key the snapshot does not hold, or holds as a fault, is retry: it is never paid. No chain read here.
  */
-function judgeRowNow(validatorIndex: number, blockNumber: number, amountWei: bigint, projectHashes: ReadonlySet<string>, unconfirmedUnbound = false): ClPayLane {
-	return judgeDirectRow(validatorIndex, blockNumber, amountWei, projectHashes, unconfirmedUnbound)
+function judgeRowNow(validatorIndex: number, blockNumber: number, amountWei: bigint, projectHashes: ReadonlySet<string> | null): ClPayLane {
+	return judgeDirectRow(validatorIndex, blockNumber, amountWei, projectHashes)
 }
 
 /**
@@ -821,7 +816,7 @@ async function rejudgeLaneRows(readContract: ethers.Contract): Promise<void> {
 	await prefetchJudgements(readContract, lanes.map((r) => ({ validatorIndex: r.validatorIndex, blockNumber: r.blockNumber })))
 	for (const row of lanes) {
 		const key = row.eventKey.toLowerCase()
-		const lane = judgeRowNow(row.validatorIndex, row.blockNumber, row.amount, projectHashes, row.unconfirmedUnbound === true)
+		const lane = judgeRowNow(row.validatorIndex, row.blockNumber, row.amount, projectHashes)
 		if (lane.lane === 'bound') bound.push({ row, guardianId: lane.guardianId })
 		else if ((lane.lane === 'pool' || lane.lane === 'project_wallet') && (lane.lane === 'pool') !== poolLaneQueue.has(key)) {
 			crossLane.push({ row, lane: lane.lane })
@@ -874,11 +869,24 @@ function unpaidLaneBlocks(): number[] {
 }
 
 
-function projectPubkeyHashSet(): Set<string> {
+/** Loads the pinned project list as keccak256 hashes. Throws on any SHA256, count or format failure. Used at startup, where it refuses the start. */
+function loadProjectPubkeyHashes(): Set<string> {
+	const keys = loadProjectPubkeys(defaultProjectPubkeysFile(), GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
+	return new Set(keys.map((pk) => ethers.keccak256(pk).toLowerCase()))
+}
+
+/**
+ * The project list for judgement, or null when it is not loaded (CLS6). null makes every row of the round retry (judgeDirectRow),
+ * nothing is paid, and the failure is alerted. A loaded set is cached; a failed load is tried again on the next call.
+ */
+function projectPubkeyHashSet(): ReadonlySet<string> | null {
 	if (projectPubkeyHashesCache) return projectPubkeyHashesCache
-	const file = defaultProjectPubkeysFile()
-	const keys = loadProjectPubkeys(file, GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
-	projectPubkeyHashesCache = new Set(keys.map((pk) => ethers.keccak256(pk).toLowerCase()))
+	try {
+		projectPubkeyHashesCache = loadProjectPubkeyHashes()
+	} catch (e) {
+		logger(Colors.red(`[validatorClRewardPayout] ALERT project_list_unavailable: ${(e as Error).message}; gid 0 rows retry, nothing is paid`))
+		return null
+	}
 	return projectPubkeyHashesCache
 }
 
@@ -892,8 +900,7 @@ function pinClPayRoutingAtStart(): void {
 		vdrRedeemFromEnvOrCanonical(process.env.CONET_VALIDATOR_DEPOSIT_REDEEM)
 		pinnedMiningPoolAddress = miningPoolFromEnvOrCanonical(process.env.CONET_CL_MINING_POOL)
 		pinnedProjectWalletAddress = projectWalletFromEnvOrCanonical(process.env.CONET_CL_PROJECT_WALLET)
-		projectPubkeyHashesCache = null
-		projectPubkeyHashSet()
+		projectPubkeyHashesCache = loadProjectPubkeyHashes()
 	} catch (e) {
 		const message = (e as Error).message
 		const reason = /DEPOSIT_REDEEM/.test(message)
@@ -1225,8 +1232,7 @@ async function recheckBatchBeforeSend(rows: readonly WithdrawBatchRow[], readCon
 		const lane = poolLaneQueue.get(key) ?? projectLaneQueue.get(key)
 		if (!lane) continue
 		const expected = poolLaneQueue.has(key) ? 'pool' : 'project_wallet'
-		// a row the chain check confirmed unbound keeps that verdict here, so it is not dropped as unconfirmed.
-		const judged = judgeRowNow(lane.validatorIndex, lane.blockNumber, row.amountWei, projectHashes, lane.unconfirmedUnbound === true)
+		const judged = judgeRowNow(lane.validatorIndex, lane.blockNumber, row.amountWei, projectHashes)
 		if (judged.lane === expected) sendable.push(row)
 		else logger(Colors.yellow(`[validatorClRewardPayout] pre-send recheck left a row out of this batch: judged=${judged.lane} lane=${expected} key=${key}`))
 	}
@@ -1417,7 +1423,7 @@ function rowsStillInLanes(rows: readonly WithdrawBatchRow[]): WithdrawBatchRow[]
 		if (row.to.toLowerCase() !== laneTo.toLowerCase()) return false
 		if (blocked.has(key)) return false
 		const expected = poolLaneQueue.has(key) ? 'pool' : 'project_wallet'
-		return judgeRowNow(lane.validatorIndex, lane.blockNumber, row.amountWei, projectHashes, lane.unconfirmedUnbound === true).lane === expected
+		return judgeRowNow(lane.validatorIndex, lane.blockNumber, row.amountWei, projectHashes).lane === expected
 	})
 }
 
@@ -3843,7 +3849,7 @@ function blockCapRowsOf(block: RpcBlock, proxyLower: string): BlockCapRow[] {
 /**
  * Rewards of one block for the pending / lane queues.
  * Bound active rows enter the guarded payment array. Pool / project-wallet rows enter memory lanes.
- * Ignore rows go to the ignore sidecar (do not block B). Retry reasons park in unresolvedOut.
+ * Ignore rows go to the ignore sidecar (do not block B). Every retry throws, so the block is not committed and B holds (CLS6); unresolvedOut is no longer filled.
  */
 async function collectPayoutEntriesForBlock(
 	contract: ethers.Contract,
@@ -3906,7 +3912,6 @@ async function collectPayoutEntriesForBlock(
 			})
 			continue
 		}
-		const { resolution } = resolveForJudgement(validatorIndex, blockNumber)
 		const lane = judgeRowNow(validatorIndex, blockNumber, amountWei, projectHashes)
 		if (lane.lane === 'bound') {
 			// a row of an unfinished withdraw intent is paid by that intent, never by a new entry. An unusable or unbound
@@ -3956,12 +3961,13 @@ async function collectPayoutEntriesForBlock(
 		// A chain read fault, or a key the snapshot does not hold, is not a judgement: the block throws, so the scan stops before it and
 		// B does not pass it. The next pass reads it again (scanBlocksIntoPending).
 		if (lane.reason === 'chain_read_failed' || lane.reason === 'not_prefetched') throw new Error(`direct_read_retry reason=${lane.reason}`)
-		// retry: a judged row the lane rules park (a stale binding outside the project list). It is recorded as an exception, not held.
-		const reason =
-			resolution.kind === 'validUnbound'
-				? `validUnbound:${resolution.reason}`
-				: lane.reason
-		unresolvedOut.push({ eventKey, blockNumber, withdrawalIndex, validatorIndex, amount: amountWei.toString(), scanLine, reason })
+		// CLS6: every retry holds B. The block throws, so the scan stops before it and B does not pass it. The next pass reads the chain again
+		// and judges the row anew. Nothing is written to exceptions or to any side file, and nothing is paid meanwhile.
+		// Covers stale_reverse_mapping outside the list, malformed, and project_list_unavailable.
+		if (lane.reason === 'stale_reverse_mapping' || lane.reason === 'malformed' || lane.reason === 'project_list_unavailable') {
+			logger(Colors.red(`[validatorClRewardPayout] ALERT direct_retry_holds_B block=${blockNumber} reason=${lane.reason}: the scan stops before this block until the chain judges it again`))
+		}
+		throw new Error(`direct_read_retry reason=${lane.reason}`)
 	}
 	return entries
 }

@@ -171,17 +171,19 @@ export function resetDirectSnapshotForTest(): void {
  * The judgement of one row for the synchronous sections: the snapshot answer (directResolveWithBinding) classified by the lane rules.
  * inProjectList is the pubkey hash of the row against the project list (projectHashes, lowercase keccak256 hashes). A key the snapshot
  * does not hold, or holds as a fault, is retry, never paid. No chain read here.
+ * CLS6: projectHashes null means the project list is not loaded or failed its SHA256/count check. Then every row of the key is retry
+ * with reason project_list_unavailable (fail closed: gid 0 cannot be split without the list, and nothing is paid meanwhile).
  */
 export function judgeDirectRow(
 	validatorIndex: number,
 	blockNumber: number,
 	amountWei: bigint,
-	projectHashes: ReadonlySet<string>,
-	unconfirmedUnbound = false,
+	projectHashes: ReadonlySet<string> | null,
 	nowMs: number = Date.now()
 ): ClPayLane {
+	if (projectHashes === null) return { lane: 'retry', reason: 'project_list_unavailable' }
 	const { resolution, binding, chain } = directResolveWithBinding(validatorIndex, blockNumber, nowMs)
 	const rowPubkeyHash = binding?.pubkeyHash ? binding.pubkeyHash.toLowerCase() : null
 	const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
-	return classifyClPay({ resolution, rowPubkeyHash, inProjectList, chain: resolution.kind === 'bound' ? chain : null, amountWei, unconfirmedUnbound })
+	return classifyClPay({ resolution, rowPubkeyHash, inProjectList, chain: resolution.kind === 'bound' ? chain : null, amountWei })
 }
