@@ -27,8 +27,15 @@ cd "$OUT/suite"
 node node_modules/typescript/bin/tsc -p tsconfig.json
 cp -R src/. .testbuild/src/
 cp -R test/. .testbuild/test/
+# CLS8: the start-layer tests read the project pubkey list from deployments/ next to the compiled module (the pin path is
+# __dirname/../../deployments). Copy the repository file in and refuse the run unless its SHA256 is the pinned value.
+PIN_SHA=5aee231a3d9337cb6b65d6d4d0b39293fcdc475c89737d5ea147bace4cb2584d
+mkdir -p .testbuild/deployments
+cp "$ROOT/deployments/conet-lab-mining-pool-pubkeys.json" .testbuild/deployments/conet-lab-mining-pool-pubkeys.json
+GOT_SHA=$(shasum -a 256 .testbuild/deployments/conet-lab-mining-pool-pubkeys.json | cut -d" " -f1)
+if [ "$GOT_SHA" != "$PIN_SHA" ]; then echo "project pubkey list SHA256 $GOT_SHA is not the pinned $PIN_SHA" >&2; exit 3; fi
 export CL_TEST_PROJECT_PUBKEYS_FILE="$ROOT/deployments/conet-lab-mining-pool-pubkeys.json"
-# Production pin reads CONET_CL_PROJECT_PUBKEYS_FILE (path only; suite OUT has no deployments/).
+# Production pin reads CONET_CL_PROJECT_PUBKEYS_FILE (path only; the copy above is the same pinned file).
 export CONET_CL_PROJECT_PUBKEYS_FILE="$ROOT/deployments/conet-lab-mining-pool-pubkeys.json"
 export CONET_LAB_DENY_LIST_FILE="$HERE/deny-list.synthetic.json"
 sed -e 's#^src/#.testbuild/src/#' -e 's#^test/#.testbuild/test/#' -e 's#\.ts$#.js#' "$HERE/files.txt" > list.txt
