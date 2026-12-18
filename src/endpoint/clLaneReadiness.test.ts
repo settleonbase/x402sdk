@@ -151,7 +151,7 @@ function answerAfter(answer: Answer | 'silent', delayMs: number): Behaviour {
 }
 
 async function withReadinessStub<T>(behaviour: Behaviour, run: (socketPath: string) => Promise<T>): Promise<T> {
-	const dir = mkdtempSync(path.join(tmpdir(), 's56-'))
+	const dir = mkdtempSync(path.join(tmpdir(), 'cl-readiness-'))
 	const socketPath = path.join(dir, 'vdr.sock')
 	const server: Server = createServer(behaviour)
 	await new Promise<void>((resolve) => server.listen(socketPath, resolve))
@@ -214,7 +214,11 @@ test('readiness read: a signer that never answers is unavailable after the 10 s 
 test('readiness read: a not-ready answer delayed about 3 s without the line reason gives the same events as an undelayed one and keeps the probe waiting', async () => {
 	const late = await readFrom(replyWith(NOT_READY_LOCKED), 3_000)
 	const prompt = await readFrom(replyWith(NOT_READY_LOCKED), 0)
-	assert.equal(late.read.kind === 'ready' && late.read.readiness.withdrawReady, false)
+	assert.equal(late.read.kind, 'ready')
+	assert.equal(prompt.read.kind, 'ready')
+	if (late.read.kind !== 'ready' || prompt.read.kind !== 'ready') throw new Error('both reads must be ready answers')
+	assert.equal(late.read.readiness.withdrawReady, false)
+	assert.equal(prompt.read.readiness.withdrawReady, false)
 	assert.equal(intakeStep(late.read), 'wait')
 	assert.deepEqual(readinessEvents('withdraw', readinessReadOf(late.read, 'withdraw')), readinessEvents('withdraw', readinessReadOf(prompt.read, 'withdraw')))
 })
@@ -222,6 +226,13 @@ test('readiness read: a not-ready answer delayed about 3 s without the line reas
 test('readiness read: a not-ready answer that names the line, delayed about 3 s, gives the same line events as an undelayed one and keeps the probe waiting', async () => {
 	const late = await readFrom(replyWith(NOT_READY_LINE), 3_000)
 	const prompt = await readFrom(replyWith(NOT_READY_LINE), 0)
+	assert.equal(late.read.kind, 'ready')
+	assert.equal(prompt.read.kind, 'ready')
+	if (late.read.kind !== 'ready' || prompt.read.kind !== 'ready') throw new Error('both reads must be ready answers')
+	assert.equal(late.read.readiness.withdrawReady, false)
+	assert.equal(prompt.read.readiness.withdrawReady, false)
+	assert.ok(late.read.readiness.reasons.includes('line'), 'the late answer must name the line')
+	assert.ok(prompt.read.readiness.reasons.includes('line'), 'the undelayed answer must name the line')
 	assert.equal(intakeStep(late.read), 'wait')
 	assert.deepEqual(readinessEvents('withdraw', readinessReadOf(late.read, 'withdraw')), readinessEvents('withdraw', readinessReadOf(prompt.read, 'withdraw')))
 })
@@ -232,13 +243,21 @@ test('readiness read: late malformed answers (an extra field, HTTP 500, a body t
 		{ status: 500, body: () => '{}' },
 		{ status: 200, body: () => 'not json' },
 	]
+	const pairs: { late: ClLaneReadinessRead; prompt: ClLaneReadinessRead }[] = []
 	for (const bad of malformed) {
-		const late = await readFrom(bad, 3_000)
-		const prompt = await readFrom(bad, 0)
-		assert.equal(late.read.kind, 'unavailable')
-		assert.deepEqual(late.read, prompt.read)
-		assert.equal(intakeStep(late.read), 'wait')
+		pairs.push({ late: (await readFrom(bad, 3_000)).read, prompt: (await readFrom(bad, 0)).read })
 	}
+	// All three answers are checked before any failure is reported, so one mismatch does not hide the others.
+	const problems: string[] = []
+	pairs.forEach(({ late, prompt }, index) => {
+		const which = `malformed answer ${index + 1} of ${pairs.length}`
+		if (prompt.kind !== 'unavailable') problems.push(`${which}: undelayed read is ${prompt.kind}, expected unavailable`)
+		else if (prompt.reason === 'readiness: CL job RPC timed out') problems.push(`${which}: undelayed read reports the timeout text`)
+		if (late.kind !== 'unavailable') problems.push(`${which}: late read is ${late.kind}, expected unavailable`)
+		if (JSON.stringify(late) !== JSON.stringify(prompt)) problems.push(`${which}: late read ${JSON.stringify(late)} differs from undelayed ${JSON.stringify(prompt)}`)
+		if (intakeStep(late) !== 'wait') problems.push(`${which}: intake probe does not wait`)
+	})
+	assert.deepEqual(problems, [], 'malformed late answers must match their undelayed reads')
 })
 
 test('keyless intake: a trusted answer that arrives late releases the standby after recovery; late not-ready, line or malformed answers keep the obligation', async () => {
