@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { initialStandby, reduceStandby, type StandbyState, type Target } from './clSignerStandby.js'
 import { signerFaultStandby, type SignerEvent } from './clSignerStandbyDriver.js'
+import { readinessEvents } from './clSignerReplyMap.js'
 import { settlementRecoveryPlan } from './clSettlementRecover.js'
 import {
 	isProofTransportFailure,
@@ -183,4 +184,9 @@ test('the observation categories are distinct: transport, structure, signer answ
 	assert.equal(retainedReadCategory(new ClPaymentProofStructureError('version_mismatch')), 'structure')
 	assert.equal(retainedReadCategory(signerError(-32603)), 'signer_answer')
 	assert.equal(retainedReadCategory(new Error('invalid CL payment proof')), 'parse_or_other')
+})
+
+test('readiness reads that fail to answer stand the lane by after three in a row (real fault, unchanged)', () => {
+	const steps = THREE_SPACED.map((at) => ({ at, events: readinessEvents('withdraw', { kind: 'unreadable', reason: 'timeout' }) }))
+	assert.equal(feed(steps).state.entry, 'pending')
 })
