@@ -33,6 +33,8 @@ type Stub = DirectChainDeps & { reads: number }
 function stub(o: {
 	pubkey?: string | 'throw' | 'hang'
 	gid?: bigint | 'throw'
+	/** CLS8b: the answer of the reverse read for the replacing key (the node's current pubkey). Default: the same guardian. */
+	reverse?: bigint
 	node?: { pubkey: string; beneficiary: string; active?: boolean } | 'throw' | 'hang' | 'empty'
 	budgetMs?: number
 	now?: () => number
@@ -45,8 +47,10 @@ function stub(o: {
 			if (o.pubkey === 'hang') return new Promise<string>(() => undefined)
 			return o.pubkey ?? PUBKEY
 		},
-		guardianIdByPubkeyHashAt: async () => {
+		guardianIdByPubkeyHashAt: async (hash) => {
 			if (o.gid === 'throw') throw new Error('eth_call failed')
+			const nodePk = typeof o.node === 'object' && o.node !== null && 'pubkey' in o.node ? o.node.pubkey : PUBKEY
+			if (o.reverse !== undefined && hash === ethers.keccak256(nodePk).toLowerCase()) return o.reverse
 			return o.gid ?? 7n
 		},
 		nodeValidatorAt: async () => {
@@ -245,7 +249,7 @@ test('inProjectList (direct path): a stale binding whose row pubkey is in the pr
 	const inList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set([rowHash]), T0)
 	assert.equal(inList.lane, 'pool', 'in-list stale row goes to the pool lane')
 	const outList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set<string>(), T0)
-	assert.deepEqual(outList, { lane: 'retry', reason: 'stale_reverse_mapping' })
+	assert.deepEqual(outList, { lane: 'project_wallet' }, 'CLS8b: out-of-list stale row goes to the project wallet, not a retry')
 })
 
 test('inProjectList (direct path): a bound row is judged from the snapshot chain, with the project-list flag true and the amount above 1 CNET ignored', async () => {
@@ -300,16 +304,16 @@ test('CLS6 same block, same validator: repeated judgement in one round gives the
 	assert.deepEqual(c, { lane: 'project_wallet' }, 'a changed list is read at once, not replayed from the earlier answer')
 })
 
-test('CLS6 negative: a stale row outside the list is retry (stale_reverse_mapping), never a lane that pays', async () => {
+test('CLS8b: a stale row outside the list is the project wallet lane and does not hold B (it replaces the CLS6 retry)', async () => {
 	resetDirectSnapshotForTest()
 	await prefetchDirectResolutions([KEY1], stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(T0) }))
-	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), T0), { lane: 'retry', reason: 'stale_reverse_mapping' })
+	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), T0), { lane: 'project_wallet' })
 })
 
-test('CLS6 positive: the stale row outside the list pays once the chain judges it bound again (next round, the TTL expired)', async () => {
+test('CLS8b positive: the stale row outside the list is a project wallet row in the round it is seen; once the chain judges it bound again (TTL expired) it is bound', async () => {
 	resetDirectSnapshotForTest()
 	await prefetchDirectResolutions([KEY1], stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(T0) }))
-	assert.equal(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), T0).lane, 'retry')
+	assert.equal(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), T0).lane, 'project_wallet')
 	const later = T0 + CL_DIRECT_RESOLUTION_TTL_MS + 1
 	await prefetchDirectResolutions([KEY1], stub({ now: now(later) }))
 	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), later), { lane: 'bound', guardianId: 7n, beneficiary: BENE.toLowerCase() })
@@ -411,3 +415,105 @@ test('CLS6 control: a block read twice with an identical answer is not a conflic
 	await prefetchDirectResolutions([KEY1], stub({ now: now(LATER) }))
 	assert.deepEqual(judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, SMALL, new Set<string>(), LATER), { lane: 'bound', guardianId: 7n, beneficiary: BENE.toLowerCase() })
 })
+
+// ---- CLS8b: same-block confirmation of stale, and the five-case table (in list / out of list) ----
+
+let cellSeq = 0
+/** A fresh key per test case: conflicts are sticky for the process, so no two cases share a (validatorIndex, blockNumber). */
+function freshCellKey(): DirectKey {
+	cellSeq += 1
+	return { validatorIndex: 11, blockNumber: BLOCK + 5000 + cellSeq }
+}
+
+const ROW_IN = new Set([ethers.keccak256(PUBKEY).toLowerCase()])
+const ROW_OUT = new Set<string>()
+
+test('CLS8b reverse: the replacing key maps to 0 at the same block is not stale: chain_read_failed, retry, B held (in and out)', async () => {
+	const k = freshCellKey()
+	await prefetchDirectResolutions([k], stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, reverse: 0n, now: now(T0) }))
+	assert.deepEqual(directResolveWithBinding(k.validatorIndex, k.blockNumber, T0).resolution, { kind: 'unknown', reason: 'chain_read_failed' })
+	assert.deepEqual(judgeDirectRow(k.validatorIndex, k.blockNumber, SMALL, ROW_IN, T0), { lane: 'retry', reason: 'chain_read_failed' })
+	assert.deepEqual(judgeDirectRow(k.validatorIndex, k.blockNumber, SMALL, ROW_OUT, T0), { lane: 'retry', reason: 'chain_read_failed' })
+})
+
+test('CLS8b reverse (反测): a same-block reverse read that names another guardian is not stale: chain_read_failed, retry, B held', async () => {
+	const k = freshCellKey()
+	await prefetchDirectResolutions([k], stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, reverse: 9n, now: now(T0) }))
+	assert.deepEqual(directResolveWithBinding(k.validatorIndex, k.blockNumber, T0).resolution, { kind: 'unknown', reason: 'chain_read_failed' })
+	assert.deepEqual(judgeDirectRow(k.validatorIndex, k.blockNumber, SMALL, ROW_OUT, T0), { lane: 'retry', reason: 'chain_read_failed' })
+})
+
+test('CLS8b reverse: a failed reverse read is a fault, never a stale and never an unbound', async () => {
+	const k = freshCellKey()
+	const deps = stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(T0) })
+	const real = deps.guardianIdByPubkeyHashAt
+	deps.guardianIdByPubkeyHashAt = async (hash, block) => {
+		if (hash === ethers.keccak256(PUBKEY2).toLowerCase()) throw new Error('eth_call failed')
+		return real(hash, block)
+	}
+	await prefetchDirectResolutions([k], deps)
+	assert.deepEqual(judgeDirectRow(k.validatorIndex, k.blockNumber, SMALL, ROW_OUT, T0), { lane: 'retry', reason: 'chain_read_failed' })
+})
+
+type TableCell = { name: string; run: (k: DirectKey) => Promise<void>; inList: 'pool' | 'project_wallet' | 'bound' | 'retry'; outList: 'pool' | 'project_wallet' | 'bound' | 'retry'; reason?: string }
+
+const TABLE: TableCell[] = [
+	{
+		name: 'stale (same-block confirmed)',
+		run: (k) => prefetchDirectResolutions([k], stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(T0) })),
+		inList: 'pool',
+		outList: 'project_wallet',
+	},
+	{
+		name: 'normal unbound gid0',
+		run: (k) => prefetchDirectResolutions([k], stub({ gid: 0n, now: now(T0) })),
+		inList: 'pool',
+		outList: 'project_wallet',
+	},
+	{
+		name: 'real data conflict (beacon pubkey changed between rounds)',
+		run: async (k) => {
+			await prefetchDirectResolutions([k], stub({ now: now(T0) }))
+			await prefetchDirectResolutions([k], stub({ pubkey: PUBKEY2, now: now(T0 + CL_DIRECT_RESOLUTION_TTL_MS + 1) }))
+		},
+		inList: 'retry',
+		outList: 'retry',
+		reason: 'data_conflict',
+	},
+	{
+		name: 'RPC fault (gid read throws)',
+		run: (k) => prefetchDirectResolutions([k], stub({ gid: 'throw', now: now(T0) })),
+		inList: 'retry',
+		outList: 'retry',
+		reason: 'chain_read_failed',
+	},
+	{
+		name: 'not prefetched',
+		run: async () => undefined,
+		inList: 'retry',
+		outList: 'retry',
+		reason: 'not_prefetched',
+	},
+	{
+		name: 'valid bound (node pubkey matches)',
+		run: (k) => prefetchDirectResolutions([k], stub({ now: now(T0) })),
+		inList: 'bound',
+		outList: 'bound',
+	},
+]
+
+for (const cell of TABLE) {
+	test(`CLS8b table: ${cell.name}: in list ${cell.inList}, out of list ${cell.outList}; B holds only on retry`, async () => {
+		const k = freshCellKey()
+		await cell.run(k)
+		for (const [label, set, expected] of [
+			['in list', ROW_IN, cell.inList],
+			['out of list', ROW_OUT, cell.outList],
+		] as const) {
+			const lane = judgeDirectRow(k.validatorIndex, k.blockNumber, SMALL, set, T0)
+			assert.equal(lane.lane, expected, `${label}: lane=${lane.lane}`)
+			assert.equal(lane.lane === 'retry', expected === 'retry', `${label} B hold`)
+			if (cell.reason !== undefined && expected === 'retry') assert.equal((lane as { reason?: string }).reason, cell.reason, label)
+		}
+	})
+}

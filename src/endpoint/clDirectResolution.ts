@@ -104,9 +104,16 @@ async function readOne(deps: DirectChainDeps, k: DirectKey): Promise<SnapshotEnt
 	if (!BYTES48_RE.test(String(row.pubkey))) throw new Error('CL_DIRECT_NODE_PUBKEY_MALFORMED')
 	if (!BYTES20_RE.test(String(row.beneficiary))) throw new Error('CL_DIRECT_NODE_BENEFICIARY_MALFORMED')
 	const beneficiary = String(row.beneficiary).toLowerCase()
-	const stale = ethers.keccak256(String(row.pubkey)).toLowerCase() !== pubkeyHash
+	const nodePubkeyHash = ethers.keccak256(String(row.pubkey)).toLowerCase()
+	const stale = nodePubkeyHash !== pubkeyHash
+	if (stale) {
+		// CLS8b: stale is confirmed only when the replacing key maps back to the same guardian at the same block. Any other answer
+		// (0, another id, or a failed read) throws: a fault, retried and holding B, never a stale and never an unbound.
+		const back = await deps.guardianIdByPubkeyHashAt(nodePubkeyHash, k.blockNumber)
+		if (back !== gid) throw new Error('CL_DIRECT_STALE_UNCONFIRMED')
+	}
 	const binding: ValidatorBinding = { validatorIndex: k.validatorIndex, pubkeyHash, guardianId: gid, beneficiary, stale }
-	const chain: ClPayChainRead = { pubkeyHash: ethers.keccak256(String(row.pubkey)).toLowerCase(), active: row.active, beneficiary }
+	const chain: ClPayChainRead = { pubkeyHash: nodePubkeyHash, active: row.active, beneficiary }
 	if (stale) return { resolution: { kind: 'unknown', reason: 'stale_reverse_mapping' }, binding, chain, fetchedAtMs }
 	if (beneficiary === ZERO_ADDRESS) return { resolution: { kind: 'unknown', reason: 'zero_beneficiary' }, binding, chain, fetchedAtMs }
 	return { resolution: { kind: 'bound', guardianId: gid, beneficiary }, binding, chain, fetchedAtMs }

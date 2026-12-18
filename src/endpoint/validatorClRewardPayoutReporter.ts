@@ -3963,8 +3963,8 @@ async function collectPayoutEntriesForBlock(
 		if (lane.reason === 'chain_read_failed' || lane.reason === 'not_prefetched') throw new Error(`direct_read_retry reason=${lane.reason}`)
 		// CLS6: every retry holds B. The block throws, so the scan stops before it and B does not pass it. The next pass reads the chain again
 		// and judges the row anew. Nothing is written to exceptions or to any side file, and nothing is paid meanwhile.
-		// Covers stale_reverse_mapping outside the list, malformed, and project_list_unavailable.
-		if (lane.reason === 'stale_reverse_mapping' || lane.reason === 'malformed' || lane.reason === 'project_list_unavailable' || lane.reason === 'data_conflict') {
+		// Covers malformed, project_list_unavailable, and data_conflict. (CLS8b: stale rows are pool or project wallet and never hold B.)
+		if (lane.reason === 'malformed' || lane.reason === 'project_list_unavailable' || lane.reason === 'data_conflict') {
 			logger(Colors.red(`[validatorClRewardPayout] ALERT direct_retry_holds_B block=${blockNumber} reason=${lane.reason}: the scan stops before this block until the chain judges it again`))
 		}
 		throw new Error(`direct_read_retry reason=${lane.reason}`)

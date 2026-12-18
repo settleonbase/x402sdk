@@ -207,7 +207,7 @@ test('activeReadFailureStaysRetryable', () => {
 	assert.deepEqual(lane, { lane: 'retry', reason: 'chain_read_failed' })
 })
 
-test('outOfListStaleStaysRetryableNotPool', () => {
+test('CLS8b: outOfListStaleGoesToProjectWallet (not a retry, not a pool)', () => {
 	const lane = classify(
 		base({
 			resolution: { kind: 'unknown', reason: 'stale_reverse_mapping' },
@@ -216,7 +216,7 @@ test('outOfListStaleStaysRetryableNotPool', () => {
 			amountWei: 10n ** 17n,
 		})
 	)
-	assert.deepEqual(lane, { lane: 'retry', reason: 'stale_reverse_mapping' })
+	assert.deepEqual(lane, { lane: 'project_wallet' })
 })
 
 test('noDefaultWalletBranch: non-project-wallet classes never select project wallet', () => {
@@ -229,12 +229,6 @@ test('noDefaultWalletBranch: non-project-wallet classes never select project wal
 		}),
 		base({
 			resolution: { kind: 'unknown', reason: 'binding_conflict' },
-			inProjectList: false,
-			active: null,
-			amountWei: 10n ** 17n,
-		}),
-		base({
-			resolution: { kind: 'unknown', reason: 'stale_reverse_mapping' },
 			inProjectList: false,
 			active: null,
 			amountWei: 10n ** 17n,
@@ -302,13 +296,10 @@ test('malformedRetriesBothSides', () => {
 	// MUTATION kill: in-list malformed routed to pool fails here.
 })
 
-test('chainPubkeyMismatchInListPoolsOutOfListRetries', () => {
+test('CLS8b: chainPubkeyMismatchInListPoolsOutOfListProjectWallet', () => {
 	const mismatch: ClPayChainRead = { pubkeyHash: PKH_OUT, active: true, beneficiary: BEN }
 	assert.deepEqual(classify(base({ inProjectList: true, active: true, chain: mismatch, amountWei: 10n ** 17n })), { lane: 'pool' })
-	assert.deepEqual(classify(base({ inProjectList: false, active: true, chain: mismatch, amountWei: 10n ** 17n })), {
-		lane: 'retry',
-		reason: 'stale_reverse_mapping',
-	})
+	assert.deepEqual(classify(base({ inProjectList: false, active: true, chain: mismatch, amountWei: 10n ** 17n })), { lane: 'project_wallet' })
 	// MUTATION kill: skipping the pubkey comparison binds the mismatched chain answer and fails here.
 })
 

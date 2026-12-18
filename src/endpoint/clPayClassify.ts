@@ -74,8 +74,9 @@ export function classifyClPay(input: ClPayClassifyInput): ClPayLane {
 				// A corrupt record is retried on both sides, never pooled or paid.
 				return { lane: 'retry', reason: 'malformed' }
 			case 'stale_reverse_mapping':
-				// In list: overwritten by a project address, so pool. Out of list: retry (it may hide a real beneficiary).
-				return inProjectList ? poolOrFloor(amountWei) : { lane: 'retry', reason: 'stale_reverse_mapping' }
+				// CLS8b (Peter 2026-12-17): the old binding was replaced by another key and the row key has no valid binding. In list → pool;
+				// out of list → project wallet. Only a same-block confirmed stale reaches here (clDirectResolution.readOne); it never holds B.
+				return inProjectList ? poolOrFloor(amountWei) : projectOrFloor(amountWei)
 			case 'binding_conflict':
 				// No payable beneficiary → pool, in list or out of list.
 				return poolOrFloor(amountWei)
@@ -99,8 +100,8 @@ export function classifyClPay(input: ClPayClassifyInput): ClPayLane {
 		return { lane: 'retry', reason: 'chain_read_failed' }
 	}
 	if (input.rowPubkeyHash === null || chain.pubkeyHash.toLowerCase() !== input.rowPubkeyHash.toLowerCase()) {
-		// The current pubkey of this guardianId is not the row's pubkey: stale. In list → pool; out of list → retry.
-		return inProjectList ? poolOrFloor(amountWei) : { lane: 'retry', reason: 'stale_reverse_mapping' }
+		// The current pubkey of this guardianId is not the row's pubkey: stale (CLS8b). In list → pool; out of list → project wallet.
+		return inProjectList ? poolOrFloor(amountWei) : projectOrFloor(amountWei)
 	}
 	if (chain.beneficiary.toLowerCase() === ZERO_ADDRESS) {
 		return poolOrFloor(amountWei)
