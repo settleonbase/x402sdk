@@ -693,7 +693,9 @@ export class TxManager {
 			return stillHeld() ? 'hold_conflict' : null
 		}
 		if (!rec.clReservation) return 'hold_other'
-		if (rec.status !== 'cancelled' || rec.feeWei === undefined) return await this.replayClS3Chain(view, rec)
+		// PA3 amendment 1: only mined and reverted awaiting handoff replay the chain. A cancelled record without a recorded fee stays held and is never read.
+		if (rec.status === 'cancelled' && rec.feeWei === undefined) return 'hold_needs_chain_read'
+		if (rec.status !== 'cancelled') return await this.replayClS3Chain(view, rec)
 		// Case (ii): replay the cancelled handoff with local evidence only (same checks and writes as reconcileTerminalRecord, no provider call).
 		if (!this.clAdmission || !this.signedClCancellation(rec)) return 'hold_conflict'
 		try {
