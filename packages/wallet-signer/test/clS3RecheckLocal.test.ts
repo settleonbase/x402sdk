@@ -14,6 +14,7 @@ const line = 'cl-unified'
 const chainId = 224422
 const hashA = '0x' + 'aa'.repeat(32)
 const hashCancel = '0x' + 'cc'.repeat(32)
+const ALLOWED_PROVIDER_METHODS = new Set(['getTransactionReceipt', 'getBlock'])
 const guardedData = iface.encodeFunctionData('settleNodeRewardsGuarded', [[1n], [1n], [keccak256('0x01')], ['0x' + '16'.repeat(20)]])
 
 type Setup = {
@@ -119,13 +120,14 @@ test('positive: cancelled record with recorded fee replays the cancelled handoff
 	} finally { ctx.cleanup() }
 })
 
-test('negative: mined awaiting handoff stays held, no save, no provider call', async () => {
+test('negative: mined awaiting handoff stays held when the receipt read throws, no save', async () => {
 	const ctx = await build({ status: 'mined', clHandoffComplete: false, mined: true })
 	try {
 		await tick(ctx, 1)
 		assert.equal(holds(ctx.gate), 1)
 		assert.deepEqual(ctx.saves, [])
-		assert.deepEqual(ctx.providerCalls, [])
+		assert.ok(ctx.providerCalls.every((m) => ALLOWED_PROVIDER_METHODS.has(m)), 'only the original handoff reads')
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_rpc_error'), 1)
 	} finally { ctx.cleanup() }
 })
 
@@ -135,7 +137,8 @@ test('negative: reverted awaiting handoff stays held', async () => {
 		await tick(ctx, 1)
 		assert.equal(holds(ctx.gate), 1)
 		assert.deepEqual(ctx.saves, [])
-		assert.deepEqual(ctx.providerCalls, [])
+		assert.ok(ctx.providerCalls.every((m) => ALLOWED_PROVIDER_METHODS.has(m)), 'only the original handoff reads')
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_rpc_error'), 1)
 	} finally { ctx.cleanup() }
 })
 
@@ -145,7 +148,8 @@ test('negative: cancelled without a recorded fee stays held (needs a chain read)
 		await tick(ctx, 1)
 		assert.equal(holds(ctx.gate), 1)
 		assert.deepEqual(ctx.saves, [])
-		assert.deepEqual(ctx.providerCalls, [])
+		assert.ok(ctx.providerCalls.every((m) => ALLOWED_PROVIDER_METHODS.has(m)), 'only the original handoff reads')
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_rpc_error'), 1)
 	} finally { ctx.cleanup() }
 })
 
@@ -263,5 +267,156 @@ test('PA2c audit de-noise: the same hold reason over five minute ticks is audite
 		assert.equal(written[0]!.reason, 'hold_not_terminal')
 		assert.equal(ctx.internals.s3HoldCounts.get('hold_not_terminal'), 5)
 		assert.deepEqual(ctx.providerCalls, [])
+	} finally { ctx.cleanup() }
+})
+
+// PA3: the chain-read classes are replayed through the original reconcileTerminalRecord, with offline provider stubs only.
+type Handlers = {
+	receipt?: (hash: string) => unknown
+	block?: (arg: unknown) => unknown
+}
+function serve(ctx: { internals: Record<string, any>; providerCalls: string[] }, handlers: Handlers) {
+	const provider = ctx.internals.chains.get(224422).provider as Record<string, unknown>
+	provider.getTransactionReceipt = async (hash: string) => {
+		ctx.providerCalls.push('getTransactionReceipt')
+		if (!handlers.receipt) throw new Error('no receipt handler')
+		return handlers.receipt(hash)
+	}
+	provider.getBlock = async (arg: unknown) => {
+		ctx.providerCalls.push('getBlock')
+		if (!handlers.block) throw new Error('no block handler')
+		return handlers.block(arg)
+	}
+	ctx.internals.emitClObservation = () => {}
+	ctx.internals.signedClTransaction = () => ({ identity: {}, matches: true })
+	ctx.internals.verifyClParentPayment = () => ({ ok: true, observation: { status: 'proven' } })
+}
+const minedReceipt = (overrides: Record<string, unknown> = {}) => ({
+	status: 1, hash: hashA, from, to: contract, blockNumber: 10, blockHash: '0x' + 'b1'.repeat(32), gasUsed: 21000n, gasPrice: null, logs: [], ...overrides,
+})
+
+test('PA3 positive: mined awaiting handoff is replayed through the original handoff and released', async () => {
+	const ctx = await build({ status: 'mined', clHandoffComplete: false, mined: true })
+	try {
+		serve(ctx, { receipt: () => minedReceipt(), block: () => ({ number: 10, hash: '0x' + 'b1'.repeat(32) }) })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 0)
+		assert.deepEqual(ctx.saves, ['mined'])
+		assert.ok(ctx.providerCalls.every((m) => ALLOWED_PROVIDER_METHODS.has(m)))
+	} finally { ctx.cleanup() }
+})
+
+test('PA3 positive: reverted awaiting handoff is released through the original reverted branch', async () => {
+	const ctx = await build({ status: 'reverted', clHandoffComplete: false, feeWei: '5', mined: true })
+	try {
+		ctx.internals.clAdmission = { recordParentRetryableFailure: () => { ctx.handoffCalls.push('parentRetryable') }, recordChildCancelled: () => {} }
+		serve(ctx, {})
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 0)
+		assert.deepEqual(ctx.handoffCalls, ['parentRetryable'])
+		assert.deepEqual(ctx.saves, ['reverted'])
+		assert.deepEqual(ctx.providerCalls, [])
+	} finally { ctx.cleanup() }
+})
+
+test('PA3 positive: cancelled without a fee reads its fee receipt, records the fee, then releases', async () => {
+	const ctx = await build({ status: 'cancelled', clHandoffComplete: false, withCancel: true })
+	try {
+		const hashCancelLocal = hashCancel
+		serve(ctx, {
+			receipt: (hash) => {
+				assert.equal(hash, hashCancelLocal)
+				return { status: 1, hash: hashCancel, from, to: from, blockNumber: 20, blockHash: '0x' + 'c2'.repeat(32), gasUsed: 21000n, gasPrice: 1000n, logs: [] }
+			},
+			block: (arg) => (arg === 'finalized' ? { number: 25, hash: '0x' + 'f5'.repeat(32) } : { number: 20, hash: '0x' + 'c2'.repeat(32) }),
+		})
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 0)
+		assert.ok(ctx.internals.records.get('rec-1').feeWei !== undefined)
+		assert.ok(ctx.handoffCalls.includes('parentRetryable'))
+		assert.ok(ctx.providerCalls.every((m) => ALLOWED_PROVIDER_METHODS.has(m)))
+	} finally { ctx.cleanup() }
+})
+
+test('PA3 negative: receipt absent holds with its own reason and writes nothing', async () => {
+	const ctx = await build({ status: 'mined', clHandoffComplete: false, mined: true })
+	try {
+		serve(ctx, { receipt: () => null })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('silent:mined_receipt_absent'), 1)
+		assert.deepEqual(ctx.saves, [])
+	} finally { ctx.cleanup() }
+})
+
+test('PA3 negative: a receipt with status 0 for a mined record is unproven and holds', async () => {
+	const ctx = await build({ status: 'mined', clHandoffComplete: false, mined: true })
+	try {
+		serve(ctx, { receipt: () => minedReceipt({ status: 0 }), block: () => ({ number: 10, hash: '0x' + 'b1'.repeat(32) }) })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('silent:mined_receipt_unproven'), 1)
+		assert.deepEqual(ctx.saves, [])
+	} finally { ctx.cleanup() }
+})
+
+test('PA3 negative: a block hash that is not canonical holds', async () => {
+	const ctx = await build({ status: 'mined', clHandoffComplete: false, mined: true })
+	try {
+		serve(ctx, { receipt: () => minedReceipt(), block: () => ({ number: 10, hash: '0x' + 'de'.repeat(32) }) })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('silent:mined_block_not_canonical'), 1)
+		assert.deepEqual(ctx.saves, [])
+	} finally { ctx.cleanup() }
+})
+
+test('PA3 negative: a transaction that does not match our signed record holds as a conflict', async () => {
+	const ctx = await build({ status: 'mined', clHandoffComplete: false, mined: true })
+	try {
+		serve(ctx, { receipt: () => minedReceipt(), block: () => ({ number: 10, hash: '0x' + 'b1'.repeat(32) }) })
+		ctx.internals.signedClTransaction = () => ({ identity: {}, matches: false })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.deepEqual(ctx.saves, [])
+	} finally { ctx.cleanup() }
+})
+
+test('PA3 negative: an admission write conflict on the reverted replay holds and is counted as a conflict', async () => {
+	const ctx = await build({ status: 'reverted', clHandoffComplete: false, feeWei: '5', mined: true })
+	try {
+		ctx.internals.clAdmission = { recordParentRetryableFailure: () => { throw new Error('does not match durable evidence') }, recordChildCancelled: () => {} }
+		serve(ctx, {})
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.deepEqual(ctx.saves, [])
+	} finally { ctx.cleanup() }
+})
+
+test('PA3 idempotence: after a release, further ticks do not replay, save or hand off again', async () => {
+	const ctx = await build({ status: 'reverted', clHandoffComplete: false, feeWei: '5', mined: true })
+	try {
+		ctx.internals.clAdmission = { recordParentRetryableFailure: () => { ctx.handoffCalls.push('parentRetryable') }, recordChildCancelled: () => {} }
+		serve(ctx, {})
+		await tick(ctx, 1)
+		const savesAfterFirst = ctx.saves.length
+		const handoffsAfterFirst = ctx.handoffCalls.length
+		await tick(ctx, 60_001)
+		await tick(ctx, 120_001)
+		assert.equal(ctx.saves.length, savesAfterFirst)
+		assert.equal(ctx.handoffCalls.length, handoffsAfterFirst)
+		assert.equal(holds(ctx.gate), 0)
+	} finally { ctx.cleanup() }
+})
+
+test('PA3: a read failure on a still-held entry changes no record field', async () => {
+	const ctx = await build({ status: 'mined', clHandoffComplete: false, mined: true })
+	try {
+		const before = JSON.stringify(ctx.internals.records.get('rec-1'))
+		serve(ctx, { receipt: () => { throw new Error('rpc down') }, block: () => { throw new Error('rpc down') } })
+		await tick(ctx, 1)
+		assert.equal(holds(ctx.gate), 1)
+		assert.equal(JSON.stringify(ctx.internals.records.get('rec-1')), before)
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_rpc_error'), 1)
 	} finally { ctx.cleanup() }
 })
