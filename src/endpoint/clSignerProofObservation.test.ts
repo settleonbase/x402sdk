@@ -190,3 +190,17 @@ test('readiness reads that fail to answer stand the lane by after three in a row
 	const steps = THREE_SPACED.map((at) => ({ at, events: readinessEvents('withdraw', { kind: 'unreadable', reason: 'timeout' }) }))
 	assert.equal(feed(steps).state.entry, 'pending')
 })
+
+test('a library error with a string code that is not a socket code (BAD_DATA) enters standby after three in a row (r3)', () => {
+	const bad = Object.assign(new Error('could not decode result data'), { code: 'BAD_DATA' })
+	assert.equal(isProofTransportFailure(bad), false)
+	const steps = THREE_SPACED.map((at) => ({ at, events: retainedProofFailureEvents(RETAINED, bad) }))
+	assert.equal(feed(steps).state.entry, 'pending')
+})
+
+test('a socket reset (ECONNRESET, on the allow-list) is observation only: no standby over six minutes (r3)', () => {
+	const reset = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+	assert.equal(isProofTransportFailure(reset), true)
+	const steps = Array.from({ length: 6 }, (_, index) => ({ at: index * MINUTE_MS, events: retainedProofFailureEvents(RETAINED, reset) }))
+	assert.equal(feed(steps).state.entry, 'none')
+})

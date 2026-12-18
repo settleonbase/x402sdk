@@ -133,11 +133,22 @@ export function proofFailureEvents(target: Target, error: unknown): SignerEvent[
  */
 export const PROOF_TRANSPORT_MESSAGES: ReadonlySet<string> = new Set(['CL job RPC timed out', 'incomplete CL job response'])
 
+/**
+ * Node socket error codes that a proof read can raise before any answer arrives. Source: vdrPayoutSigner.ts callClJobRpc: the request
+ * error (`req.once('error', fail)`, :627) and the response error (`res.once('error', fail)`, :614) pass Node's socket errors through,
+ * and Node sets their `code`: ECONNREFUSED (no listener), ENOENT (socket path missing), ECONNRESET (peer reset), EPIPE (write to a closed
+ * socket), ETIMEDOUT, ECONNABORTED, EHOSTUNREACH. Library errors that also carry a string code (ethers' BAD_DATA and the like) are not here.
+ */
+export const PROOF_TRANSPORT_SOCKET_CODES: ReadonlySet<string> = new Set([
+	'ECONNREFUSED', 'ENOENT', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ECONNABORTED', 'EHOSTUNREACH',
+])
+
 export function isProofTransportFailure(error: unknown): boolean {
 	if (!(error instanceof Error)) return false
 	if (error instanceof ClSignerReplyError || error instanceof ClPaymentProofStructureError) return false
 	if (PROOF_TRANSPORT_MESSAGES.has(error.message)) return true
-	return typeof (error as { code?: unknown }).code === 'string'
+	const code = (error as { code?: unknown }).code
+	return typeof code === 'string' && PROOF_TRANSPORT_SOCKET_CODES.has(code)
 }
 
 /** The class of a failed retained proof read, for the observation count: transport, structure, the signer's own answer, or other. */
