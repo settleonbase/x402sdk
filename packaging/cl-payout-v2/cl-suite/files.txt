@@ -55,3 +55,6 @@ src/endpoint/clSignerProofObservation.test.ts
 src/endpoint/clSettleWatermarkR3.test.ts
 src/endpoint/clSignerStandbyCountsR3.test.ts
 src/endpoint/clProofTooLargeR3.test.ts
+src/endpoint/clWithdrawTransportObservation.test.ts
+src/endpoint/clSignerStandbyStatus.test.ts
+src/endpoint/clSignerStatusWiring.test.ts

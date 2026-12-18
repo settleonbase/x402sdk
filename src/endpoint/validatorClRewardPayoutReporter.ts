@@ -511,7 +511,7 @@ import {
 } from './claimStopControl'
 import { CL_SOURCE_BLOCK_CAP_WEI } from './clLimits'
 import { ClSubmissionPool, gasState, noteGasSignal, type OfferLease, type PoolOfferOutcome, type SubmissionDraft, type SubmissionKey } from './clSubmissionPool'
-import { signerFaultStandby, standbyCounts, type DriverDeps, type SignerEvent, type SignerStandbyDriver } from './clSignerStandbyDriver'
+import { signerFaultStandby, signerStandbyView, standbyCounts, type DriverDeps, type SignerEvent, type SignerStandbyDriver } from './clSignerStandbyDriver'
 import { blockCapAdmittedIndexes, CL_BLOCK_CAP_REASON, type BlockCapRow } from './clBlockCap'
 import { gasStandbyOf, laneMaySend, readClLaneReadiness, type ClLaneReadinessRead } from './clLaneReadiness'
 import { regroupSettlementDrafts } from './clRegroupWiring'
@@ -4316,8 +4316,9 @@ const proofTooLargeGate = createProofTooLargeGate(PROOF_REREAD_MS)
 const diagTally = new Map<string, number>()
 let diagTallyLogAt = 0
 
-function noteDiag(point: string): void {
-	diagTally.set(point, (diagTally.get(point) ?? 0) + 1)
+/** S55: `by` is an optional increment (default 1, every existing call unchanged); the point name carries no variable content. */
+function noteDiag(point: string, by = 1): void {
+	diagTally.set(point, (diagTally.get(point) ?? 0) + by)
 	const now = Date.now()
 	if (now - diagTallyLogAt < 60_000) return
 	diagTallyLogAt = now
@@ -4959,6 +4960,8 @@ async function recoverAutonomousPayment(intent: SettleIntent): Promise<'settled'
 	}
 	const { evidence, skips, complete: completeProof } = plan
 	let newlyCommittedSkips: Array<{ eventKey: string; nodeId: string }> = []
+	// S55 decision count: paid rows newly credited by this commit (log counter only; nothing is persisted).
+	let creditedRows = 0
 	const result = await mutatePaymentState((state) => {
 		const live = state.settleIntents.find((item) => item.idempotencyKey === intent.idempotencyKey)
 		if (!sameLiveIntent(live, intent) || !OPEN_INTENT_STATUSES.has(live.status)) return state
@@ -4976,9 +4979,15 @@ async function recoverAutonomousPayment(intent: SettleIntent): Promise<'settled'
 		newlyCommittedSkips = (committedIntent?.clJob?.skippedRows ?? [])
 			.filter((row) => !before.has(row.eventKey.toLowerCase()))
 			.map((row) => ({ eventKey: row.eventKey.toLowerCase(), nodeId: nodeByKey.get(row.eventKey.toLowerCase()) ?? 'unknown' }))
+		const paidBefore = new Set((live.clJob?.paidRows ?? []).map((row) => row.eventKey.toLowerCase()))
+		creditedRows = (committedIntent?.clJob?.paidRows ?? []).filter((row) => !paidBefore.has(row.eventKey.toLowerCase())).length
 		return next
 	}, intent)
 	if (!result.allowed) return 'pending'
+	if (creditedRows > 0) {
+		noteDiag('credit.intent')
+		noteDiag('credit.rows', creditedRows)
+	}
 	for (const row of newlyCommittedSkips) {
 		logger(Colors.yellow(`[validatorClRewardPayout] ALERT payee_changed_not_paid eventKey=${row.eventKey} nodeId=${row.nodeId}`))
 	}
@@ -6271,13 +6280,21 @@ function sidecarWarmNow(): boolean {
 		return false
 	}
 }
+/**
+ * S55 (ops status, no paymentKey branch only): the fault standby as this process holds it. In-process state only: no signer call, no read,
+ * no write. Before the driver is built the answer is { internal: null, reason: 'runtime_not_started' }, never a zero.
+ */
+function standbyStatusNow(): ReturnType<typeof signerStandbyView> {
+	return signerStandbyView(signerStandbyDriver ? signerStandbyDriver.current() : null, signerFaultPauseNow())
+}
+
 /** Read-only status. Nothing is written. The lane is checked again before the reply, so a stale answer is refused. */
 async function statusReply(paymentKey: string | undefined): Promise<Record<string, unknown>> {
 	const laneAtStart = paymentLaneOpen(peekLatestState()) ? 'open' : 'stopped'
 	const writeAtStart = stateWriteUncertain
 	const body: Record<string, unknown> = paymentKey
 		? { lane: laneAtStart, p4SignerObservation: await inspectRetainedBatchIntent(paymentKey) }
-		: { lane: laneAtStart, signer: await operatorSignerReadiness(), writeUncertain: Boolean(stateWriteUncertain), rpcSource: claimRpcSource(), ...stopControlSummary(peekLatestState()), scanDiscards: scanDiscardStatus() }
+		: { lane: laneAtStart, signer: await operatorSignerReadiness(), writeUncertain: Boolean(stateWriteUncertain), rpcSource: claimRpcSource(), ...stopControlSummary(peekLatestState()), scanDiscards: scanDiscardStatus(), standby: standbyStatusNow() }
 	const laneNow = paymentLaneOpen(peekLatestState()) ? 'open' : 'stopped'
 	if (laneNow !== laneAtStart || pendingStopRequests || stateWriteUncertain !== writeAtStart) throw new Error('CLAIM_OPS_STATUS_STALE')
 	const warmNow = sidecarWarmNow()

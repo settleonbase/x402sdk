@@ -39,11 +39,16 @@ export function proofToStatus(read: WithdrawProofAnswer): WithdrawStatusAnswer {
 
 /**
  * The standby events of one withdraw proof read. An unavailable read keeps its class, and a restructure takes no event on the withdraw lane.
+ * S55 (Peter 2026-12-18, C11 L685 narrowed scope): a transport failure (the signer sent no answer: timeout, incomplete response, socket
+ * error) is observation only and takes no event; the key stays open and is read again, and the engine's own alert still fires.
  * A last failure is a signer fault at once. An untrusted proof is a signer fault at once and counts nothing. Otherwise the status keeps its
  * class and the failure hashes (failures and cancelledFailures, each hash once) count toward the standby of the key.
  */
 export function withdrawProofEvents(target: Target, read: WithdrawProofAnswer): SignerEvent[] {
-	if (read.kind === 'unavailable') return read.category === 'restructure' ? [] : statusReadEvents(target, { category: read.category })
+	if (read.kind === 'unavailable') {
+		if (read.transport === true) return []
+		return read.category === 'restructure' ? [] : statusReadEvents(target, { category: read.category })
+	}
 	const proof = read.proof
 	if (proof.lastFailure !== undefined) return statusReadEvents(target, { category: 'wait', lastFailure: true })
 	const answer = proofToStatus(read)

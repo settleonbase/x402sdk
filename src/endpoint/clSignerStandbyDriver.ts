@@ -2,6 +2,7 @@ import {
 	initialStandby,
 	reduceStandby,
 	type Fault,
+	type Lane,
 	type Mode,
 	type ProbeTicket,
 	type StandbyAction,
@@ -9,6 +10,7 @@ import {
 	type StandbyState,
 	type Target,
 } from './clSignerStandby.js'
+import type { SignerReplyCategory } from './vdrPayoutSigner'
 
 // Driver for the signer fault standby. The pure reducer (clSignerStandby.ts) decides; this module executes its
 // actions. Every rule is taken from the driver contract: one serial queue (read, reduce, replace, run actions in
@@ -234,3 +236,63 @@ export function standbyCounts(state: StandbyState): { mode: Mode; obligations: n
 	return { mode: state.mode, obligations: state.obligations.length, byMode }
 }
 
+// S55 (Peter 2026-12-18, outline present-s55-outline-r1 第 2 节): the read-only `standby` object of ops status. It is computed from the
+// in-process state only: no I/O, no signer call, no write. A key, an address, an amount, a hash or an idempotencyKey never appears: an
+// obligation's reason is cut to its class and code, and its free text is dropped. A class outside the known signer categories, or a reason
+// of another shape, counts as `other`.
+export type SignerStandbyView = {
+	internal: boolean
+	entry: StandbyState['entry']
+	mode: Mode
+	obligations: {
+		count: number
+		byMode: Record<Fault['mode'], number>
+		byLane: Record<Lane, number>
+		byClass: Record<string, number>
+	}
+	blocksFlush: boolean
+}
+export type SignerStandbyUnknown = { internal: null; reason: 'runtime_not_started' }
+
+const SIGNER_REPLY_CATEGORY_LIST = [
+	'accepted', 'gas', 'wait', 'book', 'resend', 'resend_counted', 'skip_alert', 'busy', 'counted', 'signer_at_once', 'lane_at_once',
+	'line_evidence', 'return_rows', 'generation_retry', 'restructure',
+] as const satisfies readonly SignerReplyCategory[]
+// Compile-time check: every SignerReplyCategory is listed above. A category missing from the list makes this line a type error.
+const signerReplyCategoryListComplete: [Exclude<SignerReplyCategory, (typeof SIGNER_REPLY_CATEGORY_LIST)[number]>] extends [never] ? true : false = true
+const KNOWN_SIGNER_CATEGORIES: ReadonlySet<string> = new Set<string>(SIGNER_REPLY_CATEGORY_LIST)
+// The reason text the standby events carry: `class=<category> code=<code or none> reason=<free text>`. Only class and code are kept.
+const STANDBY_REASON_SHAPE = /^class=(\S+) code=(-?\d+|none) reason=/
+
+/** The count key of one obligation's reason: `<class>/<code>` for a known class and a numeric or absent code, else `other`. */
+export function standbyClassKey(reason: string): string {
+	const match = STANDBY_REASON_SHAPE.exec(reason)
+	if (!match) return 'other'
+	const category = match[1] ?? ''
+	const code = match[2] ?? ''
+	return KNOWN_SIGNER_CATEGORIES.has(category) ? `${category}/${code}` : 'other'
+}
+
+/**
+ * The `standby` object of ops status, from the driver state (null when the driver is not built yet). `blocksFlush` is the flush's own
+ * standby judgement at the moment of the read. Unknown is never a zero: without a driver the object is { internal: null, reason }.
+ */
+export function signerStandbyView(state: StandbyState | null, blocksFlush: boolean): SignerStandbyView | SignerStandbyUnknown {
+	if (state === null) return { internal: null, reason: 'runtime_not_started' }
+	const byMode: Record<Fault['mode'], number> = { intakeProbe: 0, paymentHook: 0, statusProbe: 0, lineProofProbe: 0 }
+	const byLane: Record<Lane, number> = { withdraw: 0, settlement: 0 }
+	const byClass: Record<string, number> = {}
+	for (const fault of state.obligations) {
+		byMode[fault.mode] += 1
+		byLane[fault.target.lane] += 1
+		const key = standbyClassKey(fault.reason)
+		byClass[key] = (byClass[key] ?? 0) + 1
+	}
+	return {
+		internal: signerFaultStandby(state),
+		entry: state.entry,
+		mode: state.mode,
+		obligations: { count: state.obligations.length, byMode, byLane, byClass },
+		blocksFlush,
+	}
+}

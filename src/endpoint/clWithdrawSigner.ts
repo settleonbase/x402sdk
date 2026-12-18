@@ -26,7 +26,7 @@ import {
 	type SignerReplyCategory,
 } from './vdrPayoutSigner'
 import { gatedSignerIo, SignerStandbyRefused } from './clSignerStandbyRuntime'
-import type { OfferReply } from './clSignerReplyMap'
+import { isProofTransportFailure, type OfferReply } from './clSignerReplyMap'
 
 export const CL_WITHDRAW_ADMISSION_VERSION = 'cl-withdraw-v1'
 export const CL_WITHDRAW_STATUS_METHOD = 'signer_getClWithdraw'
@@ -320,7 +320,11 @@ export type WithdrawProof = {
 	refusal?: WithdrawStatusRefusal
 }
 
-export type WithdrawProofAnswer = { kind: 'proof'; proof: WithdrawProof } | { kind: 'unavailable'; reason: string; category: SignerReplyCategory }
+/**
+ * `transport: true` is present only when the read failed with no signer answer at all (isProofTransportFailure, clSignerReplyMap.ts).
+ * The withdraw lane's events take it as observation (clWithdrawProofStatus.ts). Its absence means nothing: every other failure keeps its class.
+ */
+export type WithdrawProofAnswer = { kind: 'proof'; proof: WithdrawProof } | { kind: 'unavailable'; reason: string; category: SignerReplyCategory; transport?: true }
 
 function proofHashes(value: unknown, name: string): string[] {
 	if (!Array.isArray(value) || !value.every((item) => typeof item === 'string' && HASH32.test(item))) throw new Error(`proof ${name} is malformed`)
@@ -399,6 +403,9 @@ export async function readClWithdrawProof(socketPath: string | undefined, key: s
 		const proof = await callClJobRpc(socketPath, CL_WITHDRAW_PROOF_METHOD, { paymentKey: key }, (raw, id) => parseClWithdrawProof(raw, id, key), 2_000, CL_WITHDRAW_PROOF_MAX_BYTES)
 		return { kind: 'proof', proof }
 	} catch (e) {
-		return { kind: 'unavailable', reason: 'proof: ' + (e as Error).message, category: signerFaultCategory(e) }
+		const transport = isProofTransportFailure(e)
+		return transport
+			? { kind: 'unavailable', reason: 'proof: ' + (e as Error).message, category: signerFaultCategory(e), transport: true }
+			: { kind: 'unavailable', reason: 'proof: ' + (e as Error).message, category: signerFaultCategory(e) }
 	}
 }
