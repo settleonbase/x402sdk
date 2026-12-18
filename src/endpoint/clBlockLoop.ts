@@ -1,7 +1,7 @@
 /**
  * Single-block line loop for the unified CL catch-up and follow lines.
  *
- * Pure control flow. Every side effect is injected by the caller. One block is processed at a time: a block is
+ * Pure control flow. Every side effect is passed in by the caller. One block is processed at a time: a block is
  * advanced only after the signer has accepted every batch of that block. Only the signer's accepted answer
  * counts as acceptance. The module has no timers of its own, reads no environment, and touches no file system
  * or network.

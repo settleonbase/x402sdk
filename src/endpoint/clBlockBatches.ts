@@ -3,9 +3,9 @@
  *
  * Pure planning: one source block becomes an ordered list of payment batches. Settlement batches come first, then withdrawal
  * batches (the pool line before the project-wallet line). Each line is ordered by withdrawalIndex ascending. The same block with
- * the same injected reads gives the same plan batch by batch, including every business key, so a restart that rereads the block
+ * the same reads passed in gives the same plan batch by batch, including every business key, so a restart that rereads the block
  * rebuilds the same batches. Nothing here reads a file, an environment variable or the chain, and no module-level state is kept.
- * Every read is injected by the caller.
+ * Every read is passed in by the caller.
  */
 import { ethers } from 'ethers'
 import { blockCapAdmit } from './clBlockCap'

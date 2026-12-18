@@ -7,7 +7,7 @@
  * state store has written it. A failed write marks the state uncertain for the rest of the process: both lines then stop reading
  * and sending. Nothing is retried after an uncertain write.
  *
- * Pure orchestration: every side effect is injected. The module reads no file and no environment variable, starts no timer of
+ * Pure orchestration: every side effect is passed in by the caller. The module reads no file and no environment variable, starts no timer of
  * its own, keeps no module-level state, and does not import the reporter.
  */
 import { runBlockLine, type BlockLinePause } from './clBlockLoop.js'

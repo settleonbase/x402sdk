@@ -161,7 +161,7 @@ function harness(over: Partial<Over> = {}, pollMs?: number) {
 	}
 }
 
-test('T1 paused or aborted: not_accepted, and no dependency other than paused is called', async () => {
+test('paused or aborted: not_accepted, and no dependency other than paused is called', async () => {
 	const paused = harness({ paused: () => 'stop' })
 	assert.equal(await paused.sender({ lane: 'settlement', payment: payment('01') }, paused.ac.signal), 'not_accepted')
 	assert.equal(await paused.sender(WD, paused.ac.signal), 'not_accepted')
@@ -178,7 +178,7 @@ test('T1 paused or aborted: not_accepted, and no dependency other than paused is
 	assert.equal(aborted.logs.length, 0)
 })
 
-test('T2 settlement: accepted on signer acceptance, the same payment object is passed, no withdraw dependency is called', async () => {
+test('settlement: accepted on signer acceptance, the same payment object is passed, no withdraw dependency is called', async () => {
 	const h = harness({})
 	const p = payment('03')
 	assert.equal(await h.sender({ lane: 'settlement', payment: p }, h.ac.signal), 'accepted')
@@ -188,7 +188,7 @@ test('T2 settlement: accepted on signer acceptance, the same payment object is p
 	assert.equal(h.logs.length, 0)
 })
 
-test('T3 settlement throw: not_accepted, one log line with the message cut to 120 characters, no withdraw dependency', async () => {
+test('settlement throw: not_accepted, one log line with the message cut to 120 characters, no withdraw dependency', async () => {
 	const long = harness({
 		sendSettlement: async () => {
 			throw new Error('x'.repeat(200))
@@ -207,7 +207,7 @@ test('T3 settlement throw: not_accepted, one log line with the message cut to 12
 	assert.deepEqual(short.logs, ['[cl-send] lane=settlement outcome=error msg=boom'])
 })
 
-test('T4 withdraw status SENT or MINED: accepted at once, no offer, no ready or funded read, no wait', async () => {
+test('withdraw status SENT or MINED: accepted at once, no offer, no ready or funded read, no wait', async () => {
 	for (const status of ['SENT', 'MINED'] as const) {
 		const h = harness({ statuses: [status] })
 		assert.equal(await h.sender(WD, h.ac.signal), 'accepted', status)
@@ -219,7 +219,7 @@ test('T4 withdraw status SENT or MINED: accepted at once, no offer, no ready or 
 	}
 })
 
-test('T5 withdraw UNKNOWN: ready, funded and offer once each, then waits QUEUED, SIGNING, SENT; sleeps use withdrawPollMs', async () => {
+test('withdraw UNKNOWN: ready, funded and offer once each, then waits QUEUED, SIGNING, SENT; sleeps use withdrawPollMs', async () => {
 	const h = harness({ statuses: ['UNKNOWN', 'QUEUED', 'SIGNING', 'SENT'] }, 1234)
 	assert.equal(await h.sender(WD, h.ac.signal), 'accepted')
 	assert.deepEqual(h.order, [
@@ -246,7 +246,7 @@ test('T5 withdraw UNKNOWN: ready, funded and offer once each, then waits QUEUED,
 	assert.equal(h.exhausted(), false)
 })
 
-test('T6 offer answered UNKNOWN: not_accepted; the next call offers again with the same key and the same rows object', async () => {
+test('offer answered UNKNOWN: not_accepted; the next call offers again with the same key and the same rows object', async () => {
 	const h = harness({ statuses: ['UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'SENT'] })
 	assert.equal(await h.sender(WD, h.ac.signal), 'not_accepted')
 	assert.equal(h.offers.length, 1)
@@ -260,7 +260,7 @@ test('T6 offer answered UNKNOWN: not_accepted; the next call offers again with t
 	assert.equal(h.exhausted(), false)
 })
 
-test('T7 not ready, short of funds, refused offer, or a failing dependency: not_accepted, and nothing sent past the failing step', async () => {
+test('not ready, short of funds, refused offer, or a failing dependency: not_accepted, and nothing sent past the failing step', async () => {
 	const notReady = harness({ statuses: ['UNKNOWN'], ready: false })
 	assert.equal(await notReady.sender(WD, notReady.ac.signal), 'not_accepted')
 	assert.equal(notReady.calls.withdrawFunded, 0)
@@ -295,7 +295,7 @@ test('T7 not ready, short of funds, refused offer, or a failing dependency: not_
 	assert.deepEqual(offerThrows.logs, ['[cl-send] lane=withdraw outcome=error msg=offer down'])
 })
 
-test('T8 QUEUED, SIGNING or STUCK on the first read: no send, waits, accepted on SENT', async () => {
+test('QUEUED, SIGNING or STUCK on the first read: no send, waits, accepted on SENT', async () => {
 	for (const first of ['QUEUED', 'SIGNING', 'STUCK'] as const) {
 		const h = harness({ statuses: [first, 'SENT'] }, 500)
 		assert.equal(await h.sender(WD, h.ac.signal), 'accepted', first)
@@ -307,7 +307,7 @@ test('T8 QUEUED, SIGNING or STUCK on the first read: no send, waits, accepted on
 	}
 })
 
-test('T9 REVERTED on the first read or while waiting: not_accepted, no send, one log line', async () => {
+test('REVERTED on the first read or while waiting: not_accepted, no send, one log line', async () => {
 	const first = harness({ statuses: ['REVERTED'] })
 	assert.equal(await first.sender(WD, first.ac.signal), 'not_accepted')
 	assert.deepEqual(first.logs, ['[cl-send] lane=withdraw outcome=reverted key=' + KEY])
@@ -323,7 +323,7 @@ test('T9 REVERTED on the first read or while waiting: not_accepted, no send, one
 	assert.equal(waiting.calls.withdrawStatus, 2)
 })
 
-test('T10 pause set during the wait, or abort during a sleep: not_accepted', async () => {
+test('pause set during the wait, or abort during a sleep: not_accepted', async () => {
 	let pauseCalls = 0
 	const paused = harness({
 		statuses: ['QUEUED', 'QUEUED'],
@@ -344,7 +344,7 @@ test('T10 pause set during the wait, or abort during a sleep: not_accepted', asy
 	assert.equal(aborted.calls.withdrawStatus, 1)
 })
 
-test('T11 UNAVAILABLE or a throwing status read while waiting: keeps waiting and is accepted on SENT; UNAVAILABLE on the first read: not_accepted', async () => {
+test('UNAVAILABLE or a throwing status read while waiting: keeps waiting and is accepted on SENT; UNAVAILABLE on the first read: not_accepted', async () => {
 	const waiting = harness({ statuses: ['QUEUED', 'UNAVAILABLE', new Error('status rpc down'), 'SENT'] }, 700)
 	assert.equal(await waiting.sender(WD, waiting.ac.signal), 'accepted')
 	assert.equal(waiting.calls.withdrawStatus, 4)
@@ -358,7 +358,7 @@ test('T11 UNAVAILABLE or a throwing status read while waiting: keeps waiting and
 	assert.equal(first.calls.sleep, 0)
 })
 
-test('T12 at most one dependency call is in flight at any time', async () => {
+test('at most one dependency call is in flight at any time', async () => {
 	const withdraw = harness({ statuses: ['UNKNOWN', 'QUEUED', 'SENT'] }, 10)
 	assert.equal(await withdraw.sender(WD, withdraw.ac.signal), 'accepted')
 	assert.equal(withdraw.maxInFlight(), 1)
@@ -368,7 +368,7 @@ test('T12 at most one dependency call is in flight at any time', async () => {
 	assert.equal(settlement.maxInFlight(), 1)
 })
 
-test('T13 withdrawPollMs outside a positive safe integer throws CL_BLOCK_SEND_OPTION when the sender is built', () => {
+test('withdrawPollMs outside a positive safe integer throws CL_BLOCK_SEND_OPTION when the sender is built', () => {
 	const h = harness({})
 	for (const bad of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
 		assert.throws(
@@ -381,7 +381,7 @@ test('T13 withdrawPollMs outside a positive safe integer throws CL_BLOCK_SEND_OP
 	assert.equal(BLOCK_SEND_DEFAULTS.withdrawPollMs, 2_000)
 })
 
-test('T14 source: no synchronous file call, no timer, no environment read, and no import of the reporter', () => {
+test('source: no synchronous file call, no timer, no environment read, and no import of the reporter', () => {
 	const src = readFileSync(path.join(__dirname, 'clBlockSend.ts'), 'utf8')
 	for (const banned of ['Sync(', 'setTimeout', 'setInterval', 'process.env', 'readFile', 'writeFile', 'validatorClRewardPayoutReporter']) {
 		assert.equal(src.includes(banned), false, banned)

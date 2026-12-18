@@ -1,7 +1,7 @@
 /**
  * Single-batch sender for the unified CL block line.
  *
- * Pure control flow. Every side effect is injected by the caller. A settlement batch is accepted when the signer
+ * Pure control flow. Every side effect is passed in by the caller. A settlement batch is accepted when the signer
  * accepts its request. A withdraw batch is accepted only when the signer reports it SENT or MINED: until then the
  * sender waits on the signer's status for that key, and an UNKNOWN key is offered again with the same batch object
  * and the same business key. Nothing here reads a file or an environment variable, keeps module state, or starts a

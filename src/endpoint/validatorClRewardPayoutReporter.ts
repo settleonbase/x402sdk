@@ -582,6 +582,13 @@ import {
 } from './clPayClassify'
 import { IGNORED_UNKNOWN_AMOUNT, IgnoredSidecar, ignoredSidecarPath, isJudgeableIgnoredRow, type IgnoredRow } from './ignoredSidecar'
 import { directChainDeps, directResolveWithBinding, judgeDirectRow, prefetchDirectResolutions, type DirectJudgement, type DirectKey } from './clDirectResolution'
+// S57 per-block lines (clBlockLines, clBlockBatches, clBlockSend, clLightState). The lines replace the three old workers.
+import { createBlockLines, type BlockLines } from './clBlockLines'
+import { planBlockBatches, type BlockBatch, type BlockRow, type RowJudgement } from './clBlockBatches'
+import { createBlockSender } from './clBlockSend'
+import { createLightStateStore, lightStateFromV3Ledger, type ClLightState, type LightStateStore } from './clLightState'
+import { createOfferBook, excludedFromLedger, withdrawStatusForSender, type OfferBook } from './clBlockWiring'
+import { withdrawalEventKeyFor } from './clRewardBill'
 
 const PAYOUT_ABI = [
 	'function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys) external',
@@ -5409,6 +5416,8 @@ function releaseTimedOutPoolLease(): void {
 
 /** Coalesce signer replies and new lane rows into an immediate pass; the interval is only a recovery backstop. */
 function requestImmediateFlush(): void {
+	// S57: the per-block lines replace the flush worker; nothing is scheduled here in that mode.
+	if (clBlockLinesMode) return
 	if (!payoutStarted || reporterStopping || immediateFlushTimer !== null) return
 	immediateFlushTimer = setTimeout(() => {
 		immediateFlushTimer = null
@@ -5748,11 +5757,22 @@ function probeBodyOf(ticket: ProbeTicket): SignerProbeBody {
 	if (key === null) throw new Error('SIGNER_PROBE_NO_KEY')
 	if (ticket.lane === 'settlement') {
 		const config = resolveSignerConfig()
+		if (clBlockLinesMode) {
+			const payment = clLinesSettlementBook.get(key)
+			if (!config || !payment) throw new Error('SIGNER_PROBE_NO_SOURCE')
+			return { lane: 'settlement', payment }
+		}
 		const intent = peekLatestState().settleIntents.find((item) => item.idempotencyKey === key)
 		if (!config || !intent) throw new Error('SIGNER_PROBE_NO_SOURCE')
 		return { lane: 'settlement', payment: rebuildClJobPayment(config, intent) }
 	}
 	const config = readVdrSignerConfig()
+	if (clBlockLinesMode) {
+		const live = clLinesWithdrawBook.get(key)
+		if (!config || !live) throw new Error('SIGNER_PROBE_NO_SOURCE')
+		assertRebuiltWithdrawIdentity(live, CL_WITHDRAW_CHAIN_ID, CONET_VALIDATOR_DEPOSIT_REDEEM)
+		return { lane: 'withdraw', record: live, keyArray: config.keyArray, vdr: CONET_VALIDATOR_DEPOSIT_REDEEM }
+	}
 	const record = withdrawSidecarRef?.get(key)
 	if (!config || !record) throw new Error('SIGNER_PROBE_NO_SOURCE')
 	assertRebuiltWithdrawIdentity(record, CL_WITHDRAW_CHAIN_ID, CONET_VALIDATOR_DEPOSIT_REDEEM)
@@ -5769,6 +5789,15 @@ function signerProbeIo(): SignerProbeIo<SignerProbeBody> {
 			const post = isPostFault(fault)
 			if (ticket.lane === 'settlement') {
 				const config = resolveSignerConfig()
+				if (clBlockLinesMode) {
+					const payment = config && ticket.key !== null ? clLinesSettlementBook.get(ticket.key) : undefined
+					if (!config || !payment) throw new Error('SIGNER_PROBE_NO_SOURCE')
+					const identity = clJobIdentity(payment)
+					const expected = payment.clSourceRows.map((row) => withdrawalEventKeyFor(row.blockNumber, row.withdrawalIndex).toLowerCase())
+					const proof = await readClPaymentProof(config.socketPath, identity, expected)
+					const answer = settlementProbeStatus(proof, post)
+					return post && answer.category === 'resend' ? { category: 'wait' } : answer
+				}
 				const intent = config && ticket.key !== null ? peekLatestState().settleIntents.find((item) => item.idempotencyKey === ticket.key) : undefined
 				if (!config || !intent) throw new Error('SIGNER_PROBE_NO_SOURCE')
 				const proof = await readClPaymentProof(config.socketPath, { paymentKey: intent.idempotencyKey, requestFingerprint: intent.requestFingerprint }, intent.eventKeys)
@@ -5810,7 +5839,8 @@ function wireSignerFaultStandby(): void {
 	const probes = createSignerProbes(signerProbeIo())
 	const deps: DriverDeps = {
 		nowMs: () => performance.now(),
-		enterStandby: () => writePositionsOnSignerStandbyEntry(),
+		// S57: the standby entry flushes the light state; the legacy ledger is not written in that mode.
+		enterStandby: () => (clBlockLinesMode ? (clBlockLinesRef?.flush() ?? Promise.resolve()) : writePositionsOnSignerStandbyEntry()),
 		dropUnsent: () => clPool.clearNeverHanded(Date.now()),
 		read: probes.read,
 		post: probes.post,
@@ -6294,7 +6324,7 @@ async function statusReply(paymentKey: string | undefined): Promise<Record<strin
 	const writeAtStart = stateWriteUncertain
 	const body: Record<string, unknown> = paymentKey
 		? { lane: laneAtStart, p4SignerObservation: await inspectRetainedBatchIntent(paymentKey) }
-		: { lane: laneAtStart, signer: await operatorSignerReadiness(), writeUncertain: Boolean(stateWriteUncertain), rpcSource: claimRpcSource(), ...stopControlSummary(peekLatestState()), scanDiscards: scanDiscardStatus(), standby: standbyStatusNow() }
+		: { lane: laneAtStart, signer: await operatorSignerReadiness(), writeUncertain: Boolean(stateWriteUncertain) || (clBlockLinesRef?.uncertain() ?? false), rpcSource: claimRpcSource(), ...stopControlSummary(peekLatestState()), scanDiscards: scanDiscardStatus(), standby: standbyStatusNow() }
 	const laneNow = paymentLaneOpen(peekLatestState()) ? 'open' : 'stopped'
 	if (laneNow !== laneAtStart || pendingStopRequests || stateWriteUncertain !== writeAtStart) throw new Error('CLAIM_OPS_STATUS_STALE')
 	const warmNow = sidecarWarmNow()
@@ -6410,6 +6440,255 @@ export function startupStopState(state: DualCursorState, signerControl: DualCurs
 	return { ...state, signerControl }
 }
 
+// ---------- S57 per-block lines: adapters to clBlockLines; they replace the three old workers in this process ----------
+
+/** True once the per-block lines own the chain reads and the signer sends. The old workers then never start. */
+let clBlockLinesMode = false
+/** The running lines. Set once the light state is loaded and the lines start. */
+let clBlockLinesRef: BlockLines | null = null
+let clLightStore: LightStateStore | null = null
+let clLightLoad: Promise<ClLightState> | null = null
+/** The newest finalized block read by the line adapter. A block above it is not read. */
+let clLinesFinalized = -1
+let clLinesChainChecked = false
+/** Keys of the legacy paid withdraw marks, read once from the ledger at start. A row in this set is paid by neither line. */
+let clLinesExcluded: (eventKey: string) => boolean = () => false
+let clLinesProvider: ethers.JsonRpcProvider | null = null
+/** Bound of each offer book: the oldest entry goes first when a book is full. */
+const CL_LINES_BOOK_CAP = 256
+/** Settlement payments handed to the signer and not yet accepted. Memory only; the failure probe reads its original from here. */
+const clLinesSettlementBook: OfferBook<ClJobPayment> = createOfferBook<ClJobPayment>(CL_LINES_BOOK_CAP)
+/** Withdraw records handed to the signer and not yet accepted. Memory only; never written to the sidecar. */
+const clLinesWithdrawBook: OfferBook<WithdrawIntentRecord> = createOfferBook<WithdrawIntentRecord>(CL_LINES_BOOK_CAP)
+
+function clLinesRpc(): ethers.JsonRpcProvider {
+	clLinesProvider ??= createClaimRpcProvider()
+	return clLinesProvider
+}
+
+function clLinesVdr(): string {
+	return resolveValidatorDepositRedeemAddress() || CONET_VALIDATOR_DEPOSIT_REDEEM
+}
+
+/** A business STOP, a process stop or an uncertain legacy write pause both lines. A gas standby does not, and a signer fault standby does. */
+function clLinesPausedBy(): 'stop' | 'signer_fault_standby' | null {
+	if (reporterStopping || stateWriteUncertain || !paymentLaneOpen(peekLatestState())) return 'stop'
+	return signerFaultPauseNow() ? 'signer_fault_standby' : null
+}
+
+/** Sends are allowed only from a released resident, as the old settlement and withdraw paths require. */
+function clLinesTransportGate(): void {
+	if (!realTransportAllowed()) throw new SyntheticSignerDispatchBlocked('CLAIM_DISPATCH_ONLY_FROM_RELEASED_RESIDENT')
+	assertReporterStopProjectionOpen()
+}
+
+async function clLinesFinalizedHead(): Promise<{ block: number; hash: string } | null> {
+	const provider = clLinesRpc()
+	if (!clLinesChainChecked) {
+		await requireClaimChain(provider)
+		clLinesChainChecked = true
+	}
+	const head = await provider.getBlock('finalized')
+	if (!head || typeof head.hash !== 'string') return null
+	const block = Number(head.number)
+	if (!Number.isSafeInteger(block) || block < 0) return null
+	clLinesFinalized = Math.max(clLinesFinalized, block)
+	return { block, hash: head.hash }
+}
+
+async function clLinesReadBlock(blockNumber: number): Promise<RpcBlock | null> {
+	if (blockNumber > clLinesFinalized) return null
+	return fetchBlockWithWithdrawals(clLinesRpc(), blockNumber)
+}
+
+/** One judgement per row, from the direct snapshot. A read failure is retry, so no batch of the block is built. */
+async function clLinesJudge(readContract: ethers.Contract, rows: readonly BlockRow[]): Promise<RowJudgement[]> {
+	const projectHashes = projectPubkeyHashSet()
+	await prefetchJudgements(readContract, rows.map((r) => ({ validatorIndex: r.validatorIndex, blockNumber: r.blockNumber })))
+	return rows.map((r): RowJudgement => {
+		const lane: ClPayLane = judgeRowNow(r.validatorIndex, r.blockNumber, r.amountWei, projectHashes)
+		if (lane.lane === 'bound') return { kind: 'settlement', guardianId: lane.guardianId }
+		if (lane.lane === 'pool' || lane.lane === 'project_wallet') return { kind: 'withdraw', lane: lane.lane }
+		if (lane.lane === 'ignore') return { kind: 'ignore', reason: lane.reason }
+		return { kind: 'retry', reason: lane.reason }
+	})
+}
+
+/** The same guardianIdBeneficiary read as populateSettlementBeneficiaries. A failed read throws, so the block is retried. */
+async function clLinesBeneficiaries(readContract: ethers.Contract, guardianIds: readonly bigint[]): Promise<string[]> {
+	const out: string[] = []
+	for (const id of guardianIds) {
+		const raw: unknown = await readContract.guardianIdBeneficiary!(id)
+		if (typeof raw !== 'string') throw new Error('CL_LINES_BENEFICIARY_NOT_ADDRESS')
+		out.push(ethers.getAddress(raw))
+	}
+	return out
+}
+
+async function clLinesPlan(blockNumber: number, block: RpcBlock, signal: AbortSignal): Promise<readonly BlockBatch[]> {
+	const config = readVdrSignerConfig()
+	if (!config) throw new Error('CL_LINES_SIGNER_NOT_CONFIGURED')
+	const vdr = clLinesVdr()
+	const readContract = makeReadContract(vdr, clLinesRpc())
+	const plan = await planBlockBatches(
+		{ number: blockNumber, withdrawals: block.withdrawals ?? [] },
+		{
+			vdr,
+			keyArray: config.keyArray,
+			chainId: CL_WITHDRAW_CHAIN_ID,
+			poolAddress: pinnedMiningPoolAddress,
+			projectWalletAddress: pinnedProjectWalletAddress,
+			judge: (rows) => clLinesJudge(readContract, rows),
+			beneficiaries: (ids) => clLinesBeneficiaries(readContract, ids),
+			excluded: (eventKey) => clLinesExcluded(eventKey),
+		},
+		signal
+	)
+	return plan.batches
+}
+
+function clLinesSleep(ms: number, signal: AbortSignal): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		if (signal.aborted) {
+			reject(new Error('aborted'))
+			return
+		}
+		const onAbort = (): void => {
+			clearTimeout(timer)
+			reject(new Error('aborted'))
+		}
+		const timer = setTimeout(() => {
+			signal.removeEventListener('abort', onAbort)
+			resolve()
+		}, ms)
+		signal.addEventListener('abort', onAbort, { once: true })
+	})
+}
+
+/** The send port of the lines: settlement by sendClJobPayment, withdraw by the signer's status and offer. The sender does the rest. */
+function clLinesSendBatch(): ReturnType<typeof createBlockSender> {
+	return createBlockSender({
+		paused: () => clLinesPausedBy(),
+		sendSettlement: async (payment, signal) => {
+			const config = readVdrSignerConfig()
+			if (!config) throw new Error('CL_LINES_SIGNER_NOT_CONFIGURED')
+			const target: Target = { lane: 'settlement', key: payment.idempotencyKey }
+			clLinesTransportGate()
+			clLinesSettlementBook.remember(payment.idempotencyKey, payment)
+			try {
+				await sendClJobPayment(config, payment, signerFaultPauseNow, undefined, signal)
+			} catch (error) {
+				// A standby refusal is no signer answer: nothing is reported, and the sender takes it as not accepted.
+				if (error instanceof SignerStandbyRefused) throw error
+				await reportSignerFact(offerReplyEvent(target, settlementReplyOf(error)))
+				throw error
+			}
+			clLinesSettlementBook.forget(payment.idempotencyKey)
+			await reportSignerFact(offerReplyEvent(target, { category: 'accepted', code: null, reason: undefined }))
+		},
+		withdrawStatus: async (key) => {
+			const read = await readClWithdrawProof(readVdrSignerConfig()?.socketPath, key)
+			await reportSignerFact(...withdrawProofEvents({ lane: 'withdraw', key }, read))
+			return withdrawStatusForSender(proofToStatus(read))
+		},
+		withdrawReady: async () => laneMaySend(await refreshLaneReadiness('withdraw'), signerFaultPauseNow()),
+		withdrawFunded: async (totalWei) => (await clLinesRpc().getBalance(clLinesVdr())) >= totalWei,
+		offerWithdraw: async ({ key, rows }, signal) => {
+			clLinesTransportGate()
+			const config = readVdrSignerConfig()
+			if (!config) return 'not_accepted'
+			const record: WithdrawIntentRecord = clLinesWithdrawBook.get(key) ?? { key, rows: [...rows], status: 'OPEN', unknownRun: 0, reverts: 0, revertHash: null }
+			clLinesWithdrawBook.remember(key, record)
+			const outcome = await offerClWithdraw(
+				config.guardedPayment,
+				config.keyArray,
+				clLinesVdr(),
+				record,
+				signerFaultPauseNow,
+				undefined,
+				(cls) => reportSignerFact(offerReplyEvent({ lane: 'withdraw', key }, cls)),
+				signal
+			)
+			// The dispositions follow the engine (clWithdrawEngine.ts offerRecord and returnRecord), without its sidecar.
+			switch (outcome.kind) {
+				case 'accepted':
+					clLinesWithdrawBook.forget(key)
+					withdrawMemo.notAdmitted.delete(key)
+					return 'accepted'
+				case 'waiting':
+				case 'gas':
+				case 'refused':
+					withdrawMemo.notAdmitted.add(key)
+					return 'not_accepted'
+				case 'returned':
+					withdrawMemo.notAdmitted.delete(key)
+					clLinesWithdrawBook.forget(key)
+					return 'not_accepted'
+				case 'unknown':
+				case 'rejected':
+					return 'not_accepted'
+			}
+		},
+		sleep: clLinesSleep,
+		log: (line) => logger(line),
+	})
+}
+
+/**
+ * The light state of the lines: read from its file, or seeded once from the ledger that was read at start. Called after the STOP is
+ * engaged. The load is awaited by the lines; a failed load refuses them, and STOP stays.
+ */
+function startClLightState(ledger: DualCursorState, floor: number, filePath: string): void {
+	const minBlock = Math.max(-1, floor - 1)
+	const store = createLightStateStore({ path: filePath, minBlock, log: (line) => logger(line) })
+	clLightStore = store
+	const load = (async (): Promise<ClLightState> => {
+		const loaded = await store.load()
+		if (loaded !== null) return loaded
+		const seeded = lightStateFromV3Ledger(ledger, minBlock, new Date().toISOString())
+		await store.write(seeded)
+		logger(Colors.yellow(`[cl-lines] light state seeded from the ledger B=${seeded.catchupPaidThrough.block} ranges=${seeded.followPaidRanges.length}`))
+		return seeded
+	})()
+	load.catch(() => undefined)
+	clLightLoad = load
+	clBlockLinesMode = true
+}
+
+/** Starts the lines once the light state is loaded. Called where the old workers used to start. */
+function startClBlockLines(): void {
+	const store = clLightStore
+	const load = clLightLoad
+	if (store === null || load === null) {
+		logger(Colors.red('[cl-lines] ALERT light state not started; block lines not started, STOP stays'))
+		return
+	}
+	clLinesExcluded = excludedFromLedger(peekLatestState())
+	logger(Colors.cyan(`[cl-lines] old paid marks loaded n=${explicitHoldSets(peekLatestState()).all.size}`))
+	const sender = clLinesSendBatch()
+	load.then(
+		(initial) => {
+			if (reporterStopping) return
+			const lines = createBlockLines<RpcBlock>({
+				store,
+				initial,
+				finalizedHead: () => clLinesFinalizedHead(),
+				readBlock: (blockNumber) => clLinesReadBlock(blockNumber),
+				plan: (blockNumber, block, signal) => clLinesPlan(blockNumber, block, signal),
+				send: (batch, signal) => sender(batch.lane === 'settlement' ? { lane: 'settlement', payment: batch.payment } : { lane: 'withdraw', key: batch.key, rows: batch.rows }, signal),
+				pausedBy: () => clLinesPausedBy(),
+				sleep: clLinesSleep,
+				log: (line) => logger(line),
+			})
+			clBlockLinesRef = lines
+			lines.start()
+		},
+		(e: unknown) => {
+			logger(Colors.red(`[cl-lines] refusing to start: ${(e as Error)?.message ?? e}; STOP stays`))
+		}
+	)
+}
+
 export function startValidatorClRewardPayoutReporter(): void {
 	if (payoutStarted) return
 	if (reporterStopping || reporterStopPromise) throw new Error('STATE_WRITER_STOP_DRAIN_IN_PROGRESS')
@@ -6501,6 +6780,8 @@ export function startValidatorClRewardPayoutReporter(): void {
 		reporterCacheHasDurableWriteProof = false
 		writeStopProjection(projection, true)
 		clearProjectionFence(projection)
+		// S57: the light state of the per-block lines. Read here after the STOP is durable; seeded once from the ledger read above.
+		startClLightState(initialState, resolveDeployBlockFloor(), resolveStateFile() + '.light.json')
 	} catch (e) {
 		logger(Colors.red(`[validatorClRewardPayout] refusing to start: ${(e as Error).message} (writer remains stopped)`))
 		if (claimStopFenceOwned) {
@@ -6543,7 +6824,8 @@ export function startValidatorClRewardPayoutReporter(): void {
 		logger(Colors.cyan(`[validatorClRewardPayout] starting dual-cursor proxy=${proxy || 'unset'} floor=${resolveDeployBlockFloor()} flushTick=${resolveFlushTickMs()}ms scanTick=${resolveSteadyTickMs()}ms maxBatches=${resolveMaxBatchesPerFlush()} ` +
 			`maxEntries=${resolveMaxEntriesPerTx()} rtQuota=${resolveRealtimeFlushQuota()} histFloor=${resolveHistoricalFlushFloor()} ` +
 			`confirmDepth=${resolveConfirmationDepth()} pendingPool=on rpcSource=${claimRpcSourceLabel}`))
-		for (const kind of WORKER_KINDS) void runWorkerStep(kind).finally(() => scheduleWorker(kind))
+		// S57: the old workers (historical, realtime, flush) are no longer started; the per-block lines start instead.
+		startClBlockLines()
 	}
 	const onChallengeReady = (): void => {
 		if (!claimRpcFallbacksConfigured()) {
@@ -6585,6 +6867,8 @@ export async function stopValidatorClRewardPayoutReporter(): Promise<void> {
 		} finally {
 			if (ops) await ops.close()
 		}
+		// S57: the per-block lines stop before the in-flight jobs are awaited.
+		if (clBlockLinesRef !== null) await clBlockLinesRef.stop()
 		while (activeReporterJobs.size > 0) await Promise.all([...activeReporterJobs])
 		residentWriterAcceptingMutations = false
 		await stateQueue

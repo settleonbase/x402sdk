@@ -20,7 +20,7 @@ test('ops status: the standby key is added once, in the no-paymentKey branch, wi
 	const body = statusReplyBody()
 	const keyLine = body.split('\n').find((line) => line.includes('scanDiscards: scanDiscardStatus()'))
 	assert.ok(keyLine, 'the no-paymentKey body literal is present')
-	assert.match(keyLine, /lane: laneAtStart, signer: await operatorSignerReadiness\(\), writeUncertain: Boolean\(stateWriteUncertain\), rpcSource: claimRpcSource\(\)/)
+	assert.match(keyLine, /lane: laneAtStart, signer: await operatorSignerReadiness\(\), writeUncertain: Boolean\(stateWriteUncertain\) \|\| \(clBlockLinesRef\?\.uncertain\(\) \?\? false\), rpcSource: claimRpcSource\(\)/)
 	assert.match(keyLine, /standby: standbyStatusNow\(\) \}$/)
 	assert.equal(body.split('standby:').length - 1, 1, 'the key appears once in statusReply')
 	const paymentLine = body.split('\n').find((line) => line.includes('p4SignerObservation'))

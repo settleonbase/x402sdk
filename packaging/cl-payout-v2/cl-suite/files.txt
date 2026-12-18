@@ -63,3 +63,4 @@ src/endpoint/clLightState.test.ts
 src/endpoint/clBlockBatches.test.ts
 src/endpoint/clBlockSend.test.ts
 src/endpoint/clBlockLines.test.ts
+src/endpoint/clBlockWiring.test.ts

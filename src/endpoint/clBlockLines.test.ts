@@ -31,7 +31,7 @@ const BENEFICIARY = '0x' + '44'.repeat(20)
 const KEY_ARRAY = 'synthetic-key-array'
 const CHAIN = 224422
 const MILLI = '1000000'
-const T0 = '2026-12-18T00:00:00.000Z'
+const STARTED_AT = '2026-12-18T00:00:00.000Z'
 const LIGHT_PATH = '/virtual/cl/state.light.json'
 
 function hashOf(n: number): string {
@@ -39,7 +39,7 @@ function hashOf(n: number): string {
 }
 
 function initialState(B: number, ranges: { from: number; to: number }[] = []): ClLightState {
-	return { version: 1, catchupPaidThrough: { block: B }, followPaidRanges: ranges, startBoundary: null, updatedAt: T0 }
+	return { version: 1, catchupPaidThrough: { block: B }, followPaidRanges: ranges, startBoundary: null, updatedAt: STARTED_AT }
 }
 
 function wd(index: number, amount: string = MILLI, address: string = VDR): BlockWithdrawalInput {
@@ -596,4 +596,40 @@ test('E13 the module source has no synchronous file call, no timer, no environme
 	const text = readFileSync(path.join(__dirname, 'clBlockLines.ts'), 'utf8')
 	assert.equal(text.split('Sync' + '(').length - 1, 0)
 	assert.equal(/setTimeout|setInterval|process\.env|validatorClRewardPayoutReporter/.test(text), false)
+})
+
+test('E14 an unmerged initial state: the blocks of both paid ranges are never read, the gap blocks are read, paid and advanced', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const sent: BlockBatch[] = []
+	const { lines, reads, logs } = buildLines({
+		store,
+		initial: initialState(1000, [
+			{ from: 1001, to: 1002 },
+			{ from: 1005, to: 1006 },
+		]),
+		blocks: new Map([
+			[1003, blockOf(1003, [wd(3)])],
+			[1004, blockOf(1004, [wd(5)])],
+		]),
+		head: () => ({ block: 1008, hash: hashOf(8) }),
+		send: async (batch) => {
+			sent.push(batch)
+			return 'accepted'
+		},
+	})
+	lines.start()
+	await until(() => lines.view().catchupDone, 'catch-up done')
+	await lines.stop()
+	for (const n of [1001, 1002, 1005, 1006]) {
+		assert.equal(reads.filter((r) => r === n).length, 0, `paid-range block ${n} was read`)
+	}
+	assert.ok(reads.includes(1003) && reads.includes(1004) && reads.includes(1007), 'gap blocks 1003, 1004 and 1007 must be read')
+	assert.ok(sent.some((b) => b.blockNumber === 1003), 'gap block 1003 must be paid')
+	assert.ok(sent.some((b) => b.blockNumber === 1004), 'gap block 1004 must be paid')
+	assert.equal(sent.some((b) => [1001, 1002, 1005, 1006].includes(b.blockNumber)), false)
+	// B ends at A-1, or further when the follow line has paid block A and merged it into B.
+	assert.ok(lines.view().state.catchupPaidThrough.block >= 1007, 'B must reach A-1 or join the follow range')
+	assert.equal(lines.uncertain(), false)
+	assert.deepEqual(logs.filter((l) => l.includes('ALERT')), [])
 })
