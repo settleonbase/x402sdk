@@ -444,6 +444,8 @@ export class TxManager {
 	private readonly s3HoldCounts = new Map<string, number>()
 	/** Last audited hold per S3 entry key; an audit is written only when the reason changes or after 60 minutes. Memory only. */
 	private readonly s3HoldAudit = new Map<string, { reason: string; at: number }>()
+	/** Reason of the most recent silent return in reconcileTerminalRecord; read by the S3 chain replay. Memory only. */
+	private lastClSilentReturn?: string
 	/** Unpriced CL rows are day-scoped; non-CL legacy rows retain the original wallet-scoped gate. */
 	private unpriced = new Set<string>()
 	private timer?: ReturnType<typeof setInterval>
@@ -618,7 +620,7 @@ export class TxManager {
 	private async runClLineRechecks(now: number): Promise<void> {
 		const gate = this.clLineGate
 		if (!gate) return
-		this.recheckClS3Local(now)
+		await this.recheckClS3Local(now)
 		for (const key of gate.dueFaultKeys(now)) {
 			const fault = gate.views(CL_PAYMENT_LINE).find((view) => view.key === key)
 			const ticket = gate.beginCheck(key, now)
@@ -653,7 +655,7 @@ export class TxManager {
 	 * persisted locally, never from a chain read: (i) the terminal handoff is complete and the entry is left over; (ii) a cancelled
 	 * record with a recorded fee whose cancelled handoff can be replayed locally. Every other case keeps the line held and is counted.
 	 */
-	private recheckClS3Local(now: number): void {
+	private async recheckClS3Local(now: number): Promise<void> {
 		const gate = this.clLineGate
 		if (!gate) return
 		const views = gate.views(CL_PAYMENT_LINE).filter((view) => view.reason === LINE_REASON_CANCEL_UNPROVEN)
@@ -668,13 +670,13 @@ export class TxManager {
 			const due = this.s3RecheckNext.get(view.key)
 			if (due !== undefined && now < due) continue
 			this.s3RecheckNext.set(view.key, now + LINE_RECHECK_INTERVAL_MS)
-			const hold = this.releaseClS3Local(view)
+			const hold = await this.releaseClS3Local(view)
 			if (hold) this.noteClS3Hold(view.key, hold, now)
 		}
 	}
 
 	/** Returns null when the entry was released; otherwise the hold reason. Never calls the provider. */
-	private releaseClS3Local(view: LineFaultView): string | null {
+	private async releaseClS3Local(view: LineFaultView): Promise<string | null> {
 		const gate = this.clLineGate
 		if (!gate) return 'hold_missing'
 		const rec = this.records.get(view.recordId)
@@ -690,8 +692,8 @@ export class TxManager {
 			this.releaseClS3Fault(rec, evidence)
 			return stillHeld() ? 'hold_conflict' : null
 		}
-		if (rec.status !== 'cancelled' || rec.feeWei === undefined) return 'hold_needs_chain_read'
 		if (!rec.clReservation) return 'hold_other'
+		if (rec.status !== 'cancelled' || rec.feeWei === undefined) return await this.replayClS3Chain(view, rec)
 		// Case (ii): replay the cancelled handoff with local evidence only (same checks and writes as reconcileTerminalRecord, no provider call).
 		if (!this.clAdmission || !this.signedClCancellation(rec)) return 'hold_conflict'
 		try {
@@ -712,6 +714,25 @@ export class TxManager {
 		return stillHeld() ? 'hold_conflict' : null
 	}
 
+	/**
+	 * FIX-A PA3: reuses reconcileTerminalRecord unchanged (same receipt, block and signature checks, same handoff writes) for one entry.
+	 * Returns null only when the entry was released. A throw (provider read or journal commit) or a silent return holds the entry and is counted.
+	 */
+	private async replayClS3Chain(view: LineFaultView, rec: TxRecord): Promise<string | null> {
+		const ctx = this.chains.get(rec.chainId)
+		if (!ctx) return 'hold_no_chain'
+		this.lastClSilentReturn = undefined
+		try {
+			await this.reconcileTerminalRecord(ctx, rec, undefined, { holdOnFeeError: true })
+		} catch {
+			return this.lastClSilentReturn === 'journal_commit_failed' ? 'hold_journal_commit_failed' : 'hold_rpc_error'
+		}
+		const held = this.clLineGate?.views(CL_PAYMENT_LINE).some((candidate) => candidate.key === view.key) ?? false
+		if (!held) return null
+		const silent = this.lastClSilentReturn
+		return (silent !== undefined && CL_S3_SILENT_HOLD[silent]) || 'hold_conflict'
+	}
+
 	private noteClS3Hold(key: string, reason: string, now: number): void {
 		const count = (this.s3HoldCounts.get(reason) ?? 0) + 1
 		this.s3HoldCounts.set(reason, count)
@@ -725,6 +746,7 @@ export class TxManager {
 	private noteClSilentReturn(reason: string): void {
 		const key = `silent:${reason}`
 		this.s3HoldCounts.set(key, (this.s3HoldCounts.get(key) ?? 0) + 1)
+		this.lastClSilentReturn = reason
 	}
 
 	/** Settlement: the S4 classification of this record's own transaction. Proven only when S4 commits a proven row; the commit is the save. */
@@ -3417,7 +3439,7 @@ export class TxManager {
 		ctx: ChainCtx,
 		saved: TxRecord,
 		observedReceipt?: TransactionReceipt,
-		options: { previous?: TxRecord; pendingObservation?: ClSettlementObservation; recordIdentity?: ClObservationRecordIdentity } = {},
+		options: { previous?: TxRecord; pendingObservation?: ClSettlementObservation; recordIdentity?: ClObservationRecordIdentity; holdOnFeeError?: boolean } = {},
 	): Promise<void> {
 		let rec = this.records.get(saved.id) ?? saved
 		const currentBudget = this.dailyBudgetFor(rec)
@@ -3454,6 +3476,8 @@ export class TxManager {
 						}
 					}
 				} catch (error) {
+					// S3 chain replay (PA3) holds rather than hands off when the fee receipt cannot be read; the default path is unchanged.
+					if (options.holdOnFeeError) { this.noteClSilentReturn('fee_receipt_error'); return }
 					this.audit.write({ event: 'tx.terminal.fee_wait', client: rec.client, id: rec.id, reason: errorMessage(error) })
 				}
 			}
@@ -3512,7 +3536,8 @@ export class TxManager {
 				}
 			} else if (rec.status === 'mined') {
 				const receipt = observedReceipt ?? await ctx.provider.getTransactionReceipt(rec.hash)
-				if (!receipt || receipt.status !== 1 || !receiptPassesChecks(rec, rec.hash, receipt)) { this.noteClSilentReturn('mined_receipt_unproven'); return }
+				if (!receipt) { this.noteClSilentReturn('mined_receipt_absent'); return }
+				if (receipt.status !== 1 || !receiptPassesChecks(rec, rec.hash, receipt)) { this.noteClSilentReturn('mined_receipt_unproven'); return }
 				if (!observedReceipt) {
 					const canonical = await ctx.provider.getBlock(receipt.blockNumber)
 					if (canonical?.number !== receipt.blockNumber || canonical.hash !== receipt.blockHash) { this.noteClSilentReturn('mined_block_not_canonical'); return }
@@ -3578,6 +3603,7 @@ export class TxManager {
 				const failed: ClSettlementObservation = { ...base, status: 'commit_failed', reason: 'journal_commit_failed' }
 				this.emitClObservation(failed)
 				this.audit.write({ event: 'cl.receipt.payment_unproven', client: rec.client, hash: rec.hash, reason: 'journal_commit_failed', rows: failed.rows })
+				this.noteClSilentReturn('journal_commit_failed')
 				throw error
 			}
 			rec = handedOff
@@ -4324,6 +4350,17 @@ function summary(r: TxRecord): SendResult {
  * reservation or a batch withdraw, the same hash, sender and recipient and a safe block number. The STUCK check uses the same checks, so a receipt
  * that track would skip never holds the record in sent.
  */
+/** Hold reason for each silent return of reconcileTerminalRecord (FIX-A PA3). Unlisted reasons count as hold_conflict. */
+const CL_S3_SILENT_HOLD: Record<string, string> = {
+	mined_receipt_absent: 'hold_receipt_absent',
+	mined_receipt_unproven: 'hold_receipt_unproven',
+	mined_block_not_canonical: 'hold_block_not_canonical',
+	cancel_signature_mismatch: 'hold_conflict',
+	admission_or_journal_untrusted: 'hold_journal_untrusted',
+	fee_receipt_error: 'hold_rpc_error',
+	status_not_handled: 'hold_other',
+}
+
 function receiptPassesChecks(rec: TxRecord, hash: string, r: TransactionReceipt): boolean {
 	if (r.status !== 0 && r.status !== 1) return false
 	const fieldsMatch = r.hash.toLowerCase() === hash.toLowerCase() && r.from.toLowerCase() === rec.from.toLowerCase() &&
