@@ -1,0 +1,149 @@
+/**
+ * Single-batch sender for the unified CL block line.
+ *
+ * Pure control flow. Every side effect is injected by the caller. A settlement batch is accepted when the signer
+ * accepts its request. A withdraw batch is accepted only when the signer reports it SENT or MINED: until then the
+ * sender waits on the signer's status for that key, and an UNKNOWN key is offered again with the same batch object
+ * and the same business key. Nothing here reads a file or an environment variable, keeps module state, or starts a
+ * timer of its own.
+ */
+import type { ClJobPayment } from './vdrPayoutSigner'
+import type { WithdrawBatchRow } from './clWithdrawBatch'
+
+export type SendableBatch =
+	| { lane: 'settlement'; payment: ClJobPayment }
+	| { lane: 'withdraw'; key: string; rows: readonly WithdrawBatchRow[] }
+
+export type WithdrawSignerStatus = 'QUEUED' | 'SIGNING' | 'SENT' | 'MINED' | 'REVERTED' | 'STUCK' | 'UNKNOWN' | 'UNAVAILABLE'
+
+export type BlockSendOutcome = 'accepted' | 'not_accepted'
+
+export type BlockSendDeps = {
+	/** Non-null means nothing may be sent now. */
+	paused: () => string | null
+	/** Resolves only when the signer accepted the settlement request. Any other outcome throws. */
+	sendSettlement: (payment: ClJobPayment, signal: AbortSignal) => Promise<void>
+	/** The signer's record of one withdraw key. UNAVAILABLE means the read failed or cannot be trusted. */
+	withdrawStatus: (key: string, signal: AbortSignal) => Promise<WithdrawSignerStatus>
+	/** True when the withdraw lane may send now (readiness read by the caller). */
+	withdrawReady: (signal: AbortSignal) => Promise<boolean>
+	/** True when the contract balance covers the total. */
+	withdrawFunded: (totalWei: bigint, signal: AbortSignal) => Promise<boolean>
+	/** Offers the batch. 'accepted' only for the signer's accepted answer. */
+	offerWithdraw: (batch: { key: string; rows: readonly WithdrawBatchRow[] }, signal: AbortSignal) => Promise<'accepted' | 'not_accepted'>
+	sleep: (ms: number, signal: AbortSignal) => Promise<void>
+	log: (line: string) => void
+}
+
+export type BlockSendOptions = { withdrawPollMs?: number }
+
+export const BLOCK_SEND_DEFAULTS: Required<BlockSendOptions> = { withdrawPollMs: 2_000 }
+
+const MESSAGE_MAX_CHARS = 120
+
+function errorText(e: unknown): string {
+	const raw = (e instanceof Error ? e.message : String(e)).replace(/[\u0000-\u001f\u007f]/g, ' ')
+	return Array.from(raw).slice(0, MESSAGE_MAX_CHARS).join('')
+}
+
+/**
+ * Builds the sender. Options are checked here: withdrawPollMs must be a positive safe integer, or the call throws
+ * CL_BLOCK_SEND_OPTION before any batch is seen.
+ */
+export function createBlockSender(
+	deps: BlockSendDeps,
+	options: BlockSendOptions = {}
+): (batch: SendableBatch, signal: AbortSignal) => Promise<BlockSendOutcome> {
+	const pollMs = options.withdrawPollMs ?? BLOCK_SEND_DEFAULTS.withdrawPollMs
+	if (!Number.isSafeInteger(pollMs) || pollMs < 1) throw new Error('CL_BLOCK_SEND_OPTION')
+
+	const sendSettlementBatch = async (payment: ClJobPayment, signal: AbortSignal): Promise<BlockSendOutcome> => {
+		try {
+			await deps.sendSettlement(payment, signal)
+			return 'accepted'
+		} catch (e) {
+			deps.log(`[cl-send] lane=settlement outcome=error msg=${errorText(e)}`)
+			return 'not_accepted'
+		}
+	}
+
+	const statusOf = async (key: string, signal: AbortSignal): Promise<WithdrawSignerStatus> => {
+		try {
+			return await deps.withdrawStatus(key, signal)
+		} catch {
+			return 'UNAVAILABLE'
+		}
+	}
+
+	// Waiting for the signer to report SENT or MINED. Each round checks abort and pause, sleeps, then reads the status.
+	const waitWithdraw = async (key: string, signal: AbortSignal): Promise<BlockSendOutcome> => {
+		for (;;) {
+			if (signal.aborted || deps.paused() !== null) return 'not_accepted'
+			try {
+				await deps.sleep(pollMs, signal)
+			} catch {
+				return 'not_accepted'
+			}
+			if (signal.aborted) return 'not_accepted'
+			const status = await statusOf(key, signal)
+			switch (status) {
+				case 'SENT':
+				case 'MINED':
+					return 'accepted'
+				case 'REVERTED':
+					deps.log(`[cl-send] lane=withdraw outcome=reverted key=${key}`)
+					return 'not_accepted'
+				case 'UNKNOWN':
+					// The signer does not have this key: the caller offers the same batch again.
+					return 'not_accepted'
+				default:
+					// QUEUED, SIGNING, STUCK and UNAVAILABLE keep waiting.
+					continue
+			}
+		}
+	}
+
+	const offerWithdraw = async (key: string, rows: readonly WithdrawBatchRow[], signal: AbortSignal): Promise<BlockSendOutcome> => {
+		try {
+			if (!(await deps.withdrawReady(signal))) return 'not_accepted'
+			const total = rows.reduce((sum, row) => sum + row.amountWei, 0n)
+			if (!(await deps.withdrawFunded(total, signal))) {
+				deps.log(`[cl-send] lane=withdraw outcome=shortfall key=${key}`)
+				return 'not_accepted'
+			}
+			const answer = await deps.offerWithdraw({ key, rows }, signal)
+			if (answer !== 'accepted') return 'not_accepted'
+		} catch (e) {
+			deps.log(`[cl-send] lane=withdraw outcome=error msg=${errorText(e)}`)
+			return 'not_accepted'
+		}
+		return waitWithdraw(key, signal)
+	}
+
+	const sendWithdrawBatch = async (key: string, rows: readonly WithdrawBatchRow[], signal: AbortSignal): Promise<BlockSendOutcome> => {
+		const first = await statusOf(key, signal)
+		switch (first) {
+			case 'SENT':
+			case 'MINED':
+				return 'accepted'
+			case 'QUEUED':
+			case 'SIGNING':
+			case 'STUCK':
+				return waitWithdraw(key, signal)
+			case 'REVERTED':
+				deps.log(`[cl-send] lane=withdraw outcome=reverted key=${key}`)
+				return 'not_accepted'
+			case 'UNKNOWN':
+				return offerWithdraw(key, rows, signal)
+			default:
+				return 'not_accepted'
+		}
+	}
+
+	return async (batch: SendableBatch, signal: AbortSignal): Promise<BlockSendOutcome> => {
+		if (signal.aborted) return 'not_accepted'
+		if (deps.paused() !== null) return 'not_accepted'
+		if (batch.lane === 'settlement') return sendSettlementBatch(batch.payment, signal)
+		return sendWithdrawBatch(batch.key, batch.rows, signal)
+	}
+}
