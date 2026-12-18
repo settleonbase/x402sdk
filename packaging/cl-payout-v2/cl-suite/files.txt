@@ -13,11 +13,6 @@ src/endpoint/clPaidKeyGate.test.ts
 src/endpoint/clPayClassify.test.ts
 src/endpoint/clRewardBill.test.ts
 src/endpoint/guardianChainVerify.test.ts
-test/cl-qa-seam/guardianDb.test.ts
-test/cl-qa-seam/guardianDbIndex.test.ts
-src/endpoint/guardianDbWriteFailure.test.ts
-src/endpoint/guardianEvents.test.ts
-test/cl-qa-seam/guardianSync.test.ts
 src/endpoint/labClPayoutBatchLifecycle.test.ts
 src/endpoint/labClPayoutFailClosed.test.ts
 src/endpoint/labClPayoutInFlightBlob.test.ts
@@ -28,7 +23,6 @@ src/endpoint/labMiningPoolDualCursor.test.ts
 src/endpoint/labMiningPoolFixedPool.test.ts
 src/endpoint/labMiningPoolPayoutSigner.test.ts
 src/endpoint/labStartupConfig.test.ts
-src/endpoint/unresolvedSidecar.test.ts
 test/cl-qa-seam/vdrBoundaryFix.test.ts
 src/endpoint/vdrLedgerV3.test.ts
 src/endpoint/vdrPayoutJoint.test.ts
@@ -55,3 +49,4 @@ src/endpoint/clRegroupWiring.test.ts
 src/endpoint/clSignerStandbyGate.test.ts
 src/endpoint/clFourStateGate.test.ts
 src/endpoint/genesisSeatTestChannel.test.ts
+src/endpoint/clProjectPubkeys.test.ts

@@ -53,14 +53,12 @@
   - 配置 CONET_VALIDATOR_CL_PAYMENT_TLS_PORT、SERVER_NAME、SERVER_CERT_SHA256、CA、CERT、KEY（共同前缀 CONET_VALIDATOR_CL_PAYMENT_TLS_）及独立的 CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY。路径均为本机绝对路径，两把私钥必须为服务用户私有文件，不写日志。
   - 只连接 IPv4 回环。验证服务端 CA、指定 SAN 和钉定证书，客户端使用登记证书。GET 返回当前 OPEN generation。STOP 或没有可验证的 generation 时不发付款。POST 使用单次 nonce、短时效和原始正文的 Ed25519 签名；没有 TLS 配置时不会回退到 Unix 发款。
 
-九、守护库与项目清单
-  - CONET_CL_GUARDIAN_DB_FILE=<专用目录>/guardian.jsonl：守护库文件，服务用户私有（0600）。未设置时守护库步骤不运行，
-    启动输出 ALERT guardian_store_not_ready reason=guardian_db_not_configured，所有行保持未解析、不付款。
+九、项目清单与判定来源
+  - 判定以直读链上快照为准（clDirectResolution.ts）：每轮同步段之前先按显式块号预取 beacon pubkey 与合约回读；未预取、快照过期或读链故障的行为 retry，不付款，B 不越过。守护库及其库文件已删除（CLS5），启动不再需要。
   - CONET_CL_PROJECT_PUBKEYS_FILE：可选，项目清单路径。缺省为包内 deployments/conet-lab-mining-pool-pubkeys.json。
-    清单的 SHA256 与条数由代码固定校验，环境变量只选择路径，不能关闭校验。
-  - 守护库以本地节点的 finalized 块为尾（getBlock('finalized')）；finalized 不可用时不推进、ALERT、不付款，不退回到 head。
-  - 以下为建议值，待 V 与 CoNET L1 finality 滞后核实后复审：每窗口 2000 块，每 20 个窗口巡检一次，
-    游标落后 5000 块告警 guardian_unsynced；validUnbound 阈值 50000 行或 16 MiB。
+    清单的 SHA256 与条数由代码固定校验（clProjectPubkeys.ts），环境变量只选择路径，不能关闭校验。
+  - 项目清单用于判定 inProjectList（stale 绑定时在清单内归资金池，清单外为 retry）。
+  - 旧库判定的 ALERT 与阈值（guardian_unsynced、validUnbound 行数与字节阈值）已随库删除，不再适用。
 
 十、正式发布顺序
   1) 冻结源码检查：对已推送提交的 git archive 导出物运行 packaging/cl-payout-v2/release-gate/frozen-source-check.cjs，须输出 RESULT PASS（退出码 0）。该检查在构建之前执行，结果随提交号登记。

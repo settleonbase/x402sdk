@@ -4,6 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { judgeDirectRow } from './clDirectResolution'
 import { ethers } from 'ethers'
 import {
 	CL_DIRECT_RESOLUTION_TTL_MS,
@@ -30,7 +31,7 @@ type Stub = DirectChainDeps & { reads: number }
 function stub(o: {
 	pubkey?: string | 'throw' | 'hang'
 	gid?: bigint | 'throw'
-	node?: { pubkey: string; beneficiary: string } | 'throw' | 'hang' | 'empty'
+	node?: { pubkey: string; beneficiary: string; active?: boolean } | 'throw' | 'hang' | 'empty'
 	budgetMs?: number
 	now?: () => number
 } = {}): Stub {
@@ -48,9 +49,9 @@ function stub(o: {
 		},
 		nodeValidatorAt: async () => {
 			if (o.node === 'throw') throw new Error('eth_call failed')
-			if (o.node === 'hang') return new Promise<{ pubkey: string; beneficiary: string }>(() => undefined)
-			if (o.node === 'empty') return { pubkey: '', beneficiary: '' }
-			return o.node ?? { pubkey: PUBKEY, beneficiary: BENE }
+			if (o.node === 'hang') return new Promise<{ pubkey: string; beneficiary: string; active: boolean }>(() => undefined)
+			if (o.node === 'empty') return { pubkey: '', beneficiary: '', active: false }
+			return { active: true, pubkey: PUBKEY, beneficiary: BENE, ...(o.node ?? {}) } as { pubkey: string; beneficiary: string; active: boolean }
 		},
 		budgetMs: o.budgetMs,
 		now: o.now,
@@ -231,4 +232,26 @@ test('integration: a faulted row keeps B below its block; once paid, B moves to 
 	assert.equal(held.catchupPaidThrough?.block, X - 1, 'a faulted (still pending) row holds B below its block')
 	const paid = foldStateV3({ ...scanned, pending: [] })
 	assert.equal(paid.catchupPaidThrough?.block, A, 'once paid, B moves to the run boundary')
+})
+
+// ---- inProjectList on the direct path: the row's pubkey hash against the project list ----
+
+test('inProjectList (direct path): a stale binding whose row pubkey is in the project list is pool; outside the list it is retry (stale_reverse_mapping)', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ node: { pubkey: PUBKEY2, beneficiary: BENE }, now: now(T0) }))
+	const rowHash = ethers.keccak256(PUBKEY).toLowerCase()
+	const inList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set([rowHash]), false, T0)
+	assert.equal(inList.lane, 'pool', 'in-list stale row goes to the pool lane')
+	const outList = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set<string>(), false, T0)
+	assert.deepEqual(outList, { lane: 'retry', reason: 'stale_reverse_mapping' })
+})
+
+test('inProjectList (direct path): a bound row is judged from the snapshot chain, with the project-list flag true and the amount above 1 CNET ignored', async () => {
+	resetDirectSnapshotForTest()
+	await prefetchDirectResolutions([KEY1], stub({ now: now(T0) }))
+	const rowHash = ethers.keccak256(PUBKEY).toLowerCase()
+	const bound = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 17n, new Set([rowHash]), false, T0)
+	assert.deepEqual(bound, { lane: 'bound', guardianId: 7n, beneficiary: BENE.toLowerCase() })
+	const over = judgeDirectRow(KEY1.validatorIndex, KEY1.blockNumber, 10n ** 18n * 2n, new Set([rowHash]), false, T0)
+	assert.equal(over.lane, 'ignore')
 })

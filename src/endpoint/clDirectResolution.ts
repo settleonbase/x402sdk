@@ -1,5 +1,5 @@
 /**
- * CL 直读分类（CL-SIMPLE 第四步，取代 guardianDb 库的判定）。
+ * CL 直读分类（CL-SIMPLE，取代已删除的守护库判定）。
  *
  * 依据：统一 CL 总 PM 架构概要（CLS4）；Peter 2026-12-17 18:03 批准「直读＋短 TTL 内存缓存」。
  * - 读链一律用显式块号（不用 finalized 标签）：validatorIndex → pubkey（现有 HttpBeaconPubkeySource）→ keccak → getNodeByValidatorPubkeyHash
@@ -7,12 +7,13 @@
  * - 异步预取 prefetchDirectResolutions 写入内存快照；同步查询 directResolveWithBinding 只读快照，绝不 await。
  * - 未预取、快照已过期、读链故障 三种情况一律得到 unknown，判定方走 retry，永不付款。
  * - 故障不写入成功缓存；仅本轮可见（faults），下一轮预取会重读。
- * 与库判定的映射（guardianDb.ts resolveIn）：stale 先于 gid0；gid0 → validUnbound；零受益人 → zero_beneficiary；其余 → bound。
+ * 判定映射：stale 先于 gid0；gid0 → validUnbound；零受益人 → zero_beneficiary；其余 → bound。
  * 库判定的 binding_conflict（多个 validator 同 gid）在单键直读中不可判定，本模块不产生该理由（见回执）。
  */
 import { ethers } from 'ethers'
-import type { Resolution, UnknownReason, ValidatorBinding } from './guardianDb'
-import { ZERO_ADDRESS } from './guardianDb'
+import type { Resolution, UnknownReason, ValidatorBinding } from './clResolution'
+import { ZERO_ADDRESS } from './clResolution'
+import { classifyClPay, type ClPayChainRead, type ClPayLane } from './clPayClassify'
 import { HttpBeaconPubkeySource, mapWithConcurrency, UNCONFIRMED_CONCURRENCY } from './guardianChainVerify'
 
 /** Lifetime of a successful answer in the snapshot (memory only). The answer at an explicit block never changes; the TTL bounds memory. 待 Peter 定。 */
@@ -28,13 +29,14 @@ export interface DirectChainDeps {
 	pubkeyByIndex(validatorIndex: number): Promise<string>
 	/** getNodeByValidatorPubkeyHash at this block. 0n means no guardian binding. Throws on failure. */
 	guardianIdByPubkeyHashAt(pubkeyHash: string, blockNumber: number): Promise<bigint>
-	/** getNodeValidator(guardianId) at this block: the pubkey and the withdrawal beneficiary. Throws on failure. */
-	nodeValidatorAt(guardianId: bigint, blockNumber: number): Promise<{ pubkey: string; beneficiary: string }>
+	/** getNodeValidator(guardianId) at this block: the pubkey, the withdrawal beneficiary and the active flag. Throws on failure. */
+	nodeValidatorAt(guardianId: bigint, blockNumber: number): Promise<{ pubkey: string; beneficiary: string; active: boolean }>
 	budgetMs?: number
 	now?: () => number
 }
 
-type SnapshotEntry = { resolution: Resolution; binding: ValidatorBinding | null; fetchedAtMs: number }
+/** chain: the chain answer of the same block read (pubkeyHash, active, beneficiary), null where no node was read (gid 0 or a fault). */
+type SnapshotEntry = { resolution: Resolution; binding: ValidatorBinding | null; chain: ClPayChainRead | null; fetchedAtMs: number }
 type FaultEntry = { reason: UnknownReason; fetchedAtMs: number }
 
 /** Successful answers only. A value here is an answer, never a fault. */
@@ -62,7 +64,7 @@ export function directChainDeps(readContract: ethers.Contract): DirectChainDeps 
 			BigInt(await readContract.getNodeByValidatorPubkeyHash!(pubkeyHash, { blockTag: blockNumber })),
 		nodeValidatorAt: async (guardianId, blockNumber) => {
 			const row = await readContract.getNodeValidator!(guardianId, { blockTag: blockNumber })
-			return { pubkey: String(row.pubkey ?? row[0]), beneficiary: String(row.withdrawalBeneficiary ?? row[1]) }
+			return { pubkey: String(row.pubkey ?? row[0]), beneficiary: String(row.withdrawalBeneficiary ?? row[1]), active: Boolean(row.active ?? row[4]) }
 		},
 	}
 }
@@ -88,6 +90,7 @@ async function readOne(deps: DirectChainDeps, k: DirectKey): Promise<SnapshotEnt
 		return {
 			resolution: { kind: 'validUnbound', reason: 'unregistered_gid0' },
 			binding: { validatorIndex: k.validatorIndex, pubkeyHash, guardianId: 0n, beneficiary: '', stale: false },
+			chain: null,
 			fetchedAtMs,
 		}
 	}
@@ -97,9 +100,10 @@ async function readOne(deps: DirectChainDeps, k: DirectKey): Promise<SnapshotEnt
 	const beneficiary = String(row.beneficiary).toLowerCase()
 	const stale = ethers.keccak256(String(row.pubkey)).toLowerCase() !== pubkeyHash
 	const binding: ValidatorBinding = { validatorIndex: k.validatorIndex, pubkeyHash, guardianId: gid, beneficiary, stale }
-	if (stale) return { resolution: { kind: 'unknown', reason: 'stale_reverse_mapping' }, binding, fetchedAtMs }
-	if (beneficiary === ZERO_ADDRESS) return { resolution: { kind: 'unknown', reason: 'zero_beneficiary' }, binding, fetchedAtMs }
-	return { resolution: { kind: 'bound', guardianId: gid, beneficiary }, binding, fetchedAtMs }
+	const chain: ClPayChainRead = { pubkeyHash: ethers.keccak256(String(row.pubkey)).toLowerCase(), active: row.active, beneficiary }
+	if (stale) return { resolution: { kind: 'unknown', reason: 'stale_reverse_mapping' }, binding, chain, fetchedAtMs }
+	if (beneficiary === ZERO_ADDRESS) return { resolution: { kind: 'unknown', reason: 'zero_beneficiary' }, binding, chain, fetchedAtMs }
+	return { resolution: { kind: 'bound', guardianId: gid, beneficiary }, binding, chain, fetchedAtMs }
 }
 
 /**
@@ -137,26 +141,47 @@ export async function prefetchDirectResolutions(keys: readonly DirectKey[], deps
  * Synchronous lookup against the snapshot. Never awaits and never reads the chain. A key that was not prefetched, whose answer
  * has expired, or that is absent from the snapshot is unknown(not_prefetched); a faulted key is unknown(chain_read_failed).
  */
-export function directResolveWithBinding(
-	validatorIndex: number,
-	blockNumber: number,
-	nowMs: number = Date.now()
-): { resolution: Resolution; binding: ValidatorBinding | null } {
-	if (!validKey({ validatorIndex, blockNumber })) return { resolution: { kind: 'unknown', reason: 'malformed' }, binding: null }
+export interface DirectJudgement {
+	resolution: Resolution
+	binding: ValidatorBinding | null
+	chain: ClPayChainRead | null
+}
+
+export function directResolveWithBinding(validatorIndex: number, blockNumber: number, nowMs: number = Date.now()): DirectJudgement {
+	if (!validKey({ validatorIndex, blockNumber })) return { resolution: { kind: 'unknown', reason: 'malformed' }, binding: null, chain: null }
 	const key = keyOf(validatorIndex, blockNumber)
 	const a = answers.get(key)
 	if (a && nowMs - a.fetchedAtMs < CL_DIRECT_RESOLUTION_TTL_MS) {
-		return { resolution: a.resolution, binding: a.binding ? { ...a.binding } : null }
+		return { resolution: a.resolution, binding: a.binding ? { ...a.binding } : null, chain: a.chain ? { ...a.chain } : null }
 	}
 	const f = faults.get(key)
 	if (f && nowMs - f.fetchedAtMs < CL_DIRECT_RESOLUTION_TTL_MS) {
-		return { resolution: { kind: 'unknown', reason: f.reason }, binding: null }
+		return { resolution: { kind: 'unknown', reason: f.reason }, binding: null, chain: null }
 	}
-	return { resolution: { kind: 'unknown', reason: 'not_prefetched' }, binding: null }
+	return { resolution: { kind: 'unknown', reason: 'not_prefetched' }, binding: null, chain: null }
 }
 
 /** Test seam: empties the snapshot. Production never calls this. */
 export function resetDirectSnapshotForTest(): void {
 	answers.clear()
 	faults.clear()
+}
+
+/**
+ * The judgement of one row for the synchronous sections: the snapshot answer (directResolveWithBinding) classified by the lane rules.
+ * inProjectList is the pubkey hash of the row against the project list (projectHashes, lowercase keccak256 hashes). A key the snapshot
+ * does not hold, or holds as a fault, is retry, never paid. No chain read here.
+ */
+export function judgeDirectRow(
+	validatorIndex: number,
+	blockNumber: number,
+	amountWei: bigint,
+	projectHashes: ReadonlySet<string>,
+	unconfirmedUnbound = false,
+	nowMs: number = Date.now()
+): ClPayLane {
+	const { resolution, binding, chain } = directResolveWithBinding(validatorIndex, blockNumber, nowMs)
+	const rowPubkeyHash = binding?.pubkeyHash ? binding.pubkeyHash.toLowerCase() : null
+	const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
+	return classifyClPay({ resolution, rowPubkeyHash, inProjectList, chain: resolution.kind === 'bound' ? chain : null, amountWei, unconfirmedUnbound })
 }

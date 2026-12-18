@@ -25,7 +25,6 @@ const ENV_KEYS = [
 	'CONET_VALIDATOR_DEPOSIT_RPC_URL',
 	'CONET_VALIDATOR_DEPOSIT_RPC_FALLBACK_URLS',
 	'CONET_VALIDATOR_REDEEM_LISTENER',
-	'CONET_CL_GUARDIAN_DB_FILE',
 ] as const
 
 type EnvVars = Partial<Record<(typeof ENV_KEYS)[number], string>>
@@ -408,8 +407,6 @@ test('embedded helper returns true after a real start with the listener switch o
 		const child = withEnv(
 			{
 				CONET_VALIDATOR_REDEEM_LISTENER: '1',
-					// Starting requires the guardian store variable. The file need not exist: a missing file is only alerted.
-					CONET_CL_GUARDIAN_DB_FILE: path.join(stateDir, 'guardian.jsonl'),
 				CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE: stateFile,
 				CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK: '2009200',
 				CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B: '2009199',
@@ -446,3 +443,32 @@ test('embedded helper returns true after a real start with the listener switch o
 	}
 })
 
+test('embedded reporter: no guardian library variable is needed to start (the retired GUARDIAN_DB_NOT_CONFIGURED refusal is gone)', () => {
+	const { dir, file } = newStateDir()
+	const out: string[] = []
+	const savedLog = console.log
+	const savedErr = console.error
+	console.log = (...a: unknown[]) => {
+		out.push(a.map(String).join(' '))
+	}
+	console.error = (...a: unknown[]) => {
+		out.push(a.map(String).join(' '))
+	}
+	try {
+		withEnv(
+			{
+				CONET_VALIDATOR_CL_REWARD_PAYOUT: '1',
+				CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE: file,
+				CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK: '2009200',
+				CONET_VALIDATOR_CL_REWARD_PAYOUT_FRESH_START_B: '2009199',
+				CONET_VALIDATOR_DEPOSIT_RPC_URL: 'http://127.0.0.1:9',
+			},
+			() => startEmbeddedClRewardReporter(),
+		)
+	} finally {
+		console.log = savedLog
+		console.error = savedErr
+		rmSync(dir, { recursive: true, force: true })
+	}
+	assert.ok(!out.join('\n').includes('GUARDIAN_DB_NOT_CONFIGURED'), 'no refusal names a guardian store: ' + out.join('\n').slice(0, 400))
+})

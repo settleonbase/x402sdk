@@ -16,7 +16,7 @@ import {
 	type ClPayChainRead,
 	type ClPayClassifyInput,
 } from './clPayClassify'
-import type { Resolution, ValidatorBinding } from './guardianDb'
+import type { Resolution, ValidatorBinding } from './clResolution'
 
 const BEN = '0x300775172ae56f301988C6eF583A8Ef5427A0DE2'
 const PKH_IN = '0x' + 'aa'.repeat(32)

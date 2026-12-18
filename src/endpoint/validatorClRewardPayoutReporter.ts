@@ -564,46 +564,12 @@ import {
 	withdrawIntentsPath,
 	type WithdrawIntentRecord,
 } from './clWithdrawIntents'
-import {
-	BeaconUnavailableError,
-	HttpBeaconPubkeySource,
-	mapWithConcurrency,
-	UNCONFIRMED_BATCH_MAX,
-	UNCONFIRMED_CHECK_BUDGET_MS,
-	UNCONFIRMED_CONCURRENCY,
-	UnconfirmedChecks,
-	verifyUnknownValidatorOnChain,
-	type ChainVerifyDeps,
-	type UnconfirmedVerdict,
-} from './guardianChainVerify'
-import {
-	getGuardianStoreInstance,
-	takeChangedGuardianIds,
-	type GuardianStatus,
-	type GuardianStore,
-	type Resolution,
-	type ValidatorBinding,
-} from './guardianDb'
-import { UnresolvedSidecar, unresolvedSidecarPath } from './unresolvedSidecar'
-import {
-	activeGuardianLibraryFile,
-	defaultProjectPubkeysFile,
-	ethersFinalizedTip,
-	ethersGuardianRpc,
-	GUARDIAN_FOLLOW_TICK_MS,
-	GUARDIAN_PROJECT_PUBKEYS_COUNT,
-	isGuardianCaughtUpSinceStart,
-	GUARDIAN_PROJECT_PUBKEYS_SHA256,
-	guardianLibraryStep,
-	refreshGuardianForPayee,
-	type GuardianLibraryConfig,
-} from './clGuardianDriver'
-import { HttpBeaconIndexSource, loadProjectPubkeys, type ProjectPubkeySource } from './guardianSync'
 import type { UnresolvedRowJson } from './vdrDualCursor'
+import type { Resolution, ValidatorBinding } from './clResolution'
+import { defaultProjectPubkeysFile, GUARDIAN_PROJECT_PUBKEYS_COUNT, GUARDIAN_PROJECT_PUBKEYS_SHA256, loadProjectPubkeys } from './clProjectPubkeys'
 import {
 	CL_MINING_POOL_ADDRESS,
 	CL_PROJECT_WALLET_ADDRESS,
-	classifyClPay,
 	miningPoolFromEnvOrCanonical,
 	projectWalletFromEnvOrCanonical,
 	vdrRedeemFromEnvOrCanonical,
@@ -612,7 +578,7 @@ import {
 	type ClPayLane,
 } from './clPayClassify'
 import { IGNORED_UNKNOWN_AMOUNT, IgnoredSidecar, ignoredSidecarPath, isJudgeableIgnoredRow, type IgnoredRow } from './ignoredSidecar'
-import { directChainDeps, directResolveWithBinding, prefetchDirectResolutions, type DirectKey } from './clDirectResolution'
+import { directChainDeps, directResolveWithBinding, judgeDirectRow, prefetchDirectResolutions, type DirectJudgement, type DirectKey } from './clDirectResolution'
 
 const PAYOUT_ABI = [
 	'function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys) external',
@@ -823,163 +789,44 @@ function pendingOutsideWithdrawIntents<T extends { eventKey: string }>(rows: rea
 	return rows.filter((row) => !owned.has(row.eventKey.toLowerCase()))
 }
 
-/**
- * the chain answer per guardian id, kept until the id is invalidated. A row judged on a cached answer reads nothing.
- * `gen` changes with every successful read, so a row memo can tell which answer it was judged on.
- */
-type GuardianChainEntry = { chain: ClPayChainRead; gen: number }
-const guardianChainCache = new Map<string, GuardianChainEntry>()
-/** Ids whose cached answer may be stale. Value: a stamp, so a read that started before a new mark does not clear that mark. */
-const guardianChainDirty = new Map<string, number>()
-let guardianChainDirtyStamp = 0
-let guardianChainGen = 0
-/**
- * A judgement of one row: the local answer it was judged on (fingerprint), the chain generation used (-1 = none), the guardian id
- * it was judged by (null = none), and the result.
- */
-type RowJudgementMemo = { fingerprint: string; gen: number; lane: ClPayLane; guardianId: bigint | null }
-/** Judgement memos of lane rows and of ignored rows above B, keyed by event key. A row leaves its memo when it leaves its sidecar or lane. */
-const laneRowMemo = new Map<string, RowJudgementMemo>()
-const ignoredRowMemo = new Map<string, RowJudgementMemo>()
-/** Chain answers read by one judgement pass. An id is read at most once per pass, failed reads included. */
-type ChainReadPass = Map<string, ClPayChainRead | null>
 
-/** Takes the guardianDb journal into the dirty set. A reopen after a failed commit marks every cached id. */
-function absorbGuardianChanges(): void {
-	const taken = takeChangedGuardianIds()
-	guardianChainDirtyStamp += 1
-	if (taken.all) for (const key of guardianChainCache.keys()) guardianChainDirty.set(key, guardianChainDirtyStamp)
-	for (const key of taken.gids) guardianChainDirty.set(key, guardianChainDirtyStamp)
+
+
+
+
+
+
+/**
+ * The judgement of one row, synchronous: the direct snapshot answer (clDirectResolution.ts) classified by the lane rules. Callers await
+ * prefetchJudgements for their keys first. A key the snapshot does not hold, or holds as a fault, is retry: it is never paid. No chain read here.
+ */
+function judgeRowNow(validatorIndex: number, blockNumber: number, amountWei: bigint, projectHashes: ReadonlySet<string>, unconfirmedUnbound = false): ClPayLane {
+	return judgeDirectRow(validatorIndex, blockNumber, amountWei, projectHashes, unconfirmedUnbound)
 }
 
 /**
- * the chain answer for one guardian id in one pass. A cached answer that is not dirty is used as it is. Otherwise the
- * id is read once for the pass, failed reads included. A successful read replaces the cache entry. A failed read is not a judgement:
- * the id is read again on the next pass, so a row never stays unjudged on a missing answer (the retry rule).
+ * a lane row is judged again before it is taken for a flush. When the direct read binds its validator and the classifier says bound,
+ * the row leaves its lane and joins the payment array (settle). A lane that stays a lane keeps its queue. The row leaves memory only
+ * after the pending write is durable, so a failed write cannot drop it.
  */
-async function guardianChainFor(readContract: ethers.Contract, pass: ChainReadPass, gid: bigint): Promise<ClPayChainRead | null> {
-	const key = gid.toString()
-	const seen = pass.get(key)
-	if (seen !== undefined) return seen
-	const cached = guardianChainCache.get(key)
-	if (cached && !guardianChainDirty.has(key)) {
-		pass.set(key, cached.chain)
-		return cached.chain
-	}
-	const stampBefore = guardianChainDirty.get(key)
-	const chain = await readNodeChainOrNull(readContract, gid)
-	pass.set(key, chain)
-	if (chain !== null) {
-		guardianChainCache.set(key, { chain, gen: ++guardianChainGen })
-		// A mark that arrived during the read keeps the id dirty: its answer may predate the change.
-		if (guardianChainDirty.get(key) === stampBefore) guardianChainDirty.delete(key)
-	}
-	return chain
-}
-
-/** The local answer of a row, without any chain read: the row's resolution, its pubkey hash, the project-list flag and its amount. */
-function localFingerprint(resolution: Resolution, rowPubkeyHash: string | null, inProjectList: boolean, amountWei: bigint): string {
-	const detail = resolution.kind === 'bound' ? `${resolution.guardianId}|${resolution.beneficiary}` : resolution.reason
-	return [resolution.kind, detail, rowPubkeyHash ?? '', inProjectList ? '1' : '0', amountWei.toString()].join('|')
-}
-
-/**
- * The local part of a row's judgement, synchronous and without any chain read: the pubkey hash, the project-list flag, and the fingerprint
- * of the local answer (localFingerprint, plus the unconfirmed-unbound verdict of a lane row). judgeRowMemo stores this fingerprint, and the
- * check before the intent write computes it again with this same function, so the two cannot drift apart.
- */
-function localJudgement(
-	input: { resolution: Resolution; binding: ValidatorBinding | null; amountWei: bigint; unconfirmedUnbound?: boolean },
-	projectHashes: ReadonlySet<string>
-): { fingerprint: string; rowPubkeyHash: string | null; inProjectList: boolean } {
-	const rowPubkeyHash = input.binding?.pubkeyHash ? input.binding.pubkeyHash.toLowerCase() : null
-	const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
-	// The chain-check verdict of a lane row is part of its judgement, so a memo made without it is not reused for that row.
-	const fingerprint = localFingerprint(input.resolution, rowPubkeyHash, inProjectList, input.amountWei) + (input.unconfirmedUnbound ? '|unbound' : '')
-	return { fingerprint, rowPubkeyHash, inProjectList }
-}
-
-/**
- * the judgement of one row. The memo is reused while the row's local answer is unchanged and, for a bound row, while
- * its guardian id's chain answer is the one the memo was judged on and is not dirty. Otherwise the row is judged again, and the chain
- * answer is read only when the id has no cached answer or is dirty (guardianChainFor).
- */
-async function judgeRowMemo(
-	memos: Map<string, RowJudgementMemo>,
-	eventKey: string,
-	input: { resolution: Resolution; binding: ValidatorBinding | null; amountWei: bigint; unconfirmedUnbound?: boolean },
-	projectHashes: ReadonlySet<string>,
-	readContract: ethers.Contract,
-	pass: ChainReadPass
-): Promise<ClPayLane> {
-	const { fingerprint, rowPubkeyHash, inProjectList } = localJudgement(input, projectHashes)
-	const memo = memos.get(eventKey)
-	if (input.resolution.kind !== 'bound') {
-		if (memo && memo.fingerprint === fingerprint) return memo.lane
-		const lane = classifyClPay({
-			resolution: input.resolution,
-			rowPubkeyHash,
-			inProjectList,
-			chain: null,
-			amountWei: input.amountWei,
-			unconfirmedUnbound: input.unconfirmedUnbound === true,
-		})
-		memos.set(eventKey, { fingerprint, gen: -1, lane, guardianId: null })
-		return lane
-	}
-	const gidKey = input.resolution.guardianId.toString()
-	const cached = guardianChainCache.get(gidKey)
-	if (memo && memo.fingerprint === fingerprint && cached && memo.gen === cached.gen && !guardianChainDirty.has(gidKey)) return memo.lane
-	const chain = await guardianChainFor(readContract, pass, input.resolution.guardianId)
-	const after = guardianChainCache.get(gidKey)
-	const lane = classifyClPay({ resolution: input.resolution, rowPubkeyHash, inProjectList, chain, amountWei: input.amountWei })
-	memos.set(eventKey, { fingerprint, gen: chain !== null && after ? after.gen : -1, lane, guardianId: input.resolution.guardianId })
-	return lane
-}
-
-/** Drops the memos of rows that are no longer in their sidecar or lane. */
-function pruneMemo(memos: Map<string, RowJudgementMemo>, liveKeys: readonly string[]): void {
-	const live = new Set(liveKeys)
-	for (const key of [...memos.keys()]) if (!live.has(key)) memos.delete(key)
-}
-
-/**
- * a lane row is judged again before it is taken for a flush. When the store now binds its validator and the
- * classifier says bound, the row leaves its lane and joins the payment array (settle). A lane that stays a lane keeps its queue.
- * The row leaves memory only after the pending write is durable, so a failed write cannot drop it.
- */
-async function rejudgeLaneRows(readContract: ethers.Contract, pass: ChainReadPass): Promise<void> {
-	absorbGuardianChanges()
-	if (!poolLaneQueue.size && !projectLaneQueue.size) {
-		laneRowMemo.clear()
-		return
-	}
+async function rejudgeLaneRows(readContract: ethers.Contract): Promise<void> {
+	if (!poolLaneQueue.size && !projectLaneQueue.size) return
 	const projectHashes = projectPubkeyHashSet()
 	const laneBlocked = laneBlockedKeySet(peekLatestState())
 	const bound: Array<{ row: LaneQueueRow; guardianId: bigint }> = []
 	// a row whose judgement names the other lane (a project-lane row that is now zero-beneficiary or pool-judged, or the reverse)
-	// changes lane here, before any intent is persisted. A non-bound row is judged too: judgeRowMemo reads no chain for it.
+	// changes lane here, before any intent is persisted.
 	const crossLane: Array<{ row: LaneQueueRow; lane: 'pool' | 'project_wallet' }> = []
 	const lanes = [...poolLaneQueue.values(), ...projectLaneQueue.values()]
 	await prefetchJudgements(readContract, lanes.map((r) => ({ validatorIndex: r.validatorIndex, blockNumber: r.blockNumber })))
-	// a row is judged again only when its local answer changed or its guardian id's chain answer is missing or dirty.
 	for (const row of lanes) {
 		const key = row.eventKey.toLowerCase()
-		const { resolution, binding } = resolveForJudgement(row.validatorIndex, row.blockNumber)
-		const lane = await judgeRowMemo(
-			laneRowMemo,
-			key,
-			{ resolution, binding, amountWei: row.amount, unconfirmedUnbound: row.unconfirmedUnbound === true },
-			projectHashes,
-			readContract,
-			pass
-		)
+		const lane = judgeRowNow(row.validatorIndex, row.blockNumber, row.amount, projectHashes, row.unconfirmedUnbound === true)
 		if (lane.lane === 'bound') bound.push({ row, guardianId: lane.guardianId })
 		else if ((lane.lane === 'pool' || lane.lane === 'project_wallet') && (lane.lane === 'pool') !== poolLaneQueue.has(key)) {
 			crossLane.push({ row, lane: lane.lane })
 		}
 	}
-	pruneMemo(laneRowMemo, lanes.map((r) => r.eventKey.toLowerCase()))
 	let crossed = 0
 	for (const { row, lane } of crossLane) if (enqueueLaneRow(lane, row, laneBlocked)) crossed += 1
 	if (crossed > 0) logger(Colors.cyan(`[validatorClRewardPayout] lane rows moved to the lane their judgement names=${crossed}`))
@@ -1006,14 +853,8 @@ async function rejudgeLaneRows(readContract: ethers.Contract, pass: ChainReadPas
 	for (const { row } of movable) {
 		poolLaneQueue.delete(row.eventKey.toLowerCase())
 		projectLaneQueue.delete(row.eventKey.toLowerCase())
-		laneRowMemo.delete(row.eventKey.toLowerCase())
 	}
-	// the row's home is the pending entry, written above; its sidecar copy can go now.
-	tombstoneLaneSidecarCopies(
-		movable.map(({ row }) => row.eventKey),
-		'promoted_to_pending'
-	)
-	logger(Colors.cyan(`[validatorClRewardPayout] lane rows re-judged bound and moved to the payment array=${movable.length}`))
+	logger(Colors.cyan(`[validatorClRewardPayoutReporter] lane rows re-judged bound and moved to the payment array=${movable.length}`.replace('validatorClRewardPayoutReporter','validatorClRewardPayout')))
 }
 
 /**
@@ -1032,17 +873,6 @@ function unpaidLaneBlocks(): number[] {
 	return blocks
 }
 
-/**
- * the unresolved-sidecar copy of a lane row is tombstoned only once the row has a durable home: its holds, a pending
- * row, or a blocked key. Until then the sidecar keeps the copy, so a restart rebuilds the lane from it.
- */
-function tombstoneLaneSidecarCopies(keys: readonly string[], why: string): void {
-	if (!keys.length) return
-	sidecarForState().tombstone(
-		keys.map((k) => k.toLowerCase()),
-		why
-	)
-}
 
 function projectPubkeyHashSet(): Set<string> {
 	if (projectPubkeyHashesCache) return projectPubkeyHashesCache
@@ -1102,24 +932,13 @@ function ignoredSidecarForState(): IgnoredSidecar {
  */
 export function countPayQueue(state: DualCursorState = peekLatestState()): number {
 	const held = explicitHoldSets(state).all
-	// one row is one unit of Q. A lane row keeps its sidecar copy until its holds are durable, and a row moved to pending
-	// keeps its copy until the next load, so one key can sit in pending, a lane and the sidecar at once: count the keys once.
+	// one row is one unit of Q: a key in pending, a lane or an unfinished intent counts once.
 	const units = new Set<string>()
 	for (const p of state.pending) units.add(p.eventKey.toLowerCase())
 	for (const row of poolLaneQueue.values()) units.add(row.eventKey.toLowerCase())
 	for (const row of projectLaneQueue.values()) units.add(row.eventKey.toLowerCase())
 	// A row of an unfinished withdraw intent is still an unpaid lane row (unpaidLaneBlocks), so it counts in Q as well.
 	for (const key of withdrawUnfinishedKeySet()) units.add(key)
-	const sidecar = (() => {
-		try {
-			return sidecarForState()
-		} catch {
-			return null
-		}
-	})()
-	if (sidecar) {
-		for (const key of sidecar.keys()) units.add(key.toLowerCase())
-	}
 	let n = 0
 	for (const key of units) {
 		if (!held.has(key)) n += 1
@@ -1146,12 +965,6 @@ async function recordLaneHolds(eventKeys: readonly string[]): Promise<void> {
 async function writeWithdrawHolds(keys: readonly string[]): Promise<void> {
 	const unique = [...new Set(keys.map((k) => k.toLowerCase()))]
 	await recordLaneHolds(unique)
-	// The holds are durable, so the sidecar copies go after them. A failed tombstone leaves a copy that the next promotion pass tombstones.
-	try {
-		tombstoneLaneSidecarCopies(unique, 'lane_holds_written')
-	} catch (e) {
-		logger(Colors.red(`[validatorClRewardPayout] ALERT lane_sidecar_tombstone_failed n=${unique.length}: ${(e as Error).message}; the next pass tombstones the held copies`))
-	}
 }
 
 /**
@@ -1392,43 +1205,28 @@ async function statusWithdrawBatch(key: string, isCurrent: () => boolean): Promi
 }
 
 /**
- * the pre-send recheck of one batch (at most 50 rows). The guardianDb journal is taken again first, so an id invalidated since the
- * rejudge is read again here. This pass has its own chain-read map: each distinct guardian id is read at most once, and a clean cached answer
- * is used without a read (guardianChainFor). A row is sent only when its fresh judgement is the lane it sits in; any other row (bound, ignored,
- * retry, or not in a lane) is left out of this batch and stays where it is.
- *
- * This recheck makes no fresh chain read for a guardian id with no journal entry.
- * Two windows are accepted, and tests fix them:
- *  (a) event window: a change that emits an event reaches the store when its window is followed. The follow reads up to the finalized head
- *      (GUARDIAN_CONFIRMATION_DEPTH = 0) on a timer of GUARDIAN_FOLLOW_TICK_MS (15 s). The gap is the finalized lag plus at most one follow tick.
- *  (b) silent window: a market transfer of a non-active or unregistered guardian id emits no event. It reaches the store at the next full
- *      patrol, every GUARDIAN_PATROL_EVERY_MS (6 h). No send-time read is made for it.
- * Without a journal entry the cached answer is used and nothing is read. With one, the answer is read again (guardianChainFor).
+ * The pre-send recheck of one batch (at most 50 rows). Each row's lane is judged again from the direct read: the rows are prefetched first,
+ * and the judgement is synchronous. A row is sent only when its fresh judgement is the lane it sits in; any other row is left out of
+ * this batch and stays in its lane. Fails closed: a key the read does not hold is retry, so the row is not sent.
  */
 async function recheckBatchBeforeSend(rows: readonly WithdrawBatchRow[], readContract: ethers.Contract): Promise<WithdrawBatchRow[]> {
-	absorbGuardianChanges()
 	const projectHashes = projectPubkeyHashSet()
-	const pass: ChainReadPass = new Map()
 	const sendable: WithdrawBatchRow[] = []
-	await prefetchJudgements(readContract, rows.flatMap((row) => {
-		const lane = poolLaneQueue.get(withdrawalEventKey(row.block, row.idx).toLowerCase()) ?? projectLaneQueue.get(withdrawalEventKey(row.block, row.idx).toLowerCase())
-		return lane ? [{ validatorIndex: lane.validatorIndex, blockNumber: lane.blockNumber }] : []
-	}))
+	await prefetchJudgements(
+		readContract,
+		rows.flatMap((row) => {
+			const key = withdrawalEventKey(row.block, row.idx).toLowerCase()
+			const lane = poolLaneQueue.get(key) ?? projectLaneQueue.get(key)
+			return lane ? [{ validatorIndex: lane.validatorIndex, blockNumber: lane.blockNumber }] : []
+		})
+	)
 	for (const row of rows) {
 		const key = withdrawalEventKey(row.block, row.idx).toLowerCase()
 		const lane = poolLaneQueue.get(key) ?? projectLaneQueue.get(key)
 		if (!lane) continue
 		const expected = poolLaneQueue.has(key) ? 'pool' : 'project_wallet'
-		const { resolution, binding } = resolveForJudgement(lane.validatorIndex, lane.blockNumber)
 		// a row the chain check confirmed unbound keeps that verdict here, so it is not dropped as unconfirmed.
-		const judged = await judgeRowMemo(
-			laneRowMemo,
-			key,
-			{ resolution, binding, amountWei: row.amountWei, unconfirmedUnbound: lane.unconfirmedUnbound === true },
-			projectHashes,
-			readContract,
-			pass
-		)
+		const judged = judgeRowNow(lane.validatorIndex, lane.blockNumber, row.amountWei, projectHashes, lane.unconfirmedUnbound === true)
 		if (judged.lane === expected) sendable.push(row)
 		else logger(Colors.yellow(`[validatorClRewardPayout] pre-send recheck left a row out of this batch: judged=${judged.lane} lane=${expected} key=${key}`))
 	}
@@ -1599,28 +1397,11 @@ async function planBatchFromLanes(provider: ethers.JsonRpcProvider, candidates: 
 	}
 }
 
-/**
- * Whether the judgement a row was made on still stands. Its local answer is read again now, with no chain read, and must give the
- * fingerprint the memo holds: a validator whose binding changed in the store after the judgement fails here, even when the row was judged
- * without a guardian id. For a bound row, its guardian id is not dirty in the journal and the chain answer it was judged on is still the
- * cached one. A row judged without a chain answer has no such answer to check. Called after absorbGuardianChanges.
- */
-function judgementStillStands(lowerKey: string, lane: LaneQueueRow, amountWei: bigint, projectHashes: ReadonlySet<string>): boolean {
-	const memo = laneRowMemo.get(lowerKey)
-	if (!memo) return false
-	const { resolution, binding } = resolveForJudgement(lane.validatorIndex, lane.blockNumber)
-	const local = localJudgement({ resolution, binding, amountWei, unconfirmedUnbound: lane.unconfirmedUnbound === true }, projectHashes)
-	if (local.fingerprint !== memo.fingerprint) return false
-	if (memo.guardianId === null) return true
-	const gidKey = memo.guardianId.toString()
-	if (guardianChainDirty.has(gidKey)) return false
-	return guardianChainCache.get(gidKey)?.gen === memo.gen
-}
 
 /**
  * The rows of a batch that may still become an intent, judged synchronously against the lanes, the pending entries, the ledger holds and the
  * unfinished intents (laneBlockedKeySet, the predicate that also admits a row to a lane). A row stays only while it is in the lane it was judged for
- * and its judgement still stands (judgementStillStands, which reads the local answer again). The caller writes the intent with no await in
+ * and a fresh synchronous judgement from the direct read still names that lane. The caller writes the intent with no await in
  * between. Fails closed: with the lanes stopped, or the intent sidecar unbound or unusable, no row is returned.
  */
 function rowsStillInLanes(rows: readonly WithdrawBatchRow[]): WithdrawBatchRow[] {
@@ -1635,7 +1416,8 @@ function rowsStillInLanes(rows: readonly WithdrawBatchRow[]): WithdrawBatchRow[]
 		const laneTo = poolLaneQueue.has(key) ? pinnedMiningPoolAddress : pinnedProjectWalletAddress
 		if (row.to.toLowerCase() !== laneTo.toLowerCase()) return false
 		if (blocked.has(key)) return false
-		return judgementStillStands(key, lane, row.amountWei, projectHashes)
+		const expected = poolLaneQueue.has(key) ? 'pool' : 'project_wallet'
+		return judgeRowNow(lane.validatorIndex, lane.blockNumber, row.amountWei, projectHashes, lane.unconfirmedUnbound === true).lane === expected
 	})
 }
 
@@ -1687,8 +1469,6 @@ async function flushLaneQueuesPass(
 			droppedBlocked.push(k)
 		}
 	}
-	// a blocked key's sidecar copy can go now.
-	tombstoneLaneSidecarCopies(droppedBlocked, 'lane_blocked_home')
 	// no bound intent sidecar (unusable, unbound or a failed binding write): nothing is offered and the rows keep their lanes.
 	if (!sidecar) return
 	// compaction of the CLOSED records, once enough have accumulated. A compaction that leaves the sidecar unusable stops the flush.
@@ -1810,12 +1590,10 @@ async function flushLaneQueuesPass(
 
 	// Checked synchronously just before the intent is written: nothing is awaited between this check and the durable write (appendOpen runs
 	// first inside startWithdrawIntent). A row that left its lane since the recheck is not written; it stays where it is.
-	// A guardian id marked during the balance read is taken here, so the memo check in rowsStillInLanes sees it. Each row's local answer is read again there too.
 	await prefetchJudgements(readContract, sendRows.flatMap((row) => {
 		const lane = poolLaneQueue.get(withdrawalEventKey(row.block, row.idx).toLowerCase()) ?? projectLaneQueue.get(withdrawalEventKey(row.block, row.idx).toLowerCase())
 		return lane ? [{ validatorIndex: lane.validatorIndex, blockNumber: lane.blockNumber }] : []
 	}))
-	absorbGuardianChanges()
 	const armed = rowsStillInLanes(sendRows)
 	if (!armed.length) return
 	// The key is the first of the rows' prefixes that has no record yet. A returned batch keeps its key on record, so its rows are offered again
@@ -2074,7 +1852,7 @@ function sourceFenceEntry(entry: SettlementReadyRow, proxyLower: string): Settle
 	try {
 		if (blockCapAdmittedIndexes(blockCapRowsOf(block, proxyLower)).get(entry.withdrawalIndex) !== true) return refuse('source_block_cap_changed')
 	} catch { return refuse('source_block_cap_unreadable') }
-	const { resolution } = resolveGuardianRowWithBinding(validatorIndex, entry.blockNumber)
+	const { resolution } = resolveForJudgement(validatorIndex, entry.blockNumber)
 	if (resolution.kind !== 'bound' || resolution.guardianId !== entry.guardianId) return refuse('source_binding_changed')
 	return {
 		eventKey: entry.eventKey.toLowerCase(), blockNumber: entry.blockNumber, withdrawalIndex: entry.withdrawalIndex,
@@ -3271,7 +3049,7 @@ function stateSidecarsPresent(file: string): string[] {
 		throw new Error(`[reason=STATE_PATH_UNREADABLE] cannot list ${dir}: ${(error as Error)?.message ?? error}`)
 	}
 	const present = new Set(names.filter((name) => name.startsWith(`${base}.`)))
-	for (const known of [stopAuditFile(file), unresolvedSidecarPath(file)]) {
+	for (const known of [stopAuditFile(file)]) {
 		if (!pathAbsentOrRefuse(known)) present.add(path.basename(known))
 	}
 	return [...present].sort()
@@ -3950,75 +3728,23 @@ async function fetchBlockWithWithdrawals(
 	}
 }
 
-// ---------- reward payee resolution: block withdrawal -> validatorIndex -> unified GuardianStore ----------
+// ---------- reward payee resolution: block withdrawal -> validatorIndex -> direct chain snapshot (clDirectResolution.ts) ----------
 
-/**
- * The guardian store of this process is the file named by CONET_CL_GUARDIAN_DB_FILE.
- * Neither means the store is unavailable: every row is unknown and nothing is paid.
- */
-function guardianStoreForResolution(): GuardianStore | null {
-	const file = activeGuardianLibraryFile() ?? process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? ''
-	if (!file) return null
-	return getGuardianStoreInstance(file)
-}
 
-/** One validator, resolved at the block that paid it. Without a store the answer is unknown(db_unavailable). */
-async function resolveGuardianRow(validatorIndex: number, blockNumber: number): Promise<Resolution> {
-	const store = guardianStoreForResolution()
-	if (!store) return { kind: 'unknown', reason: 'db_unavailable' }
-	return store.resolve(validatorIndex, blockNumber)
-}
 
-/**
- * One validator, resolved and read for its binding in one synchronous step: both describe the same store snapshot
- * Nothing may await between the two reads, so a commit cannot land between them.
- */
-function resolveGuardianRowWithBinding(validatorIndex: number, blockNumber: number): { resolution: Resolution; binding: ValidatorBinding | null } {
-	const store = guardianStoreForResolution()
-	if (!store) return { resolution: { kind: 'unknown', reason: 'db_unavailable' }, binding: null }
-	return store.resolveWithBinding(validatorIndex, blockNumber)
-}
 
 /**
  * One fresh getNodeValidator(guardianId) answer for pay-time classification: the pubkey (as keccak256),
  * active and withdrawalBeneficiary come from the same read. null = the read failed, and the row retries.
  */
-/**
- * the read itself. A failed read THROWS (it is no longer swallowed here); blockTag, when given, is an explicit block
- * number. Classification callers use readNodeChainOrNull, which turns a failure into null = retry.
- */
-async function readNodeChain(contract: ethers.Contract, guardianId: bigint, blockTag?: number): Promise<ClPayChainRead> {
-	const row = blockTag === undefined ? await contract.getNodeValidator!(guardianId) : await contract.getNodeValidator!(guardianId, { blockTag })
-	const pubkey = String(row.pubkey ?? row[0])
-	return {
-		pubkeyHash: ethers.keccak256(pubkey).toLowerCase(),
-		active: Boolean(row.active ?? row[4]),
-		beneficiary: String(row.withdrawalBeneficiary ?? row[1]).toLowerCase(),
-	}
-}
 
-/** Classification's chain answer: a failed read is null, and the row retries. */
-async function readNodeChainOrNull(contract: ethers.Contract, guardianId: bigint): Promise<ClPayChainRead | null> {
-	try {
-		return await readNodeChain(contract, guardianId)
-	} catch {
-		return null
-	}
-}
+
 
 /**
- * the store's answer for classification. Until this process has followed the guardian library up to the confirmed head
- * ("已同步"), every row is db_not_synced and retries.
+ * The direct judgement of one row (clDirectResolution.ts): the prefetched snapshot answer, or unknown(not_prefetched|chain_read_failed).
+ * It reads nothing and never awaits. A caller that needs a fresh answer awaits prefetchJudgements first.
  */
-function guardianClassificationReady(): boolean {
-	return isGuardianCaughtUpSinceStart()
-}
-
-/**
- * CL-SIMPLE direct path: the judgement reads only the prefetched snapshot (clDirectResolution.ts). A key that was not awaited through
- * prefetchJudgements first is unknown(not_prefetched) and retried. Never awaits.
- */
-function resolveForJudgement(validatorIndex: number, blockNumber: number): { resolution: Resolution; binding: ValidatorBinding | null } {
+function resolveForJudgement(validatorIndex: number, blockNumber: number): DirectJudgement {
 	return directResolveWithBinding(validatorIndex, blockNumber)
 }
 
@@ -4136,8 +3862,6 @@ async function collectPayoutEntriesForBlock(
 	const capAdmitted = blockCapAdmittedIndexes(blockCapRowsOf(block, proxyLower))
 	// the journal is taken before any cached answer is used, so an id changed since the last pass is read again here. The rows of
 	// one block then share the guardian-id chain cache (guardianChainFor): an id is read at most once in this block.
-	absorbGuardianChanges()
-	const chainPass: ChainReadPass = new Map()
 	// the unfinished withdraw intents, read once per block when the first bound row needs them (undefined: not read yet).
 	let owned: ReadonlySet<string> | null | undefined
 	const judgeKeys: DirectKey[] = []
@@ -4182,11 +3906,8 @@ async function collectPayoutEntriesForBlock(
 			})
 			continue
 		}
-		const { resolution, binding } = resolveForJudgement(validatorIndex, blockNumber)
-		const rowPubkeyHash = binding?.pubkeyHash ? binding.pubkeyHash.toLowerCase() : null
-		const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
-		const chain = resolution.kind === 'bound' ? await guardianChainFor(contract, chainPass, resolution.guardianId) : null
-		const lane = classifyClPay({ resolution, rowPubkeyHash, inProjectList, chain, amountWei })
+		const { resolution } = resolveForJudgement(validatorIndex, blockNumber)
+		const lane = judgeRowNow(validatorIndex, blockNumber, amountWei, projectHashes)
 		if (lane.lane === 'bound') {
 			// a row of an unfinished withdraw intent is paid by that intent, never by a new entry. An unusable or unbound
 			// intent sidecar stops the scan before this block is committed (fail closed).
@@ -4232,7 +3953,10 @@ async function collectPayoutEntriesForBlock(
 			})
 			continue
 		}
-		// retry: the classifier's retry token. validator_pubkey_unknown is 'unconfirmed' here, never a lane.
+		// A chain read fault, or a key the snapshot does not hold, is not a judgement: the block throws, so the scan stops before it and
+		// B does not pass it. The next pass reads it again (scanBlocksIntoPending).
+		if (lane.reason === 'chain_read_failed' || lane.reason === 'not_prefetched') throw new Error(`direct_read_retry reason=${lane.reason}`)
+		// retry: a judged row the lane rules park (a stale binding outside the project list). It is recorded as an exception, not held.
 		const reason =
 			resolution.kind === 'validUnbound'
 				? `validUnbound:${resolution.reason}`
@@ -4254,7 +3978,7 @@ function leaveWindowForAWhile(entries: readonly PayoutEntry[]): void {
 
 /**
  * The reward's own withdrawal, read again at its block (that one block, no range): the same index paying the proxy and the
- * same amount. The validator is not compared here: the guardian check at the same block (resolveGuardianRow) must give the
+ * same amount. The validator is not compared here: the guardian check at the same block (resolveForJudgement) must give the
  * queued guardian, and a guardian has one validator (binding_conflict), so the validator follows from that check. The
  * boundary check does not see a block replaced above it.
  */
@@ -4264,7 +3988,7 @@ function sourceWithdrawal(block: RpcBlock | null, proxyLower: string, entry: Pay
 	return w && BigInt(String(w.amount ?? '0')) * 1_000_000_000n === entry.amount ? 'same' : 'changed'
 }
 
-async function validateSettlementSources(entries: PayoutEntry[], provider: ethers.JsonRpcProvider, proxy: string): Promise<PayoutEntry[]> {
+async function validateSettlementSources(entries: PayoutEntry[], provider: ethers.JsonRpcProvider, proxy: string, readContract: ethers.Contract): Promise<PayoutEntry[]> {
 	const proxyLower = proxy.toLowerCase()
 	const kept: PayoutEntry[] = []
 	const capRefused: Array<{ entry: PayoutEntry; validatorIndex: number }> = []
@@ -4303,14 +4027,15 @@ async function validateSettlementSources(entries: PayoutEntry[], provider: ether
 			capRefused.push({ entry, validatorIndex })
 			continue
 		}
-		const resolution = await resolveGuardianRow(validatorIndex, entry.blockNumber)
+		await prefetchJudgements(readContract, [{ validatorIndex, blockNumber: entry.blockNumber }])
+		const { resolution } = resolveForJudgement(validatorIndex, entry.blockNumber)
 		if (resolution.kind === 'unknown') {
-			logger(Colors.yellow(`[validatorClRewardPayout] guardian store unknown (${resolution.reason}); not signed this round eventKey=${key}`))
+			logger(Colors.yellow(`[validatorClRewardPayout] direct chain read unknown (${resolution.reason}); not signed this round eventKey=${key}`))
 			continue
 		}
 		if (resolution.kind !== 'bound' || resolution.guardianId !== entry.guardianId) {
 			leaveWindowForAWhile([entry])
-			logger(Colors.red(`[validatorClRewardPayout] ALERT guardian_binding_changed validator=${validatorIndex}: the store no longer binds this row to its guardian; row held eventKey=${key}`))
+			logger(Colors.red(`[validatorClRewardPayout] ALERT guardian_binding_changed validator=${validatorIndex}: the direct chain read no longer binds this row to its guardian; row held eventKey=${key}`))
 			continue
 		}
 		kept.push(entry)
@@ -4409,18 +4134,6 @@ async function moveLegacyOvercapRows(): Promise<void> {
 let judgingPass = 0
 let nextJudgingPassAtMs = 0
 const UNDECIDED_RETRY_PASSES = 20
-/** Unknown-class parked rows at or above this count raise an ALERT on every tick (data problem). Rows are never dropped. */
-const UNRESOLVED_ALERT_ROWS = 1000
-/** validUnbound-class rows (no default guardian configured, the expected backlog) alert only past these bounds (suggested values). */
-const UNRESOLVED_VALID_UNBOUND_ALERT_ROWS = 50_000
-const UNRESOLVED_VALID_UNBOUND_ALERT_BYTES = 16 * 1024 * 1024
-let unresolvedSummary: { total: number; unknown: number; validUnbound: number; bytes: number; reasons: Record<string, number> } = {
-	total: 0,
-	unknown: 0,
-	validUnbound: 0,
-	bytes: 0,
-	reasons: {},
-}
 
 function advanceJudgingPass(): void {
 	const nowMs = Date.now()
@@ -4428,375 +4141,6 @@ function advanceJudgingPass(): void {
 	judgingPass += 1
 	nextJudgingPassAtMs = nowMs + resolveSteadyTickMs()
 }
-
-/** Keys that already have a home in the ledger: pending, any settle intent, and explicit holds. A parked row with a home is never parked. */
-function homeKeySet(state: DualCursorState): Set<string> {
-	const homes = new Set<string>()
-	for (const p of state.pending) homes.add(p.eventKey.toLowerCase())
-	for (const i of state.settleIntents) for (const k of i.eventKeys) homes.add(k.toLowerCase())
-	for (const k of explicitHoldSets(state).all) homes.add(k)
-	// v3: rows moved to the exceptions ledger (explicit hold, overcap, parked) already have a home.
-	// A parked row is a mirror: its owner is the unresolved sidecar, which promotes it. Other exception reasons are homes.
-	for (const row of state.exceptions ?? []) if (row.reason !== 'parked') homes.add(row.eventKey.toLowerCase())
-	return homes
-}
-
-/**
- * Keys that are still owed a payment decision: pending, keys of open intents, explicit holds and exceptions.
- * Settled (confirmed or failed) intents are not homes: their sidecar rows wait for the on-chain check to tombstone them.
- */
-/** The rows the signer has reported terminal in any intent, whatever its status: PAID wins over SKIPPED for the same key. */
-function signerReportedRows(state: DualCursorState): Map<string, 'paid' | 'skipped'> {
-	const rows = new Map<string, 'paid' | 'skipped'>()
-	for (const intent of state.settleIntents) {
-		for (const row of intent.clJob?.skippedRows ?? []) rows.set(row.eventKey.toLowerCase(), 'skipped')
-		for (const row of intent.clJob?.paidRows ?? []) rows.set(row.eventKey.toLowerCase(), 'paid')
-	}
-	return rows
-}
-
-function openHomeKeySet(state: DualCursorState): Set<string> {
-	const homes = new Set<string>()
-	for (const p of state.pending) homes.add(p.eventKey.toLowerCase())
-	for (const i of state.settleIntents) if (OPEN_INTENT_STATUSES.has(i.status)) for (const k of intentActiveEventKeys(i)) homes.add(k.toLowerCase())
-	for (const k of explicitHoldSets(state).all) homes.add(k)
-	// A parked row is a mirror: its owner is the unresolved sidecar, which promotes it. Other exception reasons are homes.
-	for (const row of state.exceptions ?? []) if (row.reason !== 'parked') homes.add(row.eventKey.toLowerCase())
-	return homes
-}
-
-let unresolvedSidecarCache: { file: string; sidecar: UnresolvedSidecar } | null = null
-
-/** The sidecar beside the current ledger file, opened once per file. Its load drops rows that already have a home. */
-function sidecarForState(): UnresolvedSidecar {
-	const file = unresolvedSidecarPath(resolveStateFile())
-	if (unresolvedSidecarCache?.file === file) return unresolvedSidecarCache.sidecar
-	const homes = homeKeySet(peekLatestState())
-	const { sidecar, report } = UnresolvedSidecar.open(file, (k) => homes.has(k))
-	unresolvedSidecarCache = { file, sidecar }
-	if (report.tornBytes || report.duplicates || report.deduped || report.staleTemps.length) {
-		logger(
-			Colors.yellow(
-				`[validatorClRewardPayout] unresolved sidecar loaded file=${file} tornBytes=${report.tornBytes} duplicates=${report.duplicates} deduped=${report.deduped} staleTemps=${report.staleTemps.length}`
-			)
-		)
-	}
-	return sidecar
-}
-
-/** Parked rows are durable in the sidecar before the cursor that depends on them is written (fsync inside park). */
-function parkRows(rows: readonly UnresolvedRowJson[]): void {
-	if (!rows.length) return
-	const homes = homeKeySet(peekLatestState())
-	sidecarForState().park(rows, (k) => homes.has(k))
-}
-
-/** Parked rows, read from the sidecar, for ops status and tests. */
-export function peekUnresolvedRows(): UnresolvedRowJson[] {
-	const sidecar = sidecarForState()
-	return sidecar.keys().map((k) => sidecar.readRow(k) as UnresolvedRowJson)
-}
-
-/** Operator wording for a parked reason. The stored token is unchanged; only the log and status text read differently. */
-function parkedReasonWording(reason: string): string {
-	if (reason === 'validUnbound:unregistered_gid0') return 'validUnbound: awaiting default Guardian G_d (not configured)'
-	return reason
-}
-
-/** Count and reason breakdown of the parked rows, logged on every tick, with the two threshold classes. */
-function reportUnresolvedMetrics(sidecar: UnresolvedSidecar): void {
-	const c = sidecar.counts()
-	const reasons: Record<string, number> = {}
-	for (const [reason, n] of Object.entries(c.byReason)) reasons[parkedReasonWording(reason)] = n
-	unresolvedSummary = { total: c.total, unknown: c.unknown, validUnbound: c.validUnbound, bytes: c.bytes, reasons }
-	logger(
-		Colors.cyan(
-			`[validatorClRewardPayout] unresolved total=${c.total} unknown=${c.unknown} validUnbound=${c.validUnbound} bytes=${c.bytes} reasons=${JSON.stringify(reasons)}`
-		)
-	)
-	if (c.unknown >= UNRESOLVED_ALERT_ROWS) {
-		logger(
-			Colors.red(
-				`[validatorClRewardPayout] ALERT unresolved_rows_over_threshold total=${c.unknown} threshold=${UNRESOLVED_ALERT_ROWS} class=unknown reasons=${JSON.stringify(reasons)}: data problem (library gap, read failure or missing index); parked rows are kept, none is paid`
-			)
-		)
-	}
-	if (c.validUnbound >= UNRESOLVED_VALID_UNBOUND_ALERT_ROWS || c.bytes >= UNRESOLVED_VALID_UNBOUND_ALERT_BYTES) {
-		logger(
-			Colors.red(
-				`[validatorClRewardPayout] ALERT unresolved_validunbound_over_threshold rows=${c.validUnbound} bytes=${c.bytes} thresholdRows=${UNRESOLVED_VALID_UNBOUND_ALERT_ROWS} thresholdBytes=${UNRESOLVED_VALID_UNBOUND_ALERT_BYTES}: waiting for the default Guardian G_d (not configured); parked, not paid`
-			)
-		)
-	}
-}
-
-/** Process-level view of the parked rows for ops status. */
-export function unresolvedMetricsStatus(): {
-	total: number
-	unknown: number
-	validUnbound: number
-	bytes: number
-	reasons: Record<string, number>
-	alertThreshold: number
-	validUnboundAlertRows: number
-	validUnboundAlertBytes: number
-} {
-	return {
-		total: unresolvedSummary.total,
-		unknown: unresolvedSummary.unknown,
-		validUnbound: unresolvedSummary.validUnbound,
-		bytes: unresolvedSummary.bytes,
-		reasons: { ...unresolvedSummary.reasons },
-		alertThreshold: UNRESOLVED_ALERT_ROWS,
-		validUnboundAlertRows: UNRESOLVED_VALID_UNBOUND_ALERT_ROWS,
-		validUnboundAlertBytes: UNRESOLVED_VALID_UNBOUND_ALERT_BYTES,
-	}
-}
-
-/**
- * Every parked row is re-classified on every tick. Bound active → payment array;
- * pool / project_wallet → memory lanes; ignore → ignore sidecar; retry → stay parked.
- * Consumed-on-chain rows are tombstoned. No per-tick row cap.
- */
-/** Chain-check deps for this process: local Beacon, the node's finalized block, and eth_call at an explicit block number. */
-function chainVerifyDepsFor(readContract: ethers.Contract, provider: ethers.JsonRpcProvider): ChainVerifyDeps {
-	const beacon = new HttpBeaconPubkeySource()
-	const finalized = ethersFinalizedTip(provider)
-	return {
-		pubkeyByIndex: (validatorIndex) => beacon.pubkeyByIndex(validatorIndex),
-		finalizedBlock: () => finalized(),
-		guardianIdByPubkeyHashAt: async (pubkeyHash, blockNumber) => BigInt(await readContract.getNodeByValidatorPubkeyHash!(pubkeyHash, { blockTag: blockNumber })),
-		// CL-SIMPLE: explicit-block direct reads replace the store, so the store-lag gate is retired.
-		localCursor: () => Number.MAX_SAFE_INTEGER,
-	}
-}
-
-/** Pending chain checks, memory only (guardianChainVerify.ts). Rebuilt from the unresolved sidecar on every pass. */
-const unconfirmedChecks = new UnconfirmedChecks()
-
-/** True while the validator's next chain-check attempt is not yet due, so its row is in backoff and reads nothing. */
-function unconfirmedInBackoff(validatorIndex: number, nowMs: number): boolean {
-	const e = unconfirmedChecks.get(validatorIndex)
-	return e !== undefined && e.nextAtMs > nowMs
-}
-
-/** A chain check that does not answer within UNCONFIRMED_CHECK_BUDGET_MS is a retry: a hung read never holds the flush job. */
-function withChainBudget(check: Promise<UnconfirmedVerdict>): Promise<UnconfirmedVerdict> {
-	let timer: ReturnType<typeof setTimeout> | undefined
-	const budget = new Promise<UnconfirmedVerdict>((resolve) => {
-		timer = setTimeout(() => resolve({ kind: 'retry', reason: 'chain_read_failed' }), UNCONFIRMED_CHECK_BUDGET_MS)
-	})
-	return Promise.race([check, budget]).finally(() => {
-		if (timer !== undefined) clearTimeout(timer)
-	})
-}
-
-/**
- * For this pass, rebuild the pending set from the sidecar's validator_pubkey_unknown rows, then run the due checks
- * (at most UNCONFIRMED_BATCH_MAX, at most UNCONFIRMED_CONCURRENCY at once). Returns the indexes the chain confirmed unbound.
- * A bound_on_chain verdict runs a targeted patrol of that guardian and keeps the row unconfirmed. Every undecided verdict backs off.
- */
-async function unconfirmedUnboundFor(
-	sidecar: UnresolvedSidecar,
-	readContract: ethers.Contract,
-	provider: ethers.JsonRpcProvider,
-	homes: ReadonlySet<string>,
-	unfinished: ReadonlySet<string>
-): Promise<{ unbound: Set<number>; boundOnChain: Set<number> }> {
-	const unbound = new Set<number>()
-	const boundOnChain = new Set<number>()
-	const unknownIndexes = new Set<number>()
-	for (const key of sidecar.keys()) {
-		const loc = sidecar.locator(key)
-		if (!loc || !Number.isSafeInteger(loc.validatorIndex) || loc.validatorIndex < 0) continue
-		// a row already in a lane, or with a home (pending, open intent, hold, exception), is not checked on chain.
-		const lowerKey = key.toLowerCase()
-		if (homes.has(lowerKey) || laneHoldsKey(lowerKey, unfinished)) continue
-		const { resolution } = resolveForJudgement(loc.validatorIndex, loc.blockNumber)
-		if (resolution.kind === 'unknown' && resolution.reason === 'validator_pubkey_unknown') unknownIndexes.add(loc.validatorIndex)
-	}
-	unconfirmedChecks.rebuild(unknownIndexes)
-	const due = unconfirmedChecks.due(UNCONFIRMED_BATCH_MAX)
-	if (!due.length) return { unbound, boundOnChain }
-	const deps = chainVerifyDepsFor(readContract, provider)
-	const verdicts = await mapWithConcurrency(due, UNCONFIRMED_CONCURRENCY, async (validatorIndex) => ({
-		validatorIndex,
-		verdict: await withChainBudget(verifyUnknownValidatorOnChain(deps, validatorIndex)),
-	}))
-	for (const { validatorIndex, verdict } of verdicts) {
-		unconfirmedChecks.recordAttempt(validatorIndex)
-		if (verdict.kind === 'unbound') {
-			unbound.add(validatorIndex)
-			continue
-		}
-		if (verdict.kind === 'bound_on_chain') {
-			// this pass leaves the row untouched even when the patrol succeeds; the next pass judges the store again.
-			boundOnChain.add(validatorIndex)
-			logger(Colors.yellow(`[validatorClRewardPayout] chain check binds a validator the store does not index validator=${validatorIndex} guardian=${verdict.guardianId}: targeted patrol, row stays unconfirmed`))
-			const p = await refreshGuardianForPayee(verdict.guardianId)
-			if (!p.ok) logger(Colors.yellow(`[validatorClRewardPayout] chain-check targeted patrol not complete (${p.reason}); row stays unconfirmed`))
-			continue
-		}
-		logger(Colors.yellow(`[validatorClRewardPayout] chain check undecided validator=${validatorIndex} reason=${verdict.reason}; row stays unconfirmed, retried with backoff`))
-	}
-	return { unbound, boundOnChain }
-}
-
-async function promoteUnresolved(readContract: ethers.Contract, provider: ethers.JsonRpcProvider, chainPass: ChainReadPass = new Map()): Promise<void> {
-	advanceJudgingPass()
-	await moveLegacyOvercapRows()
-	const sidecar = sidecarForState()
-	reportUnresolvedMetrics(sidecar)
-	if (sidecar.counts().total === 0) return
-	const projectHashes = projectPubkeyHashSet()
-	const homes = openHomeKeySet(peekLatestState())
-	const moved: PendingEntryJson[] = []
-	const laneBlocked = laneBlockedKeySet(peekLatestState())
-	const leavingKeys: string[] = []
-	const nowMs = Date.now()
-	// the journal is taken first (as in the other passes). The parked rows read through the pass of the flush (chainPass), so an id
-	// is read at most once in the flush across promotion, the ignored reclassification and the lane rejudgement (guardianChainFor).
-	absorbGuardianChanges()
-	// the unfinished key set of this pass, read once. No intent is written inside a promotion pass, so it holds for the pass.
-	const unfinishedKeys = withdrawUnfinishedKeySet()
-	await prefetchJudgements(readContract, [...sidecar.keys()].flatMap((key) => {
-		const loc = sidecar.locator(key)
-		return loc && Number.isSafeInteger(loc.validatorIndex) && loc.validatorIndex >= 0 ? [{ validatorIndex: loc.validatorIndex, blockNumber: loc.blockNumber }] : []
-	}))
-	const { unbound, boundOnChain } = await unconfirmedUnboundFor(sidecar, readContract, provider, homes, unfinishedKeys)
-	// a lane row's sidecar copy stays until its holds are durable. A copy whose holds are already written is tombstoned
-	// here (the load does the same after a restart), and a copy whose row is already in a lane is not judged again (no chain read).
-	const heldNow = explicitHoldSets(peekLatestState()).all
-	const heldCopies: string[] = []
-	// the rows the signer has reported terminal (PAID or SKIPPED): final, so a copy of one is dropped rather than promoted again.
-	const signerReported = signerReportedRows(peekLatestState())
-	const signerPaid: string[] = []
-	const signerSkipped: string[] = []
-	const laneDeferred = new Set<string>()
-	// the unfinished withdraw intents, read once per pass when the first bound row needs them (undefined: not read yet).
-	let ownedW: ReadonlySet<string> | null | undefined
-	for (const key of sidecar.keys()) {
-		const loc = sidecar.locator(key)
-		if (!loc || !Number.isSafeInteger(loc.validatorIndex) || loc.validatorIndex < 0) continue
-		const lowerKey = key.toLowerCase()
-		const reported = signerReported.get(lowerKey)
-		if (reported === 'paid') {
-			signerPaid.push(key)
-			continue
-		}
-		if (reported === 'skipped') {
-			signerSkipped.push(key)
-			continue
-		}
-		if (homes.has(lowerKey)) {
-			if (heldNow.has(lowerKey)) heldCopies.push(key)
-			continue
-		}
-		if (boundOnChain.has(loc.validatorIndex)) continue
-		if (laneHoldsKey(lowerKey, unfinishedKeys)) {
-			laneDeferred.add(lowerKey)
-			continue
-		}
-		// an unconfirmed row still inside its backoff is skipped before any chain read. A row the chain just confirmed
-		// unbound in this pass is not in backoff for this purpose: it is judged below.
-		if (!unbound.has(loc.validatorIndex) && unconfirmedInBackoff(loc.validatorIndex, nowMs)) continue
-		const r = sidecar.readRow(key)
-		const amountWei = BigInt(r.amount)
-		const { resolution, binding } = resolveForJudgement(loc.validatorIndex, loc.blockNumber)
-		const rowPubkeyHash = binding?.pubkeyHash ? binding.pubkeyHash.toLowerCase() : null
-		const inProjectList = rowPubkeyHash !== null && projectHashes.has(rowPubkeyHash)
-		const chain = resolution.kind === 'bound' ? await guardianChainFor(readContract, chainPass, resolution.guardianId) : null
-		const lane = classifyClPay({ resolution, rowPubkeyHash, inProjectList, chain, amountWei, unconfirmedUnbound: unbound.has(loc.validatorIndex) })
-		// No chain state is read here: the contract skips a consumed key at settlement, so the row goes on to its lane.
-		if (lane.lane === 'retry') continue
-		if (lane.lane === 'bound') {
-			// an unusable or unbound intent sidecar leaves the row parked; a row an unfinished intent owns keeps its copy.
-			if (ownedW === undefined) ownedW = await unfinishedWithdrawKeysForSettle()
-			if (ownedW === null) continue
-			if (ownedW.has(lowerKey)) {
-				laneDeferred.add(lowerKey)
-				continue
-			}
-			clearIgnoreIfPresent(key)
-			poolLaneQueue.delete(key.toLowerCase())
-			projectLaneQueue.delete(key.toLowerCase())
-			moved.push({
-				guardianId: String(lane.guardianId),
-				amount: r.amount,
-				eventKey: key,
-				blockNumber: r.blockNumber,
-				withdrawalIndex: r.withdrawalIndex,
-				scanLine: r.scanLine,
-			})
-			leavingKeys.push(key)
-			continue
-		}
-		if (lane.lane === 'pool' || lane.lane === 'project_wallet') {
-			clearIgnoreIfPresent(key)
-			const joined = enqueueLaneRow(lane.lane, {
-				eventKey: key,
-				amount: amountWei,
-				blockNumber: r.blockNumber,
-				withdrawalIndex: r.withdrawalIndex,
-				validatorIndex: loc.validatorIndex,
-				scanLine: r.scanLine,
-				enqueuedAtMs: nowMs,
-				// The chain-check verdict this pass reached for the project wallet lane (a pool row never carries it).
-				unconfirmedUnbound: lane.lane === 'project_wallet' && unbound.has(loc.validatorIndex),
-			}, laneBlocked)
-			leavingKeys.push(key)
-			// a row that joined a lane keeps its copy until its holds are durable (tombstoneLaneSidecarCopies).
-			if (joined) laneDeferred.add(lowerKey)
-			continue
-		}
-		if (lane.lane === 'ignore') {
-			applyIgnoreMark({
-				eventKey: key,
-				blockNumber: r.blockNumber,
-				withdrawalIndex: r.withdrawalIndex,
-				validatorIndex: loc.validatorIndex,
-				amount: r.amount,
-				reason: lane.reason,
-				scanLine: r.scanLine,
-			})
-			leavingKeys.push(key)
-			continue
-		}
-		// retry: stay parked
-	}
-	if (moved.length || leavingKeys.length) {
-		const leaving = new Set(leavingKeys.map((k) => k.toLowerCase()))
-		if (moved.length) {
-			await mutateState((s) => {
-				const present = new Set(s.pending.map((p) => p.eventKey.toLowerCase()))
-				// read inside the mutation, so an intent opened since the judgement is not paid again here.
-				const outside = pendingOutsideWithdrawIntents(moved)
-				const pending = [...s.pending, ...outside.filter((p) => !present.has(p.eventKey.toLowerCase()))]
-				const exceptions = (s.exceptions ?? []).filter((e) => e.reason !== 'parked' || !leaving.has(e.eventKey.toLowerCase()))
-				return { ...s, pending, exceptions }
-			}, 'promoteUnresolved')
-		} else if (leaving.size) {
-			await mutateState((s) => {
-				const exceptions = (s.exceptions ?? []).filter((e) => e.reason !== 'parked' || !leaving.has(e.eventKey.toLowerCase()))
-				return exceptions === s.exceptions ? s : { ...s, exceptions }
-			}, 'promoteUnresolved')
-		}
-	}
-	if (moved.length) logger(Colors.cyan(`[validatorClRewardPayout] unresolved rows bound and queued=${moved.length}`))
-	const movedKeys = new Set(moved.map((m) => m.eventKey.toLowerCase()))
-	// Ignore rows and rows blocked by a durable home leave now. A row that joined a lane (laneDeferred) keeps its copy.
-	const laneLeft = leavingKeys.filter((k) => !movedKeys.has(k.toLowerCase()) && !laneDeferred.has(k.toLowerCase()))
-	if (laneLeft.length) {
-		sidecar.tombstone(laneLeft, 'promoted_to_lane_or_ignore')
-		logger(Colors.cyan(`[validatorClRewardPayout] unresolved rows promoted to lane/ignore=${laneLeft.length}`))
-	}
-	if (heldCopies.length) sidecar.tombstone(heldCopies, 'held_home')
-	// A copy whose row the signer reported PAID or SKIPPED is final: it is dropped here and is not promoted again.
-	if (signerPaid.length) sidecar.tombstone(signerPaid, 'signer_reported_paid')
-	if (signerSkipped.length) sidecar.tombstone(signerSkipped, 'signer_reported_skipped')
-	sidecar.compactIfWorthwhile()
-}
-
 
 type SubmitOutcome =
 	| 'accepted'
@@ -5630,117 +4974,29 @@ async function recoverOpenIntents(): Promise<boolean> {
 }
 
 /**
- * One guardian library step per flush pass. Not configured (no CONET_CL_GUARDIAN_DB_FILE) means no step: rows stay unresolved.
- * A failed step is logged and pays nothing; its rows are judged against whatever the store holds (db_not_synced at worst).
- */
-async function guardianStepForFlush(provider: ethers.JsonRpcProvider, vdr: string): Promise<void> {
-	const file = process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? ''
-	if (!file) return
-	try {
-		// production does not follow here. The follow runs on its own timer (guardianFollowTick, 15 s, paused under STOP and under a signer fault standby), so
-		// the flush judges with what the timer has written to the local library.
-	} catch (e) {
-		logger(Colors.red(`[validatorClRewardPayout] ALERT guardian_library_step_failed: ${(e as Error).message}; nothing is paid on this pass`))
-	}
-}
-
-/** the follow timer (15 s, HTTP eth_getLogs only). Each tick is paused under STOP and under a signer fault standby (guardianFollowPausedBy); it writes only the local guardian library, never pays. */
-let guardianFollowTimer: ReturnType<typeof setInterval> | null = null
-/** the tick in flight. A new tick does not start while one runs, and STOP waits for it. */
-let guardianFollowInFlight: Promise<void> | null = null
-/** one provider for the follow ticks of this run. Created on the first tick; STOP drops the reference. */
-let guardianFollowProvider: ethers.JsonRpcProvider | null = null
-
-async function guardianFollowStepWith(provider: ethers.JsonRpcProvider, vdr: string, file: string): Promise<void> {
-	await guardianLibraryStep(
-		{
-			rpc: ethersGuardianRpc(provider),
-			beacon: new HttpBeaconIndexSource(),
-			vdr,
-			projectPubkeysFile: defaultProjectPubkeysFile(),
-			readTip: ethersFinalizedTip(provider),
-		},
-		file,
-		logger
-	)
-}
-
-/** the follow provider is created once and reused by every tick until STOP drops it (no provider per tick). */
-function guardianFollowProviderOnce(): ethers.JsonRpcProvider {
-	if (guardianFollowProvider === null) guardianFollowProvider = createClaimRpcProvider()
-	return guardianFollowProvider
-}
-
-async function guardianFollowTick(): Promise<void> {
-	const file = process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? ''
-	if (!file || reporterStopping || guardianFollowInFlight !== null) return
-	// Paused under STOP and under a signer fault standby: no HTTP read and no library write. A gas standby keeps the follow running.
-	if (guardianFollowPausedBy() !== null) return
-	const run = (async (): Promise<void> => {
-		try {
-			const vdr = resolveValidatorDepositRedeemAddress()
-			if (!vdr) return
-			const provider = guardianFollowProviderOnce()
-			await requireClaimChain(provider)
-			await guardianFollowStepWith(provider, vdr, file)
-		} catch (e) {
-			logger(Colors.red(`[validatorClRewardPayout] ALERT guardian_follow_tick_failed: ${(e as Error).message}; the library keeps its last good cursor, nothing is paid on this pass`))
-		}
-	})()
-	guardianFollowInFlight = run
-	try {
-		await run
-	} finally {
-		if (guardianFollowInFlight === run) guardianFollowInFlight = null
-	}
-}
-
-/** STOP waits for a follow tick that is already in flight, then drops the shared provider. The timer is stopped first. */
-async function settleGuardianFollow(): Promise<void> {
-	const inFlight = guardianFollowInFlight
-	if (inFlight !== null) await inFlight
-	guardianFollowProvider = null
-}
-
-function startGuardianFollowTimer(): void {
-	if (guardianFollowTimer !== null) return
-	if (!(process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? '')) return
-	guardianFollowTimer = setInterval(() => {
-		void guardianFollowTick()
-	}, GUARDIAN_FOLLOW_TICK_MS)
-}
-
-function stopGuardianFollowTimer(): void {
-	if (guardianFollowTimer !== null) clearInterval(guardianFollowTimer)
-	guardianFollowTimer = null
-}
-
-
-/**
  * Ignore marks above the paid prefix B are re-judged on every pass. A row whose class changed is routed by its new
  * class; a row that stays ignored may get a new reason. Rows at or below B are never re-judged. Order (plan A): the destination
  * (pending or parked sidecar) is written first, the ignore mark is cleared after it.
  */
-async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract, pass: ChainReadPass): Promise<void> {
-	absorbGuardianChanges()
+/**
+ * STOP path: judgement bookkeeping only (the ignored rows above B). Never withdrawNative / settle while closed.
+ */
+async function judgeWhileStopped(readContract: ethers.Contract): Promise<void> {
+	advanceJudgingPass()
+	await reclassifyIgnoredAboveWatermark(readContract)
+}
+
+async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract): Promise<void> {
 	const state = peekLatestState()
-	if (state.version !== 3 || !state.catchupPaidThrough) {
-		ignoredRowMemo.clear()
-		return
-	}
+	if (state.version !== 3 || !state.catchupPaidThrough) return
 	const paidThrough = state.catchupPaidThrough.block
 	const sidecar = ignoredSidecarForState()
 	// a block_cap row is never re-judged. Block admission is decided from the block alone, so re-judging it would revive a
 	// row the cap refused (the negative control of this rule drops this filter and must fail).
 	const rows = sidecar.rows().filter((row) => row.blockNumber > paidThrough && row.reason !== CL_BLOCK_CAP_REASON)
-	pruneMemo(
-		ignoredRowMemo,
-		rows.map((r) => r.eventKey.toLowerCase())
-	)
 	if (!rows.length) return
 	const projectHashes = projectPubkeyHashSet()
 	const moved: PendingEntryJson[] = []
-	const parked: UnresolvedRowJson[] = []
 	const toClear: string[] = []
 	const laneBlocked = laneBlockedKeySet(peekLatestState())
 	const commitBlocked = commitBlockedKeySet(peekLatestState())
@@ -5753,9 +5009,7 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract, pa
 		if (!isJudgeableIgnoredRow(row)) continue
 		const key = row.eventKey.toLowerCase()
 		const amountWei = BigInt(row.amount)
-		const { resolution, binding } = resolveForJudgement(row.validatorIndex, row.blockNumber)
-		// judged again only when its local answer changed or its id's chain answer is missing or dirty.
-		const lane = await judgeRowMemo(ignoredRowMemo, key, { resolution, binding, amountWei }, projectHashes, readContract, pass)
+		const lane = judgeRowNow(row.validatorIndex, row.blockNumber, amountWei, projectHashes)
 		if (lane.lane === 'ignore') {
 			if (lane.reason !== row.reason) {
 				try {
@@ -5769,7 +5023,6 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract, pa
 		// No chain state is read for a row that leaves the ignore sidecar: it goes on to its lane, or to its home, because the
 		// contract skips a consumed key at settlement. A row that stays ignored reads nothing. A row the commit set already holds
 		// leaves without a read: both outcomes clear its ignore mark.
-		ignoredRowMemo.delete(key)
 		if (lane.lane === 'bound') {
 			// a row an unfinished withdraw intent owns has its home elsewhere, so its ignore mark goes. An unusable or
 			// unbound intent sidecar leaves the row ignored: nothing is written for it.
@@ -5807,16 +5060,7 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract, pa
 			toClear.push(key)
 			continue
 		}
-		parked.push({
-			eventKey: key,
-			blockNumber: row.blockNumber,
-			withdrawalIndex: row.withdrawalIndex,
-			validatorIndex: row.validatorIndex,
-			amount: row.amount,
-			scanLine: row.scanLine,
-			reason: lane.reason,
-		})
-		toClear.push(key)
+		// a retry (a chain read fault, or a stale row) stays in the ignore sidecar and is judged again on the next pass.
 	}
 	if (moved.length) {
 		await mutateState((s) => {
@@ -5827,7 +5071,6 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract, pa
 		}, 'reclassifyIgnoredAboveWatermark')
 		logger(Colors.cyan(`[validatorClRewardPayout] ignored rows above B re-judged into the payment array=${moved.length}`))
 	}
-	if (parked.length) parkRows(parked)
 	const cleared = toClear.filter((k) => ignoredSidecarForState().has(k))
 	if (cleared.length) {
 		try {
@@ -5838,15 +5081,6 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract, pa
 	}
 }
 
-/**
- * STOP path: guardian sync + promote only. Never withdrawNative / settle while closed.
- */
-async function syncAndPromoteWhileStopped(provider: ethers.JsonRpcProvider, readContract: ethers.Contract, contractAddr: string, isCurrent: () => boolean): Promise<void> {
-	await guardianStepForFlush(provider, contractAddr)
-	if (!isCurrent()) return
-	await promoteUnresolved(readContract, provider)
-	await reclassifyIgnoredAboveWatermark(readContract, new Map())
-}
 
 /**
  * Regroups the settlement drafts this flush has put in the pool, while the signer reports a gas standby. Each guardian's beneficiary is read once,
@@ -5903,24 +5137,17 @@ async function flushPendingBatches(
 ): Promise<void> {
 	const budget: FlushRoundBudget = { batchesOffered: 0 }
 	const isCurrent = () => context.isCurrent() && !context.signal?.aborted
-	// Guardian sync + promote always run (even while STOP), so parked rows can enter lanes / payment array.
+	// The judgement passes below read the direct snapshot (prefetched per pass). A key the read does not hold is retry, never paid.
 	if (!paymentLaneOpen(peekLatestState())) {
-		await syncAndPromoteWhileStopped(provider, readContract, contractAddr, isCurrent)
+		await judgeWhileStopped(readContract)
 		return
 	}
 	// A signer fault standby pauses the pass: no batch is assembled and nothing is offered. The STOP branch above keeps its own bookkeeping.
 	if (signerFaultPauseNow()) return
-	// The guardian library step comes first, so promotion and judging read a library that is as current as this pass can make it.
-	await guardianStepForFlush(provider, contractAddr)
-	// One chain-read pass for the judgements of this flush (promotion, ignored rows, lane rows), so an id is read
-	// at most once in it.
-	const chainPass: ChainReadPass = new Map()
-	// Promotion is bookkeeping only and pays nothing. It runs before the idle and backoff returns, so parked rows are never stuck.
-	await promoteUnresolved(readContract, provider, chainPass)
+	advanceJudgingPass()
+	await reclassifyIgnoredAboveWatermark(readContract)
 	if (!isCurrent()) return
-	await reclassifyIgnoredAboveWatermark(readContract, chainPass)
-	if (!isCurrent()) return
-	await rejudgeLaneRows(readContract, chainPass)
+	await rejudgeLaneRows(readContract)
 	if (!isCurrent()) return
 	const readinessRefreshed = await flushLaneQueues(provider, contractAddr, readContract, budget, isCurrent, context.signal)
 	if (!isCurrent()) return
@@ -6011,7 +5238,7 @@ async function flushPendingBatches(
 				return 'failed_before_post'
 			}
 		}
-		const admitted = await validateSettlementSources(candidates, provider, contractAddr)
+		const admitted = await validateSettlementSources(candidates, provider, contractAddr, readContract)
 		if (!isCurrent()) return 'failed_before_post'
 		const ready = await populateSettlementBeneficiaries(admitted, readContract)
 		if (!isCurrent()) return 'failed_before_post'
@@ -6073,7 +5300,9 @@ async function commitScanRange(
 	// a commit with rows to write binds the intent sidecar itself. It does not rely on the collect that made the rows,
 	// since rows may reach it by another route or be read after a reset. An unusable or unbound sidecar stops the commit before anything is written.
 	if (rows.length && (await unfinishedWithdrawKeysForSettle()) === null) throw new Error('withdraw_intent_sidecar_not_bound: the scan commit is refused')
-	parkRows(parked)
+	if (parked.length) {
+		logger(Colors.red(`[validatorClRewardPayout] ALERT parked_rows_recorded_without_rejudgement n=${parked.length}: the unresolved sidecar is retired and no code re-judges these rows; they stay unpaid until a decision is made`))
+	}
 	let added = 0
 	await mutateState((s) => {
 		const refused = scanRefusal(s, line, from - 1, ticket)
@@ -6409,33 +5638,8 @@ function notePausedScan(kind: 'historical' | 'realtime', reason: ScanPauseReason
 	logger(Colors.yellow(`[validatorClRewardPayout] ${kind} scan paused: reason=${reason}; no block is read and no cursor moves; retried on a later step`))
 }
 
-/**
- * A configured guardian store that is not caught up puts the scans on standby. The standby is entered once with an ALERT.
- * Each full minute it writes one retry line; the follow timer (15 s) keeps trying meanwhile. The first scan step that passes the gate
- * again clears it with a recovery ALERT.
- */
-const GUARDIAN_STANDBY_RETRY_MS = 60_000
-let guardianStandby: { lastRetryAtMs: number; retries: number } | null = null
 
-function noteGuardianStandby(): void {
-	const now = Date.now()
-	if (guardianStandby === null) {
-		guardianStandby = { lastRetryAtMs: now, retries: 0 }
-		logger(Colors.red('[validatorClRewardPayout] ALERT guardian_standby_entered: the guardian store is not caught up; scans pause, no block is read and no cursor moves'))
-		return
-	}
-	if (now - guardianStandby.lastRetryAtMs < GUARDIAN_STANDBY_RETRY_MS) return
-	guardianStandby.lastRetryAtMs = now
-	guardianStandby.retries += 1
-	logger(Colors.yellow(`[validatorClRewardPayout] guardian standby retry=${guardianStandby.retries}: still not caught up; scans stay paused`))
-}
 
-function clearGuardianStandby(): void {
-	if (guardianStandby === null) return
-	const { retries } = guardianStandby
-	guardianStandby = null
-	logger(Colors.cyan(`[validatorClRewardPayout] ALERT guardian_standby_recovered: caught up; scans resume after ${retries} retries`))
-}
 
 /**
  * Read-only input for the signer fault standby: the signer driver's state through signerFaultStandby(). Nothing is registered until the
@@ -6590,10 +5794,6 @@ async function writePositionsOnSignerStandbyEntry(): Promise<void> {
 	return signerStandbyEntryWrite
 }
 
-/** The guardian follow pause: STOP and a signer fault standby pause the follow; a gas standby does not. */
-export function guardianFollowPausedBy(): FollowPauseReason | null {
-	return followPauseReason({ stop: peekLatestState().signerControl?.stop === true, signerFaultStandby: signerFaultPauseNow() })
-}
 
 async function scanLineStep(
 	kind: 'historical' | 'realtime',
@@ -6611,11 +5811,10 @@ async function scanLineStep(
 	const signerFault = signerFaultPauseNow()
 	const pause = scanPauseReason({
 		stop: peekLatestState().signerControl?.stop === true,
-		guardianReady: guardianClassificationReady(),
+		guardianReady: true, // the guardian library is retired: judgements read the direct chain snapshot, so no catch-up gate
 		signerFaultStandby: signerFault,
 	})
 	if (!signerFault) signerStandbyEntryWritten = false
-	if (pause === 'guardian_not_ready') noteGuardianStandby()
 	if (pause === 'signer_fault_standby') {
 		try {
 			await writePositionsOnSignerStandbyEntry()
@@ -6625,7 +5824,6 @@ async function scanLineStep(
 		}
 	}
 	if (pause) return notePausedScan(kind, pause)
-	clearGuardianStandby()
 	const readEpoch = gate.epoch
 	const floor = resolveDeployBlockFloor()
 	const liveHead = Number(await provider.getBlockNumber())
@@ -7102,47 +6300,6 @@ async function releaseReadinessTail(): Promise<Record<string, unknown>> {
 	return { signer }
 }
 
-export type GuardianStartAssessment =
-	| { ok: true; guardianCursor: number }
-	| { ok: false; reason: 'guardian_db_not_configured' | 'guardian_db_missing' | 'db_unavailable' | 'db_not_synced'; detail: string }
-
-let guardianStartAssessment: GuardianStartAssessment | null = null
-
-/** The result of the once-per-start check, or null before the resident start. */
-export function guardianStartStatus(): GuardianStartAssessment | null {
-	return guardianStartAssessment
-}
-
-function assessGuardianStatusAt(status: GuardianStatus, scanStart: number): GuardianStartAssessment {
-	if (status.H === null || !status.snapshotComplete) return { ok: false, reason: 'db_not_synced', detail: 'snapshot is not complete' }
-	if (status.guardianCursor < scanStart) {
-		return { ok: false, reason: 'db_not_synced', detail: `guardianCursor ${status.guardianCursor} is below the scan start ${scanStart}` }
-	}
-	return { ok: true, guardianCursor: status.guardianCursor }
-}
-
-/**
- * Checked once at start, before any tick: a missing, unreadable or unsynced guardian store is reported at once. The check does not
- * stop the daemon. Until the store is ready every row stays unresolved and none is paid.
- */
-export function assessGuardianStoreForStart(scanStart: number): GuardianStartAssessment {
-	const file = process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? ''
-	if (!file) return { ok: false, reason: 'guardian_db_not_configured', detail: 'CONET_CL_GUARDIAN_DB_FILE is unset' }
-	if (!fs.existsSync(file)) return { ok: false, reason: 'guardian_db_missing', detail: `no guardian store file at ${file}` }
-	const store = getGuardianStoreInstance(file)
-	if (store.unavailable !== null) return { ok: false, reason: 'db_unavailable', detail: store.unavailable }
-	return assessGuardianStatusAt(store.status(), scanStart)
-}
-
-/**
- * The startup ALERT for a guardian store that is not ready: pure, so the text is tested without starting the resident writer.
- * The caller logs it. Null when the store is ready.
- */
-export function guardianStoreNotReadyAlert(a: GuardianStartAssessment): string | null {
-	if (a.ok) return null
-	return `[validatorClRewardPayout] ALERT guardian_store_not_ready reason=${a.reason} ${a.detail}; rows stay unresolved and none is paid until it is ready`
-}
-
 /** Bootstrap failure after challenge ready: keep STOP + writer lease; do not rethrow (avoids unhandledRejection). */
 export function handleClaimRpcBootstrapFailure(error: unknown): void {
 	const code = (error as Error)?.message?.startsWith('CLAIM_RPC_')
@@ -7220,13 +6377,6 @@ export function startValidatorClRewardPayoutReporter(): void {
 				: 'DEPOSIT_RPC_URL_INVALID'
 		throw startupRefusalError(`[reason=${reason}] ${message}`)
 	}
-	// The guardian store is required. Without CONET_CL_GUARDIAN_DB_FILE the reporter refuses before any write, lease or fence,
-	// and never idles with every row unresolved.
-	if (!(process.env.CONET_CL_GUARDIAN_DB_FILE?.trim() ?? '')) {
-		const message = '[reason=GUARDIAN_DB_NOT_CONFIGURED] CONET_CL_GUARDIAN_DB_FILE is unset; the reporter does not start without a guardian store'
-		logger(Colors.red(`[validatorClRewardPayout] refusing to start: ${message}`))
-		throw startupRefusalError(message)
-	}
 	claimRpcActiveEndpoints = null
 	const claimRpcConfig = resolveClaimRpcEndpointConfig()
 	claimRpcSourceLabel = [claimRpcConfig.local, ...claimRpcConfig.fallbacks].map((e) => e.tag).join(',')
@@ -7271,9 +6421,6 @@ export function startValidatorClRewardPayoutReporter(): void {
 			...stopControlSummary(stoppedState),
 		}
 		stateCache = { file: lease.filePath, state: stoppedState }
-		guardianStartAssessment = assessGuardianStoreForStart(stoppedState.historicalCursor)
-		const notReadyAlert = guardianStoreNotReadyAlert(guardianStartAssessment)
-		if (notReadyAlert) logger(Colors.red(notReadyAlert))
 		reporterCacheVersion += 1
 		reporterCacheHasDurableWriteProof = false
 		writeStopProjection(projection, true)
@@ -7321,8 +6468,6 @@ export function startValidatorClRewardPayoutReporter(): void {
 			`maxEntries=${resolveMaxEntriesPerTx()} rtQuota=${resolveRealtimeFlushQuota()} histFloor=${resolveHistoricalFlushFloor()} ` +
 			`confirmDepth=${resolveConfirmationDepth()} pendingPool=on rpcSource=${claimRpcSourceLabel}`))
 		for (const kind of WORKER_KINDS) void runWorkerStep(kind).finally(() => scheduleWorker(kind))
-		// the guardian follow has its own 15 s timer; each tick is paused under STOP and under a signer fault standby, and never pays.
-		startGuardianFollowTimer()
 	}
 	const onChallengeReady = (): void => {
 		if (!claimRpcFallbacksConfigured()) {
@@ -7342,7 +6487,6 @@ export async function stopValidatorClRewardPayoutReporter(): Promise<void> {
 	if (reporterStopPromise) return reporterStopPromise
 	reporterStopping = true
 	payoutStarted = false
-	stopGuardianFollowTimer()
 	// The signer standby tick and its fault source end with the reporter. Standby is not persisted: a start builds a new driver.
 	const standbyRuntime = signerStandbyRuntime
 	signerStandbyRuntime = null
@@ -7365,8 +6509,6 @@ export async function stopValidatorClRewardPayoutReporter(): Promise<void> {
 		} finally {
 			if (ops) await ops.close()
 		}
-		// a follow tick in flight ends before the reporter's writer is released.
-		await settleGuardianFollow()
 		while (activeReporterJobs.size > 0) await Promise.all([...activeReporterJobs])
 		residentWriterAcceptingMutations = false
 		await stateQueue

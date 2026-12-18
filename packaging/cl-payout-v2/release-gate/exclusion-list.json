@@ -6,7 +6,6 @@
   "closure": [
     "chainAddresses.ts",
     "endpoint/clBlockCap.ts",
-    "endpoint/clGuardianDriver.ts",
     "endpoint/clIntervalModel.ts",
     "endpoint/clLaneReadiness.ts",
     "endpoint/clLedgerMigrateV3.ts",
@@ -20,12 +19,8 @@
     "endpoint/clWithdrawSigner.ts",
     "endpoint/claimStopControl.ts",
     "endpoint/guardianChainVerify.ts",
-    "endpoint/guardianDb.ts",
-    "endpoint/guardianEvents.ts",
-    "endpoint/guardianSync.ts",
     "endpoint/ignoredSidecar.ts",
     "endpoint/batchEvidenceGate.ts",
-    "endpoint/unresolvedSidecar.ts",
     "endpoint/validatorClRewardPayoutReporter.ts",
     "endpoint/vdrDualCursor.ts",
     "endpoint/vdrPayoutSigner.ts",
@@ -42,7 +37,10 @@
     "endpoint/clSubmissionPool.ts",
     "endpoint/clUnsentRegroup.ts",
     "endpoint/clWithdrawProofStatus.ts",
-    "endpoint/clWorkerSchedule.ts"
+    "endpoint/clWorkerSchedule.ts",
+    "endpoint/clDirectResolution.ts",
+    "endpoint/clResolution.ts",
+    "endpoint/clProjectPubkeys.ts"
   ],
   "surfaces": {
     "endpoint/validatorClRewardPayoutReporter.ts": [
@@ -74,14 +72,8 @@
         "loadState",
         "peekLatestState",
         "mutateState",
-        "peekUnresolvedRows",
-        "unresolvedMetricsStatus",
         "flushWatchdogStatus",
         "registerSignerFaultStandbySource",
-        "guardianFollowPausedBy",
-        "guardianStartStatus",
-        "assessGuardianStoreForStart",
-        "guardianStoreNotReadyAlert",
         "handleClaimRpcBootstrapFailure",
         "scheduleClaimRpcBootstrapAfterChallenge",
         "startupStopState"
@@ -92,8 +84,7 @@
         "ClaimRpcTrackedEndpoint",
         "ClaimRpcProbeOutcome",
         "ClaimRpcFallbackRefusalCategory",
-        "ScanDiscardReason",
-        "GuardianStartAssessment"
+        "ScanDiscardReason"
       ]
     }
   },

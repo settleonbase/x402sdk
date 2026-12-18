@@ -6,7 +6,7 @@
  */
 
 import { getAddress } from 'ethers'
-import { ZERO_ADDRESS, type Resolution } from './guardianDb'
+import { ZERO_ADDRESS, type Resolution } from './clResolution'
 import { CONET_VALIDATOR_DEPOSIT_REDEEM } from '../chainAddresses'
 
 /** Mining-pool withdrawNative destination (canonical). */

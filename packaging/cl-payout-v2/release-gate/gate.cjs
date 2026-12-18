@@ -170,7 +170,7 @@ if (scanMarkers(planted).errors.length === 0) control.push('NC2 QA span around a
 // NC3: an unclosed QA span must be reported by check 1.
 if (!scanMarkers(`const a = 1\n${BEGIN}\nconst b = 2\n`).errors.some((e) => e.includes('never closed'))) control.push('NC3 unclosed marker not caught')
 // NC4: an unregistered test double in a production file must be reported by check 5.
-const nc4Rel = 'endpoint/guardianDb.ts'
+const nc4Rel = 'endpoint/clResolution.ts'
 const nc4Text = `${texts.get(nc4Rel) || ''}\nexport class MemPlantedStore implements GuardianStore {}\n`
 const nc4 = applyWaivers(scanGeneric(nc4Rel, nc4Text), LIST.waivers).unwaived
 if (!nc4.some((h) => h.id === 'mem-store')) control.push('NC4 unregistered test double in a production file not caught')
