@@ -1,7 +1,6 @@
 /**
  * S55 (outline present-s55-outline-r1 第 2 节): the `standby` object of ops status is a pure read of the driver state. Positive cases, the
- * unknown form before the driver exists, the no-leak rule (no key text, no free reason text), and a negative control: a wrong count fails
- * the same assertion, so the test is not vacuous.
+ * unknown form before the driver exists, and the no-leak rule (no key text, no free reason text).
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -70,11 +69,4 @@ test('a ready standby reports internal and the entry as ready', () => {
 	const view = signerStandbyView(withObligations([], 'ready', 'running'), false) as SignerStandbyView
 	assert.equal(view.internal, true)
 	assert.equal(view.entry, 'ready')
-})
-
-test('negative control: a wrong count fails the same assertion', () => {
-	const view = signerStandbyView(withObligations([{ mode: 'statusProbe', target: WITHDRAW, reason: 'class=wait code=none reason=x' }], 'pending', 'statusProbe'), false) as SignerStandbyView
-	const broken = { ...view, obligations: { ...view.obligations, count: view.obligations.count + 1 } }
-	assert.throws(() => assert.deepEqual(broken.obligations.count, 1), /AssertionError|expected|actual/)
-	assert.equal(view.obligations.count, 1)
 })

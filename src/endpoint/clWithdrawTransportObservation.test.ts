@@ -63,7 +63,15 @@ function reduceAll(reads: readonly WithdrawProofAnswer[]): StandbyState {
 	return state
 }
 
-test('a missing socket is a transport failure: unavailable, counted, flagged', async () => {
+test('an unconfigured socket is counted, never flagged: the same counted event as before', async () => {
+	const read = await readClWithdrawProof(undefined, KEY)
+	assert.deepEqual({ kind: read.kind, reason: (read as { reason?: unknown }).reason, category: (read as { category?: unknown }).category }, { kind: 'unavailable', reason: 'signer_socket_not_configured', category: 'counted' })
+	assert.equal(transportFlag(read), undefined, 'an unconfigured socket carries no transport flag')
+	assert.equal('transport' in read, false, 'the key is absent, not undefined')
+	assert.deepEqual(withdrawProofEvents(TARGET, read), [COUNTED_LITERAL])
+})
+
+: unavailable, counted, flagged', async () => {
 	const read = await readClWithdrawProof(path.join(tmpdir(), 's55-no-such-dir', 'vdr.sock'), KEY)
 	assert.equal(read.kind, 'unavailable')
 	assert.equal(transportFlag(read), true)
