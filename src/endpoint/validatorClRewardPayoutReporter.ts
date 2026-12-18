@@ -612,6 +612,7 @@ import {
 	type ClPayLane,
 } from './clPayClassify'
 import { IGNORED_UNKNOWN_AMOUNT, IgnoredSidecar, ignoredSidecarPath, isJudgeableIgnoredRow, type IgnoredRow } from './ignoredSidecar'
+import { directChainDeps, directResolveWithBinding, prefetchDirectResolutions, type DirectKey } from './clDirectResolution'
 
 const PAYOUT_ABI = [
 	'function settleNodeRewards(uint256[] guardianIds, uint256[] amounts, bytes32[] eventKeys) external',
@@ -960,6 +961,7 @@ async function rejudgeLaneRows(readContract: ethers.Contract, pass: ChainReadPas
 	// changes lane here, before any intent is persisted. A non-bound row is judged too: judgeRowMemo reads no chain for it.
 	const crossLane: Array<{ row: LaneQueueRow; lane: 'pool' | 'project_wallet' }> = []
 	const lanes = [...poolLaneQueue.values(), ...projectLaneQueue.values()]
+	await prefetchJudgements(readContract, lanes.map((r) => ({ validatorIndex: r.validatorIndex, blockNumber: r.blockNumber })))
 	// a row is judged again only when its local answer changed or its guardian id's chain answer is missing or dirty.
 	for (const row of lanes) {
 		const key = row.eventKey.toLowerCase()
@@ -1408,6 +1410,10 @@ async function recheckBatchBeforeSend(rows: readonly WithdrawBatchRow[], readCon
 	const projectHashes = projectPubkeyHashSet()
 	const pass: ChainReadPass = new Map()
 	const sendable: WithdrawBatchRow[] = []
+	await prefetchJudgements(readContract, rows.flatMap((row) => {
+		const lane = poolLaneQueue.get(withdrawalEventKey(row.block, row.idx).toLowerCase()) ?? projectLaneQueue.get(withdrawalEventKey(row.block, row.idx).toLowerCase())
+		return lane ? [{ validatorIndex: lane.validatorIndex, blockNumber: lane.blockNumber }] : []
+	}))
 	for (const row of rows) {
 		const key = withdrawalEventKey(row.block, row.idx).toLowerCase()
 		const lane = poolLaneQueue.get(key) ?? projectLaneQueue.get(key)
@@ -1805,6 +1811,10 @@ async function flushLaneQueuesPass(
 	// Checked synchronously just before the intent is written: nothing is awaited between this check and the durable write (appendOpen runs
 	// first inside startWithdrawIntent). A row that left its lane since the recheck is not written; it stays where it is.
 	// A guardian id marked during the balance read is taken here, so the memo check in rowsStillInLanes sees it. Each row's local answer is read again there too.
+	await prefetchJudgements(readContract, sendRows.flatMap((row) => {
+		const lane = poolLaneQueue.get(withdrawalEventKey(row.block, row.idx).toLowerCase()) ?? projectLaneQueue.get(withdrawalEventKey(row.block, row.idx).toLowerCase())
+		return lane ? [{ validatorIndex: lane.validatorIndex, blockNumber: lane.blockNumber }] : []
+	}))
 	absorbGuardianChanges()
 	const armed = rowsStillInLanes(sendRows)
 	if (!armed.length) return
@@ -4004,11 +4014,17 @@ function guardianClassificationReady(): boolean {
 	return isGuardianCaughtUpSinceStart()
 }
 
+/**
+ * CL-SIMPLE direct path: the judgement reads only the prefetched snapshot (clDirectResolution.ts). A key that was not awaited through
+ * prefetchJudgements first is unknown(not_prefetched) and retried. Never awaits.
+ */
 function resolveForJudgement(validatorIndex: number, blockNumber: number): { resolution: Resolution; binding: ValidatorBinding | null } {
-	const store = guardianStoreForResolution()
-	if (!store) return { resolution: { kind: 'unknown', reason: 'db_unavailable' }, binding: null }
-	if (!guardianClassificationReady()) return { resolution: { kind: 'unknown', reason: 'db_not_synced' }, binding: null }
-	return store.resolveWithBinding(validatorIndex, blockNumber)
+	return directResolveWithBinding(validatorIndex, blockNumber)
+}
+
+/** Awaited before the synchronous judgement of these keys. Never throws: a failed read is a retry for its row. */
+async function prefetchJudgements(readContract: ethers.Contract, keys: readonly DirectKey[]): Promise<void> {
+	await prefetchDirectResolutions(keys, directChainDeps(readContract))
 }
 
 /**
@@ -4124,6 +4140,16 @@ async function collectPayoutEntriesForBlock(
 	const chainPass: ChainReadPass = new Map()
 	// the unfinished withdraw intents, read once per block when the first bound row needs them (undefined: not read yet).
 	let owned: ReadonlySet<string> | null | undefined
+	const judgeKeys: DirectKey[] = []
+	for (const w of block.withdrawals ?? []) {
+		if (String(w.address ?? '').toLowerCase() !== proxyLower) continue
+		if (BigInt(String(w.amount ?? '0')) === 0n) continue
+		const wi = Number(w.index)
+		const vi = Number(w.validatorIndex)
+		if (!Number.isSafeInteger(wi) || wi < 0 || !Number.isSafeInteger(vi) || vi < 0 || capAdmitted.get(wi) === false) continue
+		judgeKeys.push({ validatorIndex: vi, blockNumber })
+	}
+	await prefetchJudgements(contract, judgeKeys)
 	for (const w of block.withdrawals ?? []) {
 		if (String(w.address ?? '').toLowerCase() !== proxyLower) continue
 		const amountWei = BigInt(String(w.amount ?? '0')) * 1_000_000_000n
@@ -4540,7 +4566,8 @@ function chainVerifyDepsFor(readContract: ethers.Contract, provider: ethers.Json
 		pubkeyByIndex: (validatorIndex) => beacon.pubkeyByIndex(validatorIndex),
 		finalizedBlock: () => finalized(),
 		guardianIdByPubkeyHashAt: async (pubkeyHash, blockNumber) => BigInt(await readContract.getNodeByValidatorPubkeyHash!(pubkeyHash, { blockTag: blockNumber })),
-		localCursor: () => guardianStoreForResolution()?.status().guardianCursor ?? -1,
+		// CL-SIMPLE: explicit-block direct reads replace the store, so the store-lag gate is retired.
+		localCursor: () => Number.MAX_SAFE_INTEGER,
 	}
 }
 
@@ -4571,7 +4598,6 @@ function withChainBudget(check: Promise<UnconfirmedVerdict>): Promise<Unconfirme
  */
 async function unconfirmedUnboundFor(
 	sidecar: UnresolvedSidecar,
-	store: GuardianStore,
 	readContract: ethers.Contract,
 	provider: ethers.JsonRpcProvider,
 	homes: ReadonlySet<string>,
@@ -4586,11 +4612,10 @@ async function unconfirmedUnboundFor(
 		// a row already in a lane, or with a home (pending, open intent, hold, exception), is not checked on chain.
 		const lowerKey = key.toLowerCase()
 		if (homes.has(lowerKey) || laneHoldsKey(lowerKey, unfinished)) continue
-		const { resolution } = store.resolveWithBinding(loc.validatorIndex, loc.blockNumber)
+		const { resolution } = resolveForJudgement(loc.validatorIndex, loc.blockNumber)
 		if (resolution.kind === 'unknown' && resolution.reason === 'validator_pubkey_unknown') unknownIndexes.add(loc.validatorIndex)
 	}
 	unconfirmedChecks.rebuild(unknownIndexes)
-	if (!guardianClassificationReady()) return { unbound, boundOnChain }
 	const due = unconfirmedChecks.due(UNCONFIRMED_BATCH_MAX)
 	if (!due.length) return { unbound, boundOnChain }
 	const deps = chainVerifyDepsFor(readContract, provider)
@@ -4623,8 +4648,6 @@ async function promoteUnresolved(readContract: ethers.Contract, provider: ethers
 	const sidecar = sidecarForState()
 	reportUnresolvedMetrics(sidecar)
 	if (sidecar.counts().total === 0) return
-	const store = guardianStoreForResolution()
-	if (!store) return
 	const projectHashes = projectPubkeyHashSet()
 	const homes = openHomeKeySet(peekLatestState())
 	const moved: PendingEntryJson[] = []
@@ -4636,7 +4659,11 @@ async function promoteUnresolved(readContract: ethers.Contract, provider: ethers
 	absorbGuardianChanges()
 	// the unfinished key set of this pass, read once. No intent is written inside a promotion pass, so it holds for the pass.
 	const unfinishedKeys = withdrawUnfinishedKeySet()
-	const { unbound, boundOnChain } = await unconfirmedUnboundFor(sidecar, store, readContract, provider, homes, unfinishedKeys)
+	await prefetchJudgements(readContract, [...sidecar.keys()].flatMap((key) => {
+		const loc = sidecar.locator(key)
+		return loc && Number.isSafeInteger(loc.validatorIndex) && loc.validatorIndex >= 0 ? [{ validatorIndex: loc.validatorIndex, blockNumber: loc.blockNumber }] : []
+	}))
+	const { unbound, boundOnChain } = await unconfirmedUnboundFor(sidecar, readContract, provider, homes, unfinishedKeys)
 	// a lane row's sidecar copy stays until its holds are durable. A copy whose holds are already written is tombstoned
 	// here (the load does the same after a restart), and a copy whose row is already in a lane is not judged again (no chain read).
 	const heldNow = explicitHoldSets(peekLatestState()).all
@@ -5711,8 +5738,6 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract, pa
 		rows.map((r) => r.eventKey.toLowerCase())
 	)
 	if (!rows.length) return
-	const store = guardianStoreForResolution()
-	if (!store) return
 	const projectHashes = projectPubkeyHashSet()
 	const moved: PendingEntryJson[] = []
 	const parked: UnresolvedRowJson[] = []
@@ -5722,6 +5747,7 @@ async function reclassifyIgnoredAboveWatermark(readContract: ethers.Contract, pa
 	// the unfinished withdraw intents, read once per pass when the first bound row needs them (undefined: not read yet).
 	let owned: ReadonlySet<string> | null | undefined
 	const nowMs = Date.now()
+	await prefetchJudgements(readContract, rows.filter((r) => isJudgeableIgnoredRow(r)).map((r) => ({ validatorIndex: r.validatorIndex, blockNumber: r.blockNumber })))
 	// A row with no stored amount or validator index (a legacy overcap row) is listed and stays listed: it is never judged or paid.
 	for (const row of rows) {
 		if (!isJudgeableIgnoredRow(row)) continue

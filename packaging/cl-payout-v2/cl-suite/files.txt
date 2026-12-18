@@ -4,6 +4,7 @@ src/endpoint/clEmbeddedRewardStart.test.ts
 test/cl-qa-seam/clFreshStart.test.ts
 src/endpoint/clIntervalModel.test.ts
 src/endpoint/clSimpleRules.test.ts
+src/endpoint/clDirectResolution.test.ts
 src/endpoint/clLaneReadiness.test.ts
 src/endpoint/clLedgerMigrateV3.test.ts
 src/endpoint/clLedgerMigrateV3Cli.test.ts

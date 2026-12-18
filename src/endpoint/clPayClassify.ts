@@ -69,8 +69,9 @@ export function classifyClPay(input: ClPayClassifyInput): ClPayLane {
 
 	if (resolution.kind === 'unknown') {
 		switch (resolution.reason) {
-			case 'db_unavailable':
-			case 'db_not_synced':
+			case 'chain_read_failed':
+			case 'not_prefetched':
+				// Direct-path faults (clDirectResolution.ts): retried, never paid. The store gates db_unavailable and db_not_synced are gone.
 				return { lane: 'retry', reason: resolution.reason }
 			case 'malformed':
 				// A corrupt record is retried on both sides, never pooled or paid.

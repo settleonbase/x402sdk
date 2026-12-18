@@ -25,6 +25,10 @@ export type UnknownReason =
 	| 'stale_reverse_mapping'
 	| 'binding_conflict'
 	| 'malformed'
+	/** Direct path (clDirectResolution.ts): the chain read failed or timed out. Retry, never paid. */
+	| 'chain_read_failed'
+	/** Direct path: the key was not prefetched, or its snapshot answer expired. Retry, never paid. */
+	| 'not_prefetched'
 
 export type Resolution =
 	| { kind: 'bound'; guardianId: bigint; beneficiary: string }

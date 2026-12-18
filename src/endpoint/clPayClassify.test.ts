@@ -180,7 +180,7 @@ test('poolAtLeast1CnetIgnoredNotQueued', () => {
 	assert.deepEqual(lane, { lane: 'ignore', reason: 'pool_exit_floor' })
 })
 
-test('dbFaultStaysRetryable', () => {
+test('dbFaultStaysRetryable: the store gates are gone, so db_* reasons are no longer a retry route and are never paid', () => {
 	for (const reason of ['db_unavailable', 'db_not_synced'] as const) {
 		const lane = classify(
 			base({
@@ -188,6 +188,22 @@ test('dbFaultStaysRetryable', () => {
 				inProjectList: true,
 				active: null,
 				amountWei: CL_CNET_1E18 * 2n,
+			})
+		)
+		assert.equal(lane.lane, 'retry')
+		assert.notEqual(lane.lane, 'pool')
+		assert.notEqual(lane.lane, 'project_wallet')
+	}
+})
+
+test('directFaultsStayRetryable: a chain read fault or a key not prefetched retries with its own reason, never paid', () => {
+	for (const reason of ['chain_read_failed', 'not_prefetched'] as const) {
+		const lane = classify(
+			base({
+				resolution: { kind: 'unknown', reason },
+				inProjectList: true,
+				active: null,
+				amountWei: 10n ** 17n,
 			})
 		)
 		assert.deepEqual(lane, { lane: 'retry', reason })
