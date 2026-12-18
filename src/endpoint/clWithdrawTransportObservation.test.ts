@@ -71,7 +71,7 @@ test('an unconfigured socket is counted, never flagged: the same counted event a
 	assert.deepEqual(withdrawProofEvents(TARGET, read), [COUNTED_LITERAL])
 })
 
-: unavailable, counted, flagged', async () => {
+test('a missing socket is a transport failure: unavailable, counted, flagged', async () => {
 	const read = await readClWithdrawProof(path.join(tmpdir(), 's55-no-such-dir', 'vdr.sock'), KEY)
 	assert.equal(read.kind, 'unavailable')
 	assert.equal(transportFlag(read), true)
