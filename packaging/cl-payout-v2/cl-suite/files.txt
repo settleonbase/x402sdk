@@ -58,3 +58,5 @@ src/endpoint/clProofTooLargeR3.test.ts
 src/endpoint/clWithdrawTransportObservation.test.ts
 src/endpoint/clSignerStandbyStatus.test.ts
 src/endpoint/clSignerStatusWiring.test.ts
+src/endpoint/clBlockLoop.test.ts
+src/endpoint/clLightState.test.ts

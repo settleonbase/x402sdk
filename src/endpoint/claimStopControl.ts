@@ -101,7 +101,7 @@ export function startStopControlServer(
 	} catch (e) {
 		if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
 	}
-	const STATUS_DEADLINE_MS = 5_000
+	const STATUS_DEADLINE_MS = 15_000
 	const RELEASE_DEADLINE_MS = 30_000
 	const MAX_CONCURRENT_READS = 8
 	const TAIL_KEY = Symbol.for('claimOps.stopControl.tail')
