@@ -442,6 +442,8 @@ export class TxManager {
 	/** FIX-A PA2b: next local S3 check per entry key (minute cadence), and hold and silent-return counters. Memory only. */
 	private readonly s3RecheckNext = new Map<string, number>()
 	private readonly s3HoldCounts = new Map<string, number>()
+	/** Last audited hold per S3 entry key; an audit is written only when the reason changes or after 60 minutes. Memory only. */
+	private readonly s3HoldAudit = new Map<string, { reason: string; at: number }>()
 	/** Unpriced CL rows are day-scoped; non-CL legacy rows retain the original wallet-scoped gate. */
 	private unpriced = new Set<string>()
 	private timer?: ReturnType<typeof setInterval>
@@ -659,12 +661,15 @@ export class TxManager {
 		for (const key of [...this.s3RecheckNext.keys()]) {
 			if (!live.has(key)) this.s3RecheckNext.delete(key)
 		}
+		for (const key of [...this.s3HoldAudit.keys()]) {
+			if (!live.has(key)) this.s3HoldAudit.delete(key)
+		}
 		for (const view of views) {
 			const due = this.s3RecheckNext.get(view.key)
 			if (due !== undefined && now < due) continue
 			this.s3RecheckNext.set(view.key, now + LINE_RECHECK_INTERVAL_MS)
 			const hold = this.releaseClS3Local(view)
-			if (hold) this.noteClS3Hold(hold)
+			if (hold) this.noteClS3Hold(view.key, hold, now)
 		}
 	}
 
@@ -680,12 +685,11 @@ export class TxManager {
 		const evidence: CancelReleaseEvidence | undefined = rec.status === 'cancelled' ? 'own_cancel_final' : original ? 'original_final' : undefined
 		if (!evidence) return 'hold_not_terminal'
 		const stillHeld = (): boolean => gate.views(CL_PAYMENT_LINE).some((candidate) => candidate.key === view.key)
-		if (rec.clHandoffComplete === true) {
-			// Case (i): the handoff was saved; only the leftover S3 entry remains. releaseClS3Fault applies the existing terminalPersisted check.
+		if (rec.clHandoffComplete !== false) {
+			// Case (i): not awaiting a handoff (true, or undefined on a non-reservation record). releaseClS3Fault alone applies the existing terminalPersisted check.
 			this.releaseClS3Fault(rec, evidence)
 			return stillHeld() ? 'hold_conflict' : null
 		}
-		if (rec.clHandoffComplete !== false) return 'hold_other'
 		if (rec.status !== 'cancelled' || rec.feeWei === undefined) return 'hold_needs_chain_read'
 		if (!rec.clReservation) return 'hold_other'
 		// Case (ii): replay the cancelled handoff with local evidence only (same checks and writes as reconcileTerminalRecord, no provider call).
@@ -704,12 +708,16 @@ export class TxManager {
 			return 'hold_journal_commit_failed'
 		}
 		this.completeClTerminalHandoff(handedOff, 'own_cancel_final', { previous: prior })
+		this.refreshUnpriced(handedOff.chainId, handedOff.from)
 		return stillHeld() ? 'hold_conflict' : null
 	}
 
-	private noteClS3Hold(reason: string): void {
+	private noteClS3Hold(key: string, reason: string, now: number): void {
 		const count = (this.s3HoldCounts.get(reason) ?? 0) + 1
 		this.s3HoldCounts.set(reason, count)
+		const last = this.s3HoldAudit.get(key)
+		if (last && last.reason === reason && now - last.at < 60 * 60_000) return
+		this.s3HoldAudit.set(key, { reason, at: now })
 		this.audit.write({ event: 'cl.line.s3_recheck_hold', reason, count })
 	}
 
