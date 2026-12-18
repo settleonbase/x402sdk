@@ -184,8 +184,14 @@ export async function runBlockLine<TBlock, TBatch>(
 
 		const current: Work<TBlock, TBatch> = work
 		let droppedForPause = false
+		let heldForPause = false
 		while (current.next < current.batches.length) {
 			if (signal.aborted) return snapshot()
+			if (deps.paused() !== null) {
+				// Nothing is sent while paused. The batch cache is kept: the next pass waits on the pause and resumes here.
+				heldForPause = true
+				break
+			}
 			const batch = current.batches[current.next]
 			const ts = now()
 			let verdict: 'accepted' | 'not_accepted' = 'not_accepted'
@@ -212,6 +218,7 @@ export async function runBlockLine<TBlock, TBatch>(
 				break
 			}
 		}
+		if (heldForPause) continue
 		if (droppedForPause) continue
 
 		const ta = now()

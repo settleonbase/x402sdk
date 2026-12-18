@@ -549,3 +549,47 @@ test('L11 sendBatch throws: counted as not accepted, one log line with at most 1
 	assert.deepEqual(advanced, [1300])
 	assert.deepEqual(logs, [`[clBlockLoop] line=catchup stage=send block=1300 error=${'x'.repeat(120)}`])
 })
+
+test('L20 a pause that appears after the first batch is accepted stops the second send; resume sends the same objects', async () => {
+	const g = guard()
+	let pauseMode: BlockLinePause = null
+	const cache: Batch[] = [{ tag: 'A' }, { tag: 'B' }, { tag: 'C' }]
+	const sent: Batch[] = []
+	const advanced: number[] = []
+	let sendsWhilePaused = 0
+	let pausedPolls = 0
+	await runBlockLine(
+		deps({
+			nextBlock: () => (advanced.length === 0 ? 600 : null),
+			finished: () => advanced.length >= 1,
+			paused: () => pauseMode,
+			readBlock: async (n) => ({ n }),
+			batchesOf: async () => cache,
+			sendBatch: async (batch) => {
+				if (pauseMode !== null) sendsWhilePaused += 1
+				sent.push(batch)
+				if (sent.length === 1) pauseMode = 'signer_fault_standby'
+				return 'accepted'
+			},
+			advance: async (n) => {
+				advanced.push(n)
+			},
+			sleep: async () => {
+				await ONE_MS()
+				if (pauseMode !== null) {
+					pausedPolls += 1
+					if (pausedPolls >= 3) pauseMode = null
+				}
+			},
+		}),
+		g.ac.signal,
+		{ pausePollMs: 1 }
+	)
+	g.finish()
+	assert.equal(sendsWhilePaused, 0, 'a batch was sent while paused')
+	assert.equal(sent.length, 3)
+	assert.equal(sent[0], cache[0])
+	assert.equal(sent[1], cache[1])
+	assert.equal(sent[2], cache[2])
+	assert.deepEqual(advanced, [600])
+})

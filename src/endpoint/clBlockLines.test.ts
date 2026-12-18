@@ -1,0 +1,599 @@
+/**
+ * End-to-end and unit tests for the two-line orchestration (clBlockLines.ts). The real single-block loop, the real batch
+ * planner, the real batch sender and the real light state store run on top of an in-memory file system. The signer, the
+ * block reads and the judgements are synthetic stubs. No file, chain or network access.
+ */
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import test from 'node:test'
+import { createBlockLines, type BlockLines, type BlockLinesDeps } from './clBlockLines.js'
+import { createLightStateStore, parseLightState, type ClLightState, type LightStateFs } from './clLightState.js'
+import {
+	planBlockBatches,
+	type BlockBatch,
+	type BlockBatchDeps,
+	type BlockBatchInput,
+	type BlockRow,
+	type BlockWithdrawalInput,
+	type RowJudgement,
+} from './clBlockBatches.js'
+import { createBlockSender, type BlockSendDeps, type WithdrawSignerStatus } from './clBlockSend.js'
+import { withdrawalEventKeyFor } from './clRewardBill.js'
+import type { ClJobPayment } from './vdrPayoutSigner.js'
+import type { BlockLinePause } from './clBlockLoop.js'
+
+const ONE_MS = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve))
+const VDR = '0x' + '11'.repeat(20)
+const POOL = '0x' + '22'.repeat(20)
+const PROJ = '0x' + '33'.repeat(20)
+const BENEFICIARY = '0x' + '44'.repeat(20)
+const KEY_ARRAY = 'synthetic-key-array'
+const CHAIN = 224422
+const MILLI = '1000000'
+const T0 = '2026-12-18T00:00:00.000Z'
+const LIGHT_PATH = '/virtual/cl/state.light.json'
+
+function hashOf(n: number): string {
+	return '0x' + n.toString(16).padStart(2, '0').repeat(32)
+}
+
+function initialState(B: number, ranges: { from: number; to: number }[] = []): ClLightState {
+	return { version: 1, catchupPaidThrough: { block: B }, followPaidRanges: ranges, startBoundary: null, updatedAt: T0 }
+}
+
+function wd(index: number, amount: string = MILLI, address: string = VDR): BlockWithdrawalInput {
+	return { index, validatorIndex: 1000 + index, address, amount }
+}
+
+function blockOf(n: number, withdrawals: BlockWithdrawalInput[] = []): BlockBatchInput {
+	return { number: n, withdrawals }
+}
+
+async function until(cond: () => boolean, label: string, maxIters = 200_000): Promise<void> {
+	for (let i = 0; i < maxIters; i++) {
+		if (cond()) return
+		await ONE_MS()
+	}
+	throw new Error(`timeout waiting for: ${label}`)
+}
+
+async function settleSteps(n: number): Promise<void> {
+	for (let i = 0; i < n; i++) await ONE_MS()
+}
+
+/** In-memory file system for the light state store. Records every committed body in order. */
+function makeFs(failRenameOn = -1) {
+	const files = new Map<string, string>()
+	const tmpBodies = new Map<string, string>()
+	const committed: string[] = []
+	const counter = { renames: 0 }
+	const fsp = {
+		open: async (p: string, flag: string) => {
+			if (flag === 'w') {
+				return {
+					writeFile: async (text: string) => {
+						tmpBodies.set(p, text)
+					},
+					sync: async () => {},
+					close: async () => {},
+				}
+			}
+			return { sync: async () => {}, close: async () => {} }
+		},
+		rename: async (from: string, to: string) => {
+			counter.renames += 1
+			if (counter.renames === failRenameOn) throw new Error('synthetic rename failure')
+			const body = tmpBodies.get(from)
+			if (body === undefined) throw new Error('synthetic: no temporary body')
+			files.set(to, body)
+			committed.push(body)
+		},
+		readFile: async (p: string) => {
+			const v = files.get(p)
+			if (v === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+			return v
+		},
+	}
+	return { fsp: fsp as unknown as LightStateFs, files, committed }
+}
+
+function committedStates(committed: string[]): ClLightState[] {
+	return committed.map((text) => parseLightState(JSON.parse(text) as unknown, 0))
+}
+
+function planDeps(opts: { judge?: (rows: readonly BlockRow[]) => Promise<RowJudgement[]>; excluded?: (k: string) => boolean } = {}): BlockBatchDeps {
+	return {
+		vdr: VDR,
+		keyArray: KEY_ARRAY,
+		chainId: CHAIN,
+		poolAddress: POOL,
+		projectWalletAddress: PROJ,
+		// Even withdrawal index: settlement for the guardian with that index. Odd: pool withdrawal.
+		judge:
+			opts.judge ??
+			(async (rows) =>
+				rows.map((r): RowJudgement =>
+					r.withdrawalIndex % 2 === 0 ? { kind: 'settlement', guardianId: BigInt(r.validatorIndex) } : { kind: 'withdraw', lane: 'pool' }
+				)),
+		beneficiaries: async (ids) => ids.map(() => BENEFICIARY),
+		excluded: opts.excluded ?? (() => false),
+	}
+}
+
+function makeSigner(failSettle: (attempt: number) => boolean = () => false, onFail?: (attempt: number) => void) {
+	const sig = {
+		attempts: [] as ClJobPayment[],
+		accepted: [] as ClJobPayment[],
+		withdrawStatuses: new Map<string, WithdrawSignerStatus>(),
+		offers: [] as string[],
+	}
+	const sendSettlement = async (payment: ClJobPayment): Promise<void> => {
+		sig.attempts.push(payment)
+		if (failSettle(sig.attempts.length)) {
+			onFail?.(sig.attempts.length)
+			throw new Error('synthetic signer refusal')
+		}
+		sig.accepted.push(payment)
+	}
+	const sendDeps: BlockSendDeps = {
+		paused: () => null,
+		sendSettlement,
+		withdrawStatus: async (key) => sig.withdrawStatuses.get(key) ?? 'UNKNOWN',
+		withdrawReady: async () => true,
+		withdrawFunded: async () => true,
+		offerWithdraw: async (batch) => {
+			sig.offers.push(batch.key)
+			sig.withdrawStatuses.set(batch.key, 'SENT')
+			return 'accepted'
+		},
+		sleep: async () => {
+			await ONE_MS()
+		},
+		log: () => {},
+	}
+	return { sig, send: createBlockSender(sendDeps) }
+}
+
+const fastSleep = async (_ms: number, signal: AbortSignal): Promise<void> => {
+	if (signal.aborted) return
+	await ONE_MS()
+}
+
+type Overrides<TBlock> = Partial<BlockLinesDeps<TBlock>>
+
+/** Builds the lines with a block table, a finalized head source and a planner that records its calls. */
+function buildLines(opts: {
+	store: ReturnType<typeof createLightStateStore>
+	initial: ClLightState
+	head: () => { block: number; hash: string } | null
+	blocks?: Map<number, BlockBatchInput>
+	plan?: BlockBatchDeps
+	send: (batch: BlockBatch, signal: AbortSignal) => Promise<'accepted' | 'not_accepted'>
+	pausedBy?: () => BlockLinePause
+	logs?: string[]
+	over?: Overrides<BlockBatchInput>
+}) {
+	const reads: number[] = []
+	const planned: BlockBatch[] = []
+	const logs = opts.logs ?? []
+	const pdeps = opts.plan ?? planDeps()
+	const deps: BlockLinesDeps<BlockBatchInput> = {
+		store: opts.store,
+		initial: opts.initial,
+		finalizedHead: async () => opts.head(),
+		readBlock: async (n) => {
+			reads.push(n)
+			return opts.blocks?.get(n) ?? blockOf(n)
+		},
+		plan: async (n, block) => {
+			const out = await planBlockBatches(block, { ...pdeps, judge: pdeps.judge, beneficiaries: pdeps.beneficiaries, excluded: pdeps.excluded })
+			void n
+			planned.push(...out.batches)
+			return out.batches
+		},
+		send: opts.send,
+		pausedBy: opts.pausedBy ?? (() => null),
+		sleep: fastSleep,
+		log: (line) => logs.push(line),
+		...opts.over,
+	}
+	return { lines: createBlockLines(deps), reads, planned, logs }
+}
+
+test('E1 two lines walk three blocks each: the light state moves block by block and every move is written', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	let headCalls = 0
+	const { lines, reads } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => {
+			headCalls += 1
+			return { block: headCalls === 1 ? 1004 : 1006, hash: hashOf(headCalls) }
+		},
+		send: async () => 'accepted',
+	})
+	lines.start()
+	await until(() => lines.view().state.catchupPaidThrough.block === 1006, 'B reaches 1006')
+	await lines.stop()
+	assert.deepEqual([...reads].sort((a, b) => a - b), [1001, 1002, 1003, 1004, 1005, 1006])
+	assert.equal(lines.uncertain(), false)
+	const states = committedStates(fsx.committed)
+	assert.ok(states.length >= 4)
+	for (let i = 1; i < states.length; i++) {
+		assert.ok(states[i]!.catchupPaidThrough.block >= states[i - 1]!.catchupPaidThrough.block, 'B moved backwards')
+	}
+	const last = states[states.length - 1]!
+	assert.equal(last.catchupPaidThrough.block, 1006)
+	assert.deepEqual(last.followPaidRanges, [])
+	assert.deepEqual(last.startBoundary, { block: 1004, hash: hashOf(1) })
+})
+
+test('E2 the catch-up line reaches the follow range that starts at A, takes its end as B and removes it', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	let headCalls = 0
+	let gateOpen = false
+	const reads: number[] = []
+	let target: BlockLines | null = null
+	const lines = createBlockLines<BlockBatchInput>({
+		store,
+		initial: initialState(1000),
+		finalizedHead: async () => {
+			headCalls += 1
+			return { block: headCalls === 1 ? 1010 : 1012, hash: hashOf(headCalls) }
+		},
+		readBlock: async (n) => {
+			reads.push(n)
+			// Holds the catch-up line back until the follow line has paid through 1012, so the merge is what ends it.
+			if (!gateOpen && n <= 1009) {
+				await until(() => target !== null && (target.view().state.followPaidRanges.some((r) => r.to >= 1012) || target.view().state.catchupPaidThrough.block >= 1012), 'follow paid 1012')
+				gateOpen = true
+			}
+			return blockOf(n)
+		},
+		plan: async () => [],
+		send: async () => 'accepted',
+		pausedBy: () => null,
+		sleep: fastSleep,
+		log: () => {},
+	})
+	target = lines
+	lines.start()
+	await until(() => lines.view().catchupDone && lines.view().state.catchupPaidThrough.block === 1012, 'catch-up merged into 1012')
+	await lines.stop()
+	assert.deepEqual(reads.filter((n) => n <= 1009).sort((a, b) => a - b), [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009])
+	assert.deepEqual(reads.filter((n) => n >= 1010).sort((a, b) => a - b), [1010, 1011, 1012])
+	const last = committedStates(fsx.committed).at(-1)!
+	assert.equal(last.catchupPaidThrough.block, 1012)
+	assert.deepEqual(last.followPaidRanges, [])
+})
+
+test('E3 an old paid range between B and A is skipped by the catch-up line and its blocks are never read', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const { lines, reads } = buildLines({
+		store,
+		initial: initialState(1000, [{ from: 1003, to: 1004 }]),
+		head: () => ({ block: 1007, hash: hashOf(7) }),
+		send: async () => 'accepted',
+	})
+	lines.start()
+	await until(() => lines.view().state.catchupPaidThrough.block === 1007, 'B reaches 1007')
+	await lines.stop()
+	assert.equal(reads.includes(1003), false)
+	assert.equal(reads.includes(1004), false)
+	assert.deepEqual([...new Set(reads)].filter((n) => n <= 1006).sort((a, b) => a - b), [1001, 1002, 1005, 1006])
+	assert.deepEqual(lines.view().state.followPaidRanges, [])
+})
+
+test('E4 a restart from the same watermark re-plans the block to the same keys; a withdrawal already SENT is not offered again', async () => {
+	const blocks = new Map<number, BlockBatchInput>([
+		[1001, blockOf(1001, [wd(10), wd(11), wd(12)])],
+	])
+	const head = () => ({ block: 1002, hash: hashOf(2) })
+
+	// First run.
+	const run1Signer = makeSigner()
+	const fs1 = makeFs()
+	const store1 = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fs1.fsp })
+	const first = buildLines({ store: store1, initial: initialState(1000), head, blocks, send: run1Signer.send })
+	first.lines.start()
+	await until(() => first.lines.view().catchupDone, 'first run catch-up done')
+	await first.lines.stop()
+	const keys1 = run1Signer.sig.accepted.map((p) => p.idempotencyKey)
+	const offers1 = [...run1Signer.sig.offers]
+	assert.equal(keys1.length, 1, 'one settlement batch from the block')
+	assert.equal(offers1.length, 1, 'pool withdrawal batch was offered once')
+
+	// Second run from the same watermark, with the signer already holding the withdrawal as SENT.
+	const run2Signer = makeSigner()
+	for (const k of offers1) run2Signer.sig.withdrawStatuses.set(k, 'SENT')
+	const fs2 = makeFs()
+	const store2 = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fs2.fsp })
+	const second = buildLines({ store: store2, initial: initialState(1000), head, blocks, send: run2Signer.send })
+	second.lines.start()
+	await until(() => second.lines.view().catchupDone, 'second run catch-up done')
+	await second.lines.stop()
+	assert.deepEqual(run2Signer.sig.accepted.map((p) => p.idempotencyKey), keys1)
+	assert.equal(run2Signer.sig.offers.length, 0, 'a SENT withdrawal must not be offered again')
+	// The keys also match what the planner produces directly for this block.
+	const direct = await planBlockBatches(blocks.get(1001)!, planDeps())
+	assert.deepEqual(
+		direct.batches.map((b) => (b.lane === 'withdraw' ? b.key : null)).filter((k) => k !== null),
+		offers1
+	)
+})
+
+test('E5 signer fault standby pauses both lines with no sends; after resume the same batch is sent again with the same key', async () => {
+	let paused: BlockLinePause = null
+	const signer = makeSigner(
+		(attempt) => attempt <= 3,
+		(attempt) => {
+			if (attempt === 3) paused = 'signer_fault_standby'
+		}
+	)
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const blocks = new Map<number, BlockBatchInput>([[1001, blockOf(1001, [wd(10), wd(12)])]])
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: 1002, hash: hashOf(2) }),
+		blocks,
+		send: signer.send,
+		pausedBy: () => paused,
+	})
+	lines.start()
+	await until(() => signer.sig.attempts.length === 3, 'three refused attempts')
+	await settleSteps(60)
+	assert.equal(signer.sig.attempts.length, 3, 'a send happened while paused')
+	paused = null
+	await until(() => lines.view().catchupDone, 'catch-up done after resume')
+	await lines.stop()
+	assert.equal(signer.sig.attempts.length, 4)
+	assert.equal(signer.sig.accepted.length, 1)
+	assert.equal(signer.sig.accepted[0]!.idempotencyKey, signer.sig.attempts[0]!.idempotencyKey, 'resend kept the business key')
+})
+
+test('E6 between two batches of one block a stop pause holds the second batch', async () => {
+	let paused: BlockLinePause = null
+	const signer = makeSigner()
+	const sendTwice = async (batch: BlockBatch, signal: AbortSignal) => {
+		const verdict = await signer.send(batch, signal)
+		if (signer.sig.accepted.length === 1) paused = 'stop'
+		return verdict
+	}
+	const wdRows = Array.from({ length: 30 }, (_, i) => wd(i * 2))
+	const blocks = new Map<number, BlockBatchInput>([[1001, blockOf(1001, wdRows)]])
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const { lines, planned } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: 1002, hash: hashOf(2) }),
+		blocks,
+		send: sendTwice,
+		pausedBy: () => paused,
+	})
+	lines.start()
+	await until(() => signer.sig.accepted.length === 1, 'first batch accepted')
+	await settleSteps(60)
+	assert.equal(signer.sig.attempts.length, 1, 'the second batch was sent while stopped')
+	assert.equal(lines.view().catchupDone, false)
+	assert.equal(planned.filter((b) => b.lane === 'settlement').length, 2, 'the block has two settlement batches (29 and 1)')
+	await lines.stop()
+	assert.equal(signer.sig.attempts.length, 1)
+})
+
+test('E7 a failed light state write marks the state uncertain: no further reads or sends, the ALERT line is written', async () => {
+	const fsx = makeFs(2)
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	let sends = 0
+	const { lines, reads, logs } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: 1003, hash: hashOf(3) }),
+		blocks: new Map([[1001, blockOf(1001, [wd(10)])]]),
+		send: async (batch, signal) => {
+			sends += 1
+			return makeSigner().send(batch, signal)
+		},
+	})
+	lines.start()
+	await until(() => lines.uncertain(), 'uncertain')
+	const readsAt = reads.length
+	const sendsAt = sends
+	await settleSteps(60)
+	const writesAt = fsx.committed.length
+	await lines.flush()
+	await settleSteps(60)
+	await lines.stop()
+	assert.equal(reads.length, readsAt, 'a block was read after uncertain')
+	assert.equal(sends, sendsAt, 'a batch was sent after uncertain')
+	assert.equal(fsx.committed.length, writesAt, 'flush after uncertain wrote again')
+	assert.ok(logs.some((l) => l.startsWith('[cl-lines] ALERT light state write uncertain: ')), 'ALERT line missing')
+	assert.equal(lines.uncertain(), true)
+	assert.equal(lines.view().catchupDone, false)
+})
+
+test('E8 a retry row keeps the block unadvanced and sends nothing; the next pass rereads the same block', async () => {
+	let judgeCalls = 0
+	const signer = makeSigner()
+	const pdeps = planDeps({
+		judge: async (rows) => {
+			judgeCalls += 1
+			return rows.map((): RowJudgement => (judgeCalls === 1 ? { kind: 'retry', reason: 'synthetic' } : { kind: 'settlement', guardianId: 7n }))
+		},
+	})
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const blocks = new Map<number, BlockBatchInput>([[1001, blockOf(1001, [wd(10)])]])
+	const { lines, reads } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: 1002, hash: hashOf(2) }),
+		blocks,
+		plan: pdeps,
+		send: signer.send,
+	})
+	lines.start()
+	await until(() => lines.view().catchupDone, 'catch-up done')
+	await lines.stop()
+	assert.equal(reads.filter((n) => n === 1001).length, 2, 'the same block was reread')
+	assert.equal(judgeCalls, 2)
+	assert.equal(signer.sig.attempts.length, 1, 'nothing was sent for the retried pass')
+})
+
+test('E9 an excluded row is in no batch on either lane; the other rows of the block are paid and the block advances', async () => {
+	const signer = makeSigner()
+	const excludedKey = withdrawalEventKeyFor(1001, 11).toLowerCase()
+	const pdeps = planDeps({ excluded: (k) => k === excludedKey })
+	const blocks = new Map<number, BlockBatchInput>([[1001, blockOf(1001, [wd(10), wd(11), wd(12)])]])
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const { lines, planned } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: 1002, hash: hashOf(2) }),
+		blocks,
+		plan: pdeps,
+		send: signer.send,
+	})
+	lines.start()
+	await until(() => lines.view().catchupDone, 'catch-up done')
+	await lines.stop()
+	const eventKeys = planned.flatMap((b) => (b.lane === 'settlement' ? [...b.eventKeys] : []))
+	assert.equal(planned.some((b) => b.lane === 'withdraw'), false, 'the excluded pool row was planned')
+	assert.equal(eventKeys.includes(excludedKey), false)
+	assert.deepEqual(eventKeys.sort(), [withdrawalEventKeyFor(1001, 10).toLowerCase(), withdrawalEventKeyFor(1001, 12).toLowerCase()].sort())
+	assert.equal(lines.view().state.catchupPaidThrough.block, 1002)
+})
+
+test('E10 A not after B: the lines do not start, nothing is read or written, CL_LINES_BOUNDARY is logged', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	let reads = 0
+	const logs: string[] = []
+	const lines = createBlockLines<BlockBatchInput>({
+		store,
+		initial: initialState(1005),
+		finalizedHead: async () => ({ block: 1005, hash: hashOf(5) }),
+		readBlock: async () => {
+			reads += 1
+			return null
+		},
+		plan: async () => [],
+		send: async () => 'accepted',
+		pausedBy: () => null,
+		sleep: fastSleep,
+		log: (l) => logs.push(l),
+	})
+	lines.start()
+	await until(() => logs.some((l) => l.includes('CL_LINES_BOUNDARY')), 'boundary refusal logged')
+	await lines.stop()
+	assert.equal(reads, 0)
+	assert.equal(fsx.committed.length, 0)
+})
+
+test('E10b A not after the end of an existing paid range is refused the same way', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	let reads = 0
+	const logs: string[] = []
+	const lines = createBlockLines<BlockBatchInput>({
+		store,
+		initial: initialState(1000, [{ from: 1002, to: 1004 }]),
+		finalizedHead: async () => ({ block: 1003, hash: hashOf(3) }),
+		readBlock: async () => {
+			reads += 1
+			return null
+		},
+		plan: async () => [],
+		send: async () => 'accepted',
+		pausedBy: () => null,
+		sleep: fastSleep,
+		log: (l) => logs.push(l),
+	})
+	lines.start()
+	await until(() => logs.some((l) => l.includes('CL_LINES_BOUNDARY')), 'boundary refusal logged')
+	await lines.stop()
+	assert.equal(reads, 0)
+})
+
+test('E11 an unreadable finalized head is retried with a 2 s start and a 15 s cap; no block is read before the head is known', async () => {
+	const delays: number[] = []
+	let headCalls = 0
+	let readsBeforeHead = -1
+	let reads = 0
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const lines = createBlockLines<BlockBatchInput>({
+		store,
+		initial: initialState(1000),
+		finalizedHead: async () => {
+			headCalls += 1
+			return headCalls <= 5 ? null : { block: 1001, hash: hashOf(1) }
+		},
+		readBlock: async (n) => {
+			if (readsBeforeHead < 0) readsBeforeHead = headCalls
+			reads += 1
+			return blockOf(n)
+		},
+		plan: async () => [],
+		send: async () => 'accepted',
+		pausedBy: () => null,
+		sleep: async (ms, signal) => {
+			if (delays.length < 5) delays.push(ms)
+			if (signal.aborted) return
+			await ONE_MS()
+		},
+		log: () => {},
+	})
+	lines.start()
+	await until(() => lines.view().catchupDone, 'catch-up done')
+	await lines.stop()
+	assert.deepEqual(delays, [2000, 4000, 8000, 15000, 15000])
+	assert.equal(readsBeforeHead, 6, 'a block was read before the head was known')
+	assert.ok(reads >= 1)
+})
+
+test('E12 stop while a read is in flight: both lines return, and no dependency is called after stop has resolved', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	let calls = 0
+	const lines = createBlockLines<BlockBatchInput>({
+		store,
+		initial: initialState(1000),
+		finalizedHead: async () => ({ block: 1002, hash: hashOf(2) }),
+		readBlock: async (_n, signal) => {
+			calls += 1
+			await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve()))
+			return null
+		},
+		plan: async () => {
+			calls += 1
+			return []
+		},
+		send: async () => {
+			calls += 1
+			return 'accepted'
+		},
+		pausedBy: () => null,
+		sleep: fastSleep,
+		log: () => {},
+	})
+	lines.start()
+	await until(() => calls >= 1, 'a read in flight')
+	await lines.stop()
+	const at = calls
+	await settleSteps(60)
+	assert.equal(calls, at, 'a dependency was called after stop resolved')
+})
+
+test('E13 the module source has no synchronous file call, no timer, no environment read, and does not import the reporter', () => {
+	const text = readFileSync(path.join(__dirname, 'clBlockLines.ts'), 'utf8')
+	assert.equal(text.split('Sync' + '(').length - 1, 0)
+	assert.equal(/setTimeout|setInterval|process\.env|validatorClRewardPayoutReporter/.test(text), false)
+})

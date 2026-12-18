@@ -99,7 +99,7 @@ test('P1 an empty block and a block without VDR rows give no batches', async () 
 
 // P2 row intake filters, checked against the admission input
 
-test('P2 row intake drops a zero amount, another address and an unusable index, and keeps the rest', async () => {
+test('P2 row intake drops a zero amount and another address, and keeps the rest', async () => {
 	const seen: BlockRow[][] = []
 	const deps = makeDeps({
 		judge: async (rows) => {
@@ -112,8 +112,6 @@ test('P2 row intake drops a zero amount, another address and an unusable index, 
 		withdrawals: [
 			wd(0, '0'),
 			wd(1, MILLI, { address: POOL }),
-			{ index: 'x', validatorIndex: 5, address: VDR, amount: MILLI },
-			{ index: -1, validatorIndex: 6, address: VDR, amount: MILLI },
 			wd(2, MILLI),
 			wd(3, '2000000'),
 		],
@@ -133,6 +131,27 @@ test('P2b a VDR row with an unusable validator index throws CL_BLOCK_ROW_INVALID
 })
 
 // P3 per-block 4 CNET cap
+
+test('P2c an unusable withdrawal index (negative, fractional, beyond the safe integer range) throws CL_BLOCK_ROW_INVALID before any read', async () => {
+	for (const bad of [-1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
+		let judgeCalls = 0
+		let beneficiaryCalls = 0
+		const deps = makeDeps({
+			judge: async (rows) => {
+				judgeCalls += 1
+				return settleAll(rows)
+			},
+			beneficiaries: async (ids) => {
+				beneficiaryCalls += 1
+				return beneAll(ids)
+			},
+		})
+		const block: BlockBatchInput = { number: BLOCK, withdrawals: [wd(0, MILLI), wd(bad, MILLI)] }
+		await assert.rejects(planBlockBatches(block, deps), (e: Error) => e.message.startsWith('CL_BLOCK_ROW_INVALID: '))
+		assert.equal(judgeCalls, 0)
+		assert.equal(beneficiaryCalls, 0)
+	}
+})
 
 test('P3 five 1 CNET rows: the first four are batched, the fifth is capped', async () => {
 	const block: BlockBatchInput = { number: BLOCK, withdrawals: [0, 1, 2, 3, 4].map((i) => wd(i, ONE_CNET)) }

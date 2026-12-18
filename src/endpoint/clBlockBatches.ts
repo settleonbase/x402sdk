@@ -118,7 +118,9 @@ export async function planBlockBatches(
 		const amountWei = amountWeiOf(w.amount)
 		if (amountWei === 0n) continue
 		const withdrawalIndex = usableIndex(w.index)
-		if (withdrawalIndex === null) continue
+		if (withdrawalIndex === null) {
+			throw new Error(`CL_BLOCK_ROW_INVALID: block=${blockNumber} withdrawal index is not usable`)
+		}
 		const validatorIndex = usableIndex(w.validatorIndex)
 		if (validatorIndex === null) throw new Error(`CL_BLOCK_ROW_INVALID: block=${blockNumber} withdrawalIndex=${withdrawalIndex}`)
 		if (amountWei < 0n) throw new Error(`CL_BLOCK_ROW_INVALID: block=${blockNumber} withdrawalIndex=${withdrawalIndex} negative amount`)

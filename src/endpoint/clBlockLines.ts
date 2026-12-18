@@ -1,0 +1,289 @@
+/**
+ * Two-line orchestration for the unified CL block loop.
+ *
+ * The catch-up line walks from the saved watermark B toward A-1, skipping paid follow ranges. The follow line walks from A
+ * onward over finalized blocks only. Each line is one single-block loop (clBlockLoop.ts). Both lines share one in-memory light
+ * state. An advance computes the next state from the shared state, replaces the shared state, and then waits until the light
+ * state store has written it. A failed write marks the state uncertain for the rest of the process: both lines then stop reading
+ * and sending. Nothing is retried after an uncertain write.
+ *
+ * Pure orchestration: every side effect is injected. The module reads no file and no environment variable, starts no timer of
+ * its own, keeps no module-level state, and does not import the reporter.
+ */
+import { runBlockLine, type BlockLinePause } from './clBlockLoop.js'
+import type { BlockBatch } from './clBlockBatches.js'
+import type { ClBlockRef, ClFollowRange } from './clIntervalModel.js'
+import type { ClLightState, LightStateStore } from './clLightState.js'
+
+export type BlockLinesDeps<TBlock> = {
+	store: LightStateStore
+	/** Already read from the light state file, or built from the legacy ledger. */
+	initial: ClLightState
+	/** The finalized head on this node. null means no finalized head can be read right now. */
+	finalizedHead: (signal: AbortSignal) => Promise<{ block: number; hash: string } | null>
+	readBlock: (blockNumber: number, signal: AbortSignal) => Promise<TBlock | null>
+	plan: (blockNumber: number, block: TBlock, signal: AbortSignal) => Promise<readonly BlockBatch[]>
+	send: (batch: BlockBatch, signal: AbortSignal) => Promise<'accepted' | 'not_accepted'>
+	/** External pause sources: business STOP, signer fault standby, process shutdown. */
+	pausedBy: () => BlockLinePause
+	sleep: (ms: number, signal: AbortSignal) => Promise<void>
+	log: (line: string) => void
+}
+
+export type BlockLines = {
+	start: () => void
+	stop: () => Promise<void>
+	/** Writes the current position once more and waits for it. Does nothing once the state is uncertain. */
+	flush: () => Promise<void>
+	/** The light-state write result is unknown (a refused regression included). Once true it never turns false. */
+	uncertain: () => boolean
+	view: () => { state: ClLightState; catchupDone: boolean }
+}
+
+export const BOUNDARY_RETRY_MIN_MS = 2_000
+export const BOUNDARY_RETRY_MAX_MS = 15_000
+
+const MESSAGE_MAX_CHARS = 120
+
+function errorText(e: unknown): string {
+	return (e instanceof Error ? e.message : String(e)).slice(0, MESSAGE_MAX_CHARS)
+}
+
+/** Merges B with the follow range that starts right after it, repeatedly. Ranges stay ascending and non-adjacent. */
+function normalize(state: ClLightState): ClLightState {
+	let paid: ClBlockRef = state.catchupPaidThrough
+	let i = 0
+	const ranges = state.followPaidRanges
+	while (i < ranges.length && ranges[i]!.from === paid.block + 1) {
+		const r = ranges[i]!
+		paid = r.toHash === undefined ? { block: r.to } : { block: r.to, hash: r.toHash }
+		i += 1
+	}
+	return { ...state, catchupPaidThrough: paid, followPaidRanges: ranges.slice(i) }
+}
+
+/** Adds one paid follow block to the ranges. The block must lie after every existing range. */
+function addFollowBlock(ranges: readonly ClFollowRange[], block: number): ClFollowRange[] {
+	const out = ranges.slice()
+	const last = out[out.length - 1]
+	if (last !== undefined && block <= last.to) throw new Error('CL_LINES_RANGE: follow block inside a paid range')
+	if (last !== undefined && last.to + 1 === block) {
+		out[out.length - 1] = { from: last.from, to: block }
+	} else {
+		out.push({ from: block, to: block })
+	}
+	return out
+}
+
+export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLines {
+	const ac = new AbortController()
+	let shared: ClLightState = deps.initial
+	let uncertainFlag = false
+	let stopping = false
+	let started = false
+	/** A: the start boundary of this run. */
+	let boundary: number | null = null
+	/** The highest finalized block known to this run. */
+	let knownHead = 0
+	let headRead: Promise<void> | null = null
+	/** The last block paid by the follow line in this run. */
+	let followCursor: number | null = null
+	let startTask: Promise<void> = Promise.resolve()
+	let lineTasks: Promise<unknown>[] = []
+	let lastPersist: Promise<void> = Promise.resolve()
+
+	const markUncertain = (e: unknown): void => {
+		uncertainFlag = true
+		deps.log(`[cl-lines] ALERT light state write uncertain: ${errorText(e)}`)
+	}
+
+	/** Writes the shared state. A rejected write marks the state uncertain and rejects. */
+	const persist = (): Promise<void> => {
+		if (uncertainFlag) {
+			const refused = Promise.reject(new Error('CL_LINES_UNCERTAIN: an earlier light state write is uncertain'))
+			lastPersist = refused.catch(() => undefined)
+			return refused
+		}
+		const p = deps.store.write(shared).then(
+			() => undefined,
+			(e: unknown) => {
+				markUncertain(e)
+				throw e
+			}
+		)
+		lastPersist = p.catch(() => undefined)
+		return p
+	}
+
+	const catchupDone = (): boolean => boundary !== null && shared.catchupPaidThrough.block >= boundary - 1
+
+	const catchupNext = (): number | null => {
+		if (boundary === null) return null
+		let n = shared.catchupPaidThrough.block + 1
+		for (;;) {
+			const cover = shared.followPaidRanges.find((r) => r.from <= n && n <= r.to)
+			if (cover === undefined) break
+			n = cover.to + 1
+		}
+		return n <= boundary - 1 ? n : null
+	}
+
+	const refreshHead = (): void => {
+		if (headRead !== null) return
+		const p: Promise<void> = Promise.resolve()
+			.then(() => deps.finalizedHead(ac.signal))
+			.then(
+				(h) => {
+					if (h !== null && h.block > knownHead) knownHead = h.block
+				},
+				(e: unknown) => {
+					deps.log(`[cl-lines] finalized head read failed: ${errorText(e)}`)
+				}
+			)
+			.finally(() => {
+				headRead = null
+			})
+		headRead = p
+	}
+
+	const followNext = (): number | null => {
+		if (boundary === null) return null
+		const n = followCursor === null ? boundary : followCursor + 1
+		if (n <= knownHead) return n
+		refreshHead()
+		return null
+	}
+
+	const paused = (): BlockLinePause => {
+		const external = deps.pausedBy()
+		if (external !== null) return external
+		if (uncertainFlag || stopping) return 'stop'
+		return null
+	}
+
+	const advanceCatchup = async (blockNumber: number): Promise<void> => {
+		shared = normalize({
+			...shared,
+			catchupPaidThrough: { block: blockNumber },
+			updatedAt: new Date().toISOString(),
+		})
+		await persist()
+	}
+
+	const advanceFollow = async (blockNumber: number): Promise<void> => {
+		shared = normalize({
+			...shared,
+			followPaidRanges: addFollowBlock(shared.followPaidRanges, blockNumber),
+			updatedAt: new Date().toISOString(),
+		})
+		await persist()
+		followCursor = blockNumber
+	}
+
+	const sleepSafe = async (ms: number): Promise<void> => {
+		try {
+			await deps.sleep(ms, ac.signal)
+		} catch {
+			// Aborted: the caller checks the signal.
+		}
+	}
+
+	const startLines = (): void => {
+		const plan = (n: number, block: TBlock) => deps.plan(n, block, ac.signal)
+		const common = {
+			paused,
+			readBlock: deps.readBlock,
+			batchesOf: plan,
+			sendBatch: deps.send,
+			sleep: deps.sleep,
+			log: deps.log,
+		}
+		lineTasks = [
+			runBlockLine<TBlock, BlockBatch>(
+				{
+					...common,
+					line: 'catchup',
+					nextBlock: catchupNext,
+					finished: catchupDone,
+					advance: advanceCatchup,
+				},
+				ac.signal
+			),
+			runBlockLine<TBlock, BlockBatch>(
+				{
+					...common,
+					line: 'follow',
+					nextBlock: followNext,
+					advance: advanceFollow,
+				},
+				ac.signal
+			),
+		]
+	}
+
+	const runStart = async (): Promise<void> => {
+		let delay = BOUNDARY_RETRY_MIN_MS
+		let head: { block: number; hash: string } | null = null
+		for (;;) {
+			if (ac.signal.aborted) return
+			try {
+				head = await deps.finalizedHead(ac.signal)
+			} catch (e) {
+				deps.log(`[cl-lines] finalized head read failed: ${errorText(e)}`)
+				head = null
+			}
+			if (ac.signal.aborted) return
+			if (head !== null) break
+			await sleepSafe(delay)
+			delay = Math.min(delay * 2, BOUNDARY_RETRY_MAX_MS)
+		}
+		const B = shared.catchupPaidThrough.block
+		const maxEnd = shared.followPaidRanges.reduce((m, r) => Math.max(m, r.to), -1)
+		if (head.block <= B || head.block <= maxEnd) {
+			deps.log(`[cl-lines] ALERT CL_LINES_BOUNDARY: A=${head.block} B=${B} maxPaidEnd=${maxEnd}; lines not started`)
+			return
+		}
+		boundary = head.block
+		knownHead = head.block
+		shared = {
+			...shared,
+			startBoundary: { block: head.block, hash: head.hash },
+			updatedAt: new Date().toISOString(),
+		}
+		try {
+			await persist()
+		} catch {
+			return
+		}
+		if (ac.signal.aborted) return
+		startLines()
+	}
+
+	return {
+		start: () => {
+			if (started || stopping) return
+			started = true
+			startTask = runStart().catch((e: unknown) => {
+				deps.log(`[cl-lines] start failed: ${errorText(e)}`)
+			})
+		},
+		stop: async () => {
+			stopping = true
+			ac.abort()
+			await startTask
+			await Promise.allSettled(lineTasks)
+			if (headRead !== null) await headRead
+			await lastPersist
+		},
+		flush: async () => {
+			if (uncertainFlag) return
+			try {
+				await persist()
+			} catch {
+				// Marked uncertain by persist(). No retry.
+			}
+		},
+		uncertain: () => uncertainFlag,
+		view: () => ({ state: shared, catchupDone: catchupDone() }),
+	}
+}
