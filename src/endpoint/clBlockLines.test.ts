@@ -402,7 +402,8 @@ test('E7 a failed light state write marks the state uncertain: no further reads 
 		},
 	})
 	lines.start()
-	await until(() => lines.uncertain(), 'uncertain')
+	await until(() => logs.some((l) => l.startsWith('[cl-lines] ALERT light state write uncertain: ')), 'ALERT line')
+	await until(() => lines.uncertain(), 'uncertain flag')
 	const readsAt = reads.length
 	const sendsAt = sends
 	await settleSteps(60)
