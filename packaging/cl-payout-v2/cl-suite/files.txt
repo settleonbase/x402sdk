@@ -51,3 +51,4 @@ src/endpoint/clSignerStandbyGate.test.ts
 src/endpoint/clFourStateGate.test.ts
 src/endpoint/genesisSeatTestChannel.test.ts
 src/endpoint/clProjectPubkeys.test.ts
+src/endpoint/clSignerProofObservation.test.ts
