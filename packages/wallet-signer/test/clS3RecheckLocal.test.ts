@@ -148,8 +148,8 @@ test('negative: cancelled without a recorded fee stays held (needs a chain read)
 		await tick(ctx, 1)
 		assert.equal(holds(ctx.gate), 1)
 		assert.deepEqual(ctx.saves, [])
-		assert.ok(ctx.providerCalls.every((m) => ALLOWED_PROVIDER_METHODS.has(m)), 'only the original handoff reads')
-		assert.equal(ctx.internals.s3HoldCounts.get('hold_rpc_error'), 1)
+		assert.deepEqual(ctx.providerCalls, [])
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_needs_chain_read'), 1)
 	} finally { ctx.cleanup() }
 })
 
@@ -319,25 +319,6 @@ test('PA3 positive: reverted awaiting handoff is released through the original r
 	} finally { ctx.cleanup() }
 })
 
-test('PA3 positive: cancelled without a fee reads its fee receipt, records the fee, then releases', async () => {
-	const ctx = await build({ status: 'cancelled', clHandoffComplete: false, withCancel: true })
-	try {
-		const hashCancelLocal = hashCancel
-		serve(ctx, {
-			receipt: (hash) => {
-				assert.equal(hash, hashCancelLocal)
-				return { status: 1, hash: hashCancel, from, to: from, blockNumber: 20, blockHash: '0x' + 'c2'.repeat(32), gasUsed: 21000n, gasPrice: 1000n, logs: [] }
-			},
-			block: (arg) => (arg === 'finalized' ? { number: 25, hash: '0x' + 'f5'.repeat(32) } : { number: 20, hash: '0x' + 'c2'.repeat(32) }),
-		})
-		await tick(ctx, 1)
-		assert.equal(holds(ctx.gate), 0)
-		assert.ok(ctx.internals.records.get('rec-1').feeWei !== undefined)
-		assert.ok(ctx.handoffCalls.includes('parentRetryable'))
-		assert.ok(ctx.providerCalls.every((m) => ALLOWED_PROVIDER_METHODS.has(m)))
-	} finally { ctx.cleanup() }
-})
-
 test('PA3 negative: receipt absent holds with its own reason and writes nothing', async () => {
 	const ctx = await build({ status: 'mined', clHandoffComplete: false, mined: true })
 	try {
@@ -418,5 +399,19 @@ test('PA3: a read failure on a still-held entry changes no record field', async 
 		assert.equal(holds(ctx.gate), 1)
 		assert.equal(JSON.stringify(ctx.internals.records.get('rec-1')), before)
 		assert.equal(ctx.internals.s3HoldCounts.get('hold_rpc_error'), 1)
+	} finally { ctx.cleanup() }
+})
+
+test('PA3 amendment 1: cancelled without a recorded fee stays held after a tick, with no provider call and an unchanged record', async () => {
+	const ctx = await build({ status: 'cancelled', clHandoffComplete: false, withCancel: true })
+	try {
+		const before = JSON.stringify(ctx.internals.records.get('rec-1'))
+		await tick(ctx, 1)
+		await tick(ctx, 60_001)
+		assert.equal(holds(ctx.gate), 1)
+		assert.equal(ctx.internals.s3HoldCounts.get('hold_needs_chain_read'), 2)
+		assert.deepEqual(ctx.providerCalls, [])
+		assert.deepEqual(ctx.saves, [])
+		assert.equal(JSON.stringify(ctx.internals.records.get('rec-1')), before)
 	} finally { ctx.cleanup() }
 })
