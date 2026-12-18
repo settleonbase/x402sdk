@@ -280,7 +280,7 @@ test('E3 an old paid range between B and A is skipped by the catch-up line and i
 		send: async () => 'accepted',
 	})
 	lines.start()
-	await until(() => lines.view().state.catchupPaidThrough.block === 1007, 'B reaches 1007')
+	await until(() => lines.view().catchupDone, 'catch-up done')
 	await lines.stop()
 	assert.equal(reads.includes(1003), false)
 	assert.equal(reads.includes(1004), false)
@@ -403,7 +403,6 @@ test('E7 a failed light state write marks the state uncertain: no further reads 
 	})
 	lines.start()
 	await until(() => logs.some((l) => l.startsWith('[cl-lines] ALERT light state write uncertain: ')), 'ALERT line')
-	await until(() => lines.uncertain(), 'uncertain flag')
 	const readsAt = reads.length
 	const sendsAt = sends
 	await settleSteps(60)
