@@ -524,6 +524,7 @@ import {
 	proofReadEvents,
 	readinessEvents,
 	readinessReadOf,
+	retainedProofFailureEvents,
 	settlementReplyOf,
 	trustedNoPaymentRecord,
 } from './clSignerReplyMap'
@@ -1199,6 +1200,7 @@ async function offerWithdrawThroughPool(record: WithdrawIntentRecord, context?: 
 	withdrawWaiters.push({ record, context, resolve: resolveOutcome })
 	// A pump already running on the pool takes this waiter in its next round; otherwise this call runs the pump. Waiters the pump does not grant are answered 'waiting' when it ends.
 	settlementRerunRequested = true
+	noteDiag('settle.src.offer_pump')
 	await pumpSettlementPool(() => signerFaultPauseNow(), context)
 	return outcome
 }
@@ -4302,14 +4304,32 @@ function stillPreparedForDispatch(state: DualCursorState, expected: SettleIntent
 		live.note === expected.note && live.updatedAt === expected.updatedAt
 }
 
-async function readAutonomousPayment(config: VdrSignerConfig, intent: SettleIntent): Promise<ClPaymentProof> {
+/** A retained intent's proof read that failed with no signer answer is read again once a minute; it does not trigger standby on its own. */
+const PROOF_REREAD_MS = 60_000
+const proofRereadAt = new Map<string, number>()
+
+/** Decision counts of the standby and settlement paths, written as one summary line a minute (counts and point names only). */
+const diagTally = new Map<string, number>()
+let diagTallyLogAt = 0
+
+function noteDiag(point: string): void {
+	diagTally.set(point, (diagTally.get(point) ?? 0) + 1)
+	const now = Date.now()
+	if (now - diagTallyLogAt < 60_000) return
+	diagTallyLogAt = now
+	const parts = [...diagTally].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([name, count]) => `${name}=${count}`)
+	diagTally.clear()
+	logger(Colors.cyan(`[validatorClRewardPayout] decision counts since last line ${parts.join(' ')}`))
+}
+
+async function readAutonomousPayment(config: VdrSignerConfig, intent: SettleIntent, retained = false): Promise<ClPaymentProof> {
 	const identity = { paymentKey: intent.idempotencyKey, requestFingerprint: intent.requestFingerprint }
 	const target: Target = { lane: 'settlement', key: intent.idempotencyKey }
 	let proof: ClPaymentProof
 	try {
 		proof = await readClPaymentProof(config.socketPath, identity, intent.eventKeys)
 	} catch (error) {
-		await reportSignerFact(...proofFailureEvents(target, error))
+		await reportSignerFact(...(retained ? retainedProofFailureEvents(target, error) : proofFailureEvents(target, error)))
 		throw error
 	}
 	await reportSignerFact(...proofReadEvents(target, proof))
@@ -4735,6 +4755,7 @@ async function submitPayoutBatchOnchain(
 	if (persisted === 'conflict') return 'state_conflict'
 	if (persisted === 'uncertain') return 'state_write_uncertain'
 	if (!isCurrent()) return 'state_conflict'
+	noteDiag('settle.src.flush_plan')
 	return dispatchAutonomousPayment(config, intent, payment, previouslyObserved, ticket, isCurrent)
 }
 
@@ -4879,14 +4900,25 @@ async function recoverAutonomousPayment(intent: SettleIntent): Promise<'settled'
 	const key = settlementKeyOf(intent)
 	clPool.trackOutstanding(key, Date.now())
 	settlementBoundKeys.set(intent.idempotencyKey, key)
+	const rereadAt = proofRereadAt.get(intent.idempotencyKey)
+	if (rereadAt !== undefined && Date.now() < rereadAt) return 'pending'
 	let proof: ClPaymentProof
 	try {
-		proof = await readAutonomousPayment(config, intent)
+		proof = await readAutonomousPayment(config, intent, true)
 	} catch (error) {
 		noteIntentWaiting(intent, signerFaultCategory(error))
-		logger(Colors.yellow(`[validatorClRewardPayout] signer proof read unavailable class=${paymentProofFailureCategory(error)}; payment rows remain open`))
+		if (error instanceof ClSignerReplyError || error instanceof ClPaymentProofStructureError) {
+			noteDiag('proof_read.signer_answer')
+			logger(Colors.yellow(`[validatorClRewardPayout] signer proof read unavailable class=${paymentProofFailureCategory(error)}; payment rows remain open`))
+		} else {
+			// No signer answer: observation only, no standby. The intent is read again after PROOF_REREAD_MS, its rows stay open.
+			noteDiag('proof_read.observed')
+			proofRereadAt.set(intent.idempotencyKey, Date.now() + PROOF_REREAD_MS)
+		}
 		return 'pending'
 	}
+	proofRereadAt.delete(intent.idempotencyKey)
+	noteDiag('settle.src.recover_read')
 	// A recovered intent retains its key even when the signer has no record. Do not schedule another POST.
 	const plan = settlementRecoveryPlan(proof, {
 		eventKeys: intent.eventKeys,
@@ -5145,11 +5177,15 @@ async function flushPendingBatches(
 	const isCurrent = () => context.isCurrent() && !context.signal?.aborted
 	// The judgement passes below read the direct snapshot (prefetched per pass). A key the read does not hold is retry, never paid.
 	if (!paymentLaneOpen(peekLatestState())) {
+		noteDiag('flush.early_return.stop')
 		await judgeWhileStopped(readContract)
 		return
 	}
 	// A signer fault standby pauses the pass: no batch is assembled and nothing is offered. The STOP branch above keeps its own bookkeeping.
-	if (signerFaultPauseNow()) return
+	if (signerFaultPauseNow()) {
+		noteDiag('flush.early_return.standby')
+		return
+	}
 	advanceJudgingPass()
 	await reclassifyIgnoredAboveWatermark(readContract)
 	if (!isCurrent()) return
@@ -5822,6 +5858,7 @@ async function scanLineStep(
 	})
 	if (!signerFault) signerStandbyEntryWritten = false
 	if (pause === 'signer_fault_standby') {
+		noteDiag('standby.scan_pass')
 		try {
 			await writePositionsOnSignerStandbyEntry()
 		} catch (e) {

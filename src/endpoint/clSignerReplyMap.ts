@@ -125,6 +125,17 @@ export function proofFailureEvents(target: Target, error: unknown): SignerEvent[
 	return statusReadEvents(target, { category })
 }
 
+/**
+ * The events of one failed read of a retained settlement intent (an intent already sent, read again for its outcome). A read that fails
+ * with no signer answer (a timeout, a socket error, a malformed reply: a plain error, not a signer reply) is observation only: it raises no
+ * standby obligation and the caller retries it on its own minute. A structural proof failure, or the signer's own answer, keeps the class
+ * proofFailureEvents gives it, so a real signer fault still stands the line by.
+ */
+export function retainedProofFailureEvents(target: Target, error: unknown): SignerEvent[] {
+	if (error instanceof ClPaymentProofStructureError || error instanceof ClSignerReplyError) return proofFailureEvents(target, error)
+	return []
+}
+
 /** The class, the code and the data reason of one failed settlement post. A signer answer keeps its class; any other failure counts, with no code. */
 export function settlementReplyOf(error: unknown): OfferReply {
 	if (error instanceof ClSignerReplyError) return { category: error.category, code: error.code, reason: error.reason }
