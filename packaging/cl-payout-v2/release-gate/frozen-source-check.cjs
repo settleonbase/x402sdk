@@ -9,7 +9,7 @@
 //   0  release-gate pins (GATE.expected.sha256) match the export
 //   1  QA configuration coverage: marker structure; known hooks and generic QA patterns outside markers
 //   2  dependency graph of the shipped copy: gate checks 2, 3 and 5 run on the copy (gate check 5 also scans the packaged graph's files
-//      outside the 37 closure), then a physical rescan of the closure and of the same outside files
+//      outside the 44 closure), then a physical rescan of the closure and of the same outside files
 //   3  formal build and service switches: build.sh, the systemd unit template, STARTUP.txt
 //   4  negative controls: each planted defect must be caught
 //   5  internal labels: batch, review, ticket and session numbers in the closure source, its suite tests, the static files,
@@ -155,7 +155,7 @@ function productMarkerLineCount(dir) {
 const ENTRY_ROOTS = ['endpoint/validatorClRewardEmbeddedStart.ts', 'endpoint/validatorDepositRedeemListenerDaemon.ts']
 // Two module graphs, read from a copy of the shipped source, with the toolchain's typescript and the same compiler options.
 // The packaged graph has the tsconfig files that build.sh compiles (build.sh:150-159) as roots. The ENTRY_ROOTS graph has ENTRY_ROOTS as roots.
-// Checks 1, 2 and gate check 5 scan the packaged graph's files outside the 37 closure, plus ENTRY_ROOTS. Test-module imports are rejected
+// Checks 1, 2 and gate check 5 scan the packaged graph's files outside the 44 closure, plus ENTRY_ROOTS. Test-module imports are rejected
 // across the closure and both graphs. Without --toolchain, or without typescript in it, no graph is computed and check 2 fails.
 // tsc reads import statements; require() literals are read by regex (requireTargets).
 function moduleGraph(tcDir) {
@@ -266,7 +266,7 @@ const GRAPH = moduleGraph(toolchainDir)
 {
 	const c1 = []
 	if (LIST.markers.begin !== '// @qa-begin' || LIST.markers.end !== '// @qa-end') c1.push('marker pair in exclusion-list.json differs from the registered literals')
-	if (LIST.closure.length !== 37 || new Set(LIST.closure).size !== 37) c1.push(`closure must hold 37 distinct files, has ${LIST.closure.length}`)
+	if (LIST.closure.length !== 44 || new Set(LIST.closure).size !== 44) c1.push(`closure must hold 44 distinct files, has ${LIST.closure.length}`)
 	let spans = 0
 	let hooksInside = 0
 	let hooksOutside = 0
@@ -311,9 +311,9 @@ const c2 = []
 c2.push(...GRAPH.problems)
 // Both graphs are printed in full. The ENTRY_ROOTS graph must hold both entry roots.
 const missingRoots = ENTRY_ROOTS.filter((rel) => !GRAPH.entryFiles.includes(rel))
-say(`[frozen-source-check] module graph packaged entry (${GRAPH.packagedFiles.length} src file(s), outside the 37 closure ${GRAPH.external.length}): ${GRAPH.packagedFiles.join(', ') || 'none'}`)
+say(`[frozen-source-check] module graph packaged entry (${GRAPH.packagedFiles.length} src file(s), outside the 44 closure ${GRAPH.external.length}): ${GRAPH.packagedFiles.join(', ') || 'none'}`)
 say(`[frozen-source-check] module graph ENTRY_ROOTS (${GRAPH.entryFiles.length} src file(s)); entry roots in graph ${ENTRY_ROOTS.length - missingRoots.length} of ${ENTRY_ROOTS.length}, missing ${missingRoots.join(', ') || 'none'}: ${GRAPH.entryFiles.join(', ') || 'none'}`)
-say(`[frozen-source-check] module graph outside the 37 closure, scanned by checks 1, 2 and 5 with ENTRY_ROOTS (${GRAPH.external.length}): ${GRAPH.external.join(', ') || 'none'}`)
+say(`[frozen-source-check] module graph outside the 44 closure, scanned by checks 1, 2 and 5 with ENTRY_ROOTS (${GRAPH.external.length}): ${GRAPH.external.join(', ') || 'none'}`)
 
 // Gate check 5 also scans the packaged graph's files outside the closure, read as they ship. The ENTRY_ROOTS graph is not passed to it.
 // external-files.json records both graphs. gate-external.json is the list that gate check 5 reads.
@@ -402,7 +402,7 @@ c2.push(...testImports)
 // Registered base of test-named imports outside the packaged graph. No new one may be added (no exemption, no file name written here).
 const OUTSIDE_TEST_NAMED_BASE = 1
 if (testNamedInfo.length > OUTSIDE_TEST_NAMED_BASE) c2.push(`test-named imports outside the packaged graph: ${testNamedInfo.length}, registered base ${OUTSIDE_TEST_NAMED_BASE}`)
-record(2, c2.length === 0, `dependency graph of the shipped copy: gate ${gateLine(1)}; gate ${gateLine(2)}; gate ${gateLine(3)}; gate ${gateLine(4)}; gate ${gateLine(5)}; gate exit ${gate.status}; physical rescan: identifier hits ${identifiersLeft} (ALLOW_FRESH_STATE ${allowLeft}), unwaived generic hits ${w2.unwaived.length} (waived ${w2.waived}), marker lines ${markerLeft}; test-module imports ${testImports.length} hit(s); module graph packaged ${GRAPH.packagedFiles.length}, outside the 37 closure ${GRAPH.external.length}, scanned ${GRAPH.scanList.length}, ENTRY_ROOTS graph ${GRAPH.entryFiles.length}, test-scan ${GRAPH.testScan.length}, require() roots added ${GRAPH.requireRoots.length}`, c2)
+record(2, c2.length === 0, `dependency graph of the shipped copy: gate ${gateLine(1)}; gate ${gateLine(2)}; gate ${gateLine(3)}; gate ${gateLine(4)}; gate ${gateLine(5)}; gate exit ${gate.status}; physical rescan: identifier hits ${identifiersLeft} (ALLOW_FRESH_STATE ${allowLeft}), unwaived generic hits ${w2.unwaived.length} (waived ${w2.waived}), marker lines ${markerLeft}; test-module imports ${testImports.length} hit(s); module graph packaged ${GRAPH.packagedFiles.length}, outside the 44 closure ${GRAPH.external.length}, scanned ${GRAPH.scanList.length}, ENTRY_ROOTS graph ${GRAPH.entryFiles.length}, test-scan ${GRAPH.testScan.length}, require() roots added ${GRAPH.requireRoots.length}`, c2)
 
 // Check 3: formal build and service switches.
 const ASSIGN = /(?<![A-Za-z0-9_])([A-Z][A-Z0-9_]*)[ \t]*=[ \t]*(?=\S)/g

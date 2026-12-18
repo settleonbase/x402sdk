@@ -2,7 +2,7 @@
 'use strict'
 // Release gate for the production closure. build.sh runs it on the shipped source before compiling. The source is never rewritten at build time.
 // Usage: node gate.cjs <production-src root> [--external <JSON array of extra files, relative to the root>]
-// Checks 1-4 over the 37 closure files (CLS8c: 39 less the five CLS5-deleted modules, plus the three CLS-SIMPLE modules that were added): zero QA markers, zero excluded identifiers, production anchors, and the reporter export surface
+// Checks 1-4 over the 44 closure files: zero QA markers, zero excluded identifiers, production anchors, and the reporter export surface
 // (surfaces and deferredExports, checked in both directions). Check 5: generic QA scan over the shipped text, with reviewed waivers.
 // Then negative controls NC1-NC6, each planted in memory and each required to be caught.
 const fs = require('node:fs')
@@ -70,7 +70,7 @@ function exportProblems(rel, text) {
 
 // Check 1: zero QA markers in the shipped closure (raw scan).
 const closure = LIST.closure
-if (closure.length !== 37 || new Set(closure).size !== 37) failures.push(`closure list must hold 37 distinct files, has ${closure.length}`)
+if (closure.length !== 44 || new Set(closure).size !== 44) failures.push(`closure list must hold 44 distinct files, has ${closure.length}`)
 const texts = new Map()
 const check1 = []
 let totalSpans = 0
