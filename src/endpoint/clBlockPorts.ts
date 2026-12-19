@@ -563,7 +563,7 @@ export function setProjectPubkeyHashesCache(value: Set<string> | null): void {
 	projectPubkeyHashesCache = value
 }
 
-// ---------- send ports: the body of the line sender, with its main-thread capabilities injected ----------
+// ---------- send ports: the body of the line sender, with its main-thread capabilities passed in ----------
 
 /** The signer key a send is about: a settlement payment key or a withdraw business key. */
 export type LineTarget = { lane: 'settlement' | 'withdraw'; key: string }

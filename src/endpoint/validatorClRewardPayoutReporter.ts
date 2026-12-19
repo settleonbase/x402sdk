@@ -263,7 +263,6 @@ import { withdrawalEventKeyFor } from './clRewardBill'
 import { requireClaimRpcUrlEnv, CLAIM_RPC_FALLBACK_ENV, parseClaimRpcFallbackUrls, resolveClaimRpcEndpointConfig, claimRpcSource, classifyClaimRpcFailure, bootstrapClaimRpcEndpoints, claimRpcFallbacksConfigured, resolveClaimRpcHttpTimeoutMs, judgeRowNow, loadProjectPubkeyHashes, projectPubkeyHashSet, makeReadContract, createClaimRpcProvider, requireClaimChain, fetchBlockWithWithdrawals, prefetchJudgements, clLinesSleep } from './clBlockPorts'
 import type { ClaimRpcEndpoint, RpcBlock } from './clBlockPorts'
 import { planLineBlock, setClaimRpcActiveEndpoints, setClaimRpcSourceLabel, claimRpcSourceLabelNow, setProjectPubkeyHashesCache } from './clBlockPorts'
-export * from './clBlockPorts'
 
 
 

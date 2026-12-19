@@ -55,20 +55,52 @@
     "endpoint/validatorClRewardPayoutReporter.ts": [
       "startValidatorClRewardPayoutReporter",
       "stopValidatorClRewardPayoutReporter"
+    ],
+    "endpoint/clBlockPorts.ts": [
+      "requireClaimRpcUrlEnv",
+      "CLAIM_RPC_FALLBACK_ENV",
+      "ClaimRpcEndpointTag",
+      "ClaimRpcEndpoint",
+      "ClaimRpcTrackedEndpoint",
+      "ClaimRpcProbeOutcome",
+      "ClaimRpcFallbackRefusalCategory",
+      "claimRpcFallbackRefusalMessage",
+      "parseClaimRpcFallbackUrls",
+      "resolveClaimRpcEndpointConfig",
+      "formatClaimRpcSourceLabel",
+      "claimRpcSource",
+      "classifyClaimRpcFailure",
+      "sendJsonRpcWithClaimFallback",
+      "bootstrapClaimRpcEndpoints",
+      "claimRpcFallbacksConfigured",
+      "resolveClaimRpcHttpTimeoutMs",
+      "judgeRowNow",
+      "loadProjectPubkeyHashes",
+      "projectPubkeyHashSet",
+      "makeReadContract",
+      "createClaimRpcProvider",
+      "requireClaimChain",
+      "RpcBlock",
+      "fetchBlockWithWithdrawals",
+      "prefetchJudgements",
+      "clLinesSleep",
+      "LinePlanDeps",
+      "planLineBlock",
+      "setClaimRpcActiveEndpoints",
+      "setClaimRpcSourceLabel",
+      "claimRpcSourceLabelNow",
+      "setProjectPubkeyHashesCache",
+      "LineTarget",
+      "OfferDone",
+      "LineSendHost",
+      "leaveRefused",
+      "createLineSendDeps"
     ]
   },
   "deferredExports": {
     "endpoint/validatorClRewardPayoutReporter.ts": {
       "runtime": [
-        "claimRpcFallbackRefusalMessage",
-        "parseClaimRpcFallbackUrls",
-        "resolveClaimRpcEndpointConfig",
-        "formatClaimRpcSourceLabel",
-        "claimRpcSource",
-        "sendJsonRpcWithClaimFallback",
-        "bootstrapClaimRpcEndpoints",
         "countPayQueue",
-        "createClaimRpcProvider",
         "resolveBootId",
         "fdinfoShowsLock",
         "computeAllowlistPackHash",
@@ -88,11 +120,6 @@
         "startupStopState"
       ],
       "types": [
-        "ClaimRpcEndpointTag",
-        "ClaimRpcEndpoint",
-        "ClaimRpcTrackedEndpoint",
-        "ClaimRpcProbeOutcome",
-        "ClaimRpcFallbackRefusalCategory",
         "ScanDiscardReason"
       ]
     }
@@ -266,22 +293,70 @@
   },
   "switchRegistryPattern": "TEST|FRESH|ALLOW|FAKE|MOCK|STUB|HARNESS",
   "internalLabelPatterns": [
-    { "id": "review-round", "regex": "\\br[0-9]+\\.[0-9]+\\b" },
-    { "id": "ruling", "regex": "\\bR-[A-Z][A-Za-z0-9]*[0-9]" },
-    { "id": "task-number", "regex": "\\bJ[0-9]{3,}\\b" },
-    { "id": "batch", "regex": "(^|[^A-Za-z0-9])[Bb][0-9]+[a-zA-Z][0-9a-zA-Z]*" },
-    { "id": "review-rv", "regex": "\\bRV[0-9]+\\b" },
-    { "id": "finding", "regex": "\\bS[0-9]+-[0-9]+\\b" },
-    { "id": "sig-dsp", "regex": "\\b(SIG|DSP)[0-9]+\\b" },
-    { "id": "gate-batch", "regex": "\\bG[0-9]+\\b" },
-    { "id": "decision", "regex": "\\bD[0-9]\\b" },
-    { "id": "matrix-label", "regex": "(^|[^A-Za-z0-9_])T[0-9]+[ :)]" },
-    { "id": "milestone-ref", "regex": "\\(M[0-9]+[,:)]" },
-    { "id": "ticket", "regex": "\\bCL-?[0-9]+[A-Za-z]*\\b" },
-    { "id": "session", "regex": "\\blocal_[0-9a-f]{8}\\b" },
-    { "id": "brief", "regex": "\\b(IMPL|BRIEF)-[A-Za-z0-9]" },
-    { "id": "k-label", "regex": "\\bK-[0-9]+\\b" },
-    { "id": "review-milestone", "regex": "\\breview M[0-9]+\\b" }
+    {
+      "id": "review-round",
+      "regex": "\\br[0-9]+\\.[0-9]+\\b"
+    },
+    {
+      "id": "ruling",
+      "regex": "\\bR-[A-Z][A-Za-z0-9]*[0-9]"
+    },
+    {
+      "id": "task-number",
+      "regex": "\\bJ[0-9]{3,}\\b"
+    },
+    {
+      "id": "batch",
+      "regex": "(^|[^A-Za-z0-9])[Bb][0-9]+[a-zA-Z][0-9a-zA-Z]*"
+    },
+    {
+      "id": "review-rv",
+      "regex": "\\bRV[0-9]+\\b"
+    },
+    {
+      "id": "finding",
+      "regex": "\\bS[0-9]+-[0-9]+\\b"
+    },
+    {
+      "id": "sig-dsp",
+      "regex": "\\b(SIG|DSP)[0-9]+\\b"
+    },
+    {
+      "id": "gate-batch",
+      "regex": "\\bG[0-9]+\\b"
+    },
+    {
+      "id": "decision",
+      "regex": "\\bD[0-9]\\b"
+    },
+    {
+      "id": "matrix-label",
+      "regex": "(^|[^A-Za-z0-9_])T[0-9]+[ :)]"
+    },
+    {
+      "id": "milestone-ref",
+      "regex": "\\(M[0-9]+[,:)]"
+    },
+    {
+      "id": "ticket",
+      "regex": "\\bCL-?[0-9]+[A-Za-z]*\\b"
+    },
+    {
+      "id": "session",
+      "regex": "\\blocal_[0-9a-f]{8}\\b"
+    },
+    {
+      "id": "brief",
+      "regex": "\\b(IMPL|BRIEF)-[A-Za-z0-9]"
+    },
+    {
+      "id": "k-label",
+      "regex": "\\bK-[0-9]+\\b"
+    },
+    {
+      "id": "review-milestone",
+      "regex": "\\breview M[0-9]+\\b"
+    }
   ],
   "internalLabelExemptions": [
     {
