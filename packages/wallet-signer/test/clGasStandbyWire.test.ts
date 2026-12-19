@@ -452,6 +452,11 @@ const SVC_RECEIPT_BLOCK = 16
 const SVC_LOW_HEX = '0x989680' // 0.01 Gwei, under the 0.03 Gwei CL cap
 const SVC_HIGH_HEX = '0x' + HIGH.toString(16) // 0.05 Gwei, over the cap
 const SVC_BATCH = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
+// Each wallet's admin and redeemAdmin role reads must be canonical booleans before a withdrawal is dispatched; a qualified wallet answers true.
+const SVC_ROLE = new Interface(['function admins(address) view returns (bool)', 'function redeemAdmins(address) view returns (bool)'])
+const SVC_ROLE_SELECTORS = [SVC_ROLE.getFunction('admins')!.selector, SVC_ROLE.getFunction('redeemAdmins')!.selector]
+// Wallet facts are read by the replenisher's 60 s hydration pass. The test runs that same pass now instead of waiting for the tick.
+const svcHydrateWalletFacts = (pool: unknown) => (pool as { rehydratePendingFacts(): Promise<void> }).rehydratePendingFacts()
 const SVC_AUTH = {} as VerifiedClRequest
 const SVC_RULE = {
 	to: SVC_CONTRACT,
@@ -516,8 +521,10 @@ function svcAnswer(method: string, params: unknown[], chain: SvcChain): unknown 
 			return '0x3635c9adc5dea00000'
 		case 'eth_getTransactionCount':
 			return '0x0'
-		case 'eth_call':
-			return '0x'
+		case 'eth_call': {
+			const data = String((params[0] as { data?: string } | undefined)?.data ?? '').toLowerCase()
+			return SVC_ROLE_SELECTORS.some((selector) => data.startsWith(selector)) ? '0x' + '0'.repeat(63) + '1' : '0x'
+		}
 		case 'eth_estimateGas':
 			return '0x7a120'
 		case 'eth_sendRawTransaction':
@@ -709,6 +716,7 @@ test('[协议50] 服务层：签前复核判 hold 时，提现不记 O1 失败�
 	}
 	const request = svcRequest([svcRowAt(1), svcRowAt(2)])
 	await svc.acceptClPayment(SVC_CLIENT, request as never, SVC_AUTH, {} as ScopeWork)
+	await svcHydrateWalletFacts(internals.clPool)
 	await svcWaitUntil(() => holds === 1, 5000)
 	await svcSleep(400)
 	assert.equal(holds, 1, 'the sign-time re-judgement held the request once')

@@ -38,6 +38,11 @@ const PASSWORD = 'service-line-password-123'
 const cnet = 10n ** 18n
 const batch = new Interface(['function withdrawNativeBatch(address[] recipients,uint256[] amounts)'])
 const settlement = new Interface(['function settleNodeRewardsGuarded(uint256[],uint256[],bytes32[],address[])'])
+// Each wallet's admin and redeemAdmin role reads must be canonical booleans before a withdrawal is dispatched; a qualified wallet answers true.
+const roles = new Interface(['function admins(address) view returns (bool)', 'function redeemAdmins(address) view returns (bool)'])
+const ROLE_SELECTORS = [roles.getFunction('admins')!.selector, roles.getFunction('redeemAdmins')!.selector]
+// Wallet facts (redeem role, balance) are read by the replenisher's 60 s hydration pass. The test runs that same pass now instead of waiting for the tick.
+const hydrateWalletFacts = (pool: unknown) => (pool as { rehydratePendingFacts(): Promise<void> }).rehydratePendingFacts()
 const AUTH = {} as VerifiedClRequest
 const WORK = {} as ScopeWork
 // Every settlement case passes the work through, as the acceptance path expects a scope that runs each effect at once.
@@ -207,8 +212,10 @@ function answer(method: string, params: unknown[]): unknown {
 			return '0x3635c9adc5dea00000'
 		case 'eth_getTransactionCount':
 			return '0x0'
-		case 'eth_call':
-			return '0x'
+		case 'eth_call': {
+			const data = String((params[0] as { data?: string } | undefined)?.data ?? '').toLowerCase()
+			return ROLE_SELECTORS.some((selector) => data.startsWith(selector)) ? '0x' + '0'.repeat(63) + '1' : '0x'
+		}
 		case 'eth_estimateGas':
 			return '0x7a120'
 		case 'eth_sendRawTransaction':
@@ -466,9 +473,10 @@ test('withdraw intake: with the payment line held a new batch is refused as line
 })
 
 test('withdraw intake: with the payment line open the same batch is accepted and handed over once', linuxOnly, async (t) => {
-	const { svc, sends } = await stopFixture(t, { rules: [batchRule], cluster: true })
+	const { svc, sends, internals } = await stopFixture(t, { rules: [batchRule], cluster: true })
 	const result = await svc.acceptClPayment(CLIENT, requestFor([rowAt(3), rowAt(4)]) as never, AUTH, WORK)
 	assert.equal((result as { status?: string }).status, 'ACCEPTED', 'the open line accepts the batch')
+	await hydrateWalletFacts(internals.clPool)
 	await waitUntil(() => sends.length >= 1, 5000)
 	await sleep(200)
 	assert.equal(sends.length, 1, 'one hand-off to the transaction manager')

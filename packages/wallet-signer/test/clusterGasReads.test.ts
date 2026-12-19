@@ -268,22 +268,54 @@ test('service: unlock reads each ACTIVE member once, and later dispatch ticks an
  * Counts the timers that product code arms: a setTimeout or setInterval whose caller is compiled product code (dist/src). Timers armed by the test, by
  * the RPC client or by Node itself are not counted.
  */
+/** The product's per-read timeout (clSignerPool rehydrateReadTimeoutMs default): one-shot, armed per read, cleared when the read settles. */
+const READ_TIMEOUT_MS = 5_000
+
 function countProductTimers() {
-	const original = { setTimeout: globalThis.setTimeout, setInterval: globalThis.setInterval }
+	const original = { setTimeout: globalThis.setTimeout, setInterval: globalThis.setInterval, clearTimeout: globalThis.clearTimeout }
+	const readTimeouts = new Set<ReturnType<typeof setTimeout>>()
 	const counter = {
+		/** Timers from product code other than the one-shot read timeout, plus every setInterval. The budget is 0. */
 		count: 0,
+		/** One-shot 5 s read timeouts armed by clSignerPool that are neither cleared nor fired yet. The budget is 0 once reads settle. */
+		pendingReadTimeouts(): number {
+			return readTimeouts.size
+		},
 		restore() {
 			globalThis.setTimeout = original.setTimeout
 			globalThis.setInterval = original.setInterval
+			globalThis.clearTimeout = original.clearTimeout
 		},
 	}
-	const fromProduct = (): boolean => {
-		const caller = (new Error().stack ?? '').split('\n')[3] ?? ''
+	// Called directly from the patched functions, so the caller sits at the same stack depth (index 3) in every case.
+	const callerOf = (): string => (new Error().stack ?? '').split('\n')[3] ?? ''
+	const fromProduct = (caller: string): boolean => {
 		// ClReplenisher arms a deliberate 60s setTimeout chain (P1); exclude it from the cluster-path timer budget.
 		return /\/dist\/src\//.test(caller) && !caller.includes('node_modules') && !caller.includes('clReplenisher')
 	}
-	globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => { if (fromProduct()) counter.count++; return original.setTimeout(...args) }) as unknown as typeof setTimeout
-	globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => { if (fromProduct()) counter.count++; return original.setInterval(...args) }) as unknown as typeof setInterval
+	globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+		const caller = callerOf()
+		if (!fromProduct(caller)) return original.setTimeout(...args)
+		const [callback, ms] = args
+		if (args.length === 2 && ms === READ_TIMEOUT_MS && /clSignerPool/.test(caller)) {
+			const handle: ReturnType<typeof setTimeout> = original.setTimeout(() => {
+				readTimeouts.delete(handle)
+				;(callback as () => void)()
+			}, ms)
+			readTimeouts.add(handle)
+			return handle
+		}
+		counter.count++
+		return original.setTimeout(...args)
+	}) as unknown as typeof setTimeout
+	globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
+		if (fromProduct(callerOf())) counter.count++
+		return original.setInterval(...args)
+	}) as unknown as typeof setInterval
+	globalThis.clearTimeout = ((handle?: Parameters<typeof clearTimeout>[0]) => {
+		readTimeouts.delete(handle as ReturnType<typeof setTimeout>)
+		return original.clearTimeout(handle)
+	}) as unknown as typeof clearTimeout
 	return counter
 }
 
@@ -300,7 +332,9 @@ test('unlock, admission, a mined grant and a Gas check arm no timer from product
 		f.internals.txm.save(grantRecord(pm, w3, 'mined'))
 		assert.ok(await waitUntil(() => cluster().hasMember(w3), 5_000), 'a mined grant admits its wallet')
 		await f.svc.gasKeeper.holdClusterWallet(w1)
-		assert.equal(timers.count, 0, 'the cluster path armed no timer from product code')
+		// Only the one-shot 5 s read timeout may be armed here, and each must be cleared once its read settled: no interval, no other timer.
+		assert.equal(timers.count, 0, 'the cluster path armed no timer from product code other than the one-shot 5 s read timeout')
+		assert.equal(timers.pendingReadTimeouts(), 0, 'every 5 s read timeout armed on the cluster path was cleared when its read settled')
 	} finally {
 		timers.restore()
 	}

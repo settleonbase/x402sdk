@@ -20,11 +20,15 @@ test('V1 gas keeper state rejects a real invalid allocation address', {
 	assert.equal(stopped.phase, 'acquired')
 	assert.ok(stopped.generation)
 	assert.equal((await h.svc.releaseClScopeStop(stopped.generation)).phase, 'open')
+	// The payment ingress is open here, so readiness reasons do not list the replenish block. The replenisher's own state is the evidence:
+	// it is blocked on the invalid target address, and the same reason is raised as its critical replenish-blocked alert.
+	const replenisher = () => (h.svc as unknown as { clReplenisher?: { status(): { state: string; waitReason: string | null } } }).clReplenisher
 	const end = Date.now() + 12_000
-	let status = h.svc.clReadinessStatus() as { reasons: string[] }
-	while (!status.reasons.some((reason) => reason.startsWith('replenish-blocked:') && /invalid target address/.test(reason)) && Date.now() < end) {
+	let status = replenisher()?.status()
+	while (!(status?.state === 'blocked' && /invalid target address/.test(status.waitReason ?? '')) && Date.now() < end) {
 		await wait(10)
-		status = h.svc.clReadinessStatus() as { reasons: string[] }
+		status = replenisher()?.status()
 	}
-	assert.ok(status.reasons.some((reason) => reason.startsWith('replenish-blocked:') && /invalid target address/.test(reason)))
+	assert.equal(status?.state, 'blocked', 'the wallet replenish is blocked by the invalid allocation address')
+	assert.match(status?.waitReason ?? '', /invalid target address/, 'the block names the invalid target address, not a generic no-fill')
 })

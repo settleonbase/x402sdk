@@ -1619,7 +1619,7 @@ test('guarded PAID plus SKIPPED classification notifies once after the child jou
 	} finally { rmSync(dir,{recursive:true,force:true}) }
 })
 
-test('real tick preserves independently verified siblings, records mixed outcomes, and refuses non-final, reverted, or misbound evidence', async () => {
+test('real tick preserves independently verified siblings, records mixed outcomes, accepts an included status=1 receipt before finality, and refuses reverted or misbound evidence', async () => {
 	const dir = mkdtempSync(join(tmpdir(),'cl-s4-tick-'))
 	try {
 		const mixed = await setupTickJob(dir,[{block:170,index:1,amount:2n},{block:170,index:2,amount:3n}])
@@ -1693,8 +1693,9 @@ test('real tick preserves independently verified siblings, records mixed outcome
 		const pendingResult: unknown[] = []
 		pending.manager.onClObservation((row) => pendingResult.push(row))
 		await pending.tick()
-		assert.equal((pendingResult.at(-1) as {status?:string}|undefined)?.status,'waiting')
-		assert.equal(storedRowResult(pendingDir,pending.child.client,pending.child.paymentKey,pendingKey),null,'unfinalized receipt does not enter row classification')
+		// Ruling (Peter 2026-12-12): an included receipt with status=1 completes at once, without waiting for finality.
+		assert.equal((pendingResult.at(-1) as {status?:string}|undefined)?.status,'proven')
+		assert.equal(storedRowResult(pendingDir,pending.child.client,pending.child.paymentKey,pendingKey),'PAID','included status=1 receipt before finality is classified PAID at once')
 		pending.ledger.close()
 
 		const rollbackDir = mkdtempSync(join(dir,'rollback-'))

@@ -29,6 +29,11 @@ const CHAIN = 224422
 const CONTRACT = '0xc71e246DD78B37C2fABc905D340932F28F503433'
 const PASSWORD = 'stop-cluster-service-password-123'
 const settle = new Interface(['function settleNodeRewards(uint256[] ids, uint256[] amounts, bytes32[] roots)'])
+// Admin and redeemAdmin role reads are canonical booleans; a qualified wallet answers true, so a sent cluster request is held only by Claim STOP.
+const roles = new Interface(['function admins(address) view returns (bool)', 'function redeemAdmins(address) view returns (bool)'])
+const ROLE_SELECTORS = [roles.getFunction('admins')!.selector, roles.getFunction('redeemAdmins')!.selector]
+// Wallet facts are read by the replenisher's 60 s hydration pass, which this fixture does not start. The test runs that same pass once.
+const hydrateWalletFacts = (pool: unknown) => (pool as { rehydratePendingFacts(): Promise<void> }).rehydratePendingFacts()
 type Lease = { occupy(): void }
 type Cluster = {
 	addWallet(address: string): boolean
@@ -114,8 +119,11 @@ function answer(method: string, params: unknown[], roleRead = false): unknown {
 			return '0x3635c9adc5dea00000'
 		case 'eth_getTransactionCount':
 			return '0x0'
-		case 'eth_call':
-			return roleRead ? '0x' + '0'.repeat(64) : '0x'
+		case 'eth_call': {
+			if (roleRead) return '0x' + '0'.repeat(64)
+			const data = String((params[0] as { data?: string } | undefined)?.data ?? '').toLowerCase()
+			return ROLE_SELECTORS.some((selector) => data.startsWith(selector)) ? '0x' + '0'.repeat(63) + '1' : '0x'
+		}
 		case 'eth_estimateGas':
 			return '0x7a120'
 		case 'eth_sendRawTransaction':
@@ -325,10 +333,13 @@ test('while the Claim STOP observation is active, cluster sends never reach the 
 	const plan = {
 		request: {
 			client: CLIENT, array: ARRAY, chainId: CHAIN, to: CONTRACT, data: '0x', value: 0n,
+			// runClChild (src/service.ts) fills gasLimit and maxGas from the signer policy maxGas; txManager.estimateClGas (src/txManager.ts:884) refuses a request without a ceiling.
+			gasLimit: 1_000_000n, maxGas: 1_000_000n,
 			idempotencyKey: childId, method: 'settleNodeRewards',
 		},
 		limits,
 	}
+	await hydrateWalletFacts(internals.clPool)
 	for (let i = 0; i < 2; i++) {
 		await assert.rejects(internals.sendClChild(job, plan), (error: Error) => /Claim STOP is active/.test(error.message))
 	}
