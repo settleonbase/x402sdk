@@ -157,7 +157,8 @@ export async function runBlockLine<TBlock, TBatch>(
 	}
 
 	let fatal: { error: unknown } | null = null
-	const tasks: Promise<void>[] = []
+	/** Tasks still running. Each one removes itself when it ends, whether it succeeded or failed. */
+	const tasks = new Set<Promise<void>>()
 
 	let mark = snapshot()
 	let markAt = now()
@@ -315,12 +316,15 @@ export async function runBlockLine<TBlock, TBatch>(
 
 	const start = (blockNumber: number): void => {
 		inFlight.add(blockNumber)
-		tasks.push(
-			runBlock(blockNumber).catch((e: unknown) => {
+		const task: Promise<void> = runBlock(blockNumber)
+			.catch((e: unknown) => {
 				if (fatal === null) fatal = { error: e }
 				inner.abort()
 			})
-		)
+			.finally(() => {
+				tasks.delete(task)
+			})
+		tasks.add(task)
 	}
 
 	let idleDelay = o.idleMinMs
@@ -355,7 +359,7 @@ export async function runBlockLine<TBlock, TBatch>(
 	}
 
 	try {
-		await Promise.allSettled(tasks)
+		await Promise.allSettled([...tasks])
 	} finally {
 		signal.removeEventListener('abort', onOuterAbort)
 	}

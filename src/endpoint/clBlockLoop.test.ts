@@ -1170,3 +1170,40 @@ test('M11 maxInFlight 1 keeps the single-block call order: the next block is ask
 		g.finish()
 	}
 })
+
+test('M12 a block task fails with an unexpected error: the other block in flight ends cleanly, then the loop rethrows the original error', async () => {
+	const g = guard()
+	const done = new Set<number>()
+	let otherReadStarted = false
+	let otherReadEnded = false
+	try {
+		await assert.rejects(
+			runBlockLine<Block, Batch>(
+				deps({
+					nextBlock: offerUpTo(2, done),
+					sleep: yieldSleep,
+					readBlock: async (n, s) => {
+						if (n === 2) {
+							otherReadStarted = true
+							await new Promise<void>((resolve) => s.addEventListener('abort', () => resolve(), { once: true }))
+							otherReadEnded = true
+							return null
+						}
+						await untilTrue(() => otherReadStarted, 'block 2 read in flight')
+						throw new Error('read of block 1 failed')
+					},
+					log: (line) => {
+						if (line.includes('stage=read block=1')) throw new Error('unexpected logger failure')
+					},
+				}),
+				g.ac.signal,
+				{ maxInFlight: 2 }
+			),
+			/unexpected logger failure/
+		)
+		assert.equal(otherReadEnded, true, 'the other block in flight did not end cleanly')
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
