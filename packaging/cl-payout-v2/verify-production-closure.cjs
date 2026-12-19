@@ -78,10 +78,10 @@ try {
 	net.connect = originalNetConnect
 	net.Server.prototype.listen = originalNetListen
 }
-// Runtime exports: the two lifecycle surfaces plus the 26 registered deferred runtime exports (CLS8c: 32 less the six CLS5-removed guardian exports; the 7 registered types are not runtime keys).
+// Runtime exports: the two lifecycle surfaces plus the 18 registered deferred runtime exports (the Claim RPC and send-port names moved to clBlockPorts.ts and are registered in its own surface) (CLS8c: 32 less the six CLS5-removed guardian exports; the 7 registered types are not runtime keys).
 const reporterRel = 'endpoint/validatorClRewardPayoutReporter.ts'
 const expectedExports = [...exclusion.surfaces[reporterRel], ...exclusion.deferredExports[reporterRel].runtime].sort()
-assert.equal(expectedExports.length, 28, 'registered reporter runtime exports must be 28 keys (2 surfaces and 26 deferred)')
+assert.equal(expectedExports.length, 20, 'registered reporter runtime exports must be 20 keys (2 surfaces and 18 deferred)')
 assert.deepEqual(Object.keys(reporter).sort(), expectedExports, 'production reporter must expose exactly its registered runtime exports')
 assert.equal(typeof reporter.startValidatorClRewardPayoutReporter, 'function')
 assert.equal(typeof reporter.stopValidatorClRewardPayoutReporter, 'function')
