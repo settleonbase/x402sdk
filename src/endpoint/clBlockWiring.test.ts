@@ -155,7 +155,7 @@ function bodyOf(header: string): string {
 }
 
 test('the planner receives the exclusion lookup from the start-time snapshot, and only there', () => {
-	// S59 move: clLinesPlan is now a thin wrapper in the reporter; the planning body lives in clBlockPorts.ts.
+	// Moved: clLinesPlan is now a thin wrapper in the reporter; the planning body lives in clBlockPorts.ts.
 	const plan = bodyOf('function clLinesPlan(')
 	assert.equal(plan.split('excluded:').length - 1, 1, 'excluded appears once in clLinesPlan')
 	assert.match(plan, /excluded: \(eventKey\) => clLinesExcluded\(eventKey\)/)
@@ -169,7 +169,7 @@ test('the reporter imports no status method from the signer client', () => {
 })
 
 test('the withdraw status of the sender reads the proof, reports its events and maps the status', () => {
-	// S59 move: the send ports live in clBlockPorts.ts.
+	// Moved: the send ports live in clBlockPorts.ts.
 	const body = bodyIn(PORTS, '		withdrawStatus: async (key) =>')
 	assert.match(body, /readClWithdrawProof\(/)
 	assert.match(body, /withdrawProofEvents\(/)
@@ -232,7 +232,7 @@ test('the per-block lines pause on stop, an uncertain state write, a closed paym
 })
 
 test('a settlement is remembered in its original form before the payment is sent', () => {
-	// S59 move: the book entry is made by the main thread's permit (reporter), and the send waits for that permit (clBlockPorts).
+	// Moved: the book entry is made by the main thread's permit (reporter), and the send waits for that permit (clBlockPorts).
 	const permit = bodyOf('		permitSettlement: async (payment) =>')
 	assert.ok(permit.indexOf('clLinesSettlementBook.remember(') >= 0, 'remember present in permitSettlement')
 	const settle = bodyIn(PORTS, 'sendSettlement: async')

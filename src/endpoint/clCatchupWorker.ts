@@ -1,5 +1,5 @@
 /**
- * The catch-up line on its own worker thread (S59). The thread reads each block, plans its batches and sends them. It writes no file,
+ * The catch-up line on its own worker thread. The thread reads each block, plans its batches and sends them. It writes no file,
  * reads no state file and holds no ledger. The main thread keeps the loop, the books, the standby driver and the only state writes.
  *
  * Two answers gate every signer POST. permit (asynchronous, before a send) registers the payment or withdraw record on the main thread.

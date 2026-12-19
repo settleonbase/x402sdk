@@ -634,7 +634,7 @@ test('E14 an unmerged initial state: the blocks of both paid ranges are never re
 	assert.deepEqual(logs.filter((l) => l.includes('ALERT')), [])
 })
 
-// ---- S59: two blocks in flight per line (catch-up and follow), ordered advance, catch-up ports ----
+// ---- Two blocks in flight per line (catch-up and follow), ordered advance, catch-up ports ----
 
 type LineGate = { promise: Promise<void>; open: () => void }
 

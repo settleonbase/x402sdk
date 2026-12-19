@@ -563,7 +563,7 @@ export function setProjectPubkeyHashesCache(value: Set<string> | null): void {
 	projectPubkeyHashesCache = value
 }
 
-// ---------- S59 send ports: the body of the line sender, with its main-thread capabilities injected ----------
+// ---------- send ports: the body of the line sender, with its main-thread capabilities injected ----------
 
 /** The signer key a send is about: a settlement payment key or a withdraw business key. */
 export type LineTarget = { lane: 'settlement' | 'withdraw'; key: string }
@@ -603,7 +603,7 @@ export function leaveRefused(): never {
 	throw new SignerStandbyRefused()
 }
 
-/** The send ports of one line, with the same order of checks as the reporter's sender before S59. */
+/** The send ports of one line, with the same order of checks as the reporter's sender before the catch-up thread was added. */
 export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sleep'], log: BlockSendDeps['log']): BlockSendDeps {
 	return {
 		paused: () => host.paused(),

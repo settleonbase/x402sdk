@@ -594,7 +594,7 @@ test('L20 a pause that appears after the first batch is accepted stops the secon
 	assert.deepEqual(advanced, [600])
 })
 
-// ---- S59: up to maxInFlight blocks in flight (ordered advance, per-block retry, pause, abort, errors) ----
+// ---- Up to maxInFlight blocks in flight (ordered advance, per-block retry, pause, abort, errors) ----
 
 type Gate = { promise: Promise<void>; open: () => void }
 

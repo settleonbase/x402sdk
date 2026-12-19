@@ -1,5 +1,5 @@
 /**
- * Tests for the catch-up thread (S59): the leave handshake between the thread and the main thread, the import boundary of the thread
+ * Tests for the catch-up thread: the leave handshake between the thread and the main thread, the import boundary of the thread
  * module, and a real worker started with the vendor WebSocket ban preloaded. No network, chain or file access.
  */
 import assert from 'node:assert/strict'

@@ -6209,7 +6209,7 @@ function startClBlockLines(): void {
 	load.then(
 		(initial) => {
 			if (reporterStopping) return
-			// S59: the catch-up line runs on its own worker thread. Its permits, facts and leave answers come back to the main thread.
+			// The catch-up line runs on its own worker thread. Its permits, facts and leave answers come back to the main thread.
 			const catchup = createCatchupLine({
 				data: { kind: 'cl-catchup', vdr: clLinesVdr(), pool: pinnedMiningPoolAddress, project: pinnedProjectWalletAddress, excludedKeys: [...explicitHoldSets(peekLatestState()).all] },
 				host: mainLineHost(),

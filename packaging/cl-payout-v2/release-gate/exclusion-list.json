@@ -44,8 +44,10 @@
     "endpoint/clBlockBatches.ts",
     "endpoint/clBlockLines.ts",
     "endpoint/clBlockLoop.ts",
+    "endpoint/clBlockPorts.ts",
     "endpoint/clBlockSend.ts",
     "endpoint/clBlockWiring.ts",
+    "endpoint/clCatchupWorker.ts",
     "endpoint/clLightState.ts",
     "endpoint/clRewardBill.ts"
   ],

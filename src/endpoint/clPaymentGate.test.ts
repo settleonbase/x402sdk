@@ -1,5 +1,5 @@
 /**
- * POST gate for the CL payment path (S59). Runs the real sendAuthenticatedClPaymentVia with an injected exchange, so the GET, the
+ * POST gate for the CL payment path. Runs the real sendAuthenticatedClPaymentVia with an injected exchange, so the GET, the
  * generation, the signature and the beforePost hook are the production ones. The POST count is the outcome that matters: a refused
  * leave must leave it at zero. No network, chain or signer socket is used.
  */
