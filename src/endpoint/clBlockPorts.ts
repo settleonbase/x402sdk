@@ -20,6 +20,17 @@ import { planBlockBatches, type BlockBatch, type BlockRow, type RowJudgement } f
 import { readVdrSignerConfig } from './vdrPayoutSigner'
 import { CL_WITHDRAW_CHAIN_ID } from './clWithdrawBatch'
 import type { ClPayLane } from './clPayClassify'
+import { sendClJobPayment, type ClJobPayment } from './vdrPayoutSigner'
+import { offerClWithdraw, readClWithdrawProof } from './clWithdrawSigner'
+import { offerReplyEvent, settlementReplyOf } from './clSignerReplyMap'
+import { withdrawProofEvents, proofToStatus } from './clWithdrawProofStatus'
+import { withdrawStatusForSender } from './clBlockWiring'
+import { readClLaneReadiness, laneMaySend, type ClLaneReadinessRead } from './clLaneReadiness'
+import { SignerStandbyRefused } from './clSignerStandbyRuntime'
+import type { SignerEvent } from './clSignerStandbyDriver'
+import type { WithdrawBatchRow } from './clWithdrawBatch'
+import type { WithdrawIntentRecord } from './clWithdrawIntents'
+import type { BlockSendDeps } from './clBlockSend'
 
 /** Pure env config (no ../util, no ~/.master.json). Fail closed when missing or not http(s). Never echo the raw URL. */
 export function requireClaimRpcUrlEnv(): string {
@@ -550,4 +561,103 @@ export function claimRpcSourceLabelNow(): string {
 
 export function setProjectPubkeyHashesCache(value: Set<string> | null): void {
 	projectPubkeyHashesCache = value
+}
+
+// ---------- S59 send ports: the body of the line sender, with its main-thread capabilities injected ----------
+
+/** The signer key a send is about: a settlement payment key or a withdraw business key. */
+export type LineTarget = { lane: 'settlement' | 'withdraw'; key: string }
+
+/** What a send reports back to its host once the signer has answered. The host applies the book and memo changes. */
+export type OfferDone =
+	| { lane: 'settlement'; key: string; accepted: boolean }
+	| { lane: 'withdraw'; key: string; outcome: string; record: WithdrawIntentRecord }
+
+/**
+ * The capabilities a send needs from its host. The main thread implements each one directly. The catch-up thread implements them by
+ * messages: permit and fact are answered by the main thread before the send goes on, and leave is answered synchronously (see clCatchupWorker.ts).
+ */
+export type LineSendHost = {
+	/** Non-null means nothing may be sent now. */
+	paused: () => string | null
+	/** True while the signer fault standby is in force. */
+	standby: () => boolean
+	/** Asked before a settlement offer, asynchronously. Throws when the main thread refuses. The main thread registers the payment here. */
+	permitSettlement: (payment: ClJobPayment) => Promise<void>
+	/** Asked before a withdraw offer. Returns the record to offer, registered by the main thread. Throws when refused. */
+	permitWithdraw: (key: string, rows: readonly WithdrawBatchRow[]) => Promise<WithdrawIntentRecord>
+	/** Asked at the moment the request is about to leave, synchronously. False means the POST must not happen. */
+	leave: (target: LineTarget) => boolean
+	/** Reports signer events to the main thread's standby driver and resolves once they are processed. */
+	fact: (events: ReadonlyArray<SignerEvent | null | undefined>) => Promise<void>
+	/** Reports one readiness read for a lane (the main thread reports its events and notes gas standby). */
+	readiness: (lane: 'withdraw' | 'settlement', read: ClLaneReadinessRead) => Promise<void>
+	/** Applies the outcome of one send to the main thread's books. */
+	offerDone: (done: OfferDone) => Promise<void>
+	rpc: () => ethers.JsonRpcProvider
+	vdr: () => string
+}
+
+/** Thrown from the leave check when the main thread does not allow the POST. The sender reads it as "not sent". */
+export function leaveRefused(): never {
+	throw new SignerStandbyRefused()
+}
+
+/** The send ports of one line, with the same order of checks as the reporter's sender before S59. */
+export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sleep'], log: BlockSendDeps['log']): BlockSendDeps {
+	return {
+		paused: () => host.paused(),
+		sendSettlement: async (payment, signal) => {
+			const config = readVdrSignerConfig()
+			if (!config) throw new Error('CL_LINES_SIGNER_NOT_CONFIGURED')
+			const target: LineTarget = { lane: 'settlement', key: payment.idempotencyKey }
+			await host.permitSettlement(payment)
+			try {
+				await sendClJobPayment(config, payment, host.standby, () => {
+					if (!host.leave(target)) leaveRefused()
+				}, signal)
+			} catch (error) {
+				// A standby refusal is no signer answer: nothing is reported, and the sender takes it as not accepted.
+				if (error instanceof SignerStandbyRefused) throw error
+				await host.fact([offerReplyEvent(target, settlementReplyOf(error))])
+				throw error
+			}
+			await host.offerDone({ lane: 'settlement', key: target.key, accepted: true })
+			await host.fact([offerReplyEvent(target, { category: 'accepted', code: null, reason: undefined })])
+		},
+		withdrawStatus: async (key) => {
+			const read = await readClWithdrawProof(readVdrSignerConfig()?.socketPath, key)
+			await host.fact(withdrawProofEvents({ lane: 'withdraw', key }, read))
+			return withdrawStatusForSender(proofToStatus(read))
+		},
+		withdrawReady: async () => {
+			const read = await readClLaneReadiness(readVdrSignerConfig()?.socketPath)
+			await host.readiness('withdraw', read)
+			return laneMaySend(read, host.standby())
+		},
+		withdrawFunded: async (totalWei) => (await host.rpc().getBalance(host.vdr())) >= totalWei,
+		offerWithdraw: async ({ key, rows }, signal) => {
+			const config = readVdrSignerConfig()
+			if (!config) return 'not_accepted'
+			const record = await host.permitWithdraw(key, rows)
+			const target: LineTarget = { lane: 'withdraw', key }
+			const outcome = await offerClWithdraw(
+				config.guardedPayment,
+				config.keyArray,
+				host.vdr(),
+				record,
+				host.standby,
+				() => {
+					if (!host.leave(target)) leaveRefused()
+				},
+				(cls) => host.fact([offerReplyEvent(target, cls)]),
+				signal
+			)
+			// The dispositions follow the engine (clWithdrawEngine.ts offerRecord and returnRecord), without its sidecar.
+			await host.offerDone({ lane: 'withdraw', key, outcome: outcome.kind, record })
+			return outcome.kind === 'accepted' ? 'accepted' : 'not_accepted'
+		},
+		sleep,
+		log,
+	}
 }

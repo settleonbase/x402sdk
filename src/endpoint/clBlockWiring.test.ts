@@ -140,6 +140,14 @@ test('an offer book with a capacity that is not a positive safe integer throws',
 
 const REPORTER = readFileSync(path.join(__dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
 
+const PORTS = readFileSync(path.join(__dirname, 'clBlockPorts.ts'), 'utf8')
+
+function bodyIn(source: string, header: string): string {
+	const start = source.indexOf(header)
+	assert.ok(start >= 0, `${header} is in the source`)
+	return source.slice(start, source.indexOf('\n}\n', start))
+}
+
 function bodyOf(header: string): string {
 	const start = REPORTER.indexOf(header)
 	assert.ok(start >= 0, `${header} is in the reporter`)
@@ -161,7 +169,8 @@ test('the reporter imports no status method from the signer client', () => {
 })
 
 test('the withdraw status of the sender reads the proof, reports its events and maps the status', () => {
-	const body = bodyOf('		withdrawStatus: async (key) =>')
+	// S59 move: the send ports live in clBlockPorts.ts.
+	const body = bodyIn(PORTS, '		withdrawStatus: async (key) =>')
 	assert.match(body, /readClWithdrawProof\(/)
 	assert.match(body, /withdrawProofEvents\(/)
 	assert.match(body, /proofToStatus\(/)
@@ -223,18 +232,22 @@ test('the per-block lines pause on stop, an uncertain state write, a closed paym
 })
 
 test('a settlement is remembered in its original form before the payment is sent', () => {
-	const body = bodyOf('function clLinesSendBatch(')
-	const settle = body.slice(body.indexOf('sendSettlement: async'), body.indexOf('withdrawStatus: async'))
-	const remember = settle.indexOf('clLinesSettlementBook.remember(')
-	assert.ok(remember >= 0, 'remember present in sendSettlement')
-	assert.ok(remember < settle.indexOf('sendClJobPayment('))
+	// S59 move: the book entry is made by the main thread's permit (reporter), and the send waits for that permit (clBlockPorts).
+	const permit = bodyOf('		permitSettlement: async (payment) =>')
+	assert.ok(permit.indexOf('clLinesSettlementBook.remember(') >= 0, 'remember present in permitSettlement')
+	const settle = bodyIn(PORTS, 'sendSettlement: async')
+	const awaited = settle.indexOf('await host.permitSettlement(')
+	assert.ok(awaited >= 0, 'the send awaits the permit')
+	assert.ok(awaited < settle.indexOf('sendClJobPayment('))
 })
 
 test('a withdraw is remembered before the offer is made, and waiting, gas and refused outcomes mark it not admitted', () => {
-	const body = bodyOf('function clLinesSendBatch(')
-	const offer = body.slice(body.indexOf('offerWithdraw: async'))
-	const remember = offer.indexOf('clLinesWithdrawBook.remember(')
-	assert.ok(remember >= 0, 'remember present in offerWithdraw')
-	assert.ok(remember < offer.indexOf('offerClWithdraw('))
-	assert.ok(offer.includes('withdrawMemo.notAdmitted.add('))
+	const permit = bodyOf('		permitWithdraw: async (key, rows) =>')
+	assert.ok(permit.indexOf('clLinesWithdrawBook.remember(') >= 0, 'remember present in permitWithdraw')
+	const offer = bodyIn(PORTS, 'offerWithdraw: async')
+	const awaited = offer.indexOf('await host.permitWithdraw(')
+	assert.ok(awaited >= 0, 'the offer awaits the permit')
+	assert.ok(awaited < offer.indexOf('offerClWithdraw('))
+	const done = bodyOf('		offerDone: async (done) =>')
+	assert.ok(done.includes('withdrawMemo.notAdmitted.add('))
 })

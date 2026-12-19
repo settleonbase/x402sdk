@@ -254,6 +254,8 @@ import { directChainDeps, directResolveWithBinding, judgeDirectRow, prefetchDire
 // S57 per-block lines (clBlockLines, clBlockBatches, clBlockSend, clLightState). The lines replace the three old workers.
 import { createBlockLines, type BlockLines } from './clBlockLines'
 import { planBlockBatches, type BlockBatch, type BlockRow, type RowJudgement } from './clBlockBatches'
+import { createLineSendDeps, type LineSendHost } from './clBlockPorts'
+import { createCatchupLine, type CatchupBlock, type CatchupLine } from './clCatchupWorker'
 import { createBlockSender } from './clBlockSend'
 import { createLightStateStore, lightStateFromV3Ledger, type ClLightState, type LightStateStore } from './clLightState'
 import { createOfferBook, excludedFromLedger, withdrawStatusForSender, type OfferBook } from './clBlockWiring'
@@ -6031,6 +6033,7 @@ export function startupStopState(state: DualCursorState, signerControl: DualCurs
 let clBlockLinesMode = false
 /** The running lines. Set once the light state is loaded and the lines start. */
 let clBlockLinesRef: BlockLines | null = null
+let clCatchupLineRef: CatchupLine | null = null
 let clLightStore: LightStateStore | null = null
 let clLightLoad: Promise<ClLightState> | null = null
 /** The newest finalized block read by the line adapter. A block above it is not read. */
@@ -6101,72 +6104,73 @@ function clLinesPlan(blockNumber: number, block: RpcBlock, signal: AbortSignal):
 }
 
 /** The send port of the lines: settlement by sendClJobPayment, withdraw by the signer's status and offer. The sender does the rest. */
-function clLinesSendBatch(): ReturnType<typeof createBlockSender> {
-	return createBlockSender({
+/** The main thread's implementation of the send capabilities. The follow line sends through it directly; the catch-up line's permits, facts and leave answers use the same checks. */
+function mainLineHost(): LineSendHost {
+	return {
 		paused: () => clLinesPausedBy(),
-		sendSettlement: async (payment, signal) => {
-			const config = readVdrSignerConfig()
-			if (!config) throw new Error('CL_LINES_SIGNER_NOT_CONFIGURED')
-			const target: Target = { lane: 'settlement', key: payment.idempotencyKey }
+		standby: () => signerFaultPauseNow(),
+		permitSettlement: async (payment) => {
 			clLinesTransportGate()
+			if (clLinesPausedBy() !== null) throw new SyntheticSignerDispatchBlocked('CLAIM_LINES_PAUSED')
 			clLinesSettlementBook.remember(payment.idempotencyKey, payment)
-			try {
-				await sendClJobPayment(config, payment, signerFaultPauseNow, undefined, signal)
-			} catch (error) {
-				// A standby refusal is no signer answer: nothing is reported, and the sender takes it as not accepted.
-				if (error instanceof SignerStandbyRefused) throw error
-				await reportSignerFact(offerReplyEvent(target, settlementReplyOf(error)))
-				throw error
-			}
-			clLinesSettlementBook.forget(payment.idempotencyKey)
-			await reportSignerFact(offerReplyEvent(target, { category: 'accepted', code: null, reason: undefined }))
 		},
-		withdrawStatus: async (key) => {
-			const read = await readClWithdrawProof(readVdrSignerConfig()?.socketPath, key)
-			await reportSignerFact(...withdrawProofEvents({ lane: 'withdraw', key }, read))
-			return withdrawStatusForSender(proofToStatus(read))
-		},
-		withdrawReady: async () => laneMaySend(await refreshLaneReadiness('withdraw'), signerFaultPauseNow()),
-		withdrawFunded: async (totalWei) => (await clLinesRpc().getBalance(clLinesVdr())) >= totalWei,
-		offerWithdraw: async ({ key, rows }, signal) => {
+		permitWithdraw: async (key, rows) => {
 			clLinesTransportGate()
-			const config = readVdrSignerConfig()
-			if (!config) return 'not_accepted'
+			if (clLinesPausedBy() !== null) throw new SyntheticSignerDispatchBlocked('CLAIM_LINES_PAUSED')
 			const record: WithdrawIntentRecord = clLinesWithdrawBook.get(key) ?? { key, rows: [...rows], status: 'OPEN', unknownRun: 0, reverts: 0, revertHash: null }
 			clLinesWithdrawBook.remember(key, record)
-			const outcome = await offerClWithdraw(
-				config.guardedPayment,
-				config.keyArray,
-				clLinesVdr(),
-				record,
-				signerFaultPauseNow,
-				undefined,
-				(cls) => reportSignerFact(offerReplyEvent({ lane: 'withdraw', key }, cls)),
-				signal
-			)
+			return record
+		},
+		leave: () => {
+			try {
+				clLinesTransportGate()
+				return clLinesPausedBy() === null
+			} catch {
+				return false
+			}
+		},
+		fact: (events) => reportSignerFact(...events),
+		readiness: async (lane, read) => {
+			// A lane with no signer socket configured is not a signer fault: nothing is reported for it.
+			if (!(read.kind === 'unavailable' && read.reason === 'signer_socket_not_configured')) {
+				await reportSignerFact(...readinessEvents(lane, readinessReadOf(read, lane)))
+			}
+			noteGasStandbyFromReadiness(read)
+		},
+		offerDone: async (done) => {
+			if (done.lane === 'settlement') {
+				if (done.accepted) clLinesSettlementBook.forget(done.key)
+				return
+			}
+			const key = done.key
 			// The dispositions follow the engine (clWithdrawEngine.ts offerRecord and returnRecord), without its sidecar.
-			switch (outcome.kind) {
+			switch (done.outcome) {
 				case 'accepted':
 					clLinesWithdrawBook.forget(key)
 					withdrawMemo.notAdmitted.delete(key)
-					return 'accepted'
+					return
 				case 'waiting':
 				case 'gas':
 				case 'refused':
 					withdrawMemo.notAdmitted.add(key)
-					return 'not_accepted'
+					clLinesWithdrawBook.remember(key, done.record)
+					return
 				case 'returned':
 					withdrawMemo.notAdmitted.delete(key)
 					clLinesWithdrawBook.forget(key)
-					return 'not_accepted'
-				case 'unknown':
-				case 'rejected':
-					return 'not_accepted'
+					return
+				default:
+					clLinesWithdrawBook.remember(key, done.record)
 			}
 		},
-		sleep: clLinesSleep,
-		log: (line) => logger(line),
-	})
+		rpc: () => clLinesRpc(),
+		vdr: () => clLinesVdr(),
+	}
+}
+
+/** The sender of the follow line on the main thread. */
+function clLinesSendBatch(): ReturnType<typeof createBlockSender> {
+	return createBlockSender(createLineSendDeps(mainLineHost(), clLinesSleep, (line) => logger(line)))
 }
 
 /**
@@ -6201,22 +6205,39 @@ function startClBlockLines(): void {
 	clLinesExcluded = excludedFromLedger(peekLatestState())
 	logger(Colors.cyan(`[cl-lines] old paid marks loaded n=${explicitHoldSets(peekLatestState()).all.size}`))
 	const sender = clLinesSendBatch()
+	const toBatchSend = (batch: BlockBatch, signal: AbortSignal) => sender(batch.lane === 'settlement' ? { lane: 'settlement', payment: batch.payment } : { lane: 'withdraw', key: batch.key, rows: batch.rows }, signal)
 	load.then(
 		(initial) => {
 			if (reporterStopping) return
-			const lines = createBlockLines<RpcBlock>({
+			// S59: the catch-up line runs on its own worker thread. Its permits, facts and leave answers come back to the main thread.
+			const catchup = createCatchupLine({
+				data: { kind: 'cl-catchup', vdr: clLinesVdr(), pool: pinnedMiningPoolAddress, project: pinnedProjectWalletAddress, excludedKeys: [...explicitHoldSets(peekLatestState()).all] },
+				host: mainLineHost(),
+				paused: () => clLinesPausedBy(),
+				canRead: (blockNumber) => blockNumber <= clLinesFinalized,
+				log: (line) => logger(line),
+			})
+			clCatchupLineRef = catchup
+			// Each line's plan receives only the block its own readBlock produced: RpcBlock for follow, CatchupBlock for catch-up.
+			const lines = createBlockLines<unknown>({
 				store,
 				initial,
 				finalizedHead: () => clLinesFinalizedHead(),
 				readBlock: (blockNumber) => clLinesReadBlock(blockNumber),
-				plan: (blockNumber, block, signal) => clLinesPlan(blockNumber, block, signal),
-				send: (batch, signal) => sender(batch.lane === 'settlement' ? { lane: 'settlement', payment: batch.payment } : { lane: 'withdraw', key: batch.key, rows: batch.rows }, signal),
+				plan: (blockNumber, block, signal) => clLinesPlan(blockNumber, block as RpcBlock, signal),
+				send: async (batch, signal) => toBatchSend(batch, signal),
 				pausedBy: () => clLinesPausedBy(),
 				sleep: clLinesSleep,
 				log: (line) => logger(line),
+				catchupPorts: {
+					readBlock: (blockNumber, signal) => catchup.readBlock(blockNumber, signal),
+					plan: (blockNumber, block) => catchup.plan(blockNumber, block as CatchupBlock),
+					send: async (batch, signal) => toBatchSend(batch, signal),
+				},
 			})
 			clBlockLinesRef = lines
 			lines.start()
+			catchup.start()
 		},
 		(e: unknown) => {
 			logger(Colors.red(`[cl-lines] refusing to start: ${(e as Error)?.message ?? e}; STOP stays`))
@@ -6404,6 +6425,7 @@ export async function stopValidatorClRewardPayoutReporter(): Promise<void> {
 		}
 		// S57: the per-block lines stop before the in-flight jobs are awaited.
 		if (clBlockLinesRef !== null) await clBlockLinesRef.stop()
+		if (clCatchupLineRef !== null) await clCatchupLineRef.stop()
 		while (activeReporterJobs.size > 0) await Promise.all([...activeReporterJobs])
 		residentWriterAcceptingMutations = false
 		await stateQueue
