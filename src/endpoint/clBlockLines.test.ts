@@ -633,3 +633,314 @@ test('E14 an unmerged initial state: the blocks of both paid ranges are never re
 	assert.equal(lines.uncertain(), false)
 	assert.deepEqual(logs.filter((l) => l.includes('ALERT')), [])
 })
+
+// ---- S59: two blocks in flight per line (catch-up and follow), ordered advance, catch-up ports ----
+
+type LineGate = { promise: Promise<void>; open: () => void }
+
+function lineGate(): LineGate {
+	let open: () => void = () => {}
+	const promise = new Promise<void>((resolve) => {
+		open = resolve
+	})
+	return { promise, open }
+}
+
+/** Read gates per block. A read waits until release(), or until its signal aborts. */
+function gateSet() {
+	const gates = new Map<number, LineGate>()
+	let released = false
+	const wait = (n: number, s: AbortSignal): Promise<void> => {
+		if (released || s.aborted) return Promise.resolve()
+		let g = gates.get(n)
+		if (g === undefined) {
+			g = lineGate()
+			gates.set(n, g)
+		}
+		const aborted = new Promise<void>((resolve) => s.addEventListener('abort', () => resolve(), { once: true }))
+		return Promise.race([g.promise, aborted])
+	}
+	const release = (): void => {
+		released = true
+		for (const g of gates.values()) g.open()
+	}
+	return { wait, release }
+}
+
+test('N1 two lines: each line keeps at most CL_LINE_MAX_BLOCKS blocks in flight, four in total, and the catch-up blocks are read in ascending order', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const gs = gateSet()
+	const started: number[] = []
+	let inNow = 0
+	let inMax = 0
+	let headNow = 1010
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: headNow, hash: hashOf(headNow) }),
+		send: async () => 'accepted',
+		over: {
+			readBlock: async (n, s) => {
+				started.push(n)
+				inNow += 1
+				inMax = Math.max(inMax, inNow)
+				await gs.wait(n, s)
+				inNow -= 1
+				return blockOf(n)
+			},
+		},
+	})
+	lines.start()
+	try {
+		await until(() => started.length === 3, 'three reads in flight')
+		headNow = 1020
+		await until(() => started.length === 4, 'four reads in flight')
+		await settleSteps(80)
+		assert.equal(started.length, 4, 'a fifth block was taken: more than two per line')
+		assert.equal(inMax, 4, 'the two lines did not run two blocks each at the same time')
+		assert.deepEqual(
+			started.filter((n) => n < 1010),
+			[1001, 1002],
+			'catch-up blocks not taken in ascending order'
+		)
+		gs.release()
+		await until(() => lines.view().catchupDone, 'catch-up done')
+	} finally {
+		gs.release()
+		await lines.stop()
+	}
+	assert.equal(lines.uncertain(), false)
+})
+
+test('N2 catch-up in flight jumps over a paid follow range: 1001 and 1004 are read together, 1002 and 1003 never', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const gs = gateSet()
+	const started: number[] = []
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000, [{ from: 1002, to: 1003 }]),
+		head: () => ({ block: 1006, hash: hashOf(6) }),
+		send: async () => 'accepted',
+		over: {
+			readBlock: async (n, s) => {
+				started.push(n)
+				await gs.wait(n, s)
+				return blockOf(n)
+			},
+		},
+	})
+	lines.start()
+	try {
+		await until(() => started.filter((n) => n < 1006).length === 2, 'two catch-up reads in flight')
+		await settleSteps(60)
+		assert.deepEqual(
+			started.filter((n) => n < 1006),
+			[1001, 1004],
+			'catch-up did not take 1001 and 1004 as the two in-flight blocks'
+		)
+		gs.release()
+		await until(() => lines.view().catchupDone, 'catch-up done')
+	} finally {
+		gs.release()
+		await lines.stop()
+	}
+	assert.equal(started.some((n) => n === 1002 || n === 1003), false, 'a paid block inside the range was read')
+})
+
+test('N3 the follow line never takes a block above the known finalized head, even with slots free', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	let headNow = 1003
+	const { lines, reads } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: headNow, hash: hashOf(headNow) }),
+		send: async () => 'accepted',
+	})
+	lines.start()
+	try {
+		await until(() => reads.includes(1003), 'follow block 1003 read')
+		await settleSteps(80)
+		assert.equal(reads.includes(1004), false, 'a block above the known head was read')
+		headNow = 1005
+		await until(() => reads.includes(1005), 'blocks above the old head read after the head moved')
+		assert.ok(reads.includes(1004), 'block 1004 was skipped')
+	} finally {
+		await lines.stop()
+	}
+})
+
+test('N4 catchupPorts given: the catch-up line reads, plans and sends through the ports, the follow line keeps the main ports', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const portReads: number[] = []
+	const portSent: number[] = []
+	const mainReads: number[] = []
+	const mainSent: number[] = []
+	const pdeps = planDeps()
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: 1003, hash: hashOf(3) }),
+		blocks: new Map([[1003, blockOf(1003, [wd(7)])]]),
+		send: async (batch) => {
+			mainSent.push(batch.blockNumber)
+			return 'accepted'
+		},
+		over: {
+			readBlock: async (n) => {
+				mainReads.push(n)
+				return blockOf(n, n === 1003 ? [wd(7)] : [])
+			},
+			catchupPorts: {
+				readBlock: async (n) => {
+					portReads.push(n)
+					return blockOf(n, n === 1001 ? [wd(3)] : [])
+				},
+				plan: async (_n, block) => {
+					const out = await planBlockBatches(block, { ...pdeps })
+					return out.batches
+				},
+				send: async (batch) => {
+					portSent.push(batch.blockNumber)
+					return 'accepted'
+				},
+			},
+		},
+	})
+	lines.start()
+	try {
+		await until(() => lines.view().catchupDone && mainReads.includes(1003), 'both lines done')
+		await settleSteps(40)
+	} finally {
+		await lines.stop()
+	}
+	assert.deepEqual(portReads.slice().sort((a, b) => a - b), [1001, 1002], 'catch-up reads did not go through the ports')
+	assert.equal(mainReads.includes(1001) || mainReads.includes(1002), false, 'catch-up read through the main port')
+	assert.ok(mainReads.includes(1003), 'follow read did not use the main port')
+	assert.ok(portSent.includes(1001), 'catch-up batch was not sent through the port')
+	assert.equal(mainSent.some((n) => n === 1001 || n === 1002), false, 'catch-up batch went through the main sender')
+	assert.ok(mainSent.includes(1003), 'follow batch was not sent through the main sender')
+})
+
+test('N5 a light state write that is not known to have happened: blocks still in flight on either line do not move the state', async () => {
+	const fsx = makeFs(2)
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const reads: number[] = []
+	const logs: string[] = []
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: 1006, hash: hashOf(6) }),
+		send: async () => 'accepted',
+		logs,
+		over: {
+			readBlock: async (n) => {
+				reads.push(n)
+				return blockOf(n)
+			},
+		},
+	})
+	lines.start()
+	try {
+		await until(() => logs.some((l) => l.startsWith('[cl-lines] ALERT light state write uncertain: ')), 'ALERT line')
+		const snapshot = JSON.stringify(lines.view().state)
+		const readsAt = reads.length
+		await settleSteps(80)
+		assert.equal(JSON.stringify(lines.view().state), snapshot, 'the state moved after the write became uncertain')
+		assert.equal(reads.length, readsAt, 'a block was read after the write became uncertain')
+		assert.equal(lines.uncertain(), true)
+	} finally {
+		await lines.stop()
+	}
+})
+
+test('N6 stop with four reads in flight across both lines: the lines return and no dependency is called after stop has resolved', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	let calls = 0
+	let headNow = 1010
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: headNow, hash: hashOf(headNow) }),
+		send: async () => 'accepted',
+		over: {
+			readBlock: async (_n, s) => {
+				calls += 1
+				await new Promise<void>((resolve) => s.addEventListener('abort', () => resolve(), { once: true }))
+				return null
+			},
+		},
+	})
+	lines.start()
+	try {
+		await until(() => calls === 3, 'three reads in flight')
+		headNow = 1020
+		await until(() => calls === 4, 'four reads in flight')
+		await lines.stop()
+		const at = calls
+		await settleSteps(60)
+		assert.equal(calls, at, 'a dependency was called after stop resolved')
+	} finally {
+		await lines.stop()
+	}
+})
+
+test('N7 maxBlocksPerLine 1: one block per line, two in total', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const gs = gateSet()
+	const started: number[] = []
+	let inNow = 0
+	let inMax = 0
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: 1010, hash: hashOf(10) }),
+		send: async () => 'accepted',
+		over: {
+			maxBlocksPerLine: 1,
+			readBlock: async (n, s) => {
+				started.push(n)
+				inNow += 1
+				inMax = Math.max(inMax, inNow)
+				await gs.wait(n, s)
+				inNow -= 1
+				return blockOf(n)
+			},
+		},
+	})
+	lines.start()
+	try {
+		await until(() => started.length === 2, 'two reads in flight')
+		await settleSteps(60)
+		assert.equal(started.length, 2, 'more than one block per line was taken')
+		assert.equal(inMax, 2)
+		gs.release()
+		await until(() => lines.view().catchupDone, 'catch-up done')
+	} finally {
+		gs.release()
+		await lines.stop()
+	}
+})
+
+test('N8 maxBlocksPerLine must be a positive integer: the lines are refused at creation', () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	for (const bad of [0, 1.5, -2, Number.NaN]) {
+		assert.throws(
+			() =>
+				buildLines({
+					store,
+					initial: initialState(1000),
+					head: () => ({ block: 1003, hash: hashOf(3) }),
+					send: async () => 'accepted',
+					over: { maxBlocksPerLine: bad },
+				}),
+			/maxBlocksPerLine/
+		)
+	}
+})

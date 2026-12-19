@@ -2,7 +2,8 @@
  * Two-line orchestration for the unified CL block loop.
  *
  * The catch-up line walks from the saved watermark B toward A-1, skipping paid follow ranges. The follow line walks from A
- * onward over finalized blocks only. Each line is one single-block loop (clBlockLoop.ts). Both lines share one in-memory light
+ * onward over finalized blocks only. Each line is one block loop (clBlockLoop.ts) that keeps up to CL_LINE_MAX_BLOCKS blocks
+ * in flight, and advances them in ascending block order. Both lines share one in-memory light
  * state. An advance computes the next state from the shared state, replaces the shared state, and then waits until the light
  * state store has written it. A failed write marks the state uncertain for the rest of the process: both lines then stop reading
  * and sending. Nothing is retried after an uncertain write.
@@ -14,6 +15,9 @@ import { runBlockLine, type BlockLinePause } from './clBlockLoop.js'
 import type { BlockBatch } from './clBlockBatches.js'
 import type { ClBlockRef, ClFollowRange } from './clIntervalModel.js'
 import type { ClLightState, LightStateStore } from './clLightState.js'
+
+/** Blocks in flight per line. Both lines use this value. */
+export const CL_LINE_MAX_BLOCKS = 2
 
 export type BlockLinesDeps<TBlock> = {
 	store: LightStateStore
@@ -28,6 +32,13 @@ export type BlockLinesDeps<TBlock> = {
 	pausedBy: () => BlockLinePause
 	sleep: (ms: number, signal: AbortSignal) => Promise<void>
 	log: (line: string) => void
+	/** Blocks in flight per line, a positive integer. Defaults to CL_LINE_MAX_BLOCKS. */
+	maxBlocksPerLine?: number
+	/**
+	 * Optional read, plan and send for the catch-up line. When given, the catch-up line's reads, batch building and
+	 * sends use these; the follow line keeps readBlock, plan and send above.
+	 */
+	catchupPorts?: Pick<BlockLinesDeps<TBlock>, 'readBlock' | 'plan' | 'send'>
 }
 
 export type BlockLines = {
@@ -76,6 +87,10 @@ function addFollowBlock(ranges: readonly ClFollowRange[], block: number): ClFoll
 }
 
 export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLines {
+	const maxBlocksPerLine = deps.maxBlocksPerLine ?? CL_LINE_MAX_BLOCKS
+	if (!Number.isInteger(maxBlocksPerLine) || maxBlocksPerLine < 1) {
+		throw new Error('CL_LINES_CONFIG: maxBlocksPerLine must be a positive integer')
+	}
 	const ac = new AbortController()
 	let shared: ClLightState = deps.initial
 	let uncertainFlag = false
@@ -117,13 +132,21 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 
 	const catchupDone = (): boolean => boundary !== null && shared.catchupPaidThrough.block >= boundary - 1
 
-	const catchupNext = (): number | null => {
+	/** Lowest block that is neither paid nor in flight on this line, and below A. */
+	const catchupNext = (inFlight: ReadonlySet<number>): number | null => {
 		if (boundary === null) return null
 		let n = shared.catchupPaidThrough.block + 1
 		for (;;) {
 			const cover = shared.followPaidRanges.find((r) => r.from <= n && n <= r.to)
-			if (cover === undefined) break
-			n = cover.to + 1
+			if (cover !== undefined) {
+				n = cover.to + 1
+				continue
+			}
+			if (inFlight.has(n)) {
+				n += 1
+				continue
+			}
+			break
 		}
 		return n <= boundary - 1 ? n : null
 	}
@@ -146,9 +169,11 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 		headRead = p
 	}
 
-	const followNext = (): number | null => {
+	/** Lowest finalized block after the cursor that is not in flight on this line. Never past the known head. */
+	const followNext = (inFlight: ReadonlySet<number>): number | null => {
 		if (boundary === null) return null
-		const n = followCursor === null ? boundary : followCursor + 1
+		let n = followCursor === null ? boundary : followCursor + 1
+		while (inFlight.has(n)) n += 1
 		if (n <= knownHead) return n
 		refreshHead()
 		return null
@@ -161,7 +186,13 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 		return null
 	}
 
+	/** A block already in flight on the other line must not move the state once a write is uncertain. */
+	const refuseIfUncertain = (): void => {
+		if (uncertainFlag) throw new Error('CL_LINES_UNCERTAIN: an earlier light state write is uncertain')
+	}
+
 	const advanceCatchup = async (blockNumber: number): Promise<void> => {
+		refuseIfUncertain()
 		shared = normalize({
 			...shared,
 			catchupPaidThrough: { block: blockNumber },
@@ -171,6 +202,7 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 	}
 
 	const advanceFollow = async (blockNumber: number): Promise<void> => {
+		refuseIfUncertain()
 		shared = normalize({
 			...shared,
 			followPaidRanges: addFollowBlock(shared.followPaidRanges, blockNumber),
@@ -192,31 +224,47 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 		const plan = (n: number, block: TBlock) => deps.plan(n, block, ac.signal)
 		const common = {
 			paused,
-			readBlock: deps.readBlock,
 			batchesOf: plan,
-			sendBatch: deps.send,
 			sleep: deps.sleep,
 			log: deps.log,
 		}
+		const followIo = {
+			...common,
+			readBlock: deps.readBlock,
+			sendBatch: deps.send,
+		}
+		const ports = deps.catchupPorts
+		const catchupIo =
+			ports === undefined
+				? followIo
+				: {
+						...common,
+						readBlock: ports.readBlock,
+						batchesOf: (n: number, block: TBlock) => ports.plan(n, block, ac.signal),
+						sendBatch: ports.send,
+					}
+		const options = { maxInFlight: maxBlocksPerLine }
 		lineTasks = [
 			runBlockLine<TBlock, BlockBatch>(
 				{
-					...common,
+					...catchupIo,
 					line: 'catchup',
 					nextBlock: catchupNext,
 					finished: catchupDone,
 					advance: advanceCatchup,
 				},
-				ac.signal
+				ac.signal,
+				options
 			),
 			runBlockLine<TBlock, BlockBatch>(
 				{
-					...common,
+					...followIo,
 					line: 'follow',
 					nextBlock: followNext,
 					advance: advanceFollow,
 				},
-				ac.signal
+				ac.signal,
+				options
 			),
 		]
 	}

@@ -593,3 +593,617 @@ test('L20 a pause that appears after the first batch is accepted stops the secon
 	assert.equal(sent[2], cache[2])
 	assert.deepEqual(advanced, [600])
 })
+
+// ---- S59: up to maxInFlight blocks in flight (ordered advance, per-block retry, pause, abort, errors) ----
+
+type Gate = { promise: Promise<void>; open: () => void }
+
+function gate(): Gate {
+	let open: () => void = () => {}
+	const promise = new Promise<void>((resolve) => {
+		open = resolve
+	})
+	return { promise, open }
+}
+
+/** Sleep that yields to the event loop, so the test can observe the loop between steps. */
+const yieldSleep = async (_ms: number, signal: AbortSignal): Promise<void> => {
+	if (signal.aborted) return
+	await ONE_MS()
+}
+
+/** Bounded wait for a condition, yielding between checks. */
+async function untilTrue(cond: () => boolean, label: string, maxIters = 20_000): Promise<void> {
+	for (let i = 0; i < maxIters; i++) {
+		if (cond()) return
+		await ONE_MS()
+	}
+	throw new Error(`timeout waiting for: ${label}`)
+}
+
+async function settle(n: number): Promise<void> {
+	for (let i = 0; i < n; i++) await ONE_MS()
+}
+
+/** Blocks 1..last are offered in ascending order, skipping any in flight or already advanced. */
+function offerUpTo(last: number, done: Set<number>): (inFlight: ReadonlySet<number>) => number | null {
+	return (inFlight) => {
+		for (let n = 1; n <= last; n++) if (!inFlight.has(n) && !done.has(n)) return n
+		return null
+	}
+}
+
+test('M1 two blocks in flight at once and never a third: the third is read only after a lower block advances', async () => {
+	const g = guard()
+	const gates = new Map<number, Gate>()
+	for (const n of [1, 2, 3, 4, 5]) gates.set(n, gate())
+	const done = new Set<number>()
+	const advanced: number[] = []
+	const readOrder: number[] = []
+	let inReads = 0
+	let maxInReads = 0
+	try {
+		const loop = runBlockLine<Block, Batch>(
+			deps({
+				nextBlock: offerUpTo(5, done),
+				sleep: yieldSleep,
+				readBlock: async (n) => {
+					readOrder.push(n)
+					inReads += 1
+					maxInReads = Math.max(maxInReads, inReads)
+					await gates.get(n)!.promise
+					inReads -= 1
+					return { n }
+				},
+				advance: async (n) => {
+					advanced.push(n)
+					done.add(n)
+				},
+			}),
+			g.ac.signal,
+			{ maxInFlight: 2 }
+		)
+		await untilTrue(() => readOrder.length === 2, 'two reads in flight')
+		await settle(60)
+		assert.deepEqual(readOrder, [1, 2], 'a third block was read while two were in flight')
+		gates.get(2)!.open()
+		await settle(60)
+		assert.deepEqual(advanced, [], 'block 2 advanced before block 1 was durable')
+		assert.deepEqual(readOrder, [1, 2], 'a block was taken while the ready block held a slot')
+		gates.get(1)!.open()
+		await untilTrue(() => advanced.length === 2, 'blocks 1 and 2 advanced')
+		assert.deepEqual(advanced, [1, 2])
+		await untilTrue(() => readOrder.length === 4, 'blocks 3 and 4 taken as the slots freed')
+		assert.deepEqual(readOrder, [1, 2, 3, 4])
+		assert.equal(maxInReads, 2, 'more than two reads were in flight at once')
+		for (const n of [3, 4, 5]) gates.get(n)!.open()
+		await untilTrue(() => advanced.length === 5, 'all five blocks advanced')
+		assert.deepEqual(advanced, [1, 2, 3, 4, 5])
+		g.ac.abort()
+		await loop
+	} finally {
+		g.ac.abort()
+		for (const gt of gates.values()) gt.open()
+		g.finish()
+	}
+})
+
+test('M2 out-of-order completion: the higher block is ready first and waits in memory until the lower block advances', async () => {
+	const g = guard()
+	const lower = gate()
+	const done = new Set<number>()
+	const advanced: number[] = []
+	const readOrder: number[] = []
+	try {
+		const loop = runBlockLine<Block, Batch>(
+			deps({
+				nextBlock: offerUpTo(3, done),
+				sleep: yieldSleep,
+				readBlock: async (n) => {
+					readOrder.push(n)
+					if (n === 1) await lower.promise
+					return { n }
+				},
+				advance: async (n) => {
+					advanced.push(n)
+					done.add(n)
+				},
+			}),
+			g.ac.signal,
+			{ maxInFlight: 2 }
+		)
+		await untilTrue(() => readOrder.length >= 2, 'blocks 1 and 2 read')
+		await settle(60)
+		assert.deepEqual(advanced, [], 'block 2 advanced before block 1')
+		assert.deepEqual(readOrder, [1, 2], 'block 3 was taken while the ready block 2 held a slot')
+		lower.open()
+		await untilTrue(() => advanced.length === 3, 'blocks advanced')
+		assert.deepEqual(advanced, [1, 2, 3], 'advance order is not ascending')
+		g.ac.abort()
+		await loop
+	} finally {
+		g.ac.abort()
+		lower.open()
+		g.finish()
+	}
+})
+
+test('M3 a lower block that keeps failing: the higher block finishes but never advances, and no third block is taken', async () => {
+	const g = guard()
+	const done = new Set<number>()
+	const advanced: number[] = []
+	const reads: Record<number, number> = { 1: 0, 2: 0, 3: 0 }
+	try {
+		const loop = runBlockLine<Block, Batch>(
+			deps({
+				nextBlock: offerUpTo(3, done),
+				sleep: yieldSleep,
+				readBlock: async (n) => {
+					reads[n] += 1
+					if (n === 1) throw new Error('synthetic read failure of block 1')
+					return { n }
+				},
+				advance: async (n) => {
+					advanced.push(n)
+					done.add(n)
+				},
+			}),
+			g.ac.signal,
+			{ maxInFlight: 2 }
+		)
+		await untilTrue(() => reads[1] >= 5, 'block 1 failed five times')
+		await settle(60)
+		assert.equal(reads[2], 1, 'block 2 was read more than once')
+		assert.equal(reads[3], 0, 'a third block was taken while the failing block held a slot')
+		assert.deepEqual(advanced, [], 'a block advanced past the failing block 1')
+		g.ac.abort()
+		await loop
+		assert.deepEqual(advanced, [])
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
+
+test('M4 a send error with the TLS text retries only its block with the same batch object; the other block is unaffected', async () => {
+	const g = guard()
+	const done = new Set<number>()
+	const advanced: number[] = []
+	const batch1 = { tag: 'b1' }
+	const batch2 = { tag: 'b2' }
+	const sent: { tag: string; ok: boolean }[] = []
+	const reads: Record<number, number> = { 1: 0, 2: 0 }
+	let failedOnce = false
+	try {
+		const loop = runBlockLine<Block, { tag: string }>(
+			{
+				line: 'catchup',
+				nextBlock: offerUpTo(2, done),
+				paused: (): BlockLinePause => null,
+				readBlock: async (n) => {
+					reads[n] += 1
+					return { n }
+				},
+				batchesOf: async (n) => (n === 1 ? [batch1] : [batch2]),
+				sendBatch: async (batch) => {
+					if (batch === batch1 && !failedOnce) {
+						failedOnce = true
+						sent.push({ tag: batch.tag, ok: false })
+						throw new Error('CL payment TLS request unavailable')
+					}
+					sent.push({ tag: batch.tag, ok: true })
+					return 'accepted'
+				},
+				advance: async (n) => {
+					advanced.push(n)
+					done.add(n)
+				},
+				sleep: yieldSleep,
+				log: () => {},
+			},
+			g.ac.signal,
+			{ maxInFlight: 2 }
+		)
+		await untilTrue(() => advanced.length === 2, 'both blocks advanced')
+		assert.equal(reads[1], 1, 'block 1 was read again after a send error')
+		assert.equal(reads[2], 1, 'block 2 was read more than once')
+		assert.deepEqual(
+			sent.filter((s) => s.tag === 'b1').map((s) => s.ok),
+			[false, true],
+			'block 1 batch was not retried once with the same batch'
+		)
+		assert.equal(sent.filter((s) => s.tag === 'b2').length, 1, 'block 2 batch was sent more than once')
+		assert.deepEqual(advanced, [1, 2])
+		g.ac.abort()
+		await loop
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
+
+test('M5 a block with several batches: a failed later batch resends only from itself; accepted batches are not sent again', async () => {
+	const g = guard()
+	const done = new Set<number>()
+	const batches = [{ tag: 'b0' }, { tag: 'b1' }, { tag: 'b2' }]
+	const counts = new Map<string, number>()
+	let failed = false
+	const advanced: number[] = []
+	let reads = 0
+	try {
+		const loop = runBlockLine<Block, { tag: string }>(
+			{
+				line: 'follow',
+				nextBlock: offerUpTo(1, done),
+				paused: (): BlockLinePause => null,
+				readBlock: async (n) => {
+					reads += 1
+					return { n }
+				},
+				batchesOf: async () => batches,
+				sendBatch: async (batch) => {
+					counts.set(batch.tag, (counts.get(batch.tag) ?? 0) + 1)
+					if (batch.tag === 'b1' && !failed) {
+						failed = true
+						return 'not_accepted'
+					}
+					return 'accepted'
+				},
+				advance: async (n) => {
+					advanced.push(n)
+					done.add(n)
+				},
+				sleep: yieldSleep,
+				log: () => {},
+			},
+			g.ac.signal,
+			{ maxInFlight: 2, sendRetryMs: 1 }
+		)
+		await untilTrue(() => advanced.length === 1, 'block advanced')
+		assert.equal(reads, 1, 'the block was read again')
+		assert.equal(counts.get('b0'), 1, 'accepted batch b0 was sent again')
+		assert.equal(counts.get('b1'), 2, 'batch b1 was not retried once')
+		assert.equal(counts.get('b2'), 1, 'batch b2 was sent more than once')
+		g.ac.abort()
+		await loop
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
+
+test('M6a paused before a read: nothing is read while paused, and the read starts after the resume', async () => {
+	const g = guard()
+	const done = new Set<number>()
+	let paused = true
+	let reads = 0
+	const advanced: number[] = []
+	try {
+		const loop = runBlockLine<Block, Batch>(
+			deps({
+				nextBlock: offerUpTo(1, done),
+				paused: () => (paused ? 'stop' : null),
+				sleep: yieldSleep,
+				readBlock: async (n) => {
+					reads += 1
+					return { n }
+				},
+				advance: async (n) => {
+					advanced.push(n)
+					done.add(n)
+				},
+			}),
+			g.ac.signal,
+			{ maxInFlight: 2 }
+		)
+		await settle(80)
+		assert.equal(reads, 0, 'a block was read while paused')
+		paused = false
+		await untilTrue(() => advanced.length === 1, 'block advanced after resume')
+		g.ac.abort()
+		await loop
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
+
+test('M6b paused before the second batch of a block: nothing is sent while paused, the rest is sent after the resume', async () => {
+	const g = guard()
+	const done = new Set<number>()
+	let paused = false
+	const sends: string[] = []
+	const advanced: number[] = []
+	try {
+		const loop = runBlockLine<Block, { tag: string }>(
+			{
+				line: 'catchup',
+				nextBlock: offerUpTo(1, done),
+				paused: (): BlockLinePause => (paused ? 'stop' : null),
+				readBlock: async (n) => ({ n }),
+				batchesOf: async () => [{ tag: 'b0' }, { tag: 'b1' }],
+				sendBatch: async (batch) => {
+					sends.push(batch.tag)
+					if (batch.tag === 'b0') paused = true
+					return 'accepted'
+				},
+				advance: async (n) => {
+					advanced.push(n)
+					done.add(n)
+				},
+				sleep: yieldSleep,
+				log: () => {},
+			},
+			g.ac.signal,
+			{ maxInFlight: 2 }
+		)
+		await untilTrue(() => sends.length === 1, 'first batch sent')
+		await settle(80)
+		assert.deepEqual(sends, ['b0'], 'a batch was sent while paused')
+		assert.deepEqual(advanced, [], 'block advanced before all batches were accepted')
+		paused = false
+		await untilTrue(() => advanced.length === 1, 'block advanced after resume')
+		assert.deepEqual(sends, ['b0', 'b1'])
+		g.ac.abort()
+		await loop
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
+
+test('M6c pause outlasting the send retry wait: the batch cache is dropped, nothing is sent while paused, the block is read again after the resume', async () => {
+	const g = guard()
+	const done = new Set<number>()
+	let paused = false
+	let reads = 0
+	const sends: string[] = []
+	const advanced: number[] = []
+	try {
+		const loop = runBlockLine<Block, { tag: string }>(
+			{
+				line: 'catchup',
+				nextBlock: offerUpTo(1, done),
+				paused: (): BlockLinePause => (paused ? 'stop' : null),
+				readBlock: async (n) => {
+					reads += 1
+					return { n }
+				},
+				batchesOf: async () => [{ tag: 'b0' }],
+				sendBatch: async (batch) => {
+					sends.push(batch.tag)
+					if (sends.length === 1) {
+						paused = true
+						return 'not_accepted'
+					}
+					return 'accepted'
+				},
+				advance: async (n) => {
+					advanced.push(n)
+					done.add(n)
+				},
+				sleep: yieldSleep,
+				log: () => {},
+			},
+			g.ac.signal,
+			{ maxInFlight: 2, sendRetryMs: 1 }
+		)
+		await untilTrue(() => sends.length === 1, 'first send')
+		await settle(80)
+		assert.equal(sends.length, 1, 'a send happened while paused')
+		assert.equal(reads, 1, 'the block was read again while paused')
+		paused = false
+		await untilTrue(() => advanced.length === 1, 'block advanced after resume')
+		assert.equal(reads, 2, 'the block was not read again after the resume')
+		assert.equal(sends.length, 2)
+		g.ac.abort()
+		await loop
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
+
+test('M7 an advance failure retries only the advance: no read and no send is repeated', async () => {
+	const g = guard()
+	let reads = 0
+	let sends = 0
+	let advanceCalls = 0
+	const advanced: number[] = []
+	const done = new Set<number>()
+	try {
+		const loop = runBlockLine<Block, Batch>(
+			deps({
+				nextBlock: offerUpTo(1, done),
+				sleep: yieldSleep,
+				readBlock: async (n) => {
+					reads += 1
+					return { n }
+				},
+				batchesOf: async () => [{ tag: 'b0' }],
+				sendBatch: async () => {
+					sends += 1
+					return 'accepted'
+				},
+				advance: async (n) => {
+					advanceCalls += 1
+					if (advanceCalls === 1) throw new Error('synthetic advance failure')
+					advanced.push(n)
+					done.add(n)
+				},
+			}),
+			g.ac.signal,
+			{ maxInFlight: 2 }
+		)
+		await untilTrue(() => advanced.length === 1, 'block advanced on retry')
+		assert.equal(advanceCalls, 2)
+		assert.equal(reads, 1, 'the block was read again after an advance failure')
+		assert.equal(sends, 1, 'a batch was sent again after an advance failure')
+		g.ac.abort()
+		await loop
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
+
+test('M8 abort with two blocks in flight: both return, the loop resolves, and no read is started after the abort', async () => {
+	const g = guard()
+	const done = new Set<number>()
+	const reads: number[] = []
+	try {
+		const loop = runBlockLine<Block, Batch>(
+			deps({
+				nextBlock: offerUpTo(3, done),
+				sleep: yieldSleep,
+				readBlock: async (n, s) => {
+					reads.push(n)
+					await new Promise<void>((resolve) => s.addEventListener('abort', () => resolve()))
+					return null
+				},
+			}),
+			g.ac.signal,
+			{ maxInFlight: 2 }
+		)
+		await untilTrue(() => reads.length === 2, 'two reads in flight')
+		g.ac.abort()
+		await loop
+		await settle(60)
+		assert.equal(reads.length, 2, 'a read was started after the abort')
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
+
+test('M9 maxInFlight must be a positive integer: 0, 1.5, -1 and NaN are refused', async () => {
+	for (const bad of [0, 1.5, -1, Number.NaN]) {
+		const ac = new AbortController()
+		await assert.rejects(runBlockLine<Block, Batch>(deps({}), ac.signal, { maxInFlight: bad }), /maxInFlight/)
+	}
+})
+
+test('M10 an unexpected error from nextBlock is not swallowed: the loop rejects with it and the block in flight ends', async () => {
+	const g = guard()
+	let calls = 0
+	let readsStarted = 0
+	let readsEnded = 0
+	try {
+		await assert.rejects(
+			runBlockLine<Block, Batch>(
+				deps({
+					nextBlock: () => {
+						calls += 1
+						if (calls === 1) return 1
+						throw new Error('synthetic nextBlock failure')
+					},
+					sleep: yieldSleep,
+					readBlock: async (_n, s) => {
+						readsStarted += 1
+						if (!s.aborted) await new Promise<void>((resolve) => s.addEventListener('abort', () => resolve()))
+						readsEnded += 1
+						return null
+					},
+				}),
+				g.ac.signal,
+				{ maxInFlight: 2 }
+			),
+			/synthetic nextBlock failure/
+		)
+		assert.equal(readsStarted, readsEnded, 'a read in flight did not end')
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
+
+test('M11 maxInFlight 1 keeps the single-block call order: the next block is asked only after the previous advance', async () => {
+	const g = guard()
+	const done = new Set<number>()
+	const events: string[] = []
+	try {
+		const loop = runBlockLine<Block, Batch>(
+			deps({
+				nextBlock: (inFlight) => {
+					events.push(`next:${inFlight.size}`)
+					return offerUpTo(2, done)(inFlight)
+				},
+				sleep: yieldSleep,
+				readBlock: async (n) => {
+					events.push(`read:${n}`)
+					return { n }
+				},
+				batchesOf: async (n) => {
+					events.push(`build:${n}`)
+					return [{ tag: `b${n}` }]
+				},
+				sendBatch: async (batch) => {
+					events.push(`send:${batch.tag}`)
+					return 'accepted'
+				},
+				advance: async (n) => {
+					events.push(`adv:${n}`)
+					done.add(n)
+				},
+			}),
+			g.ac.signal,
+			{ maxInFlight: 1 }
+		)
+		await untilTrue(() => events.includes('adv:2'), 'block 2 advanced')
+		g.ac.abort()
+		await loop
+		assert.deepEqual(events.slice(0, 11), [
+			'next:0',
+			'read:1',
+			'build:1',
+			'send:b1',
+			'adv:1',
+			'next:0',
+			'read:2',
+			'build:2',
+			'send:b2',
+			'adv:2',
+			'next:0',
+		])
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
+
+test('M12 a block task fails with an unexpected error: the other block in flight ends cleanly, then the loop rethrows the original error', async () => {
+	const g = guard()
+	const done = new Set<number>()
+	let otherReadStarted = false
+	let otherReadEnded = false
+	try {
+		await assert.rejects(
+			runBlockLine<Block, Batch>(
+				deps({
+					nextBlock: offerUpTo(2, done),
+					sleep: yieldSleep,
+					readBlock: async (n, s) => {
+						if (n === 2) {
+							otherReadStarted = true
+							await new Promise<void>((resolve) => s.addEventListener('abort', () => resolve(), { once: true }))
+							otherReadEnded = true
+							return null
+						}
+						await untilTrue(() => otherReadStarted, 'block 2 read in flight')
+						throw new Error('read of block 1 failed')
+					},
+					log: (line) => {
+						if (line.includes('stage=read block=1')) throw new Error('unexpected logger failure')
+					},
+				}),
+				g.ac.signal,
+				{ maxInFlight: 2 }
+			),
+			/unexpected logger failure/
+		)
+		assert.equal(otherReadEnded, true, 'the other block in flight did not end cleanly')
+	} finally {
+		g.ac.abort()
+		g.finish()
+	}
+})
