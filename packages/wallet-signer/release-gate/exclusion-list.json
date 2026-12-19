@@ -519,7 +519,7 @@
 			"file": "txManager.ts",
 			"spans": 2,
 			"removedLines": 8,
-			"sha256": "e25d003c1ac9af0a0b5dbe2c929ac2267d74fcb629de5b1950f996e1800ec736",
+			"sha256": "02fc413d716036155d9931d5a7eb828a216c7363eb64768ffd4bc57c66e1237f",
 			"reason": "QA-only reward library test sender and test pool terminals: the two constructor option fields and the two assignments that read them, each in a marker range. Stripped as pure deletion; the formal build keeps the fixed reward library sender and the finalized pool terminals."
 		}
 	],
@@ -601,6 +601,24 @@
 			"count": 1,
 			"sha256": "227948bcc1aee8728b98202e382fd03fdf5e8deaf0e4db99190da725be098267",
 			"reason": "生产时钟的依赖注入接缝，不是 QA 分支。重试扫描间隔的时钟是构造参数，默认为墙钟（Date.now），生产构造（service.ts）不传入；命中的 Injected 指该参数可被替换，文件内没有 QA 分支，也没有测试替身符号。与 pmLabInitialGas.ts 的依赖注入接缝相同，属于门禁无法自动证明的已知限制。"
+		},
+		{
+			"kind": "generic",
+			"file": "clSignerPool.ts",
+			"id": "inject",
+			"line": "Test-only injection for the bounded CL wallet fact hydration reads.",
+			"count": 1,
+			"sha256": "d19f2ac13d326eda4d7e897b5a15227d7d5aadc95b172be244bc761f4dda312c",
+			"reason": "Dependency-injection seam for the timeout of the bounded CL wallet fact hydration reads, not a QA branch. The optional rehydrateReadTimeoutMs field is a timeout duration; the production constructor in service.ts (new ClSignerPool) does not pass it, so the default of 5000 ms applies. The file contains no QA branch and no test double. Same class as the gasKeeper.ts entry, a known limit the gate cannot prove automatically."
+		},
+		{
+			"kind": "generic",
+			"file": "clSignerPool.ts",
+			"id": "test-only",
+			"line": "Test-only injection for the bounded CL wallet fact hydration reads.",
+			"count": 1,
+			"sha256": "d19f2ac13d326eda4d7e897b5a15227d7d5aadc95b172be244bc761f4dda312c",
+			"reason": "Dependency-injection seam for the timeout of the bounded CL wallet fact hydration reads, not a QA branch. The optional rehydrateReadTimeoutMs field is a timeout duration; the production constructor in service.ts (new ClSignerPool) does not pass it, so the default of 5000 ms applies. The file contains no QA branch and no test double. Same class as the gasKeeper.ts entry, a known limit the gate cannot prove automatically."
 		}
 	],
 	"detectorLiteralsNote": "Detector literal registry. Each excluded token and each internal-number literal written in release-gate code (detectors and their negative controls) is registered per file with its exact occurrence count and the file sha256. An unregistered literal, a count that differs, a changed file or a stale entry fails check 1. These files are never in the product build graph. Literal fields of this registry are verified by check 1 and are not scanned as text.",

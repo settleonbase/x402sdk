@@ -2782,6 +2782,20 @@ export class TxManager {
 							return
 						}
 					}
+				} else if (!isGuardedClSettlement(rec.data)) {
+					// A non-guarded parent without a child settles only through its own receipt. Without this branch it is saved and released with no PAID row.
+					if (clReceiptMatches(rec.to,rec.data,r.logs)) {
+						const outcome = this.clAdmission.recordLegacyPaidOutcome(rec.clReservation,rec.from,rec.nonce,h,signedCandidate!.identity,this.clObservationRecordIdentity(rec))
+						if (outcome.status === 'proven') pendingProvenObservation = outcome
+						else {
+							this.emitClObservation(outcome)
+							this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:outcome.reason ?? outcome.keySetReason,rows:outcome.rows})
+							return
+						}
+					} else {
+						this.emitClObservation({...this.makeClObservation(rec,'evidence_conflict','missing_evidence',null),rows:[],disputedKeys:[],keySetReason:'key_set_unavailable'})
+						this.audit.write({event:'cl.receipt.payment_unproven',client:rec.client,hash:h,reason:'missing_evidence'})
+					}
 				}
 			}
 			if (!this.isClCancellationCandidate(rec)) {
