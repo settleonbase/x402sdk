@@ -358,7 +358,7 @@ export function createCatchupLine(opts: CatchupLineOptions): CatchupLine {
 		lastPaused = undefined
 		w.on('message', (msg: FromThread) => onMessage(w, msg))
 		w.on('error', (e: Error) => drop(w, new Error(`CATCHUP_THREAD_ERROR: ${errorText(e)}`)))
-		w.on('exit', () => drop(w, new Error('CATCHUP_THREAD_EXITED')))
+		w.on('exit', () => drop(w, new Error(stopping ? 'CATCHUP_STOPPED' : 'CATCHUP_THREAD_EXITED')))
 		sendPauseIfChanged(w)
 		return w
 	}
