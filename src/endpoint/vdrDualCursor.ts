@@ -1409,10 +1409,14 @@ export function foldStateV3(state: DualCursorState, extraUnsettledBlocks?: reado
 	const unsettled: number[] = pending.map((p) => p.blockNumber)
 	// Held, frozen and overcap exceptions keep B and the follow run below their block. A parked row no longer holds B
 	// (CL-SIMPLE, Peter 2026-12-17 「旧留置全部忽视」): legacy parked rows are ignored, never replayed and never pay.
-	unsettled.push(...exceptions.filter((e) => e.reason !== 'parked').map((e) => e.blockNumber))
-	if (extraUnsettledBlocks?.length) unsettled.push(...extraUnsettledBlocks)
+	const exceptionBlocks = exceptions.filter((e) => e.reason !== 'parked').map((e) => e.blockNumber)
+	for (const b of exceptionBlocks) unsettled.push(b)
+	if (extraUnsettledBlocks?.length) for (const b of extraUnsettledBlocks) unsettled.push(b)
 	for (const intent of state.settleIntents) {
-		if (V3_OPEN_STATUSES.has(intent.status)) unsettled.push(...unsettledIntentBlocks(intent, state.catchupPaidThrough.block))
+		if (V3_OPEN_STATUSES.has(intent.status)) {
+			const intentBlocks = unsettledIntentBlocks(intent, state.catchupPaidThrough.block)
+			for (const b of intentBlocks) unsettled.push(b)
+		}
 	}
 	const folded = foldWatermarks({
 		state: { paidThrough: state.catchupPaidThrough, ranges: state.followPaidRanges },

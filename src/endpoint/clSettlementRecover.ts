@@ -95,7 +95,7 @@ function gasLimitRecoveryPlan(proof: ClPaymentProof, ctx: SettlementRecoveryCtx,
 			keys.push(key)
 		}
 		if (keys.length >= 2) shrinkGroups.push(keys)
-		else if (keys.length === 1) singleRowGasAnomalyKeys.push(...keys)
+		else if (keys.length === 1) for (const k of keys) singleRowGasAnomalyKeys.push(k)
 	}
 	if (shrinkGroups.length > 0) {
 		return {

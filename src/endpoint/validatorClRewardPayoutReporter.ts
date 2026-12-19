@@ -991,7 +991,15 @@ async function writeWithdrawHolds(keys: readonly string[]): Promise<void> {
  */
 async function releaseWithdrawRows(rows: readonly WithdrawBatchRow[]): Promise<void> {
 	if (!rows.length) throw new Error('WITHDRAW_RETURN_ROWS_EMPTY')
-	const cut = Math.min(...rows.map((row) => row.block)) - 1
+	let lowest = Infinity
+	for (const row of rows) {
+		if (Number.isNaN(row.block)) {
+			lowest = NaN
+			break
+		}
+		if (row.block < lowest) lowest = row.block
+	}
+	const cut = lowest - 1
 	await mutateState((state) => rollbackScanToV3(state, cut), 'releaseWithdrawRows')
 	scanInvalidations++
 	for (const key of withdrawEventKeysOf(rows)) withdrawMemo.returnedSkip.add(key)
@@ -1184,7 +1192,7 @@ function abandonWithdrawWaiters(recordKey?: string, observing = false): void {
 		else kept.push(waiter)
 	}
 	withdrawWaiters.length = 0
-	withdrawWaiters.push(...kept)
+	for (const w of kept) withdrawWaiters.push(w)
 }
 
 /**
@@ -4250,7 +4258,7 @@ async function shrinkSettlementIntentOnGasLimit(expected: SettleIntent, groups: 
 				result = { outcome: 'skip', children: [], singleAnomalyKeys }
 				return state
 			}
-			slices.push(...sliced)
+			for (const s of sliced) slices.push(s)
 		}
 		const existingKeys = new Set(state.settleIntents.map((item) => item.idempotencyKey))
 		const children: SettleIntent[] = []
@@ -4276,7 +4284,8 @@ async function shrinkSettlementIntentOnGasLimit(expected: SettleIntent, groups: 
 				if (existingKeys.has(child.idempotencyKey)) return state
 				existingKeys.add(child.idempotencyKey)
 				children.push(child)
-				moved.push(...slice.map((row) => row.eventKey))
+				const sliceKeys = slice.map((row) => row.eventKey)
+				for (const k of sliceKeys) moved.push(k)
 			}
 		} catch {
 			result = { outcome: 'skip', children: [], singleAnomalyKeys }
@@ -4877,7 +4886,7 @@ async function scanBlocksIntoPending(
 			logger(Colors.yellow(`[validatorClRewardPayout] scan ${scanLine} stops before block ${bn}: ${(e as Error).message}`))
 			return { okThrough, okThroughHash, scanned, fetchFailed: true, unresolved }
 		}
-		scanned.push(...entries)
+		for (const e of entries) scanned.push(e)
 		okThrough = bn
 		okThroughHash = typeof block.hash === 'string' ? block.hash.toLowerCase() : undefined
 	}
