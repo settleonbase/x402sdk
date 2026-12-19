@@ -147,7 +147,8 @@ function bodyOf(header: string): string {
 }
 
 test('the planner receives the exclusion lookup from the start-time snapshot, and only there', () => {
-	const plan = bodyOf('async function clLinesPlan(')
+	// S59 move: clLinesPlan is now a thin wrapper in the reporter; the planning body lives in clBlockPorts.ts.
+	const plan = bodyOf('function clLinesPlan(')
 	assert.equal(plan.split('excluded:').length - 1, 1, 'excluded appears once in clLinesPlan')
 	assert.match(plan, /excluded: \(eventKey\) => clLinesExcluded\(eventKey\)/)
 	const start = bodyOf('function startClBlockLines(')
