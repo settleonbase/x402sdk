@@ -382,10 +382,17 @@ export function createCatchupLine(opts: CatchupLineOptions): CatchupLine {
 				reject(new Error('CATCHUP_ABORTED'))
 				return
 			}
-			pending.set(id, { resolve, reject })
-			signal?.addEventListener('abort', () => {
+			// The listener lives only while the call is pending: every way the call ends (answer, refusal, thread exit, abort) removes it,
+			// because the caller's signal outlives the call (it belongs to the whole line).
+			const onAbort = (): void => {
 				if (pending.delete(id)) reject(new Error('CATCHUP_ABORTED'))
-			}, { once: true })
+			}
+			const detach = (): void => signal?.removeEventListener('abort', onAbort)
+			pending.set(id, {
+				resolve: (v) => { detach(); resolve(v) },
+				reject: (e) => { detach(); reject(e) },
+			})
+			signal?.addEventListener('abort', onAbort, { once: true })
 			w.postMessage({ t, id, ...body } as ToThread)
 		})
 	}

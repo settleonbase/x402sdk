@@ -16,11 +16,14 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { ethers } from 'ethers'
 import { createCatchupLine, type CatchupLine } from './clCatchupWorker'
-import { createLineSendDeps, type LineSendHost, type OfferDone, type LineTarget } from './clBlockPorts'
+import { createLineSendDeps, planLineBlock, type LineSendHost, type OfferDone, type LineTarget } from './clBlockPorts'
 import { createBlockSender } from './clBlockSend'
 import { createOfferBook } from './clBlockWiring'
 import { createBlockLines, type BlockLines } from './clBlockLines'
 import { createLightStateStore, type ClLightState, type LightStateStore } from './clLightState'
+import { HttpBeaconPubkeySource } from './guardianChainVerify'
+import { defaultProjectPubkeysFile, loadProjectPubkeys, GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT } from './clProjectPubkeys'
+import { getEventListeners } from 'node:events'
 import { isMainThread } from 'node:worker_threads'
 import { clJobIdentity, CL_JOB_VERSION, encodeGuardedSettlement, VDR_CHAIN_ID, type ClJobPayment } from './vdrPayoutSigner'
 import type { BlockBatch } from './clBlockBatches'
@@ -36,6 +39,15 @@ const SIGNER_KEY_ARRAY = 'synthetic-key-array'
 const ZERO_EPOCH = '0'.repeat(32)
 const CHAIN_HEX = '0x' + VDR_CHAIN_ID.toString(16)
 const HOLD_LIMIT_MS = 1500
+/** A synthetic beacon key bound to guardian 1, and a synthetic key outside the project list. */
+const BOUND_KEY = '0x' + 'ab'.repeat(48)
+const BOUND_HASH = ethers.keccak256(BOUND_KEY).toLowerCase()
+const OUTSIDE_KEY = '0x' + 'cd'.repeat(48)
+const payoutIface = new ethers.Interface([
+	'function getNodeByValidatorPubkeyHash(bytes32 pubkeyHash) view returns (uint256 guardianId)',
+	'function guardianIdBeneficiary(uint256 guardianId) view returns (address)',
+	'function getNodeValidator(uint256 guardianId) view returns (bytes pubkey, address withdrawalBeneficiary, uint64 registeredAt, uint64 exitedAt, bool active)',
+])
 let rigPreload = ''
 /** The payments the test built, by their idempotency key. The fake signer derives the identity from these, the same way the signer does. */
 const knownPayments = new Map<string, ClJobPayment>()
@@ -43,6 +55,8 @@ const knownPayments = new Map<string, ClJobPayment>()
 const proofByKey = new Map<string, string>()
 /** The withdraw rows the test built, by key, for the same reason. */
 const knownWithdraws = new Map<string, WithdrawBatchRow[]>()
+/** The batch fields the plan test reads, from the structured clone of a planned batch. */
+type AnyBatch = { lane: string; blockNumber: number; payment?: ClJobPayment; key?: string; rows?: WithdrawBatchRow[] }
 const PRELOAD_SOURCE = `
 globalThis.__conetWebSocketBan = true
 const http = require('http')
@@ -74,6 +88,15 @@ if (process.env.CATCHUP_TEST_BUSY_ON_GET_MS) {
   }, config, body, beforePost, signal)
 }
 if (process.env.CATCHUP_TEST_EXIT_AFTER_MS) setTimeout(() => process.exit(1), Number(process.env.CATCHUP_TEST_EXIT_AFTER_MS))
+if (process.env.CATCHUP_TEST_BEACON_MAP) {
+  const beaconMap = JSON.parse(process.env.CATCHUP_TEST_BEACON_MAP)
+  const guardian = require(process.env.CATCHUP_TEST_GUARDIAN_MODULE)
+  guardian.HttpBeaconPubkeySource.prototype.pubkeyByIndex = async function (validatorIndex) {
+    const key = beaconMap[String(validatorIndex)]
+    if (!key) throw new Error('test beacon has no key for this index')
+    return key
+  }
+}
 `
 
 type Ctl = {
@@ -190,31 +213,59 @@ async function startSocketFake(socketPath: string): Promise<() => Promise<void>>
 	return () => new Promise<void>((resolve) => server.close(() => resolve()))
 }
 
-/** The loopback RPC: the chain id and the contract balance. */
-async function startRpcFake(): Promise<{ url: string; close: () => Promise<void>; holdBlocks: { on: boolean } }> {
-	const holdBlocks = { on: false }
+/** The loopback RPC: chain id, balance, blocks, and the payout contract reads the plan makes. */
+async function startRpcFake(): Promise<RpcFake> {
+	const holdBlocks = { on: false, from: 0, held: 0 }
+	const blocks = new Map<number, Record<string, unknown>>()
+	const failBlocks = new Set<number>()
 	const server = http.createServer(async (req, res) => {
-		const request = JSON.parse(await readBody(req)) as { id: number; method: string }
-		if (request.method === 'eth_getBlockByNumber' && holdBlocks.on) return
+		const request = JSON.parse(await readBody(req)) as { id: number; method: string; params?: unknown[] }
+		const reply = (result: unknown): void => { res.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result })) }
+		const fail = (code: number, message: string): void => { res.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code, message } })) }
+		if (request.method === 'eth_getBlockByNumber') {
+			const raw = String(request.params?.[0])
+			const n = /^0x[0-9a-fA-F]+$/.test(raw) ? Number(BigInt(raw)) : -1
+			if (holdBlocks.on && n >= holdBlocks.from) { holdBlocks.held++; return }
+			if (failBlocks.has(n)) return fail(-32000, 'block fetch failed')
+			reply(blocks.get(n) ?? { number: '0x' + n.toString(16), hash: '0x' + '00'.repeat(32), timestamp: '0x1', withdrawals: [] })
+			return
+		}
+		if (request.method === 'eth_call') {
+			const call = (request.params?.[0] ?? {}) as { to?: string; data?: string }
+			if (String(call.to).toLowerCase() !== VDR.toLowerCase()) return fail(-32000, 'unknown contract')
+			const tx = payoutIface.parseTransaction({ data: String(call.data) })
+			if (!tx) return fail(-32000, 'unknown call')
+			if (tx.name === 'getNodeByValidatorPubkeyHash') return reply(payoutIface.encodeFunctionResult(tx.name, [String(tx.args[0]).toLowerCase() === BOUND_HASH ? 1n : 0n]))
+			if (tx.name === 'getNodeValidator') return reply(payoutIface.encodeFunctionResult(tx.name, [BOUND_KEY, BENEFICIARY, 1n, 0n, true]))
+			if (tx.name === 'guardianIdBeneficiary') return reply(payoutIface.encodeFunctionResult(tx.name, [BENEFICIARY]))
+			return fail(-32000, 'unhandled call')
+		}
 		const result = request.method === 'eth_chainId' ? CHAIN_HEX
 			: request.method === 'net_version' ? String(VDR_CHAIN_ID)
 			: request.method === 'eth_getBalance' ? '0x' + (10n ** 30n).toString(16)
 			: request.method === 'eth_blockNumber' ? '0x1'
 			: undefined
-		res.end(JSON.stringify(result === undefined
-			? { jsonrpc: '2.0', id: request.id, error: { code: -32601, message: 'method not found' } }
-			: { jsonrpc: '2.0', id: request.id, result }))
+		if (result === undefined) return fail(-32601, 'method not found')
+		reply(result)
 	})
 	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
 	const port = (server.address() as { port: number }).port
-	return { url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((resolve) => server.close(() => resolve())), holdBlocks }
+	return { url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((resolve) => server.close(() => resolve())), holdBlocks, blocks, failBlocks }
+}
+
+type RpcFake = {
+	url: string
+	close: () => Promise<void>
+	holdBlocks: { on: boolean; from: number; held: number }
+	blocks: Map<number, Record<string, unknown>>
+	failBlocks: Set<number>
 }
 
 type Rig = {
 	dir: string
 	tls: Ctl
 	tlsFake: { url: string; close: () => Promise<void> }
-	rpc: { url: string; close: () => Promise<void>; holdBlocks: { on: boolean } }
+	rpc: RpcFake
 	closeSocket: () => Promise<void>
 	restoreEnv: () => void
 }
@@ -249,6 +300,7 @@ async function startRig(preloadEnv: Record<string, string> = {}): Promise<Rig> {
 		CONET_VALIDATOR_DEPOSIT_RPC_URL: rpc.url,
 		CATCHUP_TEST_TLS_MODULE: path.join(__dirname, 'clPaymentHttps.js'),
 		CATCHUP_TEST_TLS_URL: tlsFake.url,
+		CATCHUP_TEST_GUARDIAN_MODULE: path.join(__dirname, 'guardianChainVerify.js'),
 		...preloadEnv,
 	}
 	const saved: Record<string, string | undefined> = {}
@@ -373,56 +425,53 @@ test('a real thread sends one settlement and one withdraw batch, each POSTed onc
 	}
 })
 
-// ---------- STOP while the signer GET hangs; no POST and no fact; the same key is sent once after release ----------
+// ---------- a pause set while the signer GET hangs; the GET is released and the main thread refuses the leave; no POST, no fact ----------
 
-async function stopWhileGetHangs(kind: 'settlement' | 'withdraw', pausedValue: string): Promise<void> {
+async function pauseWhileGetHangs(kind: 'settlement' | 'withdraw', pausedValue: string): Promise<void> {
 	const rig = await startRig()
 	const state = newState()
 	const { line } = lineFor(state)
+	const batch = kind === 'settlement' ? settlementBatch(`settle-pause-${pausedValue}`) : withdrawBatch(`withdraw-pause-${pausedValue}`)
 	try {
 		rig.tls.getHold = true
 		line.start()
-		const batch = kind === 'settlement' ? settlementBatch(`settle-stop-${pausedValue}`) : withdrawBatch(`withdraw-stop-${pausedValue}`)
 		const pending = settle(line.send(batch, new AbortController().signal))
 		await waitFor(() => rig.tls.gets >= 1, 2000, 'GET reached the fake signer')
+		// a pause, not a stop: the thread stays alive and asks the main thread for leave before any POST
 		state.paused = pausedValue
-		await within(line.stop(), 1500, 'stop')
-		assert.notEqual(await within(pending, 1500, 'pending send'), 'accepted')
-		assert.equal(rig.tls.posts, 0, 'no POST after the stop during the GET')
+		rig.tls.getHold = false
+		for (const res of rig.tls.heldGets.splice(0)) res.end(JSON.stringify({ generation: randomUUID() }))
+		const outcome = await within(pending, 3000, 'pending send')
+		assert.equal(rig.tls.posts, 0, 'the main thread refuses the leave: no POST')
+		assert.equal(outcome, 'not_accepted')
 		if (kind === 'settlement') assert.equal(state.facts.length, 0, 'no fact for a send that never reached the POST')
 		// a withdraw first reads the signer's proof, which the line reports as a status observation; no offer answer is reported
 		else assert.ok(!JSON.stringify(state.facts).includes('"accepted"'), `no offer answer reported: ${JSON.stringify(state.facts)}`)
-		// release: the same key is sent exactly once by a new line
-		rig.tls.getHold = false
-		for (const res of rig.tls.heldGets.splice(0)) res.destroy()
+		// the pause ends: the same line sends the same key exactly once
 		state.paused = null
-		const again = lineFor(state).line
-		again.start()
-		const outcome = await within(again.send(batch, new AbortController().signal), HOLD_LIMIT_MS * 4, 'resumed send')
-		await again.stop()
-		assert.equal(outcome, 'accepted')
-		assert.equal(rig.tls.posts, 1, 'the same key is POSTed exactly once after release')
+		assert.equal(await within(line.send(batch, new AbortController().signal), HOLD_LIMIT_MS * 4, 'resumed send'), 'accepted')
+		assert.equal(rig.tls.posts, 1, 'the same key is POSTed exactly once after the pause ends')
 	} finally {
 		await line.stop()
 		await closeRig(rig)
 	}
 }
 
-test('STOP while the GET hangs sends no POST and reports no fact; the same settlement key is POSTed once after release', async () => {
-	await stopWhileGetHangs('settlement', 'stop')
+test('a pause set while the settlement GET hangs sends no POST and reports no fact; the same key is POSTed once after the pause ends', async () => {
+	await pauseWhileGetHangs('settlement', 'stop')
 })
 
-test('standby variant: a signer fault standby while the GET hangs sends no POST; the same settlement key is POSTed once after release', async () => {
-	await stopWhileGetHangs('settlement', 'signer_fault_standby')
+test('standby variant: a signer fault standby set while the settlement GET hangs sends no POST; the same key is POSTed once after it ends', async () => {
+	await pauseWhileGetHangs('settlement', 'signer_fault_standby')
 })
 
-test('withdraw: STOP while the GET hangs sends no POST and reports no fact; the same withdraw key is POSTed once after release', async () => {
-	await stopWhileGetHangs('withdraw', 'stop')
+test('withdraw: a pause set while the GET hangs sends no POST and reports no offer answer; the same key is POSTed once after the pause ends', async () => {
+	await pauseWhileGetHangs('withdraw', 'stop')
 })
 
 // ---------- generation conflict, then STOP before the second POST ----------
 
-test('a generation conflict followed by STOP before the second POST leaves exactly one POST and an outcome that is not accepted', async () => {
+test('a generation conflict with a pause set before the second POST leaves exactly one POST and an outcome that is not accepted', async () => {
 	const rig = await startRig()
 	const state = newState()
 	const { line } = lineFor(state)
@@ -432,10 +481,10 @@ test('a generation conflict followed by STOP before the second POST leaves exact
 		line.start()
 		const pending = settle(line.send(settlementBatch('settle-conflict'), new AbortController().signal))
 		await waitFor(() => rig.tls.posts >= 1, 2000, 'first POST reached the fake signer')
-		await within(line.stop(), 1500, 'stop')
-		const outcome = await within(pending, 1500, 'pending send')
+		state.paused = 'stop' // a pause, not a stop: the retry under a new generation is refused by the leave
+		const outcome = await within(pending, 3000, 'pending send')
 		assert.notEqual(outcome, 'accepted', 'the conflict is no acceptance')
-		assert.equal(rig.tls.posts, 1, 'no second POST after the stop')
+		assert.equal(rig.tls.posts, 1, 'the retry is refused before its POST: one POST in total')
 	} finally {
 		await line.stop()
 		await closeRig(rig)
@@ -494,33 +543,32 @@ test('a thread stuck in its leave wait ends within 1.5 s on STOP, and no thread 
 
 // ---------- the thread forcibly ended with a send pending; trading goes on; a SENT item is completed without a POST ----------
 
-test('a thread that ends unexpectedly logs an ALERT, rejects its send, and a rebuilt thread sends the same key once; a SENT withdraw is completed without a POST', async () => {
+test('a thread that ends unexpectedly logs an ALERT and rejects its send; the same line rebuilds the thread and sends the same key once; a SENT withdraw needs no POST', async () => {
 	const rig = await startRig({ CATCHUP_TEST_EXIT_AFTER_MS: '300' })
 	const state = newState()
-	const first = lineFor(state)
+	const made = lineFor(state)
+	const signal = new AbortController().signal
 	try {
 		rig.tls.getHold = true
-		first.line.start()
-		const pending = settle(first.line.send(settlementBatch('settle-exit'), new AbortController().signal))
-		const outcome = await within(pending, 3000, 'pending send')
+		made.line.start()
+		const outcome = await within(settle(made.line.send(settlementBatch('settle-exit'), signal)), 3000, 'pending send')
 		assert.notEqual(outcome, 'accepted')
-		assert.ok(first.logs.some((l) => l.includes('ALERT')), `ALERT logged: ${first.logs.join(' | ')}`)
+		assert.ok(made.logs.some((l) => l.includes('ALERT')), `ALERT logged: ${made.logs.join(' | ')}`)
 		assert.equal(rig.tls.posts, 0, 'no POST from the ended thread')
-		// rebuild: the same settlement key is sent once
+		assert.equal(made.line.alive(), false, 'no thread is left after the unexpected end')
+		// the same line rebuilds its thread on the next send; the rebuilt thread does not end
 		process.env.CATCHUP_TEST_EXIT_AFTER_MS = ''
 		rig.tls.getHold = false
 		for (const res of rig.tls.heldGets.splice(0)) res.destroy()
-		const second = lineFor(state)
-		second.line.start()
-		assert.equal(await within(second.line.send(settlementBatch('settle-exit'), new AbortController().signal), 6000, 'rebuilt send'), 'accepted')
+		assert.equal(await within(made.line.send(settlementBatch('settle-exit'), signal), 6000, 'send on the same line'), 'accepted')
+		assert.equal(made.line.alive(), true, 'the thread was rebuilt by the same line')
 		assert.equal(rig.tls.posts, 1, 'the rebuilt thread POSTs the key once')
 		// a withdraw the signer already sent is completed from its proof, with no POST
 		proofByKey.set('withdraw-sent', 'SENT')
-		assert.equal(await within(second.line.send(withdrawBatch('withdraw-sent'), new AbortController().signal), 6000, 'SENT withdraw'), 'accepted')
+		assert.equal(await within(made.line.send(withdrawBatch('withdraw-sent'), signal), 6000, 'SENT withdraw'), 'accepted')
 		assert.equal(rig.tls.posts, 1, 'the SENT withdraw needs no POST')
-		await second.line.stop()
 	} finally {
-		await first.line.stop()
+		await made.line.stop()
 		await closeRig(rig)
 	}
 })
@@ -592,27 +640,129 @@ test('the follow lane on the main thread sends no POST when STOP lands during it
 	}
 })
 
-// ---------- STOP while a block read and a send are both pending; both finish within 1.5 s ----------
+// ---------- the real block lines and the catch-up thread stopped together, with a block read and a send pending; both end within 1.5 s ----------
 
-test('STOP with a block read and a send pending finishes the lines and the thread together within 1.5 s', async () => {
+test('stopping the block lines and the catch-up thread together, with a block read and a send pending, ends both within 1.5 s', async () => {
+	const rig = await startRig()
+	const state = newState()
+	const made = lineFor(state)
+	const dir = mkdtempSync(path.join(tmpdir(), 'cl-stop-together-'))
+	const store = createLightStateStore({ path: path.join(dir, 'state.light.json'), minBlock: 0 })
+	rig.tls.getHold = true // the catch-up send for block 101 waits on its GET
+	rig.rpc.holdBlocks.on = true // the catch-up read of block 102 or above waits on the RPC
+	rig.rpc.holdBlocks.from = 102
+	made.line.start()
+	const hash = (n: number): string => '0x' + n.toString(16).padStart(2, '0').repeat(32)
+	const lines: BlockLines = createBlockLines<unknown>({
+		store,
+		initial: { version: 1, catchupPaidThrough: { block: 100 }, followPaidRanges: [], startBoundary: null, updatedAt: '2026-12-19T00:00:00.000Z' },
+		finalizedHead: async () => ({ block: 200, hash: hash(200) }),
+		readBlock: async (n) => ({ n }),
+		plan: async (n) => [settlementBatch(`settle-follow-${n}`, n)],
+		// the follow lane sends on the main thread and is not under test here
+		send: async () => { await new Promise((resolve) => setTimeout(resolve, 600)); return 'accepted' as const },
+		pausedBy: () => null,
+		sleep: (ms, signal) => new Promise<void>((resolve, reject) => { const t = setTimeout(resolve, ms); signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')) }, { once: true }) }),
+		log: () => undefined,
+		catchupPorts: {
+			readBlock: (n, signal) => made.line.readBlock(n, signal),
+			plan: async (n) => (n === 101 ? [settlementBatch('settle-catchup-101', 101)] : []),
+			send: (batch, signal) => made.line.send(batch, signal),
+		},
+	})
+	try {
+		lines.start()
+		await waitFor(() => rig.tls.gets >= 1 && rig.rpc.holdBlocks.held >= 1, 4000, 'a send GET and a block read are pending')
+		const started = Date.now()
+		// the same order the reporter uses: both stops are issued together and both are awaited
+		await within(Promise.all([lines.stop(), made.line.stop()]), 1500, 'block lines and thread stop')
+		const elapsed = Date.now() - started
+		assert.ok(elapsed <= 1500, `stop took ${elapsed} ms`)
+		assert.equal(made.line.alive(), false, 'no catch-up thread is left')
+		assert.equal(rig.tls.posts, 0, 'no POST after the stop')
+		process.stdout.write(` measured block lines and thread stop ${elapsed} ms\n`)
+	} finally {
+		await made.line.stop()
+		await closeRig(rig)
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+// ---------- the batches are built on the thread from a chain block; they match the main-thread plan; each is sent once ----------
+
+test('the thread builds the batches from a block as the main thread does, and each batch is sent once with its own data', async () => {
+	const projectKeys = loadProjectPubkeys(defaultProjectPubkeysFile(), GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
+	const beacon: Record<string, string> = { '1': BOUND_KEY, '2': projectKeys[0], '3': OUTSIDE_KEY }
+	const rig = await startRig({ CATCHUP_TEST_BEACON_MAP: JSON.stringify(beacon) })
+	const restoreBeacon = patchBeaconInProcess(beacon)
+	const state = newState()
+	const { line } = lineFor(state)
+	const signal = new AbortController().signal
+	const blockNumber = 100
+	rig.rpc.blocks.set(blockNumber, {
+		number: '0x64',
+		hash: '0x' + 'aa'.repeat(32),
+		timestamp: '0x1',
+		withdrawals: [
+			{ index: '0x0', validatorIndex: '0x1', address: VDR, amount: '0x3e8' },
+			{ index: '0x1', validatorIndex: '0x2', address: VDR, amount: '0x7d0' },
+			{ index: '0x2', validatorIndex: '0x3', address: VDR, amount: '0x7d0' },
+		],
+	})
+	try {
+		line.start()
+		// the thread reads the block and builds its batches (readBlock); plan returns those batches; the send follows
+		const read = await within(line.readBlock(blockNumber, signal), 5000, 'thread block read')
+		assert.ok(read, 'the block is read on the thread')
+		const threadBatches = await within(line.plan(blockNumber, read), 5000, 'thread plan') as unknown as AnyBatch[]
+		// one request per POST, as the claim provider in production; the fake answers single requests
+		const mainRpc = new ethers.JsonRpcProvider(rig.rpc.url, VDR_CHAIN_ID, { staticNetwork: true, batchMaxCount: 1 })
+		const mainBatches = await planLineBlock({ vdr: VDR, rpc: mainRpc, pool: POOL, project: PROJ, excluded: () => false }, blockNumber, rig.rpc.blocks.get(blockNumber) as never, signal) as unknown as AnyBatch[]
+		assert.equal(stringify(threadBatches), stringify(mainBatches), 'the batches built on the thread equal the main-thread plan')
+		assert.ok(threadBatches.length >= 2, `a settlement and a withdraw were planned: ${threadBatches.map((b) => b.lane).join(',')}`)
+		const outcomes: string[] = []
+		for (const batch of threadBatches) {
+			// the fake signer answers from what the test built, keyed as the signer keys it
+			if (batch.lane === 'settlement') knownPayments.set(batch.payment!.idempotencyKey, batch.payment!)
+			else knownWithdraws.set(batch.key!, batch.rows!)
+			outcomes.push(await within(line.send(batch as never, signal), 6000, `send ${batch.lane}`))
+		}
+		assert.deepEqual(outcomes, threadBatches.map(() => 'accepted'))
+		assert.equal(rig.tls.posts, threadBatches.length, 'each planned batch is POSTed exactly once')
+		const bound = threadBatches.find((b) => b.lane === 'settlement')
+		assert.ok(bound && stringify(bound).includes(BENEFICIARY), 'the bound settlement pays the registered beneficiary')
+		assert.ok(threadBatches.some((b) => b.lane === 'withdraw' && stringify(b).includes('2000000000000n')), 'a withdraw carries 2000 gwei in wei')
+		process.stdout.write(` planned lanes ${threadBatches.map((b) => b.lane).join(',')}, POSTs ${rig.tls.posts}\n`)
+	} finally {
+		restoreBeacon()
+		await line.stop()
+		await closeRig(rig)
+	}
+})
+
+// ---------- one signal across several catch-up calls: no abort listener is left on it ----------
+
+test('a catch-up call leaves no abort listener on the caller signal, after completed, rejected and sent calls alike', async () => {
 	const rig = await startRig()
 	const state = newState()
 	const { line } = lineFor(state)
+	const signal = new AbortController().signal
+	rig.rpc.blocks.set(100, { number: '0x64', hash: '0x' + 'aa'.repeat(32), timestamp: '0x1', withdrawals: [] })
+	rig.rpc.failBlocks.add(777)
 	try {
-		rig.rpc.holdBlocks.on = true
-		rig.tls.getHold = true
 		line.start()
-		const read = line.readBlock(100, new AbortController().signal)
-		const send = settle(line.send(settlementBatch('settle-pending'), new AbortController().signal))
+		assert.equal(getEventListeners(signal, 'abort').length, 0, 'no listener before any call')
+		rig.tls.getHold = true
+		const pending = settle(line.send(settlementBatch('settle-listeners'), signal))
 		await waitFor(() => rig.tls.gets >= 1, 2000, 'GET reached the fake signer')
-		const started = Date.now()
-		await within(line.stop(), 1500, 'stop')
-		const elapsed = Date.now() - started
-		assert.ok(elapsed <= 1500, `stop took ${elapsed} ms`)
-		assert.notEqual(await within(send, 1500, 'pending send'), 'accepted')
-		await within(read.catch(() => null), 1500, 'pending read')
-		assert.equal(rig.tls.posts, 0, 'no POST')
-		process.stdout.write(` measured stop ${elapsed} ms\n`)
+		assert.equal(getEventListeners(signal, 'abort').length, 1, 'one listener while the call is pending')
+		rig.tls.getHold = false
+		for (const res of rig.tls.heldGets.splice(0)) res.end(JSON.stringify({ generation: randomUUID() }))
+		assert.equal(await within(pending, 6000, 'completed send'), 'accepted')
+		assert.ok(await within(line.readBlock(100, signal), 5000, 'completed read'), 'the block read completes')
+		await within(line.readBlock(777, signal).then(() => 'answered', () => 'rejected'), 5000, 'rejected read')
+		assert.equal(await within(line.send(settlementBatch('settle-listeners-2'), signal), 6000, 'second send'), 'accepted')
+		assert.equal(getEventListeners(signal, 'abort').length, 0, 'no abort listener is left on the signal')
 	} finally {
 		await line.stop()
 		await closeRig(rig)
@@ -639,6 +789,22 @@ async function waitFor(check: () => boolean, ms: number, what: string): Promise<
 		if (Date.now() > until) throw new Error(`timed out waiting for: ${what}`)
 		await new Promise((resolve) => setTimeout(resolve, 10))
 	}
+}
+
+/** Serves the beacon pubkey of each validator index in this process, as the thread's preload does in the thread. */
+function patchBeaconInProcess(map: Record<string, string>): () => void {
+	const proto = HttpBeaconPubkeySource.prototype
+	const original = proto.pubkeyByIndex
+	proto.pubkeyByIndex = async (validatorIndex: number): Promise<string> => {
+		const key = map[String(validatorIndex)]
+		if (!key) throw new Error('test beacon has no key for this index')
+		return key
+	}
+	return () => { proto.pubkeyByIndex = original }
+}
+
+function stringify(value: unknown): string {
+	return JSON.stringify(value, (_key, v: unknown) => (typeof v === 'bigint' ? `${v.toString()}n` : v))
 }
 
 // ---------- two lanes with two blocks in flight each; the catch-up sends run on the thread; peak 4; ordered writes on the main thread ----------
