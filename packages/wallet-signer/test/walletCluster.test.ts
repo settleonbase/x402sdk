@@ -556,3 +556,33 @@ test('cl.cluster.head_wait: a lease clears the wait, so a requeued head is timed
 	const waits = audit.filter((event) => event.event === 'cl.cluster.head_wait')
 	assert.deepEqual(waits.map((event) => event.waitedMs), [61_000, 61_000], 'the requeued head is timed from its own arrival, not from the first wait')
 })
+
+test('cl.cluster.head_wait: a failing audit write does not reach wake(), and the queue still runs', async () => {
+	let ready = false
+	let attempts = 0
+	const ran: string[] = []
+	const { cluster, clk } = make({
+		audit: (event) => {
+			if (event.event === 'cl.cluster.head_wait') {
+				attempts++
+				throw new Error('audit disk full')
+			}
+		},
+	})
+	cluster.addWallet(W[0]!)
+	const a = cluster.run('A', async (wallet) => { ran.push('A'); return wallet }, () => ready)
+	for (let s = 0; s < 70; s++) {
+		await clk.advance(1_000)
+		assert.doesNotThrow(() => cluster.wake(), 'wake() must not throw when the head_wait audit write fails')
+	}
+	assert.equal(attempts, 1, 'the line is attempted once in the interval and dropped, not retried')
+	const b = cluster.run('B', async (wallet) => { ran.push('B'); return wallet })
+	const bState = track(b)
+	await flush()
+	assert.notEqual(bState.state, 'rejected', 'a request queued after the failed write is not refused')
+	ready = true
+	assert.doesNotThrow(() => cluster.wake(), 'wake() must not throw when the head leases')
+	assert.equal(await a, W[0])
+	assert.equal(await b, W[0])
+	assert.deepEqual(ran, ['A', 'B'], 'the head and the request behind it each run once')
+})

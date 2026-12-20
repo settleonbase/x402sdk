@@ -486,18 +486,23 @@ export class WalletCluster {
 		if (waitedMs <= HEAD_WAIT_LOG_MS) return
 		if (wait.lastLogAt !== undefined && now - wait.lastLogAt < HEAD_WAIT_LOG_MS) return
 		wait.lastLogAt = now
-		const accepted = this.wallets.filter((wallet) => !this.isForbidden(wallet) && this.accepted(head, wallet)).length
-		this.deps.audit?.({
-			event: 'cl.cluster.head_wait',
-			waitedMs,
-			idle: this.wallets.length,
-			accepted,
-			refreshes: wait.refreshes,
-			lastRefreshMs: wait.lastRefreshMs ?? null,
-			refreshing: head.refreshing === true,
-			queued: this.requests.length,
-			mayLease: this.deps.mayLease?.() !== false,
-		})
+		try {
+			const accepted = this.wallets.filter((wallet) => !this.isForbidden(wallet) && this.accepted(head, wallet)).length
+			this.deps.audit?.({
+				event: 'cl.cluster.head_wait',
+				waitedMs,
+				idle: this.wallets.length,
+				accepted,
+				refreshes: wait.refreshes,
+				lastRefreshMs: wait.lastRefreshMs ?? null,
+				refreshing: head.refreshing === true,
+				queued: this.requests.length,
+				mayLease: this.deps.mayLease?.() !== false,
+			})
+		} catch {
+			// This line is diagnostic only. It runs inside wake(), which is called from an unguarded interval, so a failed write
+			// is dropped here instead of stopping the signer. lastLogAt is already set, so the line is not retried within the interval.
+		}
 	}
 
 	private wakeAt(at: number): void {
