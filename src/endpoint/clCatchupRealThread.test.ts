@@ -217,7 +217,6 @@ async function startSocketFake(socketPath: string): Promise<() => Promise<void>>
 async function startRpcFake(): Promise<RpcFake> {
 	const holdBlocks = { on: false, from: 0, held: 0 }
 	const blocks = new Map<number, Record<string, unknown>>()
-	const failBlocks = new Set<number>()
 	const server = http.createServer(async (req, res) => {
 		const request = JSON.parse(await readBody(req)) as { id: number; method: string; params?: unknown[] }
 		const reply = (result: unknown): void => { res.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result })) }
@@ -226,7 +225,6 @@ async function startRpcFake(): Promise<RpcFake> {
 			const raw = String(request.params?.[0])
 			const n = /^0x[0-9a-fA-F]+$/.test(raw) ? Number(BigInt(raw)) : -1
 			if (holdBlocks.on && n >= holdBlocks.from) { holdBlocks.held++; return }
-			if (failBlocks.has(n)) return fail(-32000, 'block fetch failed')
 			reply(blocks.get(n) ?? { number: '0x' + n.toString(16), hash: '0x' + '00'.repeat(32), timestamp: '0x1', withdrawals: [] })
 			return
 		}
@@ -250,7 +248,7 @@ async function startRpcFake(): Promise<RpcFake> {
 	})
 	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
 	const port = (server.address() as { port: number }).port
-	return { url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((resolve) => server.close(() => resolve())), holdBlocks, blocks, failBlocks }
+	return { url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((resolve) => server.close(() => resolve())), holdBlocks, blocks }
 }
 
 type RpcFake = {
@@ -258,7 +256,6 @@ type RpcFake = {
 	close: () => Promise<void>
 	holdBlocks: { on: boolean; from: number; held: number }
 	blocks: Map<number, Record<string, unknown>>
-	failBlocks: Set<number>
 }
 
 type Rig = {
@@ -748,7 +745,8 @@ test('a catch-up call leaves no abort listener on the caller signal, after compl
 	const { line } = lineFor(state)
 	const signal = new AbortController().signal
 	rig.rpc.blocks.set(100, { number: '0x64', hash: '0x' + 'aa'.repeat(32), timestamp: '0x1', withdrawals: [] })
-	rig.rpc.failBlocks.add(777)
+	// block 777 has a withdrawal whose index is unusable: the thread's plan throws, so that read rejects its call
+	rig.rpc.blocks.set(777, { number: '0x309', hash: '0x' + 'bb'.repeat(32), timestamp: '0x1', withdrawals: [{ index: 'not-an-index', validatorIndex: '0x1', address: VDR, amount: '0x3e8' }] })
 	try {
 		line.start()
 		assert.equal(getEventListeners(signal, 'abort').length, 0, 'no listener before any call')
@@ -760,7 +758,8 @@ test('a catch-up call leaves no abort listener on the caller signal, after compl
 		for (const res of rig.tls.heldGets.splice(0)) res.end(JSON.stringify({ generation: randomUUID() }))
 		assert.equal(await within(pending, 6000, 'completed send'), 'accepted')
 		assert.ok(await within(line.readBlock(100, signal), 5000, 'completed read'), 'the block read completes')
-		await within(line.readBlock(777, signal).then(() => 'answered', () => 'rejected'), 5000, 'rejected read')
+		const failedRead = await within(line.readBlock(777, signal).then(() => 'answered', () => 'rejected'), 5000, 'rejected read')
+		assert.equal(failedRead, 'rejected', 'the read whose RPC fails rejects its call')
 		assert.equal(await within(line.send(settlementBatch('settle-listeners-2'), signal), 6000, 'second send'), 'accepted')
 		assert.equal(getEventListeners(signal, 'abort').length, 0, 'no abort listener is left on the signal')
 	} finally {
