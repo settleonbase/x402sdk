@@ -538,9 +538,9 @@ test('with the thread busy computing, STOP is applied and the main thread keeps 
 		let last = Date.now()
 		let worst = 0
 		const tick = setInterval(() => { const now = Date.now(); worst = Math.max(worst, now - last); last = now }, 10)
-		const t0 = Date.now()
+		const started = Date.now()
 		await within(line.stop(), 2500, 'stop')
-		const stopMs = Date.now() - t0
+		const stopMs = Date.now() - started
 		clearInterval(tick)
 		await within(pending, 1500, 'pending send')
 		await new Promise((resolve) => setTimeout(resolve, 1600)) // past the thread's busy computation
@@ -605,9 +605,9 @@ test('STOP with a block read and a send pending finishes the lines and the threa
 		const read = line.readBlock(100, new AbortController().signal)
 		const send = settle(line.send(settlementBatch('settle-pending'), new AbortController().signal))
 		await waitFor(() => rig.tls.gets >= 1, 2000, 'GET reached the fake signer')
-		const t0 = Date.now()
+		const started = Date.now()
 		await within(line.stop(), 1500, 'stop')
-		const elapsed = Date.now() - t0
+		const elapsed = Date.now() - started
 		assert.ok(elapsed <= 1500, `stop took ${elapsed} ms`)
 		assert.notEqual(await within(send, 1500, 'pending send'), 'accepted')
 		await within(read.catch(() => null), 1500, 'pending read')
