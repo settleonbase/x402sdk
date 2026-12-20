@@ -350,18 +350,18 @@ async function closeRig(rig: Rig): Promise<void> {
 	proofByKey.clear()
 }
 
-// ---------- T1: real thread, one settlement and one withdraw batch ----------
+// ---------- real thread, one settlement and one withdraw batch ----------
 
-test('T1: a real thread sends one settlement and one withdraw batch, each POSTed once and removed after acceptance', async () => {
+test('a real thread sends one settlement and one withdraw batch, each POSTed once and removed after acceptance', async () => {
 	const rig = await startRig()
 	const state = newState()
 	const { line, logs } = lineFor(state)
 	try {
 		line.start()
-		const s = await within(line.send(settlementBatch('settle-t1'), new AbortController().signal), HOLD_LIMIT_MS * 4, 'T1 settlement send')
+		const s = await within(line.send(settlementBatch('settle-first'), new AbortController().signal), HOLD_LIMIT_MS * 4, 'settlement send')
 		assert.equal(s, 'accepted', `thread log: ${logs.join(' | ')} posts=${rig.tls.posts} gets=${rig.tls.gets} facts=${state.facts.length}`)
 		assert.equal(rig.tls.posts, 1, 'settlement POST count')
-		const w = await within(line.send(withdrawBatch('withdraw-t1'), new AbortController().signal), HOLD_LIMIT_MS * 4, `T1 withdraw send; log ${logs.join(' | ')}; facts ${JSON.stringify(state.facts).slice(0, 600)}`)
+		const w = await within(line.send(withdrawBatch('withdraw-first'), new AbortController().signal), HOLD_LIMIT_MS * 4, `withdraw send; log ${logs.join(' | ')}; facts ${JSON.stringify(state.facts).slice(0, 600)}`)
 		assert.equal(w, 'accepted', `withdraw log: ${logs.join(' | ')} posts=${rig.tls.posts} facts=${JSON.stringify(state.facts).slice(0, 400)}`)
 		assert.equal(rig.tls.posts, 2, 'one POST per batch in total')
 		assert.ok(state.facts.length >= 2, 'facts reported on the main thread')
@@ -373,7 +373,7 @@ test('T1: a real thread sends one settlement and one withdraw batch, each POSTed
 	}
 })
 
-// ---------- T2: STOP while the signer GET hangs; no POST and no fact; the same key is sent once after release ----------
+// ---------- STOP while the signer GET hangs; no POST and no fact; the same key is sent once after release ----------
 
 async function stopWhileGetHangs(kind: 'settlement' | 'withdraw', pausedValue: string): Promise<void> {
 	const rig = await startRig()
@@ -382,12 +382,12 @@ async function stopWhileGetHangs(kind: 'settlement' | 'withdraw', pausedValue: s
 	try {
 		rig.tls.getHold = true
 		line.start()
-		const batch = kind === 'settlement' ? settlementBatch(`settle-t2-${pausedValue}`) : withdrawBatch(`withdraw-t2-${pausedValue}`)
+		const batch = kind === 'settlement' ? settlementBatch(`settle-stop-${pausedValue}`) : withdrawBatch(`withdraw-stop-${pausedValue}`)
 		const pending = settle(line.send(batch, new AbortController().signal))
 		await waitFor(() => rig.tls.gets >= 1, 2000, 'GET reached the fake signer')
 		state.paused = pausedValue
-		await within(line.stop(), 1500, 'T2 stop')
-		assert.notEqual(await within(pending, 1500, 'T2 pending send'), 'accepted')
+		await within(line.stop(), 1500, 'stop')
+		assert.notEqual(await within(pending, 1500, 'pending send'), 'accepted')
 		assert.equal(rig.tls.posts, 0, 'no POST after the stop during the GET')
 		if (kind === 'settlement') assert.equal(state.facts.length, 0, 'no fact for a send that never reached the POST')
 		// a withdraw first reads the signer's proof, which the line reports as a status observation; no offer answer is reported
@@ -398,7 +398,7 @@ async function stopWhileGetHangs(kind: 'settlement' | 'withdraw', pausedValue: s
 		state.paused = null
 		const again = lineFor(state).line
 		again.start()
-		const outcome = await within(again.send(batch, new AbortController().signal), HOLD_LIMIT_MS * 4, 'T2 resumed send')
+		const outcome = await within(again.send(batch, new AbortController().signal), HOLD_LIMIT_MS * 4, 'resumed send')
 		await again.stop()
 		assert.equal(outcome, 'accepted')
 		assert.equal(rig.tls.posts, 1, 'the same key is POSTed exactly once after release')
@@ -408,21 +408,21 @@ async function stopWhileGetHangs(kind: 'settlement' | 'withdraw', pausedValue: s
 	}
 }
 
-test('T2: STOP while the GET hangs sends no POST and reports no fact; the same settlement key is POSTed once after release', async () => {
+test('STOP while the GET hangs sends no POST and reports no fact; the same settlement key is POSTed once after release', async () => {
 	await stopWhileGetHangs('settlement', 'stop')
 })
 
-test('T2 (standby variant): a signer fault standby while the GET hangs sends no POST; the same settlement key is POSTed once after release', async () => {
+test('standby variant: a signer fault standby while the GET hangs sends no POST; the same settlement key is POSTed once after release', async () => {
 	await stopWhileGetHangs('settlement', 'signer_fault_standby')
 })
 
-test('T2 (withdraw): STOP while the GET hangs sends no POST and reports no fact; the same withdraw key is POSTed once after release', async () => {
+test('withdraw: STOP while the GET hangs sends no POST and reports no fact; the same withdraw key is POSTed once after release', async () => {
 	await stopWhileGetHangs('withdraw', 'stop')
 })
 
-// ---------- T3: generation conflict, then STOP before the second POST ----------
+// ---------- generation conflict, then STOP before the second POST ----------
 
-test('T3: a generation conflict followed by STOP before the second POST leaves exactly one POST and an outcome that is not accepted', async () => {
+test('a generation conflict followed by STOP before the second POST leaves exactly one POST and an outcome that is not accepted', async () => {
 	const rig = await startRig()
 	const state = newState()
 	const { line } = lineFor(state)
@@ -430,10 +430,10 @@ test('T3: a generation conflict followed by STOP before the second POST leaves e
 		rig.tls.conflictFirstPost = true
 		rig.tls.conflictDelayMs = 300
 		line.start()
-		const pending = settle(line.send(settlementBatch('settle-t3'), new AbortController().signal))
+		const pending = settle(line.send(settlementBatch('settle-conflict'), new AbortController().signal))
 		await waitFor(() => rig.tls.posts >= 1, 2000, 'first POST reached the fake signer')
-		await within(line.stop(), 1500, 'T3 stop')
-		const outcome = await within(pending, 1500, 'T3 pending send')
+		await within(line.stop(), 1500, 'stop')
+		const outcome = await within(pending, 1500, 'pending send')
 		assert.notEqual(outcome, 'accepted', 'the conflict is no acceptance')
 		assert.equal(rig.tls.posts, 1, 'no second POST after the stop')
 	} finally {
@@ -442,9 +442,9 @@ test('T3: a generation conflict followed by STOP before the second POST leaves e
 	}
 })
 
-// ---------- T4: the main thread busy past the leave wait; no POST, and a late answer changes nothing ----------
+// ---------- the main thread busy past the leave wait; no POST, and a late answer changes nothing ----------
 
-test('T4: a leave that the main thread answers after the thread gave up sends no POST, and the late answer does not send one either', async () => {
+test('a leave that the main thread answers after the thread gave up sends no POST, and the late answer does not send one either', async () => {
 	const rig = await startRig()
 	const state = newState()
 	const { line } = lineFor(state)
@@ -452,7 +452,7 @@ test('T4: a leave that the main thread answers after the thread gave up sends no
 		// the main thread blocks for 1200 ms right after it answers the GET; the thread waits 1000 ms for the leave answer
 		rig.tls.afterGet = () => { const end = Date.now() + 1200; while (Date.now() < end) { /* main busy */ } }
 		line.start()
-		const outcome = await within(line.send(settlementBatch('settle-t4'), new AbortController().signal), 6000, 'T4 send')
+		const outcome = await within(line.send(settlementBatch('settle-late-leave'), new AbortController().signal), 6000, 'send')
 		await new Promise((resolve) => setTimeout(resolve, 100)) // let the late leave answer reach the thread
 		assert.equal(outcome, 'not_accepted')
 		assert.equal(rig.tls.gets, 1, 'one GET')
@@ -463,9 +463,9 @@ test('T4: a leave that the main thread answers after the thread gave up sends no
 	}
 })
 
-// ---------- T5: the thread stuck in its leave wait when STOP comes; the stop ends within 1.5 s and the thread is gone ----------
+// ---------- the thread stuck in its leave wait when STOP comes; the stop ends within 1.5 s and the thread is gone ----------
 
-test('T5: a thread stuck in its leave wait ends within 1.5 s on STOP, and no thread is left', async () => {
+test('a thread stuck in its leave wait ends within 1.5 s on STOP, and no thread is left', async () => {
 	const rig = await startRig({ CATCHUP_TEST_STALL_WAIT_MS: '1200' })
 	const state = newState()
 	let stopStarted = 0
@@ -477,32 +477,32 @@ test('T5: a thread stuck in its leave wait ends within 1.5 s on STOP, and no thr
 	lineRef = made.line
 	try {
 		made.line.start()
-		const outcome = await within(settle(made.line.send(settlementBatch('settle-t5'), new AbortController().signal)), 6000, 'T5 send')
+		const outcome = await within(settle(made.line.send(settlementBatch('settle-stuck'), new AbortController().signal)), 6000, 'send')
 		assert.notEqual(outcome, 'accepted')
 		assert.ok(stopping !== null, 'the stop was started while the thread was stuck')
-		await within(stopping as Promise<void>, 1500, 'T5 stop')
+		await within(stopping as Promise<void>, 1500, 'stop')
 		const elapsed = Date.now() - stopStarted
 		assert.ok(elapsed <= 1500, `stop took ${elapsed} ms`)
 		assert.equal(made.line.alive(), false, 'no thread is left')
 		assert.equal(rig.tls.posts, 0, 'no POST')
-		process.stdout.write(`T5 measured stop elapsed ${elapsed} ms\n`)
+		process.stdout.write(` measured stop elapsed ${elapsed} ms\n`)
 	} finally {
 		await made.line.stop()
 		await closeRig(rig)
 	}
 })
 
-// ---------- T6: the thread forcibly ended with a send pending; trading goes on; a SENT item is completed without a POST ----------
+// ---------- the thread forcibly ended with a send pending; trading goes on; a SENT item is completed without a POST ----------
 
-test('T6: a thread that ends unexpectedly logs an ALERT, rejects its send, and a rebuilt thread sends the same key once; a SENT withdraw is completed without a POST', async () => {
+test('a thread that ends unexpectedly logs an ALERT, rejects its send, and a rebuilt thread sends the same key once; a SENT withdraw is completed without a POST', async () => {
 	const rig = await startRig({ CATCHUP_TEST_EXIT_AFTER_MS: '300' })
 	const state = newState()
 	const first = lineFor(state)
 	try {
 		rig.tls.getHold = true
 		first.line.start()
-		const pending = settle(first.line.send(settlementBatch('settle-t6'), new AbortController().signal))
-		const outcome = await within(pending, 3000, 'T6 pending send')
+		const pending = settle(first.line.send(settlementBatch('settle-exit'), new AbortController().signal))
+		const outcome = await within(pending, 3000, 'pending send')
 		assert.notEqual(outcome, 'accepted')
 		assert.ok(first.logs.some((l) => l.includes('ALERT')), `ALERT logged: ${first.logs.join(' | ')}`)
 		assert.equal(rig.tls.posts, 0, 'no POST from the ended thread')
@@ -512,11 +512,11 @@ test('T6: a thread that ends unexpectedly logs an ALERT, rejects its send, and a
 		for (const res of rig.tls.heldGets.splice(0)) res.destroy()
 		const second = lineFor(state)
 		second.line.start()
-		assert.equal(await within(second.line.send(settlementBatch('settle-t6'), new AbortController().signal), 6000, 'T6 rebuilt send'), 'accepted')
+		assert.equal(await within(second.line.send(settlementBatch('settle-exit'), new AbortController().signal), 6000, 'rebuilt send'), 'accepted')
 		assert.equal(rig.tls.posts, 1, 'the rebuilt thread POSTs the key once')
 		// a withdraw the signer already sent is completed from its proof, with no POST
-		proofByKey.set('withdraw-t6', 'SENT')
-		assert.equal(await within(second.line.send(withdrawBatch('withdraw-t6'), new AbortController().signal), 6000, 'T6 SENT withdraw'), 'accepted')
+		proofByKey.set('withdraw-sent', 'SENT')
+		assert.equal(await within(second.line.send(withdrawBatch('withdraw-sent'), new AbortController().signal), 6000, 'SENT withdraw'), 'accepted')
 		assert.equal(rig.tls.posts, 1, 'the SENT withdraw needs no POST')
 		await second.line.stop()
 	} finally {
@@ -525,26 +525,26 @@ test('T6: a thread that ends unexpectedly logs an ALERT, rejects its send, and a
 	}
 })
 
-// ---------- T7: the thread busy computing while STOP is applied; the main thread stays responsive ----------
+// ---------- the thread busy computing while STOP is applied; the main thread stays responsive ----------
 
-test('T7: with the thread busy computing, STOP is applied and the main thread keeps answering timers; no POST afterward', async () => {
+test('with the thread busy computing, STOP is applied and the main thread keeps answering timers; no POST afterward', async () => {
 	const rig = await startRig({ CATCHUP_TEST_BUSY_ON_GET_MS: '1500' })
 	const state = newState()
 	const { line } = lineFor(state)
 	try {
 		line.start()
-		const pending = settle(line.send(settlementBatch('settle-t7'), new AbortController().signal))
+		const pending = settle(line.send(settlementBatch('settle-busy'), new AbortController().signal))
 		await new Promise((resolve) => setTimeout(resolve, 100)) // the thread is inside its GET busy loop now
 		let last = Date.now()
 		let worst = 0
 		const tick = setInterval(() => { const now = Date.now(); worst = Math.max(worst, now - last); last = now }, 10)
 		const t0 = Date.now()
-		await within(line.stop(), 2500, 'T7 stop')
+		await within(line.stop(), 2500, 'stop')
 		const stopMs = Date.now() - t0
 		clearInterval(tick)
-		await within(pending, 1500, 'T7 pending send')
+		await within(pending, 1500, 'pending send')
 		await new Promise((resolve) => setTimeout(resolve, 1600)) // past the thread's busy computation
-		process.stdout.write(`T7 measured stop ${stopMs} ms, worst main timer gap ${worst} ms\n`)
+		process.stdout.write(` measured stop ${stopMs} ms, worst main timer gap ${worst} ms\n`)
 		assert.ok(stopMs <= 1500, `stop took ${stopMs} ms`)
 		assert.ok(worst <= 250, `main thread timer gap ${worst} ms`)
 		assert.equal(rig.tls.posts, 0, 'no POST after the stop')
@@ -554,9 +554,9 @@ test('T7: with the thread busy computing, STOP is applied and the main thread ke
 	}
 })
 
-// ---------- T9: the main side of a follow send; the GET hangs; STOP; no POST ----------
+// ---------- the main side of a follow send; the GET hangs; STOP; no POST ----------
 
-test('T9: the follow lane on the main thread sends no POST when STOP lands during its GET', async () => {
+test('the follow lane on the main thread sends no POST when STOP lands during its GET', async () => {
 	const rig = await startRig()
 	const tlsModule = require('./clPaymentHttps') as typeof import('./clPaymentHttps')
 	const original = tlsModule.sendAuthenticatedClPayment
@@ -580,11 +580,11 @@ test('T9: the follow lane on the main thread sends no POST when STOP lands durin
 		const sender = createBlockSender(createLineSendDeps(host, async () => undefined, () => undefined))
 		rig.tls.getHold = true
 		const ac = new AbortController()
-		const pending = sender(settlementBatch('settle-t9') as never, ac.signal)
+		const pending = sender(settlementBatch('settle-follow') as never, ac.signal)
 		await waitFor(() => rig.tls.gets >= 1, 2000, 'GET reached the fake signer')
 		state.paused = 'stop'
 		for (const res of rig.tls.heldGets.splice(0)) res.end(JSON.stringify({ generation: randomUUID() }))
-		assert.equal(await within(pending, 3000, 'T9 follow send'), 'not_accepted')
+		assert.equal(await within(pending, 3000, 'follow send'), 'not_accepted')
 		assert.equal(rig.tls.posts, 0, 'the follow line sends no POST once the leave is refused')
 	} finally {
 		tlsModule.sendAuthenticatedClPayment = original
@@ -592,9 +592,9 @@ test('T9: the follow lane on the main thread sends no POST when STOP lands durin
 	}
 })
 
-// ---------- T10: STOP while a block read and a send are both pending; both finish within 1.5 s ----------
+// ---------- STOP while a block read and a send are both pending; both finish within 1.5 s ----------
 
-test('T10: STOP with a block read and a send pending finishes the lines and the thread together within 1.5 s', async () => {
+test('STOP with a block read and a send pending finishes the lines and the thread together within 1.5 s', async () => {
 	const rig = await startRig()
 	const state = newState()
 	const { line } = lineFor(state)
@@ -603,25 +603,25 @@ test('T10: STOP with a block read and a send pending finishes the lines and the 
 		rig.tls.getHold = true
 		line.start()
 		const read = line.readBlock(100, new AbortController().signal)
-		const send = settle(line.send(settlementBatch('settle-t10'), new AbortController().signal))
+		const send = settle(line.send(settlementBatch('settle-pending'), new AbortController().signal))
 		await waitFor(() => rig.tls.gets >= 1, 2000, 'GET reached the fake signer')
 		const t0 = Date.now()
-		await within(line.stop(), 1500, 'T10 stop')
+		await within(line.stop(), 1500, 'stop')
 		const elapsed = Date.now() - t0
 		assert.ok(elapsed <= 1500, `stop took ${elapsed} ms`)
-		assert.notEqual(await within(send, 1500, 'T10 pending send'), 'accepted')
-		await within(read.catch(() => null), 1500, 'T10 pending read')
+		assert.notEqual(await within(send, 1500, 'pending send'), 'accepted')
+		await within(read.catch(() => null), 1500, 'pending read')
 		assert.equal(rig.tls.posts, 0, 'no POST')
-		process.stdout.write(`T10 measured stop ${elapsed} ms\n`)
+		process.stdout.write(` measured stop ${elapsed} ms\n`)
 	} finally {
 		await line.stop()
 		await closeRig(rig)
 	}
 })
 
-// ---------- T11: wiring guard on the reporter ----------
+// ---------- wiring guard on the reporter ----------
 
-test('T11: the reporter wires the catch-up port to the catch-up thread send, not to the main-thread sender', () => {
+test('the reporter wires the catch-up port to the catch-up thread send, not to the main-thread sender', () => {
 	const source = readFileSync(path.join(__dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
 	const start = source.indexOf('function startClBlockLines(')
 	assert.ok(start >= 0, 'startClBlockLines is present')
@@ -641,9 +641,9 @@ async function waitFor(check: () => boolean, ms: number, what: string): Promise<
 	}
 }
 
-// ---------- T8: two lanes with two blocks in flight each; the catch-up sends run on the thread; peak 4; ordered writes on the main thread ----------
+// ---------- two lanes with two blocks in flight each; the catch-up sends run on the thread; peak 4; ordered writes on the main thread ----------
 
-test('T8: two lanes keep two blocks in flight each (peak exactly 4); the catch-up sends run on the thread; completions out of order are persisted in order; writes happen on the main thread', async () => {
+test('two lanes keep two blocks in flight each (peak exactly 4); the catch-up sends run on the thread; completions out of order are persisted in order; writes happen on the main thread', async () => {
 	const rig = await startRig()
 	const dir = mkdtempSync(path.join(tmpdir(), 'cl-t8-'))
 	const writes: { block: number; onMainThread: boolean }[] = []
@@ -694,14 +694,14 @@ test('T8: two lanes keep two blocks in flight each (peak exactly 4); the catch-u
 		lines.start()
 		// run until both lanes have their two blocks in flight, or give up after 8 s and let the assertion report the peak
 		await new Promise<void>((resolve) => { const until = Date.now() + 8000; const t = setInterval(() => { if (peak >= 4 || Date.now() > until) { clearInterval(t); resolve() } }, 20) })
-		await within(lines.stop(), 2000, 'T8 lines stop')
-		await within(made.line.stop(), 2000, 'T8 thread stop')
+		await within(lines.stop(), 2000, 'lines stop')
+		await within(made.line.stop(), 2000, 'thread stop')
 		assert.equal(peak, 4, `peak in flight ${peak}; timeline ${timeline.join(' ')}`)
 		const paid = writes.map((w) => w.block)
 		assert.deepEqual(paid, [...paid].sort((a, b) => a - b), `writes are in block order: ${paid.join(',')}`)
 		assert.ok(writes.every((w) => w.onMainThread), 'every state write happens on the main thread')
 		assert.ok(rig.tls.posts >= 1, 'the catch-up sends reached the signer on the thread')
-		process.stdout.write(`T8 measured peak ${peak}, writes ${paid.join(',')}, POSTs ${rig.tls.posts}\n`)
+		process.stdout.write(` measured peak ${peak}, writes ${paid.join(',')}, POSTs ${rig.tls.posts}\n`)
 	} finally {
 		await made.line.stop()
 		await closeRig(rig)
