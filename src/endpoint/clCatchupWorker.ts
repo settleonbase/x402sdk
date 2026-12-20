@@ -277,7 +277,8 @@ export function createCatchupLine(opts: CatchupLineOptions): CatchupLine {
 		if (worker !== w) return
 		worker = null
 		lastPaused = undefined
-		opts.log(`[catchup-thread] stopped: ${reason.message}`)
+		if (stopping) opts.log(`[catchup-thread] stopped: ${reason.message}`)
+		else opts.log(`[catchup-thread] ALERT unexpected stop: ${reason.message}; the next call rebuilds the thread`)
 		rejectAll(reason)
 	}
 
@@ -368,11 +369,23 @@ export function createCatchupLine(opts: CatchupLineOptions): CatchupLine {
 		return worker ?? spawn()
 	}
 
-	const call = (t: 'plan' | 'send', body: { n: number } | { batch: BlockBatch }): Promise<unknown> => {
+	/**
+	 * One call into the thread. The caller's signal rejects the call at once, and the thread is not waited for. The pause state is sent
+	 * first, so the thread never starts a batch on a stale pause value (the post is ordered behind the pause message).
+	 */
+	const call = (t: 'plan' | 'send', body: { n: number } | { batch: BlockBatch }, signal?: AbortSignal): Promise<unknown> => {
 		const w = ensure()
+		sendPauseIfChanged(w)
 		const id = 'm' + ++seq
 		return new Promise((resolve, reject) => {
+			if (signal?.aborted) {
+				reject(new Error('CATCHUP_ABORTED'))
+				return
+			}
 			pending.set(id, { resolve, reject })
+			signal?.addEventListener('abort', () => {
+				if (pending.delete(id)) reject(new Error('CATCHUP_ABORTED'))
+			}, { once: true })
 			w.postMessage({ t, id, ...body } as ToThread)
 		})
 	}
@@ -411,14 +424,14 @@ export function createCatchupLine(opts: CatchupLineOptions): CatchupLine {
 			if (!exited) await w.terminate()
 			drop(w, new Error('CATCHUP_STOPPED'))
 		},
-		readBlock: async (blockNumber) => {
+		readBlock: async (blockNumber, signal) => {
 			if (!opts.canRead(blockNumber)) return null
-			return (await call('plan', { n: blockNumber })) as CatchupBlock | null
+			return (await call('plan', { n: blockNumber }, signal)) as CatchupBlock | null
 		},
 		plan: async (_blockNumber, block) => block.batches,
 		send: async (batch, signal) => {
 			if (signal.aborted) return 'not_accepted'
-			return (await call('send', { batch })) as BlockSendOutcome
+			return (await call('send', { batch }, signal)) as BlockSendOutcome
 		},
 		alive: () => worker !== null,
 	}

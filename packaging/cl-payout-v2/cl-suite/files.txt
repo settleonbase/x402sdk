@@ -67,3 +67,4 @@ src/endpoint/clBlockWiring.test.ts
 src/endpoint/vdrDualCursorSpread.test.ts
 src/endpoint/clCatchupWorker.test.ts
 src/endpoint/clPaymentGate.test.ts
+src/endpoint/clCatchupRealThread.test.ts

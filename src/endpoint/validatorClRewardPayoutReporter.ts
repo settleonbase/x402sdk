@@ -6142,6 +6142,7 @@ function mainLineHost(): LineSendHost {
 				return
 			}
 			const key = done.key
+			// The record was remembered at permit time and the offer does not change it. Only the admission marks follow the outcome.
 			// The dispositions follow the engine (clWithdrawEngine.ts offerRecord and returnRecord), without its sidecar.
 			switch (done.outcome) {
 				case 'accepted':
@@ -6152,14 +6153,13 @@ function mainLineHost(): LineSendHost {
 				case 'gas':
 				case 'refused':
 					withdrawMemo.notAdmitted.add(key)
-					clLinesWithdrawBook.remember(key, done.record)
 					return
 				case 'returned':
 					withdrawMemo.notAdmitted.delete(key)
 					clLinesWithdrawBook.forget(key)
 					return
 				default:
-					clLinesWithdrawBook.remember(key, done.record)
+					return
 			}
 		},
 		rpc: () => clLinesRpc(),
@@ -6231,7 +6231,7 @@ function startClBlockLines(): void {
 				catchupPorts: {
 					readBlock: (blockNumber, signal) => catchup.readBlock(blockNumber, signal),
 					plan: (blockNumber, block) => catchup.plan(blockNumber, block as CatchupBlock),
-					send: async (batch, signal) => toBatchSend(batch, signal),
+					send: (batch, signal) => catchup.send(batch, signal),
 				},
 			})
 			clBlockLinesRef = lines
@@ -6423,8 +6423,9 @@ export async function stopValidatorClRewardPayoutReporter(): Promise<void> {
 			if (ops) await ops.close()
 		}
 		// S57: the per-block lines stop before the in-flight jobs are awaited.
-		if (clBlockLinesRef !== null) await clBlockLinesRef.stop()
-		if (clCatchupLineRef !== null) await clCatchupLineRef.stop()
+		// Both lines are told to stop before either is awaited: the lines' in-flight calls into the catch-up thread end only when that thread is stopped.
+		const stopping = [clBlockLinesRef?.stop(), clCatchupLineRef?.stop()].filter((p): p is Promise<void> => p !== undefined)
+		await Promise.all(stopping)
 		while (activeReporterJobs.size > 0) await Promise.all([...activeReporterJobs])
 		residentWriterAcceptingMutations = false
 		await stateQueue

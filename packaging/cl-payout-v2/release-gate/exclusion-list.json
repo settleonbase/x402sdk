@@ -118,10 +118,10 @@
         "handleClaimRpcBootstrapFailure",
         "scheduleClaimRpcBootstrapAfterChallenge",
         "startupStopState"
-      ],
+],
       "types": [
         "ScanDiscardReason"
-      ]
+]
     }
   },
   "excludedTokens": [
@@ -293,70 +293,22 @@
   },
   "switchRegistryPattern": "TEST|FRESH|ALLOW|FAKE|MOCK|STUB|HARNESS",
   "internalLabelPatterns": [
-    {
-      "id": "review-round",
-      "regex": "\\br[0-9]+\\.[0-9]+\\b"
-    },
-    {
-      "id": "ruling",
-      "regex": "\\bR-[A-Z][A-Za-z0-9]*[0-9]"
-    },
-    {
-      "id": "task-number",
-      "regex": "\\bJ[0-9]{3,}\\b"
-    },
-    {
-      "id": "batch",
-      "regex": "(^|[^A-Za-z0-9])[Bb][0-9]+[a-zA-Z][0-9a-zA-Z]*"
-    },
-    {
-      "id": "review-rv",
-      "regex": "\\bRV[0-9]+\\b"
-    },
-    {
-      "id": "finding",
-      "regex": "\\bS[0-9]+-[0-9]+\\b"
-    },
-    {
-      "id": "sig-dsp",
-      "regex": "\\b(SIG|DSP)[0-9]+\\b"
-    },
-    {
-      "id": "gate-batch",
-      "regex": "\\bG[0-9]+\\b"
-    },
-    {
-      "id": "decision",
-      "regex": "\\bD[0-9]\\b"
-    },
-    {
-      "id": "matrix-label",
-      "regex": "(^|[^A-Za-z0-9_])T[0-9]+[ :)]"
-    },
-    {
-      "id": "milestone-ref",
-      "regex": "\\(M[0-9]+[,:)]"
-    },
-    {
-      "id": "ticket",
-      "regex": "\\bCL-?[0-9]+[A-Za-z]*\\b"
-    },
-    {
-      "id": "session",
-      "regex": "\\blocal_[0-9a-f]{8}\\b"
-    },
-    {
-      "id": "brief",
-      "regex": "\\b(IMPL|BRIEF)-[A-Za-z0-9]"
-    },
-    {
-      "id": "k-label",
-      "regex": "\\bK-[0-9]+\\b"
-    },
-    {
-      "id": "review-milestone",
-      "regex": "\\breview M[0-9]+\\b"
-    }
+    { "id": "review-round", "regex": "\\br[0-9]+\\.[0-9]+\\b" },
+    { "id": "ruling", "regex": "\\bR-[A-Z][A-Za-z0-9]*[0-9]" },
+    { "id": "task-number", "regex": "\\bJ[0-9]{3,}\\b" },
+    { "id": "batch", "regex": "(^|[^A-Za-z0-9])[Bb][0-9]+[a-zA-Z][0-9a-zA-Z]*" },
+    { "id": "review-rv", "regex": "\\bRV[0-9]+\\b" },
+    { "id": "finding", "regex": "\\bS[0-9]+-[0-9]+\\b" },
+    { "id": "sig-dsp", "regex": "\\b(SIG|DSP)[0-9]+\\b" },
+    { "id": "gate-batch", "regex": "\\bG[0-9]+\\b" },
+    { "id": "decision", "regex": "\\bD[0-9]\\b" },
+    { "id": "matrix-label", "regex": "(^|[^A-Za-z0-9_])T[0-9]+[ :)]" },
+    { "id": "milestone-ref", "regex": "\\(M[0-9]+[,:)]" },
+    { "id": "ticket", "regex": "\\bCL-?[0-9]+[A-Za-z]*\\b" },
+    { "id": "session", "regex": "\\blocal_[0-9a-f]{8}\\b" },
+    { "id": "brief", "regex": "\\b(IMPL|BRIEF)-[A-Za-z0-9]" },
+    { "id": "k-label", "regex": "\\bK-[0-9]+\\b" },
+    { "id": "review-milestone", "regex": "\\breview M[0-9]+\\b" }
   ],
   "internalLabelExemptions": [
     {

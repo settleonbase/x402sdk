@@ -571,7 +571,7 @@ export type LineTarget = { lane: 'settlement' | 'withdraw'; key: string }
 /** What a send reports back to its host once the signer has answered. The host applies the book and memo changes. */
 export type OfferDone =
 	| { lane: 'settlement'; key: string; accepted: boolean }
-	| { lane: 'withdraw'; key: string; outcome: string; record: WithdrawIntentRecord }
+	| { lane: 'withdraw'; key: string; outcome: string }
 
 /**
  * The capabilities a send needs from its host. The main thread implements each one directly. The catch-up thread implements them by
@@ -654,7 +654,7 @@ export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sle
 				signal
 			)
 			// The dispositions follow the engine (clWithdrawEngine.ts offerRecord and returnRecord), without its sidecar.
-			await host.offerDone({ lane: 'withdraw', key, outcome: outcome.kind, record })
+			await host.offerDone({ lane: 'withdraw', key, outcome: outcome.kind })
 			return outcome.kind === 'accepted' ? 'accepted' : 'not_accepted'
 		},
 		sleep,

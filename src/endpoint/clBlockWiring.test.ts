@@ -218,10 +218,11 @@ test('the signer standby entry flushes the light state in the per-block mode and
 
 test('the stop path stops the per-block lines before it waits for the running reporter jobs', () => {
 	const body = bodyOf('export async function stopValidatorClRewardPayoutReporter(')
-	const stop = body.indexOf('clBlockLinesRef.stop()')
+	const stop = body.indexOf('clBlockLinesRef?.stop()')
+	const catchupStop = body.indexOf('clCatchupLineRef?.stop()')
 	const wait = body.indexOf('while (activeReporterJobs.size > 0)')
-	assert.ok(stop >= 0 && wait >= 0, 'both steps present')
-	assert.ok(stop < wait)
+	assert.ok(stop >= 0 && catchupStop >= 0 && wait >= 0, 'both line stops and the wait present')
+	assert.ok(stop < wait && catchupStop < wait, 'both lines are told to stop before the reporter waits for jobs')
 })
 
 test('the per-block lines pause on stop, an uncertain state write, a closed payment lane or a signer fault standby', () => {
