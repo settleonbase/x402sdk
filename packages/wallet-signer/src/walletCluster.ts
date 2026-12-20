@@ -64,6 +64,8 @@ type Request = {
 	refresh?: () => Promise<void>
 	refreshRequired: boolean
 	refreshing?: boolean
+	/** Token of the estimate in progress or last started for this request. A requeue clears it, so a stale estimate is never applied. */
+	estimate?: object
 	/** Enqueue order. A request that returns to the queue is placed by this number, so concurrent returns keep FIFO. */
 	seq: number
 	gas?: ClusterGas
@@ -80,6 +82,9 @@ function preSignWalletOf(error: unknown): string | undefined {
 }
 
 const isPriceWait = (error: unknown): boolean => error instanceof SignerError && error.code === ErrorCode.GAS_PRICE_TOO_HIGH
+
+/** A head that has waited longer than this is reported in cl.cluster.head_wait, at most once per interval for the same head. */
+const HEAD_WAIT_LOG_MS = 60_000
 
 export class WalletCluster {
 	private readonly requests: Request[] = []
@@ -100,6 +105,8 @@ export class WalletCluster {
 	/** Latest market price read for the gate. Null until the first successful read. */
 	private marketPriceWei: bigint | null = null
 	private priceTimer?: { cancel(): void }
+	/** Wait of the current head, for cl.cluster.head_wait. Set when a head is first seen, cleared on a lease. Driven by pump only. */
+	private headWait?: { head: Request; since: number; lastLogAt?: number; refreshes: number; lastRefreshMs?: number }
 
 	constructor(private readonly deps: WalletClusterDeps) {
 		this.parkMs = deps.parkMs ?? 60_000
@@ -204,31 +211,53 @@ export class WalletCluster {
 		return true
 	}
 
-	private pump(): void {
+	/**
+	 * `reuse` is the estimate that has just finished for a head. Its result is applied to that same head once, on the first pass only,
+	 * so a wake that arrived during the estimate does not discard it. Any other pass estimates again when the head needs it.
+	 */
+	private pump(reuse?: { request: Request; token: object }): void {
 		if (this.pumping) return
 		this.pumping = true
 		try {
+			let reusable = reuse
 			for (;;) {
 				const head = this.requests[0]
 				if (head !== this.lastRefreshHead) {
 					this.lastRefreshHead = head
 					if (head?.refresh) head.refreshRequired = true
 				}
+				const now = this.now()
+				this.trackHeadWait(head, now)
 				if (!head || this.deps.mayLease?.() === false) return
+				const reused = reusable !== undefined && head === reusable.request && head.estimate === reusable.token
+				reusable = undefined
+				if (reused) {
+					head.estimate = undefined
+					head.refreshRequired = false
+				}
 				if (head.refreshRequired && head.refresh) {
 					if (head.refreshing) return
 					head.refreshRequired = false
 					head.refreshing = true
+					const token: object = {}
+					head.estimate = token
+					const startedAt = this.now()
 					void head.refresh().then(() => {
 						head.refreshing = false
-						this.pump()
+						this.settleRefresh(head, startedAt)
+						// An estimate that finishes while leasing is not allowed is not used: the head is estimated again once leasing resumes.
+						if (this.deps.mayLease?.() === false) {
+							head.refreshRequired = true
+							return
+						}
+						this.pump({ request: head, token })
 					}).catch((error: unknown) => {
 						head.refreshing = false
+						this.settleRefresh(head, startedAt)
 						this.deps.audit?.({ event: 'cl.cluster.plan_refresh_wait', key: head.key, reason: (error as Error).message })
 					})
 					return
 				}
-				const now = this.now()
 				let gate: 'closed' | 'open' | 'unknown'
 				try { gate = head.gasRefusalGate() } catch { gate = 'unknown' }
 				if (gate === 'closed') {
@@ -255,6 +284,7 @@ export class WalletCluster {
 				if (judged === 'dropped') continue
 				const [wallet] = this.wallets.splice(index, 1)
 				this.requests.shift()
+				this.headWait = undefined
 				this.deps.queueChanged?.()
 				void this.execute(head, wallet!)
 			}
@@ -425,11 +455,49 @@ export class WalletCluster {
 	private requeue(request: Request, delayMs: number): void {
 		request.notBefore = this.now() + delayMs
 		if (request.refresh) request.refreshRequired = true
+		request.estimate = undefined
 		// Back to its enqueue place, ahead of every later request. Requests that return out of order therefore keep their relative order.
 		const index = this.requests.findIndex((queued) => queued.seq > request.seq)
 		if (index < 0) this.requests.push(request)
 		else this.requests.splice(index, 0, request)
 		this.pump()
+	}
+
+	/** Counts a finished estimate for the current head. A stale head (already replaced) is not counted. */
+	private settleRefresh(head: Request, startedAt: number): void {
+		const wait = this.headWait
+		if (wait?.head !== head) return
+		wait.refreshes++
+		wait.lastRefreshMs = this.now() - startedAt
+	}
+
+	/**
+	 * Starts or continues the head's wait record, and writes cl.cluster.head_wait once the head has waited over HEAD_WAIT_LOG_MS,
+	 * at most once per interval for that head. Fields are counts, flags and durations only: no addresses, amounts, payment ids or keys.
+	 */
+	private trackHeadWait(head: Request | undefined, now: number): void {
+		if (head === undefined) {
+			this.headWait = undefined
+			return
+		}
+		if (this.headWait?.head !== head) this.headWait = { head, since: now, refreshes: 0 }
+		const wait = this.headWait
+		const waitedMs = now - wait.since
+		if (waitedMs <= HEAD_WAIT_LOG_MS) return
+		if (wait.lastLogAt !== undefined && now - wait.lastLogAt < HEAD_WAIT_LOG_MS) return
+		wait.lastLogAt = now
+		const accepted = this.wallets.filter((wallet) => !this.isForbidden(wallet) && this.accepted(head, wallet)).length
+		this.deps.audit?.({
+			event: 'cl.cluster.head_wait',
+			waitedMs,
+			idle: this.wallets.length,
+			accepted,
+			refreshes: wait.refreshes,
+			lastRefreshMs: wait.lastRefreshMs ?? null,
+			refreshing: head.refreshing === true,
+			queued: this.requests.length,
+			mayLease: this.deps.mayLease?.() !== false,
+		})
 	}
 
 	private wakeAt(at: number): void {
