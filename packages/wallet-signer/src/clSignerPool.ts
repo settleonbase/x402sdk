@@ -19,16 +19,6 @@ const GRANT_GAS_CAP = 150_000n
 const DEFAULT_MAX_WALLETS = 8
 const MAX_REHYDRATE_CONCURRENCY = 4
 const DEFAULT_REHYDRATE_READ_TIMEOUT_MS = 5_000
-const DEFAULT_FACT_RETRY_MAX_ATTEMPTS = 5
-const DEFAULT_FACT_RETRY_BASE_MS = 1_000
-const DEFAULT_FACT_RETRY_MAX_DURATION_MS = 60_000
-
-export type ClFactKind = 'redeem-role-read' | 'admin-role-read' | 'admission-balance-read'
-export type ClLaneReadiness = { wallet: string; withdraw: boolean; settlement: boolean; dual: boolean }
-
-class StaleFactReadError extends Error {
-	constructor() { super('CL fact read became stale') }
-}
 const VDR = new Interface([
 	'function addRedeemAdmin(address)',
 	'function admins(address) view returns (bool)',
@@ -213,14 +203,6 @@ export type ClSignerPoolDeps = {
 	signQueue(): number
 	/** Test-only injection for the bounded CL wallet fact hydration reads. */
 	rehydrateReadTimeoutMs?: number
-	/** Bounded abnormal retry configuration for failed qualification fact reads. */
-	factRetryMaxAttempts?: number
-	factRetryBaseMs?: number
-	factRetryMaxDurationMs?: number
-	/** Called immediately when any wallet becomes eligible for withdraw, settlement, or dual roles during hydration. */
-	onFactLaneReady?(lane: ClLaneReadiness): void
-	/** Called when a bounded fact retry or recovery pass changes pool readiness/facts. */
-	onFactsChanged?(): void
 	checkEnrollment?(): Promise<void>
 	canManage(): boolean
 	audit(event: { event: string; [key: string]: unknown }): void
@@ -392,21 +374,16 @@ export class ClSignerPool {
 	private readonly known = new Map<string, { admin?: boolean; redeemAdmin?: boolean; balance?: bigint }>()
 	private qualificationVersionValue = 0
 	private cacheEpoch = 0
-	private readonly factReadEpochs = new Map<string, number>()
-	private readonly inFlightFactCalls = new Map<string, Promise<unknown>>()
-	private readonly inFlightFactPhysical = new Map<string, Promise<void>>()
+	private readonly walletReadEpochs = new Map<string, number>()
+	private readonly inFlightWalletHydrations = new Map<string, Promise<void>>()
+	private readonly inFlightAdminReads = new Map<string, Promise<boolean>>()
 	private activeQualificationReads = 0
-	private timedOutQualificationReads = 0
-	private readonly qualificationReadWaiters: Array<{ resolve: (permit: { release: () => void; markTimedOut: () => void } | null) => void; timer?: ReturnType<typeof setTimeout> }> = []
+	private readonly qualificationReadWaiters: Array<(release: () => void) => void> = []
 	private rehydratingPass?: Promise<void>
-	private rehydratingPassEpoch = -1
 	private readonly rehydrateReadTimeoutMs: number
-	private readonly factRetryMaxAttempts: number
-	private readonly factRetryBaseMs: number
-	private readonly factRetryMaxDurationMs: number
-	private readonly factRetryState = new Map<string, { attempts: number; firstFailedAt: number; nextRetryAt: number; exhausted: boolean; timer?: ReturnType<typeof setTimeout> }>()
 	/** Failed required reads are distinct from a confirmed missing role or a known low balance. */
-	private readonly readFailures = new Map<string,Set<ClFactKind>>()
+	private readonly readFailures = new Map<string,Set<'redeem-role-read'|'admin-role-read'|'admission-balance-read'>>()
+	private readonly redeemReads = new Map<string, Promise<boolean>>()
 	private readonly enrollments = new Map<number, Enrollment>()
 	private managing = false
 	private running = false
@@ -432,9 +409,6 @@ export class ClSignerPool {
 	) {
 		this.route = [CL_POOL_CHAIN_ID, config.client, config.keyArray, config.contract.toLowerCase()].join(':')
 		this.rehydrateReadTimeoutMs = deps.rehydrateReadTimeoutMs ?? DEFAULT_REHYDRATE_READ_TIMEOUT_MS
-		this.factRetryMaxAttempts = deps.factRetryMaxAttempts ?? DEFAULT_FACT_RETRY_MAX_ATTEMPTS
-		this.factRetryBaseMs = deps.factRetryBaseMs ?? DEFAULT_FACT_RETRY_BASE_MS
-		this.factRetryMaxDurationMs = deps.factRetryMaxDurationMs ?? DEFAULT_FACT_RETRY_MAX_DURATION_MS
 		try {
 			this.load()
 		} catch (e) {
@@ -461,10 +435,6 @@ export class ClSignerPool {
 
 	stop(): void {
 		this.running = false
-		for (const state of this.factRetryState.values()) {
-			if (state.timer) clearTimeout(state.timer)
-			state.timer = undefined
-		}
 	}
 
 	status(): unknown {
@@ -504,64 +474,41 @@ export class ClSignerPool {
 	 * The result is recorded for `assessWallets`.
 	 */
 	async isRedeemAdmin(address: string): Promise<boolean> {
-		const outcome = await this.readFactBounded(address, 'redeem-role-read', async () => {
+		const key = address.toLowerCase()
+		const pending = this.redeemReads.get(key)
+		if (pending) return pending
+		const epoch = this.captureWalletReadEpoch(key)
+		const read = this.readRedeemAdmin(address, key, epoch)
+		this.redeemReads.set(key, read)
+		try { return await read }
+		finally { if (this.redeemReads.get(key) === read) this.redeemReads.delete(key) }
+	}
+
+	private async readRedeemAdmin(address: string, key: string, epoch: { cache: number; wallet: number }): Promise<boolean> {
+		try {
 			await this.checkChain()
-			return this.role(address, 'latest')
-		}, { throwOnError: true, scheduleRetry: false })
-		if (outcome.kind === 'value') return outcome.value
-		throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet redeem-role-read unavailable')
+			const redeemAdmin = await this.role(address, 'latest')
+			if (!this.walletReadEpochCurrent(key, epoch)) return redeemAdmin
+			const prior = this.known.get(key)
+			this.known.set(key, { ...prior, redeemAdmin })
+			if (prior?.redeemAdmin !== redeemAdmin) this.qualificationVersionValue++
+			this.clearReadFailure(key, 'redeem-role-read')
+			return redeemAdmin
+		} catch (error) {
+			if (this.walletReadEpochCurrent(key, epoch)) {
+				this.noteRequiredReadFailure(address, 'redeem-role-read')
+				this.forgetRole(address, 'redeemAdmin')
+			}
+			throw error
+		}
 	}
 
 	adminFactKnown(address: string): boolean {
-		const lower = address.toLowerCase()
-		return this.known.get(lower)?.admin !== undefined && !this.readFailures.get(lower)?.has('admin-role-read')
-	}
-
-	/** Current qualification cache epoch (incremented on lock). */
-	currentCacheEpoch(): number { return this.cacheEpoch }
-
-	/** Known balance for `address` in the current cache epoch when no admission balance read failure is pending. */
-	knownBalance(address: string): bigint | undefined {
-		const lower = address.toLowerCase()
-		if (this.readFailures.get(lower)?.has('admission-balance-read')) return undefined
-		return this.known.get(lower)?.balance
-	}
-
-	/** Evaluates per-lane qualification for one wallet from current cached facts without reading the chain. */
-	laneReadiness(address: string): ClLaneReadiness {
-		const lower = address.toLowerCase()
-		const known = this.known.get(lower)
-		const failures = this.readFailures.get(lower)
-		const minimum = BigInt(this.config.minGasBalanceWei)
-		const funded = !failures?.has('admission-balance-read') && known?.balance !== undefined && known.balance >= minimum
-		const withdraw = !failures?.has('admin-role-read') && known?.admin === true && funded
-		const settlement = !failures?.has('redeem-role-read') && known?.redeemAdmin === true && funded
-		return { wallet: address, withdraw, settlement, dual: withdraw && settlement }
-	}
-
-	/** Invalidates one cached fact for `address` (e.g. when a grant or recovery event arrives) and clears its failure backoff. */
-	invalidateFact(address: string, stage: ClFactKind): void {
-		const lower = address.toLowerCase()
-		this.advanceFactReadEpoch(lower, stage)
-		this.clearFactRetry(lower, stage)
-		if (stage === 'redeem-role-read') this.forgetRole(address, 'redeemAdmin')
-		else if (stage === 'admin-role-read') this.forgetRole(address, 'admin')
-		else this.forgetBalance(address)
-	}
-
-	/** Cancels pending abnormal retry backoff (all or for one wallet) on a real recovery event and starts a coalesced re-verification. */
-	notifyRecoveryEvent(address?: string): Promise<void> {
-		const targetLower = address?.toLowerCase()
-		for (const [retryKey, state] of [...this.factRetryState.entries()]) {
-			if (targetLower !== undefined && !retryKey.startsWith(`${targetLower}:`)) continue
-			if (state.timer) clearTimeout(state.timer)
-			this.factRetryState.delete(retryKey)
-		}
-		return this.rehydratePendingFacts()
+		return this.known.get(address.toLowerCase())?.admin !== undefined
 	}
 
 	/** Records a confirmed required-read failure; never use this for a missing role or a known low balance. */
-	noteRequiredReadFailure(address: string, stage: ClFactKind): void {
+	noteRequiredReadFailure(address: string, stage: 'redeem-role-read' | 'admin-role-read' | 'admission-balance-read'): void {
 		const key = address.toLowerCase()
 		this.noteReadFailure(key, stage)
 		if (stage === 'admission-balance-read') this.forgetBalance(address)
@@ -574,9 +521,6 @@ export class ClSignerPool {
 		this.known.set(key, { ...prior, balance: balanceWei })
 		if (prior?.balance !== balanceWei) this.qualificationVersionValue++
 		this.clearReadFailure(key, 'admission-balance-read')
-		this.clearFactRetry(key, 'admission-balance-read')
-		const lane = this.laneReadiness(address)
-		if (lane.withdraw || lane.settlement) this.deps.onFactLaneReady?.(lane)
 	}
 
 	/**
@@ -655,69 +599,80 @@ export class ClSignerPool {
 	 * holds the redeem role or is already in the cluster. A failed read invalidates the cached fact but does not prove the member lacks admin.
 	 */
 	async readAdmin(address: string): Promise<boolean> {
-		const outcome = await this.readFactBounded(address, 'admin-role-read', async () => {
-			await this.checkChain()
-			return this.adminRole(address, 'latest')
-		}, { throwOnError: true, scheduleRetry: false })
-		if (outcome.kind === 'value') return outcome.value
-		throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet admin-role-read unavailable')
+		const key = address.toLowerCase()
+		const existing = this.inFlightAdminReads.get(key)
+		if (existing) return existing
+		const epoch = this.captureWalletReadEpoch(key)
+		let operation!: Promise<boolean>
+		operation = this.readAdminBounded(address, key, epoch, () => {
+			if (this.inFlightAdminReads.get(key) === operation) this.inFlightAdminReads.delete(key)
+		})
+		this.inFlightAdminReads.set(key, operation)
+		return operation
 	}
 
-	private async acquireQualificationRead(waitTimeoutMs?: number): Promise<{ release: () => void; markTimedOut: () => void } | null> {
+	private async acquireQualificationRead(): Promise<() => void> {
 		if (this.activeQualificationReads < MAX_REHYDRATE_CONCURRENCY) {
 			this.activeQualificationReads++
-			return this.makeQualificationReadPermit()
+			return this.makeQualificationReadRelease()
 		}
-		if (this.timedOutQualificationReads >= MAX_REHYDRATE_CONCURRENCY) {
-			this.deps.audit({ event: 'cl.pool.rehydrate_capacity_degraded', active: this.activeQualificationReads, timedOut: this.timedOutQualificationReads })
-			return null
-		}
-		return new Promise((resolve) => {
-			const waiter: { resolve: (permit: { release: () => void; markTimedOut: () => void } | null) => void; timer?: ReturnType<typeof setTimeout> } = { resolve }
-			if (waitTimeoutMs !== undefined) {
-				// Fault detection timeout only: prevents capacity wait from hanging indefinitely when all 4 physical RPC slots are stalled.
-				waiter.timer = setTimeout(() => {
-					const idx = this.qualificationReadWaiters.indexOf(waiter)
-					if (idx >= 0) this.qualificationReadWaiters.splice(idx, 1)
-					resolve(null)
-				}, waitTimeoutMs)
-				waiter.timer.unref?.()
-			}
-			this.qualificationReadWaiters.push(waiter)
-		})
+		return new Promise((resolve) => this.qualificationReadWaiters.push(resolve))
 	}
 
-	private makeQualificationReadPermit(): { release: () => void; markTimedOut: () => void } {
+	private makeQualificationReadRelease(): () => void {
 		let released = false
+		return () => {
+			if (released) return
+			released = true
+			const next = this.qualificationReadWaiters.shift()
+			if (next) next(this.makeQualificationReadRelease())
+			else this.activeQualificationReads--
+		}
+	}
+
+	private async readAdminBounded(address: string, key: string, epoch: { cache: number; wallet: number }, onPhysicalSettled: () => void): Promise<boolean> {
+		const release = await this.acquireQualificationRead()
+		let settled = false
 		let timedOut = false
-		return {
-			markTimedOut: () => {
-				if (released || timedOut) return
+		let timer: ReturnType<typeof setTimeout> | undefined
+		const physical = Promise.resolve().then(async () => {
+			if (!this.walletReadEpochCurrent(key, epoch)) throw new Error('CL admin read became stale before start')
+			await this.checkChain()
+			const admin = await this.adminRole(address, 'latest')
+			if (!this.walletReadEpochCurrent(key, epoch)) throw new Error('CL admin read became stale')
+			this.noteFacts(address, { admin })
+			this.clearReadFailure(key, 'admin-role-read')
+			return admin
+		})
+		const settledPhysical = physical.then(() => {
+			settled = true
+			release()
+			onPhysicalSettled()
+		}, () => {
+			settled = true
+			release()
+			onPhysicalSettled()
+		})
+		void settledPhysical
+		const timeout = new Promise<never>((_resolve, reject) => {
+			timer = setTimeout(() => {
 				timedOut = true
-				this.timedOutQualificationReads++
-				if (this.timedOutQualificationReads >= MAX_REHYDRATE_CONCURRENCY && this.qualificationReadWaiters.length > 0) {
-					this.deps.audit({ event: 'cl.pool.rehydrate_capacity_degraded', active: this.activeQualificationReads, timedOut: this.timedOutQualificationReads })
-					while (this.qualificationReadWaiters.length > 0) {
-						const waiter = this.qualificationReadWaiters.shift()!
-						if (waiter.timer) clearTimeout(waiter.timer)
-						waiter.resolve(null)
-					}
-				}
-			},
-			release: () => {
-				if (released) return
-				released = true
-				if (timedOut) {
-					this.timedOutQualificationReads = Math.max(0, this.timedOutQualificationReads - 1)
-				}
-				const next = this.qualificationReadWaiters.shift()
-				if (next) {
-					if (next.timer) clearTimeout(next.timer)
-					next.resolve(this.makeQualificationReadPermit())
-				} else {
-					this.activeQualificationReads--
-				}
-			},
+				reject(new Error('CL wallet admin-role-read timed out'))
+			}, this.rehydrateReadTimeoutMs)
+			timer.unref?.()
+		})
+		try {
+			return await Promise.race([physical, timeout])
+		} catch (error) {
+			if (this.walletReadEpochCurrent(key, epoch)) {
+				if (timedOut) this.advanceWalletReadEpoch(key)
+				this.noteRequiredReadFailure(address, 'admin-role-read')
+				this.forgetRole(address, 'admin')
+			}
+			throw error
+		} finally {
+			if (timer) clearTimeout(timer)
+			if (!settled) { /* capacity remains held until the underlying RPC settles */ }
 		}
 	}
 
@@ -765,7 +720,7 @@ export class ClSignerPool {
 
 	/**
 	 * Per-role readiness of the ACTIVE registry members (event-maintained). Read-free: it reads the registry, enrollment rows and recorded facts,
-	 * never the chain, and starts no pass. Incomplete or failed members are omitted from external `wallets` while full diagnostics remain internal.
+	 * never the chain, and starts no pass. `unknown` identifies facts absent or invalidated by a required read failure; legacy display fields stay unchanged.
 	 */
 	readiness(): { withdrawReady: boolean; fullyReady: boolean; wallets: { address: string; roles: { admin: boolean; redeemAdmin: boolean }; balance: string }[] } {
 		if (!this.journalAvailable) throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet-pool journal unavailable')
@@ -776,22 +731,20 @@ export class ClSignerPool {
 			const key = address.toLowerCase()
 			const known = this.known.get(key)
 			const failures = this.readFailures.get(key)
-			const hasAdmin = known?.admin !== undefined && !failures?.has('admin-role-read')
-			const hasRedeem = known?.redeemAdmin !== undefined && !failures?.has('redeem-role-read')
-			const hasBalance = known?.balance !== undefined && !failures?.has('admission-balance-read')
-			const complete = hasAdmin && hasRedeem && hasBalance
-			return { address, known, failures, hasAdmin, hasRedeem, hasBalance, complete }
+			const unknown: ('admin' | 'redeemAdmin' | 'balance')[] = []
+			if (known?.admin === undefined || failures?.has('admin-role-read')) unknown.push('admin')
+			if (known?.redeemAdmin === undefined || failures?.has('redeem-role-read')) unknown.push('redeemAdmin')
+			if (known?.balance === undefined || failures?.has('admission-balance-read')) unknown.push('balance')
+			return { address, roles: { admin: known?.admin === true, redeemAdmin: known?.redeemAdmin === true }, balance: known?.balance ?? 0n,
+				known, failures, unknown }
 		})
-		const funded = (row: (typeof rows)[number]) => row.hasBalance && row.known!.balance! >= minimum
+		const funded = (row: (typeof rows)[number]) => row.known?.balance !== undefined && row.known.balance >= minimum
 		return {
-			withdrawReady: rows.some((row) => row.hasAdmin && row.known!.admin === true && funded(row)),
+			withdrawReady: rows.some((row) => row.roles.admin && !row.failures?.has('admin-role-read') &&
+				!row.failures?.has('admission-balance-read') && funded(row)),
 			fullyReady: registry.addresses.length >= this.config.minWallets && active.length === registry.addresses.length &&
-				rows.every((row) => row.complete && row.known!.admin === true && row.known!.redeemAdmin === true && funded(row)),
-			wallets: rows.filter((row) => row.complete).map((row) => ({
-				address: row.address,
-				roles: { admin: row.known!.admin as boolean, redeemAdmin: row.known!.redeemAdmin as boolean },
-				balance: row.known!.balance!.toString(),
-			})),
+				rows.every((row) => row.roles.admin && row.roles.redeemAdmin && !row.failures?.size && funded(row)),
+			wallets: rows.map((row) => ({ address: row.address, roles: row.roles, balance: row.balance.toString() })),
 		}
 	}
 
@@ -809,16 +762,7 @@ export class ClSignerPool {
 		})
 	}
 
-	hasInFlightAdminRead(): boolean {
-		for (const key of this.inFlightFactCalls.keys()) {
-			if (key.endsWith(':admin-role-read')) return true
-		}
-		return false
-	}
-
-	hasInFlightHydration(): boolean {
-		return this.inFlightFactCalls.size > 0 || this.inFlightFactPhysical.size > 0
-	}
+	hasInFlightAdminRead(): boolean { return this.inFlightAdminReads.size > 0 }
 
 	/**
 	 * Count of ACTIVE wallets that already hold admin + redeemAdmin with balance ≥ minGasBalanceWei.
@@ -837,332 +781,148 @@ export class ClSignerPool {
 		return count
 	}
 
-	private factKey(key: string, stage: ClFactKind): string {
-		return `${key}:${stage}`
+	private captureWalletReadEpoch(key: string): { cache: number; wallet: number } {
+		return { cache: this.cacheEpoch, wallet: this.walletReadEpochs.get(key) ?? 0 }
 	}
 
-	private captureFactReadEpoch(key: string, stage: ClFactKind): { cache: number; fact: number } {
-		return { cache: this.cacheEpoch, fact: this.factReadEpochs.get(this.factKey(key, stage)) ?? 0 }
+	private walletReadEpochCurrent(key: string, epoch: { cache: number; wallet: number }): boolean {
+		return epoch.cache === this.cacheEpoch && epoch.wallet === (this.walletReadEpochs.get(key) ?? 0)
 	}
 
-	private factReadEpochCurrent(key: string, stage: ClFactKind, epoch: { cache: number; fact: number }): boolean {
-		return epoch.cache === this.cacheEpoch && epoch.fact === (this.factReadEpochs.get(this.factKey(key, stage)) ?? 0)
-	}
-
-	private advanceFactReadEpoch(key: string, stage: ClFactKind): void {
-		const fk = this.factKey(key, stage)
-		this.factReadEpochs.set(fk, (this.factReadEpochs.get(fk) ?? 0) + 1)
-	}
-
-	private clearFactRetry(key: string, stage: ClFactKind): void {
-		const fk = this.factKey(key, stage)
-		const state = this.factRetryState.get(fk)
-		if (!state) return
-		if (state.timer) clearTimeout(state.timer)
-		this.factRetryState.delete(fk)
-	}
-
-	private scheduleFactRetry(address: string, stage: ClFactKind): void {
-		const key = address.toLowerCase()
-		const fk = this.factKey(key, stage)
-		const now = this.now()
-		const existing = this.factRetryState.get(fk)
-		const attempts = (existing?.attempts ?? 0) + 1
-		const firstFailedAt = existing?.firstFailedAt ?? now
-		if (existing?.timer) {
-			clearTimeout(existing.timer)
-			existing.timer = undefined
-		}
-		const elapsed = Math.max(0, now - firstFailedAt)
-		if (attempts >= this.factRetryMaxAttempts || elapsed >= this.factRetryMaxDurationMs) {
-			this.factRetryState.set(fk, { attempts, firstFailedAt, nextRetryAt: Number.POSITIVE_INFINITY, exhausted: true })
-			this.deps.audit({ event: 'cl.pool.fact_retry_exhausted', wallet: address, stage, attempts, elapsedMs: elapsed })
-			return
-		}
-		const rawDelay = this.factRetryBaseMs * 2 ** (attempts - 1)
-		const remaining = Math.max(1, this.factRetryMaxDurationMs - elapsed)
-		const delayMs = Math.min(rawDelay, remaining)
-		const nextRetryAt = now + delayMs
-		const capturedEpoch = this.cacheEpoch
-		// Bounded fault recovery backoff timer: wakes one coalesced retry for this failed fact; cancelled on lock or real recovery event.
-		const timer = setTimeout(() => {
-			const current = this.factRetryState.get(fk)
-			if (current) current.timer = undefined
-			if (this.cacheEpoch !== capturedEpoch) return
-			void this.rehydratePendingFacts(undefined, { respectBackoff: true, addresses: [address], stages: [stage] })
-		}, delayMs)
-		timer.unref?.()
-		this.factRetryState.set(fk, { attempts, firstFailedAt, nextRetryAt, exhausted: false, timer })
+	private advanceWalletReadEpoch(key: string): void {
+		this.walletReadEpochs.set(key, (this.walletReadEpochs.get(key) ?? 0) + 1)
 	}
 
 	/** Clear process-local qualification cache after the signer locks and invalidate all earlier asynchronous reads. */
 	clearQualificationCache(): void {
 		this.cacheEpoch++
-		this.factReadEpochs.clear()
+		this.walletReadEpochs.clear()
 		this.known.clear()
 		this.readFailures.clear()
-		this.inFlightFactCalls.clear()
-		for (const state of this.factRetryState.values()) {
-			if (state.timer) clearTimeout(state.timer)
-		}
-		this.factRetryState.clear()
+		this.redeemReads.clear()
 		this.qualificationVersionValue++
 	}
 
-	private applyFactValue<T>(address: string, stage: ClFactKind, value: T): void {
-		const key = address.toLowerCase()
-		if (stage === 'redeem-role-read') {
-			const redeemAdmin = value as unknown as boolean
-			this.noteFacts(address, { redeemAdmin })
-			this.clearReadFailure(key, stage)
-		} else if (stage === 'admin-role-read') {
-			const admin = value as unknown as boolean
-			this.noteFacts(address, { admin })
-			this.clearReadFailure(key, stage)
-		} else {
-			this.noteBalance(address, value as unknown as bigint)
-		}
-		this.clearFactRetry(key, stage)
-	}
-
-	private async readFactBounded<T>(
+	private async readHydrationValue<T>(
 		address: string,
-		stage: ClFactKind,
+		stage: 'redeem-role-read' | 'admin-role-read' | 'admission-balance-read',
+		epoch: { cache: number; wallet: number },
 		read: () => Promise<T>,
-		opts: { throwOnError?: boolean; scheduleRetry?: boolean; onLaneReady?: (lane: ClLaneReadiness) => void } = {},
 	): Promise<{ kind: 'value'; value: T } | { kind: 'failed' | 'stale' | 'in-flight' }> {
 		const key = address.toLowerCase()
-		const epoch = this.captureFactReadEpoch(key, stage)
-		const physKey = `${epoch.cache}:${key}:${stage}`
-		const existingCall = this.inFlightFactCalls.get(physKey) as Promise<{ kind: 'value'; value: T } | { kind: 'failed' | 'stale' | 'in-flight' }> | undefined
-		if (existingCall) {
-			if (opts.throwOnError) {
-				const res = await existingCall
-				if (res.kind === 'value') return res
-				throw new SignerError(ErrorCode.UPSTREAM, `CL wallet ${stage} failed`)
-			}
-			return existingCall
-		}
-		if (this.inFlightFactPhysical.has(physKey)) return { kind: 'in-flight' }
-
-		let resolveCall!: (res: { kind: 'value'; value: T } | { kind: 'failed' | 'stale' | 'in-flight' }) => void
-		let rejectCall!: (err: unknown) => void
-		const callPromise = new Promise<{ kind: 'value'; value: T } | { kind: 'failed' | 'stale' | 'in-flight' }>((res, rej) => {
-			resolveCall = res
-			rejectCall = rej
+		if (this.inFlightWalletHydrations.has(key) || this.inFlightWalletHydrations.size >= MAX_REHYDRATE_CONCURRENCY) return { kind: 'in-flight' }
+		const release = await this.acquireQualificationRead()
+		if (this.inFlightWalletHydrations.has(key)) { release(); return { kind: 'in-flight' } }
+		if (!this.walletReadEpochCurrent(key, epoch)) { release(); return { kind: 'stale' } }
+		let settled = false
+		let timedOut = false
+		let timer: ReturnType<typeof setTimeout> | undefined
+		const operation = Promise.resolve().then(read)
+		const tracked = operation.then(() => {
+			settled = true
+			if (this.inFlightWalletHydrations.get(key) === tracked) this.inFlightWalletHydrations.delete(key)
+			release()
+		}, () => {
+			settled = true
+			if (this.inFlightWalletHydrations.get(key) === tracked) this.inFlightWalletHydrations.delete(key)
+			release()
 		})
-		const run = (async (): Promise<{ kind: 'value'; value: T } | { kind: 'failed' | 'stale' | 'in-flight' }> => {
-			const permit = await this.acquireQualificationRead(this.rehydrateReadTimeoutMs)
-			if (!permit) {
-				if (this.factReadEpochCurrent(key, stage, epoch)) {
-					this.noteRequiredReadFailure(address, stage)
-					if (stage === 'redeem-role-read') this.forgetRole(address, 'redeemAdmin')
-					else if (stage === 'admin-role-read') this.forgetRole(address, 'admin')
-					if (opts.scheduleRetry) this.scheduleFactRetry(address, stage)
-				}
-				return { kind: 'in-flight' }
-			}
-			if (!this.factReadEpochCurrent(key, stage, epoch)) {
-				permit.release()
-				return { kind: 'stale' }
-			}
-			if (this.inFlightFactPhysical.has(physKey)) {
-				permit.release()
-				return { kind: 'in-flight' }
-			}
-			let timedOut = false
-			let timer: ReturnType<typeof setTimeout> | undefined
-			const physical = Promise.resolve().then(async () => {
-				if (!this.factReadEpochCurrent(key, stage, epoch)) throw new StaleFactReadError()
-				const value = await read()
-				if (!this.factReadEpochCurrent(key, stage, epoch)) throw new StaleFactReadError()
-				return value
-			})
-			const trackedPhysical = physical.then(() => {
-				if (this.inFlightFactPhysical.get(physKey) === trackedPhysical) this.inFlightFactPhysical.delete(physKey)
-				permit.release()
-			}, () => {
-				if (this.inFlightFactPhysical.get(physKey) === trackedPhysical) this.inFlightFactPhysical.delete(physKey)
-				permit.release()
-			})
-			this.inFlightFactPhysical.set(physKey, trackedPhysical)
-			// Fault detection timeout (5s): marks the physical slot timed out if stalled while letting physical capacity remain occupied until settled.
-			const timeout = new Promise<never>((_resolve, reject) => {
-				timer = setTimeout(() => {
-					timedOut = true
-					permit.markTimedOut()
-					reject(new Error(`CL wallet ${stage} timed out`))
-				}, this.rehydrateReadTimeoutMs)
-				timer.unref?.()
-			})
-			try {
-				const value = await Promise.race([physical, timeout])
-				if (!this.factReadEpochCurrent(key, stage, epoch)) return { kind: 'stale' }
-				this.applyFactValue(address, stage, value)
-				const lane = this.laneReadiness(address)
-				if (lane.withdraw || lane.settlement) {
-					this.deps.onFactLaneReady?.(lane)
-					opts.onLaneReady?.(lane)
-				}
-				this.deps.onFactsChanged?.()
-				return { kind: 'value', value }
-			} catch (error) {
-				const current = this.factReadEpochCurrent(key, stage, epoch)
-				if (error instanceof StaleFactReadError || !current) {
-					if (opts.throwOnError) throw error
-					return { kind: 'stale' }
-				}
-				if (timedOut) this.advanceFactReadEpoch(key, stage)
+		this.inFlightWalletHydrations.set(key, tracked)
+		const timeout = new Promise<never>((_resolve, reject) => {
+			timer = setTimeout(() => {
+				timedOut = true
+				reject(new Error(`CL wallet ${stage} timed out`))
+			}, this.rehydrateReadTimeoutMs)
+			timer.unref?.()
+		})
+		try {
+			const value = await Promise.race([operation, timeout])
+			if (!this.walletReadEpochCurrent(key, epoch)) return { kind: 'stale' }
+			return { kind: 'value', value }
+		} catch {
+			if (this.walletReadEpochCurrent(key, epoch)) {
+				if (timedOut) this.advanceWalletReadEpoch(key)
 				this.noteRequiredReadFailure(address, stage)
 				if (stage === 'redeem-role-read') this.forgetRole(address, 'redeemAdmin')
 				else if (stage === 'admin-role-read') this.forgetRole(address, 'admin')
-				if (opts.scheduleRetry) this.scheduleFactRetry(address, stage)
-				this.deps.onFactsChanged?.()
-				if (opts.throwOnError) throw error
-				return { kind: 'failed' }
-			} finally {
-				if (timer) clearTimeout(timer)
-				if (this.inFlightFactCalls.get(physKey) === callPromise) this.inFlightFactCalls.delete(physKey)
 			}
-		})()
-
-		this.inFlightFactCalls.set(physKey, callPromise)
-		run.then((res) => {
-			if (this.inFlightFactCalls.get(physKey) === callPromise) this.inFlightFactCalls.delete(physKey)
-			resolveCall(res)
-		}, (err) => {
-			if (this.inFlightFactCalls.get(physKey) === callPromise) this.inFlightFactCalls.delete(physKey)
-			rejectCall(err)
-		})
-		return callPromise
-	}
-
-	private factNeedsHydration(address: string, stage: ClFactKind): boolean {
-		const key = address.toLowerCase()
-		const known = this.known.get(key)
-		const failures = this.readFailures.get(key)
-		if (failures?.has(stage)) return true
-		if (stage === 'redeem-role-read') return known?.redeemAdmin === undefined
-		if (stage === 'admin-role-read') return known?.admin === undefined
-		return known?.balance === undefined
+			return { kind: this.walletReadEpochCurrent(key, epoch) ? 'failed' : timedOut ? 'failed' : 'stale' }
+		} finally {
+			if (timer) clearTimeout(timer)
+			if (settled && this.inFlightWalletHydrations.get(key) === tracked) this.inFlightWalletHydrations.delete(key)
+		}
 	}
 
 	private needsHydration(address: string): boolean {
-		return this.factNeedsHydration(address, 'redeem-role-read') ||
-			this.factNeedsHydration(address, 'admin-role-read') ||
-			this.factNeedsHydration(address, 'admission-balance-read')
+		const key = address.toLowerCase()
+		const known = this.known.get(key)
+		if (known?.admin === false || known?.redeemAdmin === false) return false
+		const minimum = BigInt(this.config.minGasBalanceWei)
+		if (known?.balance !== undefined && known.balance < minimum) return false
+		return Boolean(this.readFailures.get(key)?.size) || known?.redeemAdmin === undefined ||
+			known?.admin === undefined || known?.balance === undefined
 	}
 
-	private shouldSkipForBackoff(address: string, stage: ClFactKind, now: number): boolean {
-		const state = this.factRetryState.get(this.factKey(address.toLowerCase(), stage))
-		if (!state) return false
-		if (state.exhausted) return true
-		return now < state.nextRetryAt
-	}
-
-	private async hydrateSingleFact(
-		address: string,
-		stage: ClFactKind,
-		epoch: number,
-		onWalletReady?: () => void,
-		onLaneReady?: (lane: ClLaneReadiness) => void,
-	): Promise<void> {
-		if (this.cacheEpoch !== epoch) return
-		const result = await this.readFactBounded(address, stage, async () => {
-			if (stage === 'redeem-role-read') {
-				await this.checkChain()
-				return this.role(address, 'latest')
-			}
-			if (stage === 'admin-role-read') {
-				await this.checkChain()
-				return this.adminRole(address, 'latest')
-			}
-			return this.balance(address)
-		}, {
-			scheduleRetry: true,
-			onLaneReady: (lane) => {
-				onLaneReady?.(lane)
-				if (lane.dual) {
-					this.deps.onActive(address)
-					onWalletReady?.()
-				}
-			},
-		})
-		if (result.kind !== 'value' || this.cacheEpoch !== epoch) return
-		// Also handle the case where the final fact read made dual readiness true when onLaneReady fired above.
-		void result
-	}
-
-	private async runRehydratePass(
-		onWalletReady?: () => void,
-		opts?: { respectBackoff?: boolean; addresses?: string[]; stages?: ClFactKind[]; onLaneReady?: (lane: ClLaneReadiness) => void },
-	): Promise<void> {
-		if (!this.journalAvailable || !this.deps.canManage()) return
-		const passEpoch = this.cacheEpoch
-		const now = this.now()
-		const targetAddresses = opts?.addresses ?? this.activeAddresses().filter((address) => this.needsHydration(address))
-		const stages: ClFactKind[] = opts?.stages ?? ['redeem-role-read', 'admin-role-read', 'admission-balance-read']
-		// Fair cross-wallet round-robin ordering: every wallet gets its first fact before any wallet takes extra queue slots.
-		const tasks: Array<{ address: string; stage: ClFactKind }> = []
-		for (const stage of stages) {
-			for (const address of targetAddresses) {
-				if (!this.factNeedsHydration(address, stage)) continue
-				if (opts?.respectBackoff && this.shouldSkipForBackoff(address, stage, now)) continue
-				tasks.push({ address, stage })
-			}
+	private async rehydrateWallet(address: string, onWalletReady?: () => void): Promise<void> {
+		const key = address.toLowerCase()
+		if (this.inFlightWalletHydrations.has(key)) return
+		const epoch = this.captureWalletReadEpoch(key)
+		let known = this.known.get(key)
+		let failures = this.readFailures.get(key)
+		if (failures?.has('redeem-role-read') || known?.redeemAdmin === undefined) {
+			const result = await this.readHydrationValue(address, 'redeem-role-read', epoch, () => this.isRedeemAdmin(address))
+			if (result.kind !== 'value' || !this.walletReadEpochCurrent(key, epoch)) return
 		}
-		if (tasks.length === 0) return
+		known = this.known.get(key)
+		failures = this.readFailures.get(key)
+		if (known?.redeemAdmin === false || known?.admin === false) return
+		if (failures?.has('admission-balance-read') ||
+			((known?.redeemAdmin === true || known?.admin === true) && known.balance === undefined)) {
+			const result = await this.readHydrationValue(address, 'admission-balance-read', epoch, () => this.balance(address))
+			if (result.kind !== 'value' || !this.walletReadEpochCurrent(key, epoch)) return
+			this.noteBalance(address, result.value)
+		}
+		known = this.known.get(key)
+		failures = this.readFailures.get(key)
+		if (failures?.has('admin-role-read') || (known?.redeemAdmin === true && known.admin === undefined)) {
+			try { await this.readAdmin(address) }
+			catch { return }
+			if (!this.walletReadEpochCurrent(key, epoch)) return
+		}
+		if (!this.walletReadEpochCurrent(key, epoch)) return
+		const admitted = this.known.get(key)
+		if (!this.readFailures.get(key)?.size && admitted?.admin === true && admitted.redeemAdmin === true &&
+			admitted.balance !== undefined && admitted.balance >= BigInt(this.config.minGasBalanceWei)) {
+			this.deps.onActive(address)
+			onWalletReady?.()
+		}
+	}
+
+	private async runRehydratePass(onWalletReady?: () => void): Promise<void> {
+		if (!this.journalAvailable || !this.deps.canManage()) return
+		const targets = this.activeAddresses().filter((address) => this.needsHydration(address))
 		let next = 0
 		const worker = async (): Promise<void> => {
 			for (;;) {
-				if (this.cacheEpoch !== passEpoch) return
-				const task = tasks[next++]
-				if (!task) return
-				try { await this.hydrateSingleFact(task.address, task.stage, passEpoch, onWalletReady, opts?.onLaneReady) }
-				catch { /* per-fact read failures never abort remaining facts or wallets */ }
+				const address = targets[next++]
+				if (!address) return
+				try { await this.rehydrateWallet(address, onWalletReady) }
+				catch { /* per-wallet read failures never abort the rest of this pass */ }
 			}
 		}
-		await Promise.all(Array.from({ length: Math.min(tasks.length, MAX_REHYDRATE_CONCURRENCY) }, () => worker()))
+		await Promise.all(Array.from({ length: Math.min(targets.length, MAX_REHYDRATE_CONCURRENCY) }, () => worker()))
 	}
 
-	/** One bounded hydration pass: members with any unknown or failed fact are read in parallel across independent facts. */
-	async rehydratePendingFacts(
-		onWalletReady?: () => void,
-		opts?: { respectBackoff?: boolean; addresses?: string[]; stages?: ClFactKind[]; onLaneReady?: (lane: ClLaneReadiness) => void },
-	): Promise<void> {
-		// Direct pass without respectBackoff cancels pending backoff timers for targeted facts so manual/recovery passes run immediately.
-		if (!opts?.respectBackoff) {
-			for (const [retryKey, state] of [...this.factRetryState.entries()]) {
-				const matchesAddress = !opts?.addresses || opts.addresses.some((a) => retryKey.startsWith(`${a.toLowerCase()}:`))
-				const matchesStage = !opts?.stages || opts.stages.some((s) => retryKey.endsWith(`:${s}`))
-				if (matchesAddress && matchesStage) {
-					if (state.timer) clearTimeout(state.timer)
-					this.factRetryState.delete(retryKey)
-				}
-			}
-		}
-		if (!opts?.addresses && !opts?.stages && this.rehydratingPass && this.rehydratingPassEpoch === this.cacheEpoch) {
+	/** One bounded hydration pass: only members with an unknown or failed fact are read. */
+	async rehydratePendingFacts(onWalletReady?: () => void): Promise<void> {
+		if (this.rehydratingPass) {
 			await this.rehydratingPass
 			return
 		}
-		const passEpoch = this.cacheEpoch
-		const pass = this.runRehydratePass(onWalletReady, opts)
-		if (!opts?.addresses && !opts?.stages) {
-			this.rehydratingPass = pass
-			this.rehydratingPassEpoch = passEpoch
-		}
+		const pass = this.runRehydratePass(onWalletReady)
+		this.rehydratingPass = pass
 		try { await pass }
-		finally {
-			if (this.rehydratingPass === pass) {
-				this.rehydratingPass = undefined
-				this.rehydratingPassEpoch = -1
-			}
-		}
-	}
-
-	/** Hydrates missing or failed facts for a single wallet (used by unlock/grant admission without hasMember short-circuit). */
-	async rehydrateWalletFacts(address: string, onLaneReady?: (lane: ClLaneReadiness) => void): Promise<void> {
-		await this.rehydratePendingFacts(undefined, { addresses: [address], onLaneReady })
+		finally { if (this.rehydratingPass === pass) this.rehydratingPass = undefined }
 	}
 
 	factsPending(): boolean {
@@ -1444,7 +1204,7 @@ export class ClSignerPool {
 			return { kind: 'advanced' }
 		} finally {
 			this.managing = false
-			if (this.config.expansion.mode === 'auto') this.requestKick()
+			this.requestKick()
 		}
 	}
 

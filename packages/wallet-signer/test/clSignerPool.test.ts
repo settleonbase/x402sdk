@@ -171,6 +171,92 @@ async function seed(pool: ClSignerPool, addresses: string[] = [FIRST, SECOND]): 
 	}
 }
 
+test('a required role or admission-balance read fault is O1, while known no-role and low balance are not faults', async (t) => {
+	const failed = fixture(t)
+	const failedPool = failed.create()
+	for (const address of [FIRST,SECOND]) {
+		failed.failReads.add(address)
+		await assert.rejects(failedPool.isRedeemAdmin(address))
+	}
+	await assert.rejects(failedPool.assessWallets(),(error:unknown) => {
+		assert.ok(error instanceof SignerError)
+		assert.equal(error.code,ErrorCode.UPSTREAM)
+		assert.deepEqual(error.data,{ clLastFailure:true,clFailureKind:'O1',clFailureStage:'redeem-role-read',wallet:FIRST })
+		return true
+	})
+
+	const balanceFault = fixture(t)
+	const balanceFaultPool = balanceFault.create()
+	await seed(balanceFaultPool)
+	balanceFaultPool.noteRequiredReadFailure(FIRST,'admission-balance-read')
+	balanceFaultPool.noteRequiredReadFailure(SECOND,'admission-balance-read')
+	await assert.rejects(balanceFaultPool.assessWallets(),(error:unknown) =>
+		error instanceof SignerError && (error.data as { clFailureStage?:unknown }).clFailureStage === 'admission-balance-read')
+
+	const noRole = fixture(t)
+	const noRolePool = noRole.create()
+	noRole.latest.delete(FIRST)
+	assert.equal(await noRolePool.isRedeemAdmin(FIRST),false)
+	assert.equal(await noRolePool.isRedeemAdmin(SECOND),true)
+	noRolePool.noteBalance(SECOND,100n)
+	// `version` is the HEAD qualificationVersion that assessWallets returns (internal API, 53449b51); the S6 expectation without it is superseded.
+	assert.deepEqual(await noRolePool.assessWallets(),{ wallets:[SECOND],complete:true,version:3 },'a successful false role result is known, not a read fault')
+
+	const low = fixture(t)
+	const lowPool = low.create()
+	await seed(lowPool)
+	lowPool.noteBalance(FIRST,0n)
+	lowPool.noteBalance(SECOND,0n)
+	await assert.rejects(lowPool.assessWallets(),(error:unknown) => {
+		assert.ok(error instanceof SignerError)
+		assert.equal(error.code,ErrorCode.NO_IDLE_KEY)
+		assert.equal((error.data as { clLastFailure?:unknown } | undefined)?.clLastFailure,undefined,'known insufficient balance is not O1')
+		return true
+	})
+})
+
+test('withdrawal admin read faults reject stale eligibility without changing settlement eligibility', async (t) => {
+	const f = fixture(t)
+	const pool = f.create()
+	await seed(pool)
+	await pool.readAdmin(FIRST)
+	await pool.readAdmin(SECOND)
+	f.failAdminReads.add(FIRST)
+	await assert.rejects(pool.readAdmin(FIRST), /mock read failed/)
+	const settlement = await pool.assessWallets()
+	assert.deepEqual(settlement.wallets, [FIRST, SECOND], 'admin read failure must not remove a wallet from settlement')
+	const partial = await pool.assessWithdrawWallets()
+	assert.deepEqual(partial.wallets, [SECOND], 'partial withdrawal readiness must exclude the failed wallet and preserve the healthy one')
+	assert.deepEqual(partial.readFailures, [{ wallet: FIRST, stage: 'admin-role-read' }])
+	assert.deepEqual(pool.withdrawWalletAssessment().wallets, [SECOND], 'the read-free withdrawal snapshot excludes the failed wallet')
+	f.failAdminReads.add(SECOND)
+	await assert.rejects(pool.readAdmin(SECOND), /mock read failed/)
+	await assert.rejects(pool.assessWithdrawWallets(), (error: unknown) => {
+		assert.ok(error instanceof SignerError)
+		assert.equal(error.code, ErrorCode.UPSTREAM)
+		assert.deepEqual(error.data, { clLastFailure: true, clFailureKind: 'O1', clFailureStage: 'admin-role-read', wallet: FIRST })
+		return true
+	})
+})
+
+test('withdrawal assessments exclude stale balance facts after a failed read and restore on recovery', async (t) => {
+	const f = fixture(t)
+	const pool = f.create()
+	await seed(pool)
+	await pool.readAdmin(FIRST)
+	await pool.readAdmin(SECOND)
+	pool.noteRequiredReadFailure(FIRST, 'admission-balance-read')
+	const partial = await pool.assessWithdrawWallets()
+	assert.deepEqual(partial.wallets, [SECOND])
+	assert.deepEqual(partial.readFailures, [{ wallet:FIRST, stage:'admission-balance-read' }])
+	pool.noteRequiredReadFailure(SECOND, 'admission-balance-read')
+	await assert.rejects(pool.assessWithdrawWallets(), (error:unknown) =>
+		error instanceof SignerError && error.code === ErrorCode.UPSTREAM &&
+		(error.data as {clFailureStage?:unknown}).clFailureStage === 'admission-balance-read')
+	pool.noteBalance(FIRST, 100n)
+	assert.deepEqual((await pool.assessWithdrawWallets()).wallets, [FIRST], 'a later valid balance read clears only that wallet failure')
+})
+
 test('CL pool stages one grant, reconciles a lost response after restart, and admits only after exact chain proof and Gas', async (t) => {
 	const f = fixture(t)
 	const first = f.create()
@@ -240,6 +326,18 @@ test('CL pool eligibility reads no chain state and isolates a wallet with failed
 	assert.equal(f.grants.length, 0)
 })
 
+test('CL pool eligibility follows the Gas recorded at each signing read', async (t) => {
+	const f = fixture(t)
+	const pool = f.create()
+	await seed(pool)
+	assert.deepEqual(await pool.eligibleWallets(), [FIRST, SECOND])
+	pool.noteBalance(SECOND, 9n)
+	assert.deepEqual(await pool.eligibleWallets(), [FIRST], 'a recorded balance under the minimum removes the wallet')
+	pool.noteBalance(SECOND, 10n)
+	assert.deepEqual(await pool.eligibleWallets(), [FIRST, SECOND], 'a recorded balance at the minimum admits it again')
+	pool.stop()
+})
+
 test('CL pool refuses corrupt enrollment history without retiring the seeded registry', async (t) => {
 	const f = fixture(t)
 	appendFileSync(f.path, '{"route":')
@@ -264,5 +362,19 @@ test('CL pool does not admit a derived address from an unrelated role grant', as
 	assert.deepEqual(f.active, [FIRST, SECOND])
 	assert.equal(f.grants.length, 0)
 	assert.equal(f.audit.includes('cl.pool.authorized'), false)
+	pool.stop()
+})
+
+test('CL pool creates no wallet from queue pressure in the default manual mode', async (t) => {
+	const f = fixture(t, 'manual')
+	const pool = f.create()
+	await seed(pool)
+	f.setSign(5)
+	pool.noteQueue()
+	// Several queue events: a growth branch that ignored the mode would have planned and granted by now.
+	await new Promise((resolve) => setTimeout(resolve, 400))
+	assert.equal(f.audit.includes('cl.pool.planned'), false)
+	assert.equal(f.grants.length, 0)
+	assert.deepEqual(f.active, [FIRST, SECOND])
 	pool.stop()
 })

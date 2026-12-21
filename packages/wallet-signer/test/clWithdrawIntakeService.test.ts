@@ -6,12 +6,12 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createSocketServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { after, test, type TestContext } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { Interface, Transaction, keccak256 } from 'ethers'
 import { initializeClAdmission } from '../src/clAdmission'
 import { clWithdrawKey, clWithdrawStopIdentity, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
@@ -163,17 +163,6 @@ const batchRule = (maxItems = 50) => ({
 })
 const singleRule = { to: CONTRACT, selectors: ['withdrawNative(address,uint256)'], maxValueWei: '0', maxGas: 200000, args: { '0': { in: [POOL, PROJECT] } } }
 
-/** The final intake pins the identity of the first commit lock it sees for the life of the process, so every fixture of this file shares one
- * observation directory and its one lock file (replacing it mid-run is refused by design). The other files of the directory are rebuilt per fixture. */
-let sharedObs: string | undefined
-function sharedObservationDir(): string {
-	if (!sharedObs) sharedObs = join(realpathSync(mkdtempSync(join(tmpdir(), 'withdraw-obs-'))), 'cs')
-	if (!existsSync(sharedObs)) mkdirSync(sharedObs, { mode: 0o700 })
-	for (const name of readdirSync(sharedObs)) if (name !== 'stop.json.commit.lock') rmSync(join(sharedObs, name), { force: true })
-	return sharedObs
-}
-after(() => { if (sharedObs) rmSync(join(sharedObs, '..'), { recursive: true, force: true }) })
-
 /** The gas keeper timer stays off (config.gasKeeper.enabled false); the cluster switch is the topUp option. `price` is the chain 224422 fee ceiling of the grant; null omits it. */
 type Opts = { wallets?: boolean; mixed?: boolean; stop?: boolean; withdrawBatch?: boolean; maxItems?: number; price?: number | null; topUp?: boolean }
 
@@ -185,7 +174,8 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 	const gid = process.getgid!()
 	const raws: string[] = []
 	const rpc = await startRpc(raws)
-	const obs = sharedObservationDir()
+	const obs = join(dir, 'cs')
+	mkdirSync(obs, { mode: 0o700 })
 	const challenge = join(obs, 'c.sock')
 	const lease = join(obs, 'lease')
 	const projection = join(obs, 'stop.json')
@@ -204,23 +194,9 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 	chmodSync(challenge, 0o620)
 	writeFileSync(lease, '', { mode: 0o640 })
 	writeFileSync(projection, stopProjection(uid, stop), { mode: 0o640 })
-	// The final intake holds the shared commit lock: the file sits next to the projection, 0640, owned by the expected uid and gid, one link.
-	const commitLock = projection + '.commit.lock'
-	if (!existsSync(commitLock)) writeFileSync(commitLock, '', { mode: 0o640 })
-	for (const file of [challenge, lease, projection, commitLock]) {
+	for (const file of [challenge, lease, projection]) {
 		chownSync(file, uid, gid)
 		if (file !== challenge) chmodSync(file, 0o640)
-	}
-	// macOS has no util-linux flock. Only the /usr/bin/flock command is replaced, by a shared non-blocking kernel flock on the inherited fd 3;
-	// every other child process runs as it is. Linux runs the real command.
-	if (process.platform === 'darwin') {
-		const cp = require('node:child_process') as typeof import('node:child_process')
-		const run = cp.spawnSync
-		t.mock.method(cp, 'spawnSync', (exe: string, args: string[], opts: any) => {
-			if (exe !== '/usr/bin/flock') return (run as any)(exe, args, opts)
-			assert.deepEqual(args, ['-s', '-n', '3'])
-			return run('/usr/bin/python3', ['-I', '-S', '-c', 'import fcntl; fcntl.flock(3,fcntl.LOCK_SH|fcntl.LOCK_NB)'], opts)
-		})
 	}
 	chownSync(dir, uid, gid)
 	chmodSync(dir, 0o700)
@@ -263,11 +239,9 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 			challengeSocket: challenge, expectedUid: uid, expectedGid: gid,
 		},
 	}))
-	const ingress = { isListening: () => true, setListening: () => {} } as unknown as GuardedClIngress
+	const ingress = { isListening: () => true } as unknown as GuardedClIngress
 	svc = new SignerService(loadConfig(join(dir, 'config.json')), undefined, ingress)
 	await svc.unlock(PASSWORD)
-	// Both CL listeners are reported healthy, as the server does once they are bound: capacity and lease checks require it.
-	svc.setClListenersReady(true)
 	// darwin has no /usr/bin/flock, so the fence is written with the same durable format the product writes (0600 temp file, then rename).
 	const generation = randomUUID()
 	const writeFence = (phase: 'open' | 'acquired') => {
@@ -276,23 +250,15 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 		renameSync(temp, join(dir, 'cl-scope-stop', 'state.json'))
 	}
 	writeFence('open')
-	// Final intake binds the request to the open fence generation; the verified request carries the generation the fence was opened with.
-	Object.assign(AUTH, { generation })
-	const internals = svc as unknown as Internals & { clReplenisher?: { inFlight?: boolean; stop?(): void } }
+	const internals = svc as unknown as Internals
+	internals.clCluster = internals.createClCluster(internals.clPool)
 	const members = internals.activeAddresses(ARRAY)
 	assert.equal(members.length, 2)
-	const pool = internals.clPool as unknown as {readAdmin(address:string):Promise<boolean>;noteBalance(address:string,balance:bigint):void;hasInFlightHydration():boolean;noteFacts(address:string,facts:{redeemAdmin?:boolean}):void}
-	if (!wallets) {
-		internals.clReplenisher?.stop?.()
-		await waitUntil(() => !internals.clReplenisher?.inFlight && !pool.hasInFlightHydration(), 5000)
-	}
+	const pool = internals.clPool as unknown as {readAdmin(address:string):Promise<boolean>;noteBalance(address:string,balance:bigint):void}
 	for (const member of members) {
 		await pool.readAdmin(member)
-		// A usable wallet needs the redeem role fact too. The replenisher that reads it is stopped here, so it is recorded the way the mock chain answers it (true).
-		pool.noteFacts(member, { redeemAdmin: true })
 		pool.noteBalance(member,100n)
 	}
-	internals.clCluster = internals.createClCluster(internals.clPool)
 	if (wallets) for (const member of members) internals.clCluster.addWallet(member)
 	worker = setInterval(() => internals.dispatchClJobs(), 500)
 	worker.unref()
@@ -543,8 +509,6 @@ test('with the cluster top-up switch off no cluster wallet is leased, so a queue
 
 test('control: with the cluster top-up switch on the same cluster probe is leased', async (t) => {
 	const { internals } = await fixture(t)
-	// The lease probe reads the real STOP observation, which needs Linux; the switch under test is not the STOP, so it is open here.
-	openStopForTest(internals)
 	let leased = false
 	void internals.clCluster!.run('withdraw-intake-probe-on', async () => { leased = true })
 	await waitUntil(() => leased, 5000)
@@ -553,7 +517,6 @@ test('control: with the cluster top-up switch on the same cluster probe is lease
 // The gate is the switch, not config.gasKeeper.enabled. With the gas keeper disabled (no timer loop) and the switch on, the cluster leases.
 test('with the gas keeper disabled and the cluster top-up switch on, the cluster still leases (the two switches are independent)', async (t) => {
 	const { internals } = await fixture(t, { topUp: true })
-	openStopForTest(internals)
 	let leased = false
 	void internals.clCluster!.run('withdraw-intake-probe-independent', async () => { leased = true })
 	await waitUntil(() => leased, 5000)
@@ -715,9 +678,8 @@ test('a key already queued under another fingerprint is POLICY_DENIED with reaso
 test('a send refused by the STOP observation is UNKNOWN with refusal reason stop, and nothing is signed', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t)
 	// The entry observation (forSigning false) passes. Every observation made for the send is refused as STOP.
-	// The lease probe (its own fixed key) passes so the request is leased and sent; the send's own observation is the one refused.
-	internals.openClStop = (request: { idempotencyKey?: string }, forSigning?: boolean) => {
-		if (forSigning === false || request.idempotencyKey === 'vdr-settle:cl-pool-stop-check') return { recheck: async () => {}, close: () => {} }
+	internals.openClStop = (_request: unknown, forSigning?: boolean) => {
+		if (forSigning === false) return { recheck: async () => {}, close: () => {} }
 		throw new SignerError(ErrorCode.POLICY_DENIED, 'Claim STOP is active')
 	}
 	const request = requestFor([rowAt(61), rowAt(62)])

@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -46,7 +46,7 @@ function answer(method: string, params: unknown[]): unknown {
 		case 'eth_getTransactionCount':
 			return '0x0'
 		case 'eth_call':
-			return '0x'
+			return '0x' + '0'.repeat(63) + '1'
 		case 'eth_estimateGas':
 			return '0x7a120'
 		case 'eth_getBlockByNumber':
@@ -113,7 +113,8 @@ function post(socketPath: string, method: string, params: unknown): Promise<{ re
 }
 
 test('unix socket signer_sendTransaction enforces the VDR settle rule', async () => {
-	const dir = mkdtempSync(join(tmpdir(), 'vdr-signer-'))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vdr-signer-')))
+	chmodSync(dir, 0o700)
 	const sock = join(dir, 'vdr.sock')
 	const mock = await listenMock()
 	const phrase = newMnemonic()
@@ -164,6 +165,7 @@ test('unix socket signer_sendTransaction enforces the VDR settle rule', async ()
 	const svc = new SignerService(cfg)
 	await svc.unlock(PASSWORD)
 	const servers = startRpcServers(svc, cfg.rpc)
+	for (let attempt = 0; attempt < 100 && !svc.clListenersReady(); attempt++) await new Promise((resolve) => setTimeout(resolve, 5))
 	const send = (data: string, extra: Record<string, unknown> = {}) => post(sock, 'signer_sendTransaction', {
 		keyArray: 'beamio_vdr_payout',
 		chainId: 224422,
@@ -174,6 +176,7 @@ test('unix socket signer_sendTransaction enforces the VDR settle rule', async ()
 		...extra,
 	})
 	try {
+		assert.equal(svc.clListenersReady(), true, 'the bound vdr-payout Unix listener marks its ingress ready')
 		const one = await send(settleData(1))
 		assert.equal(one.error, undefined, JSON.stringify(one.error))
 		assert.match(one.result?.hash ?? '', /^0x[0-9a-f]{64}$/)

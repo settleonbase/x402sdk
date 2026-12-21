@@ -3,7 +3,7 @@ import './noWebSocket'
 import { createGuardedClIngress, type GuardedClIngress } from './clPaymentIngress'
 import { mkdirSync } from 'node:fs'
 import { startAdminFromConfig } from './adminServer'
-import { assertDataMount, loadConfig, type Config } from './config'
+import { assertAuditDir, assertDataMount, loadConfig, type Config } from './config'
 import { makeListenerSink, startRpcServers } from './rpcServer'
 import { SignerService } from './service'
 
@@ -18,6 +18,8 @@ function main(): void {
 	try {
 		config = loadConfig(configPath)
 		assertDataMount(config)
+		// Checked only, never created: a missing audit directory refuses to start.
+		assertAuditDir(config)
 	} catch (e) {
 		process.stderr.write(`[wallet-signer] refusing to start: ${e instanceof Error ? e.message : String(e)}\n`)
 		process.exit(1)
@@ -31,7 +33,8 @@ function main(): void {
 	}
 	const svc = new SignerService(config, undefined, clIngress)
 	const admin = startAdminFromConfig(svc, config)
-	const rpc = startRpcServers(svc, config.rpc, makeListenerSink(svc))
+	// Defer both CL ingress listeners until the configured usable wallet count is reached.
+	const rpc = startRpcServers(svc, config.rpc, makeListenerSink(svc), { deferClListeners: true })
 	svc.start()
 	process.stdout.write(`[wallet-signer] started LOCKED; admin=${config.adminSocket} tls=${config.rpc.tls ? `${config.rpc.tls.host}:${config.rpc.tls.port}` : 'off'} proxied=${describeProxied(config.rpc.proxied)}\n`)
 	const shutdown = (sig: string) => {

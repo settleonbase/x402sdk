@@ -1,14 +1,14 @@
 /**
  * FIXTURE-SYNTHETIC: the values in this file are synthetic test fixtures; no chain evidence is claimed by them.
- * Block cap admission, signer side, gap cases. Adjacent to clNoSignerBlockCap.test.ts, which is not changed. The real ClAdmission runs
+ * Signer side, gap cases. Adjacent to clNoSignerBlockCap.test.ts, which is not changed. The real ClAdmission runs
  * on its SQLite ledger file; the only local stub is the ledger directory.
- * (a) a single 3.5 CNET row (above 0.1, below the 4 CNET block cap) is admitted at its own amount, and the block total then
- *     counts it exactly;
- * (b) requests submitted together through Promise.all on one ClAdmission instance: one wei over the cap, so one of the two
- *     competing one-wei requests is admitted and the other is refused whole; the occupancy is recorded once;
- * (c) two ClAdmission instances open on the same ledger file compete for the last wei: the cap holds across them;
- * (d) the same payment key with a different fingerprint is refused, and the first request is unchanged;
- * (e) a request that repeats an event key is refused whole, and the block total does not move.
+ * (S-a2) a single 3.5 CNET row is admitted at its own amount, and the block total then counts it exactly;
+ * (S-c2) requests submitted together through Promise.all on one ClAdmission instance: both one-wei requests are admitted
+ *        (this inverts the former one-of-two refusal; the signer keeps no block cap);
+ * (S-c3) two ClAdmission instances on the same ledger file both admit their requests (this inverts the former cap refusal);
+ * (S-d2) the same payment key with a different fingerprint is refused, and the first request is unchanged;
+ * (S-e2) a request that repeats an event key is refused whole, and the block total does not move.
+ * The former /cap exceeded/ assertions are inverted in place and listed with the block-cap change.
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -48,7 +48,7 @@ const admit = (ledger: ClAdmission, r: ReturnType<typeof request>) =>
 	ledger.admit(r.reservation, clSourceRows(r.data, r.sources))
 
 test('a single 3.5 CNET row is admitted at its own amount, and the block total counts it exactly', () => {
-	const dir = mkdtempSync(join(tmpdir(), 'cap-single-row-'))
+	const dir = mkdtempSync(join(tmpdir(), 't7-a2-'))
 	try {
 		initializeLedger(dir)
 		const ledger = openLedger(dir)
@@ -57,13 +57,13 @@ test('a single 3.5 CNET row is admitted at its own amount, and the block total c
 			assert.equal(admit(ledger, big), 'queued')
 			assert.equal(ledger.state(big.reservation), 'queued')
 			assert.equal(admit(ledger, request('lab', [[1200, 2, cnet / 2n]])), 'queued', 'the block has 0.5 CNET of room')
-			assert.throws(() => admit(ledger, request('lab', [[1200, 3, 1n]])), /cap exceeded/, 'the block total is exactly 4 CNET')
+			assert.equal(admit(ledger, request('lab', [[1200, 3, 1n]])), 'queued', 'Earlier (was: throws /cap exceeded/): the block total is 4 CNET plus one wei and the signer admits it')
 		} finally { ledger.close() }
 	} finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('requests submitted together through Promise.all on one instance: one of two competing one-wei requests is admitted; the occupancy is recorded once', async () => {
-	const dir = mkdtempSync(join(tmpdir(), 'cap-concurrent-'))
+test('requests submitted together through Promise.all are both admitted; each occupancy is recorded once (was: one of two refused)', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 't7-c2-'))
 	try {
 		initializeLedger(dir)
 		const ledger = openLedger(dir)
@@ -72,20 +72,17 @@ test('requests submitted together through Promise.all on one instance: one of tw
 			const first = request('claim', [[1300, 2, 1n]])
 			const second = request('lab', [[1300, 3, 1n]])
 			const results = await Promise.allSettled([first, second].map(async (r) => admit(ledger, r)))
-			const admitted = results.filter((x) => x.status === 'fulfilled')
-			const refused = results.filter((x) => x.status === 'rejected')
-			assert.equal(admitted.length, 1, 'exactly one of the two competing requests is admitted')
-			assert.equal(refused.length, 1, 'the other is refused whole')
-			assert.match(String((refused[0] as PromiseRejectedResult).reason), /cap exceeded/)
-			const states = [ledger.state(first.reservation), ledger.state(second.reservation)]
-			assert.deepEqual(states.filter((s) => s === 'queued').length, 1, 'only the admitted request has a row')
-			assert.throws(() => admit(ledger, request('lab', [[1300, 4, 1n]])), /cap exceeded/, 'the total is exactly 4 CNET, counted once')
+			assert.equal(results.filter((x) => x.status === 'fulfilled').length, 2, 'both competing one-wei requests are admitted')
+			assert.equal(results.filter((x) => x.status === 'rejected').length, 0)
+			assert.equal(ledger.state(first.reservation), 'queued')
+			assert.equal(ledger.state(second.reservation), 'queued')
+			assert.equal(admit(ledger, request('lab', [[1300, 4, 1n]])), 'queued', 'no signer cap; the block is already past 4 CNET')
 		} finally { ledger.close() }
 	} finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('two ClAdmission instances on the same ledger file share the cap for the last wei', () => {
-	const dir = mkdtempSync(join(tmpdir(), 'cap-two-instances-'))
+test('two ClAdmission instances on the same ledger file both admit their requests for the last wei (was: the first refused after the second took it)', () => {
+	const dir = mkdtempSync(join(tmpdir(), 't7-c3-'))
 	try {
 		initializeLedger(dir)
 		const a = openLedger(dir)
@@ -93,18 +90,18 @@ test('two ClAdmission instances on the same ledger file share the cap for the la
 		try {
 			assert.equal(admit(a, request('claim', [[1400, 1, 4n * cnet - 1n]])), 'queued')
 			const winner = request('lab', [[1400, 2, 1n]])
-			assert.equal(admit(b, winner), 'queued', 'the second instance sees the first instance total and takes the last wei')
+			assert.equal(admit(b, winner), 'queued', 'the second instance sees the first instance total')
 			const loser = request('claim', [[1400, 3, 1n]])
-			assert.throws(() => admit(a, loser), /cap exceeded/, 'the first instance refuses after the second took the last wei')
-			assert.equal(a.state(loser.reservation), undefined)
-			assert.equal(b.state(loser.reservation), undefined)
+			assert.equal(admit(a, loser), 'queued', 'the first instance admits too; no signer cap is shared across instances')
+			assert.equal(a.state(loser.reservation), 'queued')
+			assert.equal(b.state(loser.reservation), 'queued', 'both instances read the same ledger file')
 			assert.equal(a.state(winner.reservation), 'queued')
 		} finally { a.close(); b.close() }
 	} finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('the same payment key with a different fingerprint is refused, and the first request is unchanged', () => {
-	const dir = mkdtempSync(join(tmpdir(), 'cap-fingerprint-'))
+	const dir = mkdtempSync(join(tmpdir(), 't7-d2-'))
 	try {
 		initializeLedger(dir)
 		const ledger = openLedger(dir)
@@ -121,7 +118,7 @@ test('the same payment key with a different fingerprint is refused, and the firs
 })
 
 test('a request that repeats an event key is refused whole, and the block total does not move', () => {
-	const dir = mkdtempSync(join(tmpdir(), 'cap-repeat-event-'))
+	const dir = mkdtempSync(join(tmpdir(), 't7-e2-'))
 	try {
 		initializeLedger(dir)
 		const ledger = openLedger(dir)

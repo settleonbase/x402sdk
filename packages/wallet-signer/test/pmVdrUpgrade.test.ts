@@ -127,7 +127,9 @@ function fixture(t: test.TestContext) {
 			return tx.serialized
 		}} as unknown as Keyring
 		const tx=new TxManager({'224422':{rpcUrls:['http://127.0.0.1:1']}},mockKey,{write:noop} as unknown as AuditLog,
-			{send:noop} as unknown as Alerter,journal,0,undefined,{archive:join(dir,'reward.raw'),implementationArchive:join(dir,'impl.raw'),upgradeArchive:archive,testOnlyFrom:PM.address})
+			{send:noop} as unknown as Alerter,journal,0,undefined,{archive:join(dir,'reward.raw'),implementationArchive:join(dir,'impl.raw'),upgradeArchive:archive})
+		// Test replacement for the removed test-only option: set the fixed sender after construction.
+		Object.assign(tx,{rewardLibFrom:PM.address})
 		const regular=tx.rewardLibStatus.bind(tx)
 		// The historic real private archives are not loaded by tests. Mock the
 		// independently verified archive read outcome; preserve the real row guards.

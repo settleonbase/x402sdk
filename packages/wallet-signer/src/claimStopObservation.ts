@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, type BigIntStats, type Stats } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { dirname, resolve } from 'node:path'
 import { denied, SignerError, ErrorCode } from './errors'
 
@@ -400,30 +400,4 @@ export async function challengeReporter(socketPath: string, writer: ClaimStopWri
 		reply.bootId !== writer.bootId || reply.startTicks !== writer.startTicks || reply.generation !== writer.generation ||
 		reply.lockDev !== writer.lockDev || reply.lockIno !== writer.lockIno || reply.witnessDev !== writer.witnessDev ||
 		reply.witnessIno !== writer.witnessIno || reply.live !== true) throw new Error('reporter challenge identity mismatch')
-}
-
-// Acquired after challenge and before the final synchronous intake. Never wait for the
-// reporter from inside a ledger transaction. A missing or changed lock refuses intake.
-let intakeLockIdentity: string | undefined
-export function holdClaimIntake(observation?: ClaimStopObservation): () => void {
-	if (!observation || observation.expectedUid === undefined || observation.expectedGid === undefined)
-		throw stopDenied('Claim commit identity unknown')
-	const file = observation.projectionFile + '.commit.lock'
-	const parent = dirname(file)
-	if (realpathSync(parent) !== parent) throw stopDenied('Claim commit path changed')
-	const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-	try {
-		const st = fstatSync(fd, { bigint: true })
-		const id = st.dev + ':' + st.ino
-		if (!st.isFile() || st.nlink !== 1n || st.uid !== BigInt(observation.expectedUid) ||
-			st.gid !== BigInt(observation.expectedGid) || (st.mode & 0o7777n) !== 0o640n ||
-			st.dev !== lstatSync(parent, { bigint: true }).dev || (intakeLockIdentity !== undefined && intakeLockIdentity !== id))
-			throw stopDenied('Claim commit identity changed')
-		const result = spawnSync('/usr/bin/flock', ['-s', '-n', '3'], { stdio: ['ignore','ignore','ignore',fd], timeout: 1000 })
-		const named = lstatSync(file, { bigint: true })
-		if (result.error || result.status !== 0 || named.dev !== st.dev || named.ino !== st.ino || named.ctimeNs !== st.ctimeNs)
-			throw stopDenied('Claim commit unavailable')
-		intakeLockIdentity = id
-		return () => closeSync(fd)
-	} catch (error) { closeSync(fd); throw error }
 }

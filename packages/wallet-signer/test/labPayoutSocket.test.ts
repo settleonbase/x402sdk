@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -48,7 +48,7 @@ function answer(method: string, params: unknown[]): unknown {
 		case 'eth_getTransactionCount':
 			return '0x0'
 		case 'eth_call':
-			return '0x'
+			return '0x' + '0'.repeat(63) + '1'
 		case 'eth_estimateGas':
 			return '0x7a120'
 		case 'eth_getBlockByNumber':
@@ -115,7 +115,7 @@ type Fixture = {
 	mock: { url: string; close: () => Promise<void> }
 }
 
-// The lab grant is read from the shipped fragment so the tests exercise the file Codex will merge.
+// The lab grant is read from the shipped fragment so the tests exercise the file the operator will merge.
 const LAB_FRAGMENT = JSON.parse(readFileSync(join(__dirname, '..', '..', 'deploy', 'lab-mining-pool', 'policy.fragment.json'), 'utf8')) as {
 	'lab-mining-pool': { arrays: { lab_mining_pool_payout: unknown } }
 }
@@ -132,7 +132,8 @@ const VDR_POLICY = {
 }
 
 async function setup(labCount = 1): Promise<Fixture> {
-	const dir = mkdtempSync(join(tmpdir(), 'lab-signer-'))
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'lab-signer-')))
+	chmodSync(dir, 0o700)
 	const labSock = join(dir, 'lab-payout.sock')
 	const vdrSock = join(dir, 'vdr.sock')
 	const mock = await listenMock()
@@ -181,6 +182,7 @@ async function setup(labCount = 1): Promise<Fixture> {
 		}
 	}
 	const servers = startRpcServers(svc, cfg.rpc)
+	for (let attempt = 0; attempt < 100 && !svc.clListenersReady(); attempt++) await new Promise((resolve) => setTimeout(resolve, 5))
 	return { dir, labSock, vdrSock, labAddr, vdrAddr, svc, servers, signCalls, mock }
 }
 
@@ -295,6 +297,7 @@ test('lab socket: every out-of-scope call is refused before signing', async () =
 test('socket admission: other sockets cannot reach the lab wallet', async () => {
 	const f = await setup()
 	try {
+		assert.equal(f.svc.clListenersReady(), true, 'the bound vdr-payout Unix listener marks its ingress ready')
 		const viaVdr = await sendWithdraw(f, f.vdrSock, withdrawData(), { keyArray: 'lab_mining_pool_payout' })
 		assert.ok(viaVdr.error, 'vdr socket must not sign with the lab array')
 		const addrViaVdr = await post(f.vdrSock, 'signer_getAddress', { keyArray: 'lab_mining_pool_payout' })

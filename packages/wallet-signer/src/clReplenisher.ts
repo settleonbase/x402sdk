@@ -45,8 +45,8 @@ export class ClReplenisher {
 	private running = false
 	private readyLocked = false
 	private inFlight = false
-	private pendingKick = false
 	private lastTickAt = 0
+	private lastHydrationAt = 0
 	private replenishDone = false
 	private finished = false
 	private startedAt = 0
@@ -67,10 +67,10 @@ export class ClReplenisher {
 		this.running = true
 		this.replenishDone = false
 		this.finished = false
-		this.pendingKick = false
 		this.state = 'checking'
 		this.waitReason = null
 		this.startedAt = this.now()
+		this.lastHydrationAt = this.startedAt
 		this.lastStaleAlertAt = 0
 		// Recheck readiness before applying gates that matter only while replenishment is needed.
 		this.schedule(0)
@@ -79,7 +79,6 @@ export class ClReplenisher {
 	/** Stop on lock / shutdown. Clears the timer. */
 	stop(): void {
 		this.running = false
-		this.pendingKick = false
 		this.clearTimer()
 		if (this.state !== 'ready') {
 			this.state = 'checking'
@@ -90,7 +89,6 @@ export class ClReplenisher {
 	block(reason: string): void {
 		this.replenishDone = false
 		this.finished = true
-		this.pendingKick = false
 		this.clearTimer()
 		this.setState('blocked', reason)
 	}
@@ -104,12 +102,8 @@ export class ClReplenisher {
 			this.deps.alert('critical', 'cl-listeners-degraded', 'A CL payment listener closed unexpectedly; both listeners are being reopened')
 		}
 		// Only ordinary payment-balance callbacks are coalesced. Lifecycle and
-		// settlement signals must wake the queue immediately, and kicks arriving mid-tick are retained.
+		// settlement signals must wake the 60-second queue immediately.
 		if (source === 'balance' && this.lastTickAt !== 0 && this.now() - this.lastTickAt < this.intervalMs) return
-		if (this.inFlight) {
-			this.pendingKick = true
-			return
-		}
 		this.schedule(0)
 	}
 
@@ -167,9 +161,8 @@ export class ClReplenisher {
 		if (!this.running || this.finished || this.inFlight) return
 		this.inFlight = true
 		this.lastTickAt = this.now()
-		let progressed = false
 		try {
-			progressed = await this.stepOnce()
+			await this.stepOnce()
 		} catch (error) {
 			if (error instanceof SignerError && error.code === ErrorCode.UPSTREAM && error.message === 'CL wallet pool is busy; retry') {
 				this.setState('waiting', 'pool-busy')
@@ -180,21 +173,19 @@ export class ClReplenisher {
 		} finally {
 			this.inFlight = false
 			this.maybeStaleAlert()
-			const hadPendingKick = this.pendingKick
-			this.pendingKick = false
-			if (this.running && !this.finished) this.schedule(hadPendingKick || progressed ? 0 : this.intervalMs)
+			if (this.running && !this.finished) this.schedule(this.intervalMs)
 		}
 	}
 
-	private async stepOnce(): Promise<boolean> {
+	private async stepOnce(): Promise<void> {
 		try { this.deps.pool.verifyRegistryHistory() }
 		catch {
 			this.setState('blocked', 'registry-rollback-detected')
-			return false
+			return
 		}
 		if (!this.deps.pool.grantScopeValid()) {
 			this.setState('blocked', 'authorization-scope')
-			return false
+			return
 		}
 		if (this.replenishDone) {
 			if (!this.deps.isClListenersReady?.()) this.deps.openClListeners()
@@ -203,26 +194,31 @@ export class ClReplenisher {
 				this.finished = true
 				this.setState('ready', null)
 			} else this.setState('waiting', 'cl-ingress')
-			return false
+			return
 		}
 		this.tryOpenIngress()
 		if (this.deps.pool.usableCount() >= this.deps.pool.config.minWallets) {
 			this.finishIfComplete()
-			return false
+			return
 		}
 		if (this.deps.pool.factsPending()) {
+			if (this.now() - this.lastHydrationAt < this.intervalMs) {
+				this.setState('waiting', 'admin-read')
+				return
+			}
+			this.lastHydrationAt = this.now()
 			try { await this.deps.pool.rehydratePendingFacts?.(() => this.tryOpenIngress()) }
-			catch (error) { this.setState('waiting', `admin-read:${errorMessage(error)}`); return false }
+			catch (error) { this.setState('waiting', `admin-read:${errorMessage(error)}`); return }
 			this.tryOpenIngress()
 			if (this.deps.pool.usableCount() >= this.deps.pool.config.minWallets) {
 				this.finishIfComplete()
-				return false
+				return
 			}
 		}
 
 		if (this.deps.pmLockActive()) {
 			this.setState('waiting', 'pm-lock')
-			return false
+			return
 		}
 
 		try {
@@ -230,30 +226,30 @@ export class ClReplenisher {
 		} catch (error) {
 			if (isStopDenied(error)) {
 				this.setState('waiting', 'stop')
-				return false
+				return
 			}
 			this.setState('blocked', errorMessage(error))
-			return false
+			return
 		}
 
 		const min = this.deps.pool.config.minWallets
 		this.tryOpenIngress()
 		if (this.deps.pool.usableCount() >= min) {
 			this.finishIfComplete()
-			return false
+			return
 		}
 
 		try {
 			await this.deps.reconcilePending()
 		} catch (error) {
 			this.setState('waiting', `reconcile:${errorMessage(error)}`)
-			return false
+			return
 		}
 
 		this.tryOpenIngress()
 		if (this.deps.pool.usableCount() >= min) {
 			this.finishIfComplete()
-			return false
+			return
 		}
 
 		this.setState('replenishing', null)
@@ -263,34 +259,34 @@ export class ClReplenisher {
 		} catch (error) {
 			if (error instanceof SignerError && error.code === ErrorCode.GAS_PRICE_TOO_HIGH) {
 				this.setState('waiting', 'fee-cap')
-				return false
+				return
 			}
 			if (error instanceof SignerError && error.code === ErrorCode.UPSTREAM && error.message === 'CL wallet pool is busy; retry') {
 				this.setState('waiting', 'pool-busy')
-				return false
+				return
 			}
 			if (error instanceof SignerError && error.code === ErrorCode.UPSTREAM) {
 				const msg = error.message.toLowerCase()
 				if (msg.includes('nonce')) {
 					this.setState('waiting', 'nonce')
-					return false
+					return
 				}
 				if (msg.includes('uncertain')) {
 					this.setState('replenishing', 'uncertain')
-					return false
+					return
 				}
 			}
 			if (isStopDenied(error)) {
 				this.setState('waiting', 'stop')
-				return false
+				return
 			}
 			this.setState('blocked', errorMessage(error))
-			return false
+			return
 		}
 
 		if (next.kind === 'blocked') {
 			this.setState('blocked', next.reason)
-			return false
+			return
 		}
 		if (next.kind === 'wait') {
 			if (next.reason === 'fund-pending') {
@@ -305,16 +301,12 @@ export class ClReplenisher {
 			} else {
 				this.setState('waiting', next.reason)
 			}
-			return false
+			return
 		}
 
 		this.tryOpenIngress()
-		if (this.deps.pool.usableCount() >= min) {
-			this.finishIfComplete()
-			return false
-		}
-		this.setState('replenishing', null)
-		return true
+		if (this.deps.pool.usableCount() >= min) this.finishIfComplete()
+		else this.setState('replenishing', null)
 	}
 
 	private tryOpenIngress(): void {

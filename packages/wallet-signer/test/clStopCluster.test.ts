@@ -101,11 +101,7 @@ async function startLiveWriter(lease: string, socket: string, generation: string
 	return { child, identity }
 }
 
-// Canonical one-word boolean reads for the two role getters the pool uses (clSignerPool.ts role()/adminRole()); selectors come from the ABI.
-const ROLE_ABI = new Interface(['function admins(address) view returns (bool)', 'function redeemAdmins(address) view returns (bool)'])
-const ROLE_SELECTORS = [ROLE_ABI.getFunction('admins')!.selector, ROLE_ABI.getFunction('redeemAdmins')!.selector]
-
-function answer(method: string, params: unknown[], roleRead: boolean | 'roles-true' = false): unknown {
+function answer(method: string, params: unknown[], roleRead = false): unknown {
 	switch (method) {
 		case 'eth_chainId':
 			return '0x36ca6'
@@ -118,13 +114,8 @@ function answer(method: string, params: unknown[], roleRead: boolean | 'roles-tr
 			return '0x3635c9adc5dea00000'
 		case 'eth_getTransactionCount':
 			return '0x0'
-		case 'eth_call': {
-			if (roleRead === 'roles-true') {
-				const data = String((params[0] as { data?: unknown } | undefined)?.data ?? '')
-				return ROLE_SELECTORS.some((selector) => data.startsWith(selector)) ? '0x' + '0'.repeat(63) + '1' : '0x'
-			}
+		case 'eth_call':
 			return roleRead ? '0x' + '0'.repeat(64) : '0x'
-		}
 		case 'eth_estimateGas':
 			return '0x7a120'
 		case 'eth_sendRawTransaction':
@@ -141,7 +132,7 @@ function answer(method: string, params: unknown[], roleRead: boolean | 'roles-tr
 	}
 }
 
-async function startRpc(raws: string[], roleRead: boolean | 'roles-true' = false): Promise<{ url: string; close(): Promise<void> }> {
+async function startRpc(raws: string[], roleRead = false): Promise<{ url: string; close(): Promise<void> }> {
 	const server = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
 		const chunks: Buffer[] = []
 		req.on('data', (chunk: Buffer) => chunks.push(chunk))
@@ -184,12 +175,12 @@ async function waitUntil(condition: () => boolean, timeoutMs: number): Promise<v
 }
 
 /** Builds an unlocked service with the CL cluster attached, the CL STOP fence open, and two array wallets in the cluster. */
-async function fixture(t: TestContext, options: { liveChallenge?: LiveChallengeMode; growPool?: boolean; rolesTrue?: boolean } = {}) {
+async function fixture(t: TestContext, options: { liveChallenge?: LiveChallengeMode; growPool?: boolean } = {}) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), 'stop-cluster-')))
 	const uid = process.getuid!()
 	const gid = process.getgid!()
 	const raws: string[] = []
-	const rpc = await startRpc(raws, options.rolesTrue === true ? 'roles-true' : options.growPool === true)
+	const rpc = await startRpc(raws, options.growPool === true)
 	const obs = join(dir, 'cs')
 	mkdirSync(obs, { mode: 0o700 })
 	const challenge = join(obs, 'c.sock')
@@ -285,9 +276,8 @@ async function fixture(t: TestContext, options: { liveChallenge?: LiveChallengeM
 			challengeSocket: challenge, expectedUid: uid, expectedGid: gid,
 		},
 	}))
-	// Stands in for the guarded CL ingress: only isListening() is consulted by the worker. setListening is a no-op so that
-	// the service's own setClListenersReady() (the normal readiness entry) can run against this stand-in; isListening stays true.
-	const ingress = { isListening: () => true, setListening: () => undefined } as unknown as GuardedClIngress
+	// Stands in for the guarded CL ingress: only isListening() is consulted by the worker.
+	const ingress = { isListening: () => true } as unknown as GuardedClIngress
 	svc = new SignerService(loadConfig(join(dir, 'config.json')), undefined, ingress)
 	await svc.unlock(PASSWORD)
 	// darwin has no /usr/bin/flock, so ClScopeStop.request()/release() cannot run here. The phase is switched with the
@@ -311,20 +301,8 @@ async function fixture(t: TestContext, options: { liveChallenge?: LiveChallengeM
 	return { svc, internals, wallets, raws, challengeMarker, setFence: (phase: 'open' | 'acquired') => writeFence(phase, generation) }
 }
 
-test('a request queued while the CL scope is stopped is not leased, and resumes after STOP with no new event', {
-	// Claim STOP must be legitimately clear here (live writer, stop:false); that identity check exists only on Linux.
-	skip: process.platform !== 'linux' || typeof process.getuid !== 'function' || typeof process.getgid !== 'function',
-}, async (t) => {
-	const { svc, internals, wallets, setFence } = await fixture(t, { liveChallenge: 'good', rolesTrue: true })
-	// Synthetic readiness for this case only, through the normal entries: the role facts are real reads answered with canonical booleans by the RPC stand-in (rolesTrue), the Gas fact is recorded as the keeper does, and the
-	// service's own listener-ready switch. canTakeClLease() needs clListenersReady() and usableCount() >= 2; nothing is faked past them.
-	const pool = internals.clPool as { isRedeemAdmin(wallet: string): Promise<boolean>; readAdmin(wallet: string): Promise<boolean>; noteBalance(wallet: string, balance: bigint): void }
-	for (const wallet of wallets) {
-		await pool.isRedeemAdmin(wallet)
-		await pool.readAdmin(wallet)
-		pool.noteBalance(wallet, 2n)
-	}
-	svc.setClListenersReady(true)
+test('a request queued while the CL scope is stopped is not leased, and resumes after STOP with no new event', async (t) => {
+	const { internals, wallets, setFence } = await fixture(t)
 	setFence('acquired')
 	const leased: string[] = []
 	const job = internals.clCluster!.run('stop-cluster-queued-1', async (wallet) => { leased.push(wallet) })

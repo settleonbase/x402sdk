@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Transaction, Wallet, getCreateAddress } from 'ethers'
+import { FeeData, Transaction, Wallet, getCreateAddress } from 'ethers'
 import test from 'node:test'
 import type { Alerter } from '../src/alerts'
 import type { AuditLog } from '../src/audit'
@@ -69,8 +69,10 @@ function setup(t: test.TestContext, actualSigner = FIXTURE.address) {
 		} as unknown as Keyring
 		const manager = new TxManager(
 			CHAIN_CONFIG, keyring, { write: noop } as unknown as AuditLog, { send: noop } as unknown as Alerter,
-			journal, 0, undefined, { archive, testOnlyFrom: actualSigner },
+			journal, 0, undefined, { archive },
 		)
+		// Test replacement for the removed test-only option: set the fixed sender after construction.
+		Object.assign(manager, { rewardLibFrom: actualSigner })
 		Object.assign(manager.provider(PM_REWARD_LIB_CHAIN), {
 			send: async (method: string) => { assert.equal(method, 'eth_chainId'); return context.chain },
 			getTransactionCount: async () => context.nonce,
@@ -78,7 +80,7 @@ function setup(t: test.TestContext, actualSigner = FIXTURE.address) {
 			estimateGas: async () => 800_000n,
 			getBalance: async () => 10_000_000_000n,
 			getBlock: async () => ({ baseFeePerGas: 7n }),
-			getFeeData: async () => ({ gasPrice: 10n, maxFeePerGas: 10n, maxPriorityFeePerGas: 2n }),
+			getFeeData: async () => new FeeData(10n, 10n, 2n),
 			broadcastTransaction: async () => { context.broadcasts++; throw new Error('broadcast is prohibited in the fixture') },
 		})
 		return manager

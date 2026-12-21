@@ -1,0 +1,731 @@
+{
+	"note": "Registry for the wallet-signer release gate. closure lists every src .ts file, the formal build compiles it through tsconfig.release.json; srcNonCompiled lists every other file under src (never compiled into dist). Waivers are file-bound: each carries the file sha256 at registration, and a changed file voids the waiver until re-registered. Marker segments are registered per file (span count, removed line count, file sha256).",
+	"schemaVersion": 1,
+	"registeredRemotes": [
+		{
+			"url": "https://github.com/settleonbase/x402sdk.git"
+		}
+	],
+	"checkerExclusions": [
+		"frozen-qa-check.cjs"
+	],
+	"declarationInputs": [],
+	"nonTsBuildInputs": [],
+	"staticScanFiles": [
+		"scripts/checkNoWebSocket.mjs"
+	],
+	"ruleSources": [
+		"registeredRemotes",
+		"checkerExclusions",
+		"declarationInputs",
+		"nonTsBuildInputs",
+		"staticScanFiles",
+		"closure",
+		"markers",
+		"excludedTokens",
+		"genericPatterns",
+		"envWhitelist",
+		"productionAnchors",
+		"markerSegments",
+		"waivers",
+		"detectorLiterals",
+		"kdf",
+		"negativeControls"
+	],
+	"allowedTestPaths": [
+		"test/**",
+		"p0/**",
+		"release-gate/tests/**"
+	],
+	"waiverBindingFields": [
+		"file",
+		"id",
+		"line",
+		"sha256",
+		"count",
+		"reason"
+	],
+	"negativeControls": [
+		{
+			"id": "NC1",
+			"rule": "unstripped registered QA identifier outside markers is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[0]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC2",
+			"rule": "unclosed QA marker is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[1]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC3",
+			"rule": "production anchor hidden in marker is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[2]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC4",
+			"rule": "unregistered resetForTest double is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[3]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC5",
+			"rule": "environment read outside whitelist is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[4]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC6",
+			"rule": "deployment QA switch is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[5]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC7",
+			"rule": "test source included by release tsconfig is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[6]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC8",
+			"rule": "unregistered production closure file is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[7]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC9",
+			"rule": "stale release-gate pin is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[8]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC10",
+			"rule": "missing external TypeScript makes closure check fail closed",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[9]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC11",
+			"rule": "unregistered detector literal is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[10]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC12",
+			"rule": "detector waiver moved to product path is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[11]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC13",
+			"rule": "QA switch in formal build file is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[12]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC14",
+			"rule": "local file dependency in lockfile is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[13]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC15",
+			"rule": "missing dependency integrity is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[14]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC16",
+			"rule": "dependency range instead of exact version is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[15]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC17",
+			"rule": "KDF floor below registered minimum is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[16]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC18",
+			"rule": "unregistered marker segment is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[17]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC19",
+			"rule": "marker removed-line count mismatch is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[18]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC20",
+			"rule": "internal batch number in production source is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[19]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC21",
+			"rule": "internal batch number in test name is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[20]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC22",
+			"rule": "internal batch number in document is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[21]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC23",
+			"rule": "changed formal build command is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[22]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC24",
+			"rule": "lowercase internal batch label in test text is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[23]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC25",
+			"rule": "camel-case test hook in production closure is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[24]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC26",
+			"rule": "multi-letter internal batch label in test text is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[25]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC-A",
+			"rule": "registered QA identifier must be caught in production closure",
+			"target": "src/@first-closure",
+			"plant": "registered excluded identifier",
+			"expect": "hit and gate FAIL"
+		},
+		{
+			"id": "NC-B",
+			"rule": "the same identifier in an allowed test path must not be a production hit",
+			"target": "test/frozen-qa-allowed.test.ts",
+			"plant": "same registered excluded identifier",
+			"expect": "zero QA hits and gate PASS"
+		},
+		{
+			"id": "NC-C",
+			"rule": "renamed test-only seam form must be caught",
+			"target": "src/@first-closure",
+			"plant": "const specOnlyHook = true",
+			"expect": "renamed-test-seam hit and gate FAIL"
+		},
+		{
+			"id": "NC-D",
+			"rule": "the formal checker entry rejects an exact ref SHA mismatch",
+			"target": "registered remote refs/heads/main via the same entrypoint",
+			"plant": "request the real candidate commit against the real differing main commit",
+			"expect": "exact remote ref mismatch diagnostic after checker byte validation"
+		},
+		{
+			"id": "NC-E1",
+			"rule": "lock-installed TypeScript version mutation fails",
+			"target": "temporary node_modules/typescript/package.json",
+			"plant": "change only the installed TypeScript version while frozen lock remains unchanged",
+			"expect": "exact npm-ci lock/version mismatch diagnostic"
+		},
+		{
+			"id": "NC-E2",
+			"rule": "same-version non-lock caller toolchain is refused",
+			"target": "formal checker command line",
+			"plant": "pass an external same-version TypeScript directory",
+			"expect": "formal entry rejects caller-supplied toolchain option"
+		},
+		{
+			"id": "NC-F1",
+			"rule": "test source cannot be included in formal compilation",
+			"target": "tsconfig.release.json include",
+			"plant": "test/formal-leak.ts plus test/**/*.ts",
+			"expect": "check 3 exact include-policy failure"
+		},
+		{
+			"id": "NC-F2",
+			"rule": "p0 source cannot be included in formal compilation",
+			"target": "tsconfig.release.json include",
+			"plant": "p0/formal-leak.ts plus p0/**/*.ts",
+			"expect": "check 3 exact include-policy failure"
+		},
+		{
+			"id": "NC-F3",
+			"rule": "test-shaped output path cannot enter the formal product",
+			"target": "product/dist/src/fixture.test.js",
+			"plant": "one test-shaped emitted path",
+			"expect": "exact product path-set rejection"
+		},
+		{
+			"id": "NC-G",
+			"rule": "tag ref is rejected by the formal argument validator",
+			"target": "--ref refs/tags/main",
+			"plant": "request a full tag ref",
+			"expect": "legal refs/heads-only diagnostic"
+		},
+		{
+			"id": "NC-H",
+			"rule": "checker byte drift is rejected through the formal entry",
+			"target": "frozen-qa-check.cjs temporary copy",
+			"plant": "append one byte to checker copy",
+			"expect": "checker bytes differ from requested commit"
+		},
+		{
+			"id": "NC-I",
+			"rule": "formal recipe byte drift is rejected before building",
+			"target": "release/build-release.sh temporary copy",
+			"plant": "append one byte to recipe copy",
+			"expect": "executing recipe differs from archive"
+		},
+		{
+			"id": "NC-J",
+			"rule": "one archive file byte change is rejected",
+			"target": "one file in a clean 662-file archive fixture",
+			"plant": "append one byte",
+			"expect": "exact blob path mismatch"
+		},
+		{
+			"id": "NC-K",
+			"rule": "one archive mode change is rejected",
+			"target": "one file in a clean 662-file archive fixture",
+			"plant": "change 100644 to 100755 only",
+			"expect": "exact mode path mismatch"
+		},
+		{
+			"id": "NC-L",
+			"rule": "project-local declaration input is classified and registered",
+			"target": "src/frozen-control.d.ts",
+			"plant": "one unregistered declaration file",
+			"expect": "check 1 closure/declaration diagnostic"
+		},
+		{
+			"id": "NC-M",
+			"rule": "JSON module build input is classified and registered",
+			"target": "src/frozen-control.json referenced by closure source",
+			"plant": "one JSON import edge",
+			"expect": "check 1 JSON/closure diagnostic"
+		},
+		{
+			"id": "NC-N",
+			"rule": "runtime dependency edges that cannot be statically resolved fail",
+			"target": "one computed require in closure source",
+			"plant": "require(process.env.WALLET_SIGNER_CONFIG)",
+			"expect": "check 2 non-static runtime target diagnostic"
+		},
+		{
+			"id": "NC-O",
+			"rule": "source symlink leaving the package tree is rejected",
+			"target": "src/linked.ts",
+			"plant": "one link to a tree-out fixture",
+			"expect": "check 1 source symlink diagnostic"
+		},
+		{
+			"id": "NC-P",
+			"rule": "constant-split QA identifier is still caught",
+			"target": "one registered closure source",
+			"plant": "const fragments concatenated to allowUnsafeTestInit",
+			"expect": "check 2 constant-folded identifier hit"
+		},
+		{
+			"id": "NC-Q",
+			"rule": "missing expected MANIFEST prevents formal output",
+			"target": "archive-fixed MANIFEST snapshot",
+			"plant": "snapshot path absent",
+			"expect": "manifest precondition failure"
+		},
+		{
+			"id": "NC-R",
+			"rule": "one expected MANIFEST digest mutation is rejected",
+			"target": "one manifest body row",
+			"plant": "change one SHA-256 only",
+			"expect": "immutable manifest body mismatch"
+		},
+		{
+			"id": "NC-S",
+			"rule": "linked expected MANIFEST is rejected",
+			"target": "expected MANIFEST snapshot path",
+			"plant": "replace ordinary snapshot path with symlink",
+			"expect": "ordinary regular file required"
+		},
+		{
+			"id": "NC-U",
+			"rule": "unregistered local path cannot serve as remote proof",
+			"target": "formal checker --remote argument",
+			"plant": "pass the current local worktree path",
+			"expect": "unregistered remote rejection before ls-remote"
+		},
+		{
+			"id": "NC27",
+			"rule": "camel-case embedded mock identifier in a production file is caught",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[26]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC28",
+			"rule": "import x = require() of a non-product package is caught as a runtime edge",
+			"target": "release-gate/frozen-source-check.cjs",
+			"plant": "SCENARIOS[27]",
+			"expect": "detector reports defect"
+		},
+		{
+			"id": "NC-V1",
+			"rule": "one-byte drift in the shared report-contract module is refused before remote readback",
+			"target": "release-gate/tests/frozen-qa-check-selftest.cjs",
+			"plant": "append one byte to a copy of report-contract.cjs",
+			"expect": "shared module bytes differ from the requested commit"
+		},
+		{
+			"id": "NC-V2",
+			"rule": "one-byte drift in the shared count-diag module is refused before remote readback",
+			"target": "release-gate/tests/frozen-qa-check-selftest.cjs",
+			"plant": "append one byte to a copy of count-diag.cjs",
+			"expect": "shared module bytes differ from the requested commit"
+		}
+	],
+	"markers": {
+		"begin": "// @qa-begin",
+		"end": "// @qa-end"
+	},
+	"tsconfig": "tsconfig.release.json",
+	"closure": [
+		"adminServer.ts",
+		"alerts.ts",
+		"audit.ts",
+		"canonical.ts",
+		"clAdmission.ts",
+		"clCompletionWaiters.ts",
+		"clGasStandby.ts",
+		"clLineGate.ts",
+		"clPaymentIngress.ts",
+		"clReplenisher.ts",
+		"clScopeStop.ts",
+		"clSignerPool.ts",
+		"clWithdrawAdmission.ts",
+		"claimStopObservation.ts",
+		"config.ts",
+		"deriveCandidate.ts",
+		"errors.ts",
+		"gasKeeper.ts",
+		"hd.ts",
+		"keyring.ts",
+		"main.ts",
+		"noWebSocket.ts",
+		"pmGrantAdmin.ts",
+		"pmLabInitialGas.ts",
+		"pmOneShotTopup.ts",
+		"pmRewardLibCreate.ts",
+		"pmVdrUpgrade.ts",
+		"policy.ts",
+		"preflight.ts",
+		"rateLimit.ts",
+		"redact.ts",
+		"registry.ts",
+		"rewardLibInitcode.ts",
+		"rpcServer.ts",
+		"runtimeCode.ts",
+		"service.ts",
+		"txJournal.ts",
+		"txManager.ts",
+		"typedDataReplay.ts",
+		"vault.ts",
+		"vdrImplementationInitcode.ts",
+		"walletAllocation.ts",
+		"walletCluster.ts",
+		"wsctl.ts"
+	],
+	"srcNonCompiled": [],
+	"srcNonCompiledNote": "Acceptance probes live in test/acceptance (outside src). src holds only closure .ts files, so no non-TypeScript file is registered here.",
+	"envWhitelist": [
+		"WALLET_SIGNER_CONFIG"
+	],
+	"kdf": {
+		"key": "scryptN",
+		"min": 262144
+	},
+	"excludedTokens": [
+		"allowUnsafeTestInit",
+		"unsafe-test-init",
+		"password-stdin",
+		"passwordStdin",
+		"readStdinLine",
+		"@qa-"
+	],
+	"productionAnchors": [
+		{
+			"file": "main.ts",
+			"text": "function main(): void {"
+		},
+		{
+			"file": "wsctl.ts",
+			"text": "function readHidden(prompt: string): Promise<string> {"
+		},
+		{
+			"file": "wsctl.ts",
+			"text": "async function cmdInit(): Promise<void> {"
+		}
+	],
+	"markerSegments": [],
+	"genericPatterns": [
+		{
+			"id": "mem-store",
+			"regex": "\\bMem[A-Z][A-Za-z]*Store\\b"
+		},
+		{
+			"id": "for-test",
+			"regex": "ForTest\\b"
+		},
+		{
+			"id": "test-hook",
+			"regex": "[Tt]est hooks?\\b"
+		},
+		{
+			"id": "set-failure",
+			"regex": "\\bsetFailure\\b"
+		},
+		{
+			"id": "inject",
+			"regex": "(?:I|\\bi)nject"
+		},
+		{
+			"id": "stub",
+			"regex": "(?:S|\\bs)tub"
+		},
+		{
+			"id": "fake",
+			"regex": "(?:F|\\bf)ake"
+		},
+		{
+			"id": "mock",
+			"regex": "(?:M|\\bm)ock"
+		},
+		{
+			"id": "harness",
+			"regex": "[Hh]arness"
+		},
+		{
+			"id": "stand-in",
+			"regex": "[Ss]tand-in"
+		},
+		{
+			"id": "test-only",
+			"regex": "(?:(?<![a-z])t|T)est[- ]only|[Tt]est[Oo]nly|[Tt]est builds?\\b"
+		},
+		{
+			"id": "renamed-test-seam",
+			"regex": "\\b(?:[A-Za-z_$]*test[A-Za-z_$]*(?:only|hook|seam)|[A-Za-z_$]*spec[A-Za-z_$]*(?:only|hook|seam)|[A-Za-z_$]*(?:only|hook|seam)[A-Za-z_$]*(?:test|spec))[A-Za-z_$]*\\b",
+			"flags": "i"
+		}
+	],
+	"waivers": [
+		{
+			"kind": "generic",
+			"file": "noWebSocket.ts",
+			"id": "stub",
+			"line": "stubSource(",
+			"count": 2,
+			"sha256": "1fd705359eba1b81ad115ab0c4e470dc9fdb08d4485cd318279009569dcb945e",
+			"reason": "Gate false positive, judged one by one: stubSource() builds the replacement module source that the WebSocket guard installs (production security code, lines 263 and 302). The word stub is matched by naming only. It is not a test double, and the file has no QA branch."
+		},
+		{
+			"kind": "generic",
+			"file": "pmLabInitialGas.ts",
+			"id": "inject",
+			"line": "All network and send effects are injected for offline tests.",
+			"count": 1,
+			"sha256": "14088c769145bdfd69345b2088f8993c6c3ebe5258db85839e20add89fe812d8",
+			"reason": "Gate false positive, judged one by one: the word appears in a doc comment on runPmLabInitialGas(deps). Production wiring passes real read and send implementations (service.ts:740). The function has no test branch and no test-double symbol. This is a dependency-injection seam, which the design notes list as a known limit that cannot be proven automatically."
+		},
+		{
+			"kind": "generic",
+			"file": "gasKeeper.ts",
+			"id": "inject",
+			"line": "Injected by tests; the default is the wall clock.",
+			"count": 1,
+			"sha256": "227948bcc1aee8728b98202e382fd03fdf5e8deaf0e4db99190da725be098267",
+			"reason": "生产时钟的依赖注入接缝，不是 QA 分支。重试扫描间隔的时钟是构造参数，默认为墙钟（Date.now），生产构造（service.ts）不传入；命中的 Injected 指该参数可被替换，文件内没有 QA 分支，也没有测试替身符号。与 pmLabInitialGas.ts 的依赖注入接缝相同，属于门禁无法自动证明的已知限制。"
+		},
+		{
+			"kind": "generic",
+			"file": "clSignerPool.ts",
+			"id": "inject",
+			"line": "Test-only injection for the bounded CL wallet fact hydration reads.",
+			"count": 1,
+			"sha256": "d19f2ac13d326eda4d7e897b5a15227d7d5aadc95b172be244bc761f4dda312c",
+			"reason": "Dependency-injection seam for the timeout of the bounded CL wallet fact hydration reads, not a QA branch. The optional rehydrateReadTimeoutMs field is a timeout duration; the production constructor in service.ts (new ClSignerPool) does not pass it, so the default of 5000 ms applies. The file contains no QA branch and no test double. Same class as the gasKeeper.ts entry, a known limit the gate cannot prove automatically."
+		},
+		{
+			"kind": "generic",
+			"file": "clSignerPool.ts",
+			"id": "test-only",
+			"line": "Test-only injection for the bounded CL wallet fact hydration reads.",
+			"count": 1,
+			"sha256": "d19f2ac13d326eda4d7e897b5a15227d7d5aadc95b172be244bc761f4dda312c",
+			"reason": "Dependency-injection seam for the timeout of the bounded CL wallet fact hydration reads, not a QA branch. The optional rehydrateReadTimeoutMs field is a timeout duration; the production constructor in service.ts (new ClSignerPool) does not pass it, so the default of 5000 ms applies. The file contains no QA branch and no test double. Same class as the gasKeeper.ts entry, a known limit the gate cannot prove automatically."
+		}
+	],
+	"detectorLiteralsNote": "Detector literal registry. Each excluded token and each internal-number literal written in release-gate code (detectors and their negative controls) is registered per file with its exact occurrence count and the file sha256. An unregistered literal, a count that differs, a changed file or a stale entry fails check 1. These files are never in the product build graph. Literal fields of this registry are verified by check 1 and are not scanned as text.",
+	"detectorLiterals": [
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "allowUnsafeTestInit",
+			"count": 2,
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
+			"reason": "Negative-control plant text only: the NC1 plant line and the NC12 planted src file. Each is written into a copy of the package, never into the product."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "unsafe-test-init",
+			"count": 3,
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
+			"reason": "Negative-control text only: the NC6 scenario title, the NC6 deployment-file plant and the NC13 release-script plant. Written into copies of the package, never into the product."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "@qa-",
+			"count": 1,
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
+			"reason": "NC2 plant text (an unclosed marker line) written into a copy of the package. Not product code."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "r9.9",
+			"count": 1,
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
+			"reason": "Negative-control plant text only: the NC20 planted src comment. Written into a copy of the package, never into the product."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "B9z1",
+			"count": 1,
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
+			"reason": "Negative-control plant text only: the NC21 planted test name. Written into a copy of the package, never into the product."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "G9",
+			"count": 1,
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
+			"reason": "Negative-control plant text only: the NC22 planted document. Written into a copy of the package, never into the product."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "b9z1",
+			"count": 1,
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
+			"reason": "Negative-control plant text only: the NC24 planted test string literal. Written into a copy of the package, never into the product."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "@qa-",
+			"count": 4,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector text: the malformed-marker guard in scanMarkers and the marker-pair guards in checkCoverage that compare the registry markers with the literal pair. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "allowUnsafeTestInit",
+			"count": 1,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector literal: the #6 minimum-set list MIN_EXCLUDED_TOKENS in gate.cjs. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "unsafe-test-init",
+			"count": 1,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector literal: the #6 minimum-set list MIN_EXCLUDED_TOKENS in gate.cjs. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "password-stdin",
+			"count": 1,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector literal: the #6 minimum-set list MIN_EXCLUDED_TOKENS in gate.cjs. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "passwordStdin",
+			"count": 1,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector literal: the #6 minimum-set list MIN_EXCLUDED_TOKENS in gate.cjs. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "gate.cjs",
+			"literal": "readStdinLine",
+			"count": 1,
+			"sha256": "c5a0f8db0eea2a59f61189af77fa05043956a4c2c3d7425ad8e78c4aeef382f0",
+			"reason": "Detector literal: the #6 minimum-set list MIN_EXCLUDED_TOKENS in gate.cjs. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "strip-marked.cjs",
+			"literal": "@qa-",
+			"count": 1,
+			"sha256": "da5679b6627cb7601d562be5b50c17fab7f3ffd170a59fa9a6a2c671d0a0601b",
+			"reason": "Stripper detector text: the malformed-marker guard. Detector code only; it is not in the product build graph."
+		},
+		{
+			"file": "tests/gate-selftest.cjs",
+			"literal": "allowUnsafeTestInit",
+			"count": 2,
+			"sha256": "ed59ac33a5f8866ea857beec84bda9ef5fa8aa2dcef8e8c439fc983bb884113e",
+			"reason": "Self-test fixture text: the QA-variant main.ts written into a temporary fixture that is removed before exit. Never product code."
+		},
+		{
+			"file": "tests/gate-selftest.cjs",
+			"literal": "@qa-",
+			"count": 8,
+			"sha256": "ed59ac33a5f8866ea857beec84bda9ef5fa8aa2dcef8e8c439fc983bb884113e",
+			"reason": "Self-test fixture marker lines and the stripper assertions for nested, unclosed and pure-deletion marker text. Written only into temporary fixtures; never product code."
+		},
+		{
+			"file": "frozen-source-check.cjs",
+			"literal": "b9fix2",
+			"count": 1,
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
+			"reason": "Negative-control plant text only: the NC26 planted test string literal. Written into a copy of the package, never into the product."
+		},
+		{
+			"file": "frozen-qa-check.cjs",
+			"literal": "allowUnsafeTestInit",
+			"count": 1,
+			"sha256": "c3264fcc0f2d8591c087b608e41cbb34db25143a1c94bfe5ff666b6d104e87ae",
+			"reason": "Exact checker self-exclusion fixture literal: the registered production QA token is selected for isolated NC-A/NC-B copies and is never emitted or loaded by the signer product."
+		}
+	]
+}

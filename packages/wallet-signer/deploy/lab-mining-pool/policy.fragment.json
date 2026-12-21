@@ -1,5 +1,5 @@
 {
-  "_note": "Fragment only. Merge the lab-mining-pool client into the live /etc/wallet-signer/policy.json by hand (Codex). Other clients are unchanged. Addresses here are chain constants from the repo, not production config.",
+  "_note": "Fragment only. Merge the lab-mining-pool client into the live /etc/wallet-signer/policy.json by hand. Other clients are unchanged. Addresses here are chain constants from the repo, not production config.",
   "lab-mining-pool": {
     "arrays": {
       "lab_mining_pool_payout": {

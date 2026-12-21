@@ -337,8 +337,6 @@ export type ClReservation = { client: string; paymentKey: string; fingerprint: s
 export class ClAdmissionNoCommit extends SignerError {
 	constructor(message: string) { super(ErrorCode.UPSTREAM, message) }
 }
-// Local admission boundary only. No wire code or proof of non-acceptance is assigned here.
-export class ClIntakeBlocked extends Error {}
 export const CL_JOB_VERSION = 'cl-job-v1'
 export type ClJobCall = { array: string; to: string; data: string; sources: JobSourceRow[] }
 export type ClJobChild = ClReservation & { childId: string; indexes: number[]; call: ClJobCall }
@@ -992,7 +990,7 @@ export class ClAdmission {
 				throw error
 			}
 		} catch (error) {
-			if (error instanceof SignerError || error instanceof ClIntakeBlocked) throw error
+			if (error instanceof SignerError) throw error
 			throw new SignerError(ErrorCode.UPSTREAM, 'CL admission ledger unavailable; retry status is unknown')
 		}
 	}
@@ -1079,8 +1077,7 @@ export class ClAdmission {
 	acceptJob(reservation: ClReservation, call: ClJobCall, rows: readonly Row[], takeRate?: () => void, authentication?: VerifiedClRequest,
 		isCurrentTerminal: (childId: string, hash: string) => boolean = () => false,
 		isLegacyParentRetryable: (prior: Prior) => boolean = () => false,
-		hasSignerHistory: () => boolean = () => false,
-		checkIntake?: () => void): void {
+		hasSignerHistory: () => boolean = () => false): void {
 		this.write(() => {
 			if (authentication) {
 				const added = this.db.prepare('INSERT OR IGNORE INTO request_nonces VALUES (?,?)').run(authentication.nonce, authentication.signedAt)
@@ -1108,7 +1105,6 @@ export class ClAdmission {
 						throw new ClAdmissionNoCommit('legacy CL parent source rows cannot be matched to the authenticated retry')
 					}
 					if (owned && this.hasLegacyParentRetry(reservation, prior.hash)) return
-					checkIntake?.()
 					takeRate?.()
 					// Keep this as the old parent-key attempt: do not invent a child id or child row. The payload binds the one authorized terminal.
 					this.db.prepare(`INSERT INTO jobs VALUES (?,?,?)
@@ -1116,13 +1112,12 @@ export class ClAdmission {
 						.run(reservation.client,reservation.paymentKey,JSON.stringify({ ...call, legacyRetryOf: prior.hash }))
 					return
 				}
-				this.requeueTerminalChildren(reservation, isCurrentTerminal, checkIntake)
+				this.requeueTerminalChildren(reservation, isCurrentTerminal)
 				return
 			}
 			if (hasSignerHistory()) throw new ClAdmissionNoCommit('legacy CL signer history has no matching admission owner')
 			if (this.preflightState(reservation)) throw refusal('key_conflict', 'CL key has a legacy preflight requiring review')
 			this.checkRows(rows)
-			checkIntake?.()
 			takeRate?.()
 			const { client, paymentKey, fingerprint } = reservation
 			this.db.prepare("INSERT INTO requests (client,payment_key,fingerprint,state) VALUES (?,?,?,'queued')").run(client,paymentKey,fingerprint)
@@ -1210,7 +1205,7 @@ export class ClAdmission {
 			.get(reservation.client,reservation.paymentKey,reservation.childId!) as ClChildRow | undefined
 	}
 
-	private requeueTerminalChildren(reservation: ClReservation, isCurrentTerminal: (childId: string, hash: string) => boolean, checkIntake?: () => void): void {
+	private requeueTerminalChildren(reservation: ClReservation, isCurrentTerminal: (childId: string, hash: string) => boolean): void {
 		const parent = this.db.prepare('SELECT payload FROM jobs WHERE client=? AND payment_key=?').get(reservation.client,reservation.paymentKey)
 		if (!parent) return
 		const call = JSON.parse(String(parent.payload)) as ClJobCall
@@ -1229,7 +1224,6 @@ export class ClAdmission {
 				return rowEvidence !== undefined || oldOwnerEvidence !== undefined
 			})
 			if (resolved) continue
-			checkIntake?.()
 			this.db.prepare("UPDATE children SET state='queued',wallet=NULL,nonce=NULL,hash=NULL WHERE client=? AND payment_key=? AND child_id=?")
 				.run(reservation.client,reservation.paymentKey,child.child_id)
 		}

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { Interface, getAddress } from 'ethers'
-import { checkPmGrantTarget, runPmGrantAdmin, reconcilePmGrant, PM_GRANT_VDR, type PmGrantDeps, type PmGrantReader } from '../src/pmGrantAdmin'
+import { checkPmGrantTarget, runPmGrantAdmin, runRegisteredPmGrantAdmin, reconcilePmGrant, PM_GRANT_VDR, type DerivedTargetFacts, type PmGrantDeps, type PmGrantReader } from '../src/pmGrantAdmin'
 import { startRpcServers } from '../src/rpcServer'
 import { SignerService } from '../src/service'
 import { loadConfig } from '../src/config'
@@ -215,6 +215,30 @@ test('reconcile: receipt status 0x0 marks failed; admin already true marks confi
 	} finally { h.cleanup() }
 })
 
+// pm.reconcile on a registered derived target passes its enrollment facts. Earlier the service passed none, so this target was refused
+// as "not on the allowlist" and could never leave uncertain. Negative control: reconcile that ignores `facts` refuses here and the test turns red.
+test('a registered derived target uncertain with no journal record is reconciled to aborted, and may be sent again', async () => {
+	const DERIVED = getAddress('0x' + '5a'.repeat(20))
+	const h = harness({ sendThrows: true })
+	try {
+		const facts: DerivedTargetFacts = {
+			enrollment: { account: 10, index: 2, child: 2, address: DERIVED, pm: PM, stage: 'authorized' },
+			deriveAddress: () => DERIVED,
+			keyRole: () => 'derived',
+			inPoolArray: () => true,
+		}
+		await assert.rejects(runRegisteredPmGrantAdmin(h.deps, DERIVED, () => facts), /outcome unknown/)
+		assert.equal(st(h)[DERIVED.toLowerCase()]!.status, 'uncertain')
+		assert.equal(h.journal.has('pm-grant:224422:' + DERIVED.toLowerCase()), false, 'the journal holds no record for the target')
+		const reconciled = await reconcilePmGrant(h.deps, DERIVED, () => facts)
+		assert.equal(reconciled.status, 'aborted', 'no chain admin and no journal record: nothing was broadcast')
+		assert.equal(st(h)[DERIVED.toLowerCase()]!.status, 'aborted')
+		assert.equal(h.calls.send, 1, 'reconcile never signs')
+		await assert.rejects(runRegisteredPmGrantAdmin(h.deps, DERIVED, () => facts), /outcome unknown/)
+		assert.equal(h.calls.send, 2, 'an aborted target may be sent again under the same key')
+	} finally { h.cleanup() }
+})
+
 test('disabled config refuses without touching state', async () => {
 	const h = harness()
 	try {
@@ -360,6 +384,65 @@ test('price cap refusal before broadcast is retryable (aborted), not uncertain',
 		const r = await runPmGrantAdmin(h.deps, LAB)
 		assert.equal(r.status, 'sent')
 		assert.equal(h.calls.send, 1)
+	} finally { h.cleanup() }
+})
+
+test('-32011 fix: a deterministic refusal with a trusted journal that has no record for the key aborts (retryable), rethrowing the original', async () => {
+	const { SignerError, ErrorCode } = await import('../src/errors')
+	for (const code of [ErrorCode.POLICY_DENIED, ErrorCode.UNAUTHORIZED, ErrorCode.LOCKED]) {
+		const h = harness()
+		try {
+			let first = true
+			const orig = h.deps.send
+			h.deps.send = async (req) => {
+				if (first) { first = false; throw new SignerError(code, 'PM nonce is held by the dedicated RewardLib operation') }
+				return orig(req)
+			}
+			await assert.rejects(runPmGrantAdmin(h.deps, LAB), (e: unknown) => e instanceof SignerError && e.code === code)
+			assert.equal(st(h)[LAB.toLowerCase()]!.status, 'aborted')
+			assert.ok(h.audit.some((e) => e.event === 'pm.grantAdmin.aborted'))
+			assert.equal(h.calls.send, 0)
+			const r = await runPmGrantAdmin(h.deps, LAB)
+			assert.equal(r.status, 'sent')
+			assert.equal(h.calls.send, 1)
+		} finally { h.cleanup() }
+	}
+})
+
+test('-32011 fix: a deterministic refusal when the journal already holds the key stays uncertain; never re-signed', async () => {
+	const { SignerError, ErrorCode } = await import('../src/errors')
+	const h = harness()
+	try {
+		const orig = h.deps.send
+		h.deps.send = async (req) => {
+			await orig(req) // the transaction reached the journal and the network
+			throw new SignerError(ErrorCode.POLICY_DENIED, 'refused after the record was written')
+		}
+		await assert.rejects(runPmGrantAdmin(h.deps, LAB), (e: unknown) => e instanceof SignerError && e.code === ErrorCode.UPSTREAM)
+		assert.equal(st(h)[LAB.toLowerCase()]!.status, 'uncertain')
+		await assert.rejects(runPmGrantAdmin(h.deps, LAB), /already granted or in flight \(uncertain\)/)
+		assert.equal(h.calls.send, 1)
+	} finally { h.cleanup() }
+})
+
+test('-32011 fix: an untrusted journal (lookup throws) keeps a deterministic refusal uncertain', async () => {
+	const { SignerError, ErrorCode } = await import('../src/errors')
+	const h = harness()
+	try {
+		h.deps.journalLookup = () => { throw new SignerError(ErrorCode.UPSTREAM, 'transaction journal is not trusted') }
+		h.deps.send = async () => { throw new SignerError(ErrorCode.POLICY_DENIED, 'refused') }
+		await assert.rejects(runPmGrantAdmin(h.deps, LAB), (e: unknown) => e instanceof SignerError && e.code === ErrorCode.UPSTREAM)
+		assert.equal(st(h)[LAB.toLowerCase()]!.status, 'uncertain')
+	} finally { h.cleanup() }
+})
+
+test('-32011 fix: a non-deterministic failure with no journal record stays uncertain (no abort)', async () => {
+	const { SignerError, ErrorCode } = await import('../src/errors')
+	const h = harness()
+	try {
+		h.deps.send = async () => { throw new SignerError(ErrorCode.UPSTREAM, 'broadcast failed') }
+		await assert.rejects(runPmGrantAdmin(h.deps, LAB), /outcome unknown/)
+		assert.equal(st(h)[LAB.toLowerCase()]!.status, 'uncertain')
 	} finally { h.cleanup() }
 })
 
@@ -527,7 +610,7 @@ test('listener sink: bind failure is written to stderr and to the audit log', as
 		const audit = readdirSync(dir).filter((f) => f.endsWith('.jsonl')).map((f) => readFileSync(join(dir, f), 'utf8')).join('')
 		assert.ok(audit.includes('"event":"listener.bind_failed"'), 'audit has the listener event')
 		const main = readFileSync(join(__dirname, '..', '..', 'src', 'main.ts'), 'utf8')
-		assert.match(main, /startRpcServers\(svc, config\.rpc, makeListenerSink\(svc\)\)/)
+		assert.match(main, /startRpcServers\(svc, config\.rpc, makeListenerSink\(svc\),\s*\{\s*deferClListeners:\s*true\s*\}\)/)
 	} finally { rmSync(dir, { recursive: true, force: true }) }
 })
 test('preflight: lab maxGasPriceGwei above 0.03 is refused; derive refuses output inside an input tree', () => {

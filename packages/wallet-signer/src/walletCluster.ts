@@ -51,11 +51,6 @@ export type WalletClusterDeps = {
 	gasStandby?: ClGasStandbyGate
 	/** Market gas price in wei for the gate, or null when unknown. Read on the gate's cadence while the gate holds queued requests. */
 	readMarketPrice?(): Promise<bigint | null>
-	/** Version token for refresh-relevant state; skips redundant plan refreshes when unchanged. */
-	stateVersion?(): string | number
-	/** Bounded retry caps for watchCompletion failures before waiting for an external wake(). */
-	completionRetryMaxAttempts?: number
-	completionRetryMaxMs?: number
 }
 
 type Request = {
@@ -69,8 +64,8 @@ type Request = {
 	refresh?: () => Promise<void>
 	refreshRequired: boolean
 	refreshing?: boolean
-	refreshPending?: boolean
-	lastRefreshedVersion?: string | number
+	/** Token of the estimate in progress or last started for this request. A requeue clears it, so a stale estimate is never applied. */
+	estimate?: object
 	/** Enqueue order. A request that returns to the queue is placed by this number, so concurrent returns keep FIFO. */
 	seq: number
 	gas?: ClusterGas
@@ -88,18 +83,18 @@ function preSignWalletOf(error: unknown): string | undefined {
 
 const isPriceWait = (error: unknown): boolean => error instanceof SignerError && error.code === ErrorCode.GAS_PRICE_TOO_HIGH
 
+/** A head that has waited longer than this is reported in cl.cluster.head_wait, at most once per interval for the same head. */
+const HEAD_WAIT_LOG_MS = 60_000
+
 export class WalletCluster {
 	private readonly requests: Request[] = []
 	private readonly wallets: string[] = []
 	private readonly members = new Set<string>()
 	private readonly parked = new Set<string>()
-	private readonly parkTimers = new Map<string, { cancel(): void }>()
 	private readonly completing = new Set<string>()
-	private readonly completionWaiters = new Set<(woken: boolean) => void>()
 	/** Membership changes (adds and forbidden removals). Exposed as membershipVersion; it is not the readiness epoch. */
 	private membershipVersion = 0
 	private wakeTimer?: { cancel(): void }
-	private wakeTargetAt?: number
 	private lastRefreshHead?: Request
 	private pumping = false
 	private nextSeq = 0
@@ -107,19 +102,17 @@ export class WalletCluster {
 	private readonly parkMs: number
 	private readonly priceBackoffMs: number
 	private readonly completionRetryMs: number
-	private readonly completionRetryMaxAttempts: number
-	private readonly completionRetryMaxMs: number
 	/** Latest market price read for the gate. Null until the first successful read. */
 	private marketPriceWei: bigint | null = null
 	private priceTimer?: { cancel(): void }
+	/** Wait of the current head, for cl.cluster.head_wait. Set when a head is first seen, cleared on a lease. Driven by pump only. */
+	private headWait?: { head: Request; since: number; lastLogAt?: number; refreshes: number; lastRefreshMs?: number }
 
 	constructor(private readonly deps: WalletClusterDeps) {
 		this.parkMs = deps.parkMs ?? 60_000
 		this.priceBackoffMs = deps.priceBackoffMs ?? 1_000
 		this.completionRetryMs = deps.completionRetryMs ?? 1_000
-		this.completionRetryMaxAttempts = deps.completionRetryMaxAttempts ?? 5
-		this.completionRetryMaxMs = deps.completionRetryMaxMs ?? 60_000
-		for (const [name, value] of [['parkMs', this.parkMs], ['priceBackoffMs', this.priceBackoffMs], ['completionRetryMs', this.completionRetryMs], ['completionRetryMaxAttempts', this.completionRetryMaxAttempts], ['completionRetryMaxMs', this.completionRetryMaxMs]] as const) {
+		for (const [name, value] of [['parkMs', this.parkMs], ['priceBackoffMs', this.priceBackoffMs], ['completionRetryMs', this.completionRetryMs]] as const) {
 			if (!Number.isSafeInteger(value) || value < 0) throw new Error(`wallet cluster ${name} must be a non-negative integer`)
 		}
 	}
@@ -165,32 +158,10 @@ export class WalletCluster {
 		return gate === undefined ? counts : { ...counts, gasStandby: gate.snapshot() }
 	}
 
-	/** Re-evaluates the queue after an external change, such as STOP ending, gate opening, or fact recovery. */
+	/** Re-evaluates the queue after an external change, such as STOP ending or a gate opening. */
 	wake(): void {
-		for (const wakeup of [...this.completionWaiters]) wakeup(true)
 		this.requestRefresh()
 		this.pump()
-	}
-
-	/** Immediately restores a parked member to the idle queue when an upstream recovery fact confirms eligibility. */
-	unpark(wallet: string): boolean {
-		if (!this.members.has(wallet)) return false
-		if (this.isForbidden(wallet)) {
-			this.parkTimers.get(wallet)?.cancel()
-			this.parkTimers.delete(wallet)
-			this.parked.delete(wallet)
-			this.members.delete(wallet)
-			this.membershipVersion++
-			return false
-		}
-		this.parkTimers.get(wallet)?.cancel()
-		this.parkTimers.delete(wallet)
-		if (!this.parked.delete(wallet)) return false
-		if (!this.wallets.includes(wallet) && !this.completing.has(wallet)) this.wallets.push(wallet)
-		this.deps.audit?.({ event: 'cl.cluster.unparked', wallet })
-		this.requestRefresh()
-		this.pump()
-		return true
 	}
 
 	run<T>(key: string, run: (wallet: string, lease: ClusterLease) => Promise<T>, accepts: (wallet: string) => boolean = () => true,
@@ -225,14 +196,7 @@ export class WalletCluster {
 
 	private requestRefresh(): void {
 		const head = this.requests[0]
-		if (!head?.refresh) return
-		const currentVersion = this.deps.stateVersion?.()
-		if (head.refreshing) {
-			if (currentVersion === undefined || head.lastRefreshedVersion !== currentVersion) head.refreshPending = true
-			return
-		}
-		if (currentVersion !== undefined && !head.refreshRequired && head.lastRefreshedVersion === currentVersion) return
-		head.refreshRequired = true
+		if (head?.refresh) head.refreshRequired = true
 	}
 
 	/** Rejects an accepted request only while it is still waiting in the FIFO and has no leased wallet. */
@@ -247,42 +211,53 @@ export class WalletCluster {
 		return true
 	}
 
-	private pump(): void {
+	/**
+	 * `reuse` is the estimate that has just finished for a head. Its result is applied to that same head once, on the first pass only,
+	 * so a wake that arrived during the estimate does not discard it. Any other pass estimates again when the head needs it.
+	 */
+	private pump(reuse?: { request: Request; token: object }): void {
 		if (this.pumping) return
 		this.pumping = true
 		try {
+			let reusable = reuse
 			for (;;) {
 				const head = this.requests[0]
 				if (head !== this.lastRefreshHead) {
 					this.lastRefreshHead = head
 					if (head?.refresh) head.refreshRequired = true
 				}
+				const now = this.now()
+				this.trackHeadWait(head, now)
 				if (!head || this.deps.mayLease?.() === false) return
+				const reused = reusable !== undefined && head === reusable.request && head.estimate === reusable.token
+				reusable = undefined
+				if (reused) {
+					head.estimate = undefined
+					head.refreshRequired = false
+				}
 				if (head.refreshRequired && head.refresh) {
 					if (head.refreshing) return
-					const verBefore = this.deps.stateVersion?.()
 					head.refreshRequired = false
-					head.refreshPending = false
 					head.refreshing = true
+					const token: object = {}
+					head.estimate = token
+					const startedAt = this.now()
 					void head.refresh().then(() => {
 						head.refreshing = false
-						const verAfter = this.deps.stateVersion?.()
-						if (head.refreshPending || (verBefore !== undefined && verAfter !== verBefore)) {
-							head.refreshPending = false
+						this.settleRefresh(head, startedAt)
+						// An estimate that finishes while leasing is not allowed is not used: the head is estimated again once leasing resumes.
+						if (this.deps.mayLease?.() === false) {
 							head.refreshRequired = true
-						} else if (verAfter !== undefined) {
-							head.lastRefreshedVersion = verAfter
+							return
 						}
-						this.pump()
+						this.pump({ request: head, token })
 					}).catch((error: unknown) => {
 						head.refreshing = false
-						head.refreshPending = false
-						head.refreshRequired = true
+						this.settleRefresh(head, startedAt)
 						this.deps.audit?.({ event: 'cl.cluster.plan_refresh_wait', key: head.key, reason: (error as Error).message })
 					})
 					return
 				}
-				const now = this.now()
 				let gate: 'closed' | 'open' | 'unknown'
 				try { gate = head.gasRefusalGate() } catch { gate = 'unknown' }
 				if (gate === 'closed') {
@@ -309,6 +284,7 @@ export class WalletCluster {
 				if (judged === 'dropped') continue
 				const [wallet] = this.wallets.splice(index, 1)
 				this.requests.shift()
+				this.headWait = undefined
 				this.deps.queueChanged?.()
 				void this.execute(head, wallet!)
 			}
@@ -452,39 +428,13 @@ export class WalletCluster {
 	}
 
 	private async watchCompletion(wallet: string): Promise<void> {
-		let windowStartedAt = this.now()
-		let attempt = 0
 		for (;;) {
 			try {
 				await this.deps.completion(wallet)
 				break
 			} catch (error) {
-				this.deps.audit?.({ event: 'cl.cluster.completion_retry', wallet, reason: (error as Error).message, attempt: attempt + 1 })
-				const elapsed = this.now() - windowStartedAt
-				const canRetryTimer = attempt < this.completionRetryMaxAttempts && elapsed < this.completionRetryMaxMs
-				const woken = await new Promise<boolean>((resolve) => {
-					let timer: { cancel(): void } | undefined
-					let settled = false
-					const done = (byWake: boolean) => {
-						if (settled) return
-						settled = true
-						this.completionWaiters.delete(done)
-						timer?.cancel()
-						timer = undefined
-						resolve(byWake)
-					}
-					this.completionWaiters.add(done)
-					if (canRetryTimer) {
-						const delayMs = Math.min(30_000, this.completionRetryMs * 2 ** Math.min(5, attempt))
-						timer = this.schedule(delayMs, () => done(false))
-					}
-				})
-				if (woken) {
-					attempt = 0
-					windowStartedAt = this.now()
-				} else {
-					attempt++
-				}
+				this.deps.audit?.({ event: 'cl.cluster.completion_retry', wallet, reason: (error as Error).message })
+				await new Promise<void>((resolve) => { this.schedule(this.completionRetryMs, resolve) })
 			}
 		}
 		this.completing.delete(wallet)
@@ -494,23 +444,18 @@ export class WalletCluster {
 
 	private park(wallet: string): void {
 		this.parked.add(wallet)
-		this.parkTimers.get(wallet)?.cancel()
 		this.deps.audit?.({ event: 'cl.cluster.parked', wallet, parkMs: this.parkMs })
-		let done = false
-		const timer = this.schedule(this.parkMs, () => {
-			done = true
-			this.parkTimers.delete(wallet)
-			if (!this.parked.delete(wallet)) return
+		this.schedule(this.parkMs, () => {
+			this.parked.delete(wallet)
 			this.wallets.push(wallet)
 			this.pump()
 		})
-		if (!done) this.parkTimers.set(wallet, timer)
 	}
 
 	private requeue(request: Request, delayMs: number): void {
 		request.notBefore = this.now() + delayMs
-		request.lastRefreshedVersion = undefined
 		if (request.refresh) request.refreshRequired = true
+		request.estimate = undefined
 		// Back to its enqueue place, ahead of every later request. Requests that return out of order therefore keep their relative order.
 		const index = this.requests.findIndex((queued) => queued.seq > request.seq)
 		if (index < 0) this.requests.push(request)
@@ -518,13 +463,52 @@ export class WalletCluster {
 		this.pump()
 	}
 
+	/** Counts a finished estimate for the current head. A stale head (already replaced) is not counted. */
+	private settleRefresh(head: Request, startedAt: number): void {
+		const wait = this.headWait
+		if (wait?.head !== head) return
+		wait.refreshes++
+		wait.lastRefreshMs = this.now() - startedAt
+	}
+
+	/**
+	 * Starts or continues the head's wait record, and writes cl.cluster.head_wait once the head has waited over HEAD_WAIT_LOG_MS,
+	 * at most once per interval for that head. Fields are counts, flags and durations only: no addresses, amounts, payment ids or keys.
+	 */
+	private trackHeadWait(head: Request | undefined, now: number): void {
+		if (head === undefined) {
+			this.headWait = undefined
+			return
+		}
+		if (this.headWait?.head !== head) this.headWait = { head, since: now, refreshes: 0 }
+		const wait = this.headWait
+		const waitedMs = now - wait.since
+		if (waitedMs <= HEAD_WAIT_LOG_MS) return
+		if (wait.lastLogAt !== undefined && now - wait.lastLogAt < HEAD_WAIT_LOG_MS) return
+		wait.lastLogAt = now
+		try {
+			const accepted = this.wallets.filter((wallet) => !this.isForbidden(wallet) && this.accepted(head, wallet)).length
+			this.deps.audit?.({
+				event: 'cl.cluster.head_wait',
+				waitedMs,
+				idle: this.wallets.length,
+				accepted,
+				refreshes: wait.refreshes,
+				lastRefreshMs: wait.lastRefreshMs ?? null,
+				refreshing: head.refreshing === true,
+				queued: this.requests.length,
+				mayLease: this.deps.mayLease?.() !== false,
+			})
+		} catch {
+			// This line is diagnostic only. It runs inside wake(), which is called from an unguarded interval, so a failed write
+			// is dropped here instead of stopping the signer. lastLogAt is already set, so the line is not retried within the interval.
+		}
+	}
+
 	private wakeAt(at: number): void {
-		if (this.wakeTimer && this.wakeTargetAt !== undefined && this.wakeTargetAt <= at) return
-		this.wakeTimer?.cancel()
-		this.wakeTargetAt = at
+		if (this.wakeTimer) return
 		this.wakeTimer = this.schedule(Math.max(0, at - this.now()), () => {
 			this.wakeTimer = undefined
-			this.wakeTargetAt = undefined
 			this.pump()
 		})
 	}

@@ -8,8 +8,8 @@ import {
 } from './pmRewardLibCreate'
 import { PM_VDR_UPGRADE_OPERATION } from './pmVdrUpgrade'
 import { runPmGrantAdmin, runRegisteredPmGrantAdmin, reconcilePmGrant, grantedAdminTarget, PM_GRANT_CHAIN_ID, PM_GRANT_CLIENT, PM_GRANT_SELECTOR, PM_GRANT_VDR, type DerivedEnrollmentFact, type DerivedTargetFacts, type PmGrantDeps } from './pmGrantAdmin'
-import { basename, dirname, join } from 'node:path'
-import { existsSync, readFileSync, watch, writeFileSync, type FSWatcher } from 'node:fs'
+import { join } from 'node:path'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { FunctionFragment, Interface, Transaction, TypedDataEncoder, getAddress, isAddress, keccak256, type TypedDataField } from 'ethers'
 import { DefaultAlerter, type Alerter } from './alerts'
@@ -44,8 +44,8 @@ import { TxManager, verifiedClWithdrawGasRefusal, type SendRequest, type SendRes
 import { TypedDataReplayLog, resolveTypedDataNonce } from './typedDataReplay'
 import { openVault, readVaultFile } from './vault'
 
-import { assertClaimStopActive, holdClaimIntake, openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
-import { ClSignerPool, parseNewAdminArgs, type ClLaneReadiness } from './clSignerPool'
+import { assertClaimStopActive, openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
+import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { ClReplenisher } from './clReplenisher'
 import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
 import { WalletCluster, type ClusterGas, type ClusterLease } from './walletCluster'
@@ -71,7 +71,7 @@ function isStructuredStopObservationFailure(error: unknown): boolean {
 	return (error.data as { reason?: unknown; clFailureKind?: unknown }).reason === 'stop' &&
 		(error.data as { clFailureKind?: unknown }).clFailureKind === 'STOP'
 }
-import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, ClAdmissionNoCommit, ClIntakeBlocked, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, clGasLimitRefusal, CL_WITHDRAW_MAX_GAS_PRICE_GWEI, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
+import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, ClAdmissionNoCommit, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, clGasLimitRefusal, CL_WITHDRAW_MAX_GAS_PRICE_GWEI, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 import { ClCompletionWaiters } from './clCompletionWaiters'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
@@ -138,19 +138,6 @@ export class SignerService {
 	private clListenerGeneration = 0
 	private clWorker?: ReturnType<typeof setInterval>
 	private clWorkerCursor = 0
-	private clDispatchStarted = false
-	private clDispatchRunning = false
-	private clDispatchPending = false
-	private clDispatchQueued = false
-	private clStopWatcher?: FSWatcher
-	private clStopWatchRebuildTimer?: ReturnType<typeof setTimeout>
-	private clStopFallbackTimer?: ReturnType<typeof setTimeout>
-	private clStopWatchBackoffMs = 1_000
-	private clStopWatchDegraded = false
-	private clStopWatchDegradedReason?: string
-	private clStopWatchLastDegradedReportAt?: number
-	private clStopWatchGeneration = 0
-	private readonly clStopBlockedJobs = new Set<string>()
 	/** Unified CL payment line gate (protocol 49). Memory only: a new service is a process restart and holds nothing. */
 	private readonly clLineGate = new ClLineGate()
 	private readonly clActiveChildren = new Set<string>()
@@ -210,10 +197,7 @@ export class SignerService {
 		}
 		this.txm.setClAdmission(this.clAdmission, (request) => this.openClStop(request), config.clScopeStop === true)
 		// Gate reopened: the cluster re-evaluates its FIFO at once (protocol 49: reopening resumes the queue).
-		this.txm.setClLineGate(this.clLineGate, () => {
-			this.clCluster?.wake()
-			this.scheduleClDispatch()
-		})
+		this.txm.setClLineGate(this.clLineGate, () => this.clCluster?.wake())
 		this.txm.setClDailyBudgetResolver((record) => {
 			const grant = this.policy.grant(record.client, record.array, record.chainId)
 			const configured = grant.dailyGasBudgetWei?.[String(record.chainId)]
@@ -296,11 +280,6 @@ export class SignerService {
 				fundOpenAmountWei: (address) => this.gasKeeper.openTopupAmountWei(address),
 				// Admission of an ACTIVE wallet, the way a grant admits it. It reads the redeem role once and tops up before queueing.
 				onActive: (address) => this.admitClWallet(address),
-				onFactLaneReady: (lane) => this.onClLaneReady(lane),
-				onFactsChanged: () => {
-					this.clCluster?.wake()
-					this.scheduleClDispatch()
-				},
 				checkEnrollment,
 				canManage: () => {
 					// isListening is intentionally not required: cold-start defers CL listeners until minWallets.
@@ -348,9 +327,7 @@ export class SignerService {
 		// wallet is funded from the PM. The switch is independent of gasKeeper.enabled and starts no timer.
 		if (config.clSignerPool) this.gasKeeper.enableClusterGas(config.clSignerPool.keyArray, (address, balance) => {
 			this.clPool?.noteBalance(address, balance)
-			this.clCluster?.unpark?.(address)
 			this.clCluster?.wake()
-			this.scheduleClDispatch()
 			// A completed keeper read may settle a funding fact; this lifecycle wakeup is never coalesced.
 			this.clReplenisher?.kick('fund-settled')
 		}, config.clSignerPool.clusterTopUp === true)
@@ -358,17 +335,8 @@ export class SignerService {
 		this.txm.setBalanceObserver((chainId, from, balanceWei) => this.observeSigningBalance(chainId, from, balanceWei))
 		// A PM grant mined on chain admits its wallet at once, as an unlock would. Memory-only listener: no timer, no chain read here.
 		// Both events are memory-only: a terminal save, or a pre-signature release, may end a cluster wallet's in-flight transactions.
-		this.txm.onTerminal((rec) => {
-			this.onPmGrantTerminal(rec)
-			this.clCompletion.notify()
-			this.clCluster?.wake()
-			this.scheduleClDispatch()
-		})
-		this.txm.onInflightRelease(() => {
-			this.clCompletion.notify()
-			this.clCluster?.wake()
-			this.scheduleClDispatch()
-		})
+		this.txm.onTerminal((rec) => { this.onPmGrantTerminal(rec); this.clCompletion.notify() })
+		this.txm.onInflightRelease(() => this.clCompletion.notify())
 		this.txm.setPostSignHook(async (_client, address, internal) => {
 			// A cluster member is not read after its signature: its balance was recorded at the signing read.
 			if (!internal && !this.isClusterMember(address)) await this.postSignBalanceCheck(address)
@@ -381,11 +349,10 @@ export class SignerService {
 		this.txm.start()
 		this.clLineGate.invalidateInFlight(Date.now())
 		if (this.guardedClIngress) this.clPool?.start()
-		if (this.guardedClIngress && this.clPool && this.clAdmission && !this.clDispatchStarted) {
+		if (this.guardedClIngress && this.clPool && this.clAdmission && !this.clWorker) {
 			this.clCluster ??= this.createClCluster(this.clPool)
-			this.clDispatchStarted = true
-			this.startClStopWatcher()
-			this.scheduleClDispatch()
+			this.clWorker = setInterval(() => this.dispatchClJobs(), 500)
+			this.clWorker.unref()
 		}
 		this.alerter.send('warn', 'locked', 'wallet-signer started LOCKED; run wsctl unlock')
 	}
@@ -395,21 +362,6 @@ export class SignerService {
 		// Lifecycle reset (protocol 49): in-flight rechecks are discarded and the next one is a minute away. Held faults stay held.
 		this.clLineGate.invalidateInFlight(Date.now())
 		this.clPool?.stop()
-		this.clDispatchStarted = false
-		this.clDispatchPending = false
-		this.clDispatchQueued = false
-		this.clStopWatchGeneration++
-		if (this.clStopWatchRebuildTimer) clearTimeout(this.clStopWatchRebuildTimer)
-		this.clStopWatchRebuildTimer = undefined
-		this.clearClStopFallbackTimer()
-		this.clStopBlockedJobs.clear()
-		this.clStopWatchBackoffMs = 1_000
-		this.clStopWatchDegraded = false
-		this.clStopWatchDegradedReason = undefined
-		this.clStopWatchLastDegradedReportAt = undefined
-		const stopWatcher = this.clStopWatcher
-		this.clStopWatcher = undefined
-		stopWatcher?.close()
 		if (this.clWorker) clearInterval(this.clWorker)
 		this.clWorker = undefined
 		this.gasKeeper.stop()
@@ -492,7 +444,6 @@ export class SignerService {
 			this.audit.write({ event: 'line.minWallets:not-configured', array: array.name })
 		}
 		this.clReplenisher?.start()
-		this.scheduleClDispatch()
 		return this.fingerprint()
 	}
 
@@ -502,7 +453,6 @@ export class SignerService {
 		this.gasKeeper.stop()
 		this.keyring.wipe()
 		this.clPool?.clearQualificationCache?.()
-		this.clWithdrawAdminReads.clear()
 		this.hd?.wipe()
 		this.hd = null
 		if (this.state === 'unlocked') this.state = 'locked'
@@ -528,43 +478,30 @@ export class SignerService {
 		const locked = this.state !== 'unlocked'
 		const readiness = locked ? { withdrawReady: false, fullyReady: false, wallets: [] } : pool.readiness()
 		const cluster = this.clCluster?.status()
-		// Hard public blockers invalidate all lanes; recovery/non-blocking explanations inform without blocking already-qualified healthy wallets.
-		const hardBlockers: string[] = []
-		if (locked) hardBlockers.push('locked')
-		if (this.config.clSignerPool?.clusterTopUp !== true) hardBlockers.push('cluster-topup-disabled')
-		if (this.config.clWithdrawBatch !== true) hardBlockers.push('withdraw-batch-disabled')
-		if (this.config.clScopeStop !== true) hardBlockers.push('scope-stop-disabled')
-		if (!this.clPolicyShape().batch) hardBlockers.push('batch-policy-not-canonical')
-		if (cluster === undefined) hardBlockers.push('cluster-not-started')
-		// Protocol 49: a held payment line adds reason 'line' (withdrawReady and fullyReady already require no hard blockers). No top-level field.
-		hardBlockers.push(...this.clLineGate.readinessReasons(CL_PAYMENT_LINE))
+		// Without the gas keeper no cluster wallet is ever topped up, so neither readiness level holds (fail closed).
+		const reasons: string[] = []
+		if (locked) reasons.push('locked')
+		if (this.config.clSignerPool?.clusterTopUp !== true) reasons.push('cluster-topup-disabled')
+		if (this.config.clWithdrawBatch !== true) reasons.push('withdraw-batch-disabled')
+		if (this.config.clScopeStop !== true) reasons.push('scope-stop-disabled')
+		if (!this.clPolicyShape().batch) reasons.push('batch-policy-not-canonical')
+		if (cluster === undefined) reasons.push('cluster-not-started')
+		// Protocol 49: a held payment line adds reason 'line' (withdrawReady and fullyReady already require no reasons). No top-level field.
+		reasons.push(...this.clLineGate.readinessReasons(CL_PAYMENT_LINE))
 		const replenish = this.clReplenisher?.status()
-		if (this.guardedClIngress && !this.clListenersOpened) hardBlockers.push('cl-listeners-deferred')
-		if (replenish?.waitReason === 'registry-rollback-detected') hardBlockers.push('registry-rollback-detected')
-		if (replenish?.state === 'blocked' && replenish.waitReason === 'authorization-scope') {
-			hardBlockers.push('replenish-blocked:authorization-scope')
-		}
-
-		const reasons: string[] = [...hardBlockers]
-		const pushReason = (reason: string) => { if (!reasons.includes(reason)) reasons.push(reason) }
+		if (this.guardedClIngress && !this.clListenersOpened) reasons.push('cl-listeners-deferred')
 		const ingressGateClosed = this.guardedClIngress ? !this.clListenersOpened : !replenish?.readyLocked
-		const diagnostics = locked ? [] : pool.walletFactDiagnostics()
-		const hasUnknownOrFailed = diagnostics.some((row) => row.unknown.length > 0 || row.failures.length > 0)
-		if (replenish && (ingressGateClosed || !readiness.withdrawReady || !readiness.fullyReady || hasUnknownOrFailed)) {
-			if (replenish.state === 'replenishing' || replenish.state === 'checking') pushReason('replenishing')
-			else if (replenish.state === 'blocked') pushReason(`replenish-blocked:${replenish.waitReason ?? 'unknown'}`)
-			else if (replenish.state === 'waiting') pushReason(`replenish-waiting:${replenish.waitReason ?? 'unknown'}`)
+		if (replenish && ingressGateClosed) {
+			if (replenish.state === 'replenishing') reasons.push('replenishing')
+			else if (replenish.state === 'blocked') reasons.push(`replenish-blocked:${replenish.waitReason ?? 'unknown'}`)
+			else if (replenish.state === 'waiting') reasons.push(`replenish-waiting:${replenish.waitReason ?? 'unknown'}`)
+			else if (replenish.state === 'checking') reasons.push('replenishing')
 		}
-		if (!locked && (hasUnknownOrFailed || !readiness.withdrawReady)) {
-			if (pool.hasInFlightHydration()) pushReason('replenishing')
-			else if (hasUnknownOrFailed) pushReason('replenish-waiting:admin-read')
-			else if (!readiness.withdrawReady && reasons.length === 0) pushReason('replenish-blocked:redeem-admin-missing')
-		}
-		if (replenish?.waitReason === 'registry-rollback-detected') pushReason('registry-rollback-detected')
+		if (replenish?.waitReason === 'registry-rollback-detected') reasons.push('registry-rollback-detected')
 		return {
 			wallets: readiness.wallets,
-			withdrawReady: readiness.withdrawReady && hardBlockers.length === 0,
-			fullyReady: readiness.fullyReady && hardBlockers.length === 0 && replenish?.state !== 'blocked',
+			withdrawReady: readiness.withdrawReady && reasons.length === 0,
+			fullyReady: readiness.fullyReady && reasons.length === 0,
 			reasons,
 			epoch: this.readinessEpoch,
 			withdrawMaxItems: this.clWithdrawMaxItems(),
@@ -1042,10 +979,7 @@ export class SignerService {
 		const facts = pool !== undefined && fact !== undefined ? () => this.derivedTargetFacts(fact, pool.config.keyArray) : undefined
 		const result = await reconcilePmGrant(this.pmGrantDeps(), target, facts)
 		// A grant the chain now shows as confirmed admits its wallet, as a mined grant does.
-		if (result.status === 'confirmed') {
-			this.clPool?.invalidateFact(result.target, 'admin-role-read')
-			this.admitClWallet(result.target)
-		}
+		if (result.status === 'confirmed') this.admitClWallet(result.target)
 		return result
 	}
 
@@ -1105,21 +1039,6 @@ export class SignerService {
 		return lease
 	}
 
-	/** Called only for new work, after the original history and replay checks. */
-	private assertClIntake(pool: ClSignerPool, auth: VerifiedClRequest, epoch?: number): void {
-		if (epoch !== undefined && (!this.clListenersReady() || epoch !== this.clListenerGeneration)) {
-			throw denied('unified CL ingress changed while request was being admitted', { reason: 'route' })
-		}
-		const generation = this.clStop.admissionGeneration()
-		if (generation === null || generation !== auth.generation) {
-			throw denied('CL admission generation is not open', { reason: 'stop', clFailureKind: 'STOP' })
-		}
-		if (!this.clLineGate.decide(CL_PAYMENT_LINE, 'intake').allow) {
-			throw denied('CL payment line is held; new intake is refused', { reason: 'line' })
-		}
-		if (pool !== this.clPool || !this.clCapacityReady(pool)) throw new ClIntakeBlocked()
-	}
-
 	async acceptClPayment(client: string, p: SendParams & { admissionVersion: unknown }, authentication: VerifiedClRequest | null, work?: ScopeWork, listenerEpoch?: number) {
 		if (listenerEpoch !== undefined && (!this.clListenersOpened || listenerEpoch !== this.clListenerGeneration)) throw denied('unified CL ingress changed while request was being admitted', { reason: 'route' })
 		if (this.clListenersOpened && this.clPool) {
@@ -1161,39 +1080,26 @@ export class SignerService {
 		if (!this.clLineGate.decide(CL_PAYMENT_LINE, 'intake').allow && this.clAdmission!.jobStatus(reservation).status === 'UNKNOWN') {
 			throw denied('CL payment line is held; new intake is refused', { reason: 'line' })
 		}
-		const intakePool = this.clPool
 		const refusal = await work.effect('cl-admission:' + reservation.paymentKey, () => {
 			try {
-				if (listenerEpoch !== undefined && (!this.clListenersOpened || listenerEpoch !== this.clListenerGeneration)) {
-					return denied('unified CL ingress changed while request was being admitted', { reason: 'route' })
-				}
-				const releaseIntake = this.withdrawStop(() => holdClaimIntake(this.config.claimStopObservation))
-				try {
-					this.clAdmission!.acceptJob(reservation,call,rows,() => this.takeRate(client,p.keyArray,decision.grant.rate),authentication,
-						(childId, hash) => this.txm.isCurrentClTerminal(client, reservation.paymentKey, reservation.fingerprint, childId, hash, ['cancelled', 'reverted']),
-						(legacy) => {
-							const prior = this.txm.getTrustedTransaction(client,reservation.paymentKey)
-							return Boolean(prior && legacy.wallet && legacy.nonce !== null && legacy.hash &&
-								prior.from.toLowerCase() === legacy.wallet && prior.nonce === legacy.nonce && prior.hash.toLowerCase() === legacy.hash.toLowerCase() &&
-								prior.clReservation?.fingerprint === reservation.fingerprint && prior.clReservation.childId === undefined &&
-								(prior.status === 'cancelled' || prior.status === 'reverted') &&
-								this.txm.isCurrentClTerminal(client,reservation.paymentKey,reservation.fingerprint,undefined,legacy.hash,['cancelled','reverted']))
-						},
-						() => this.txm.hasClJournalHistory(client, reservation.paymentKey),
-						() => {
-							// Metadata acquisition can yield after the earlier STOP challenge.
-							this.withdrawStop(() => this.openClStop(stopRequest, false)).close()
-							this.assertClIntake(intakePool, authentication, listenerEpoch)
-						})
-				} finally { releaseIntake() }
+				this.clAdmission!.acceptJob(reservation,call,rows,() => this.takeRate(client,p.keyArray,decision.grant.rate),authentication,
+					(childId, hash) => this.txm.isCurrentClTerminal(client, reservation.paymentKey, reservation.fingerprint, childId, hash, ['cancelled', 'reverted']),
+					(legacy) => {
+						const prior = this.txm.getTrustedTransaction(client,reservation.paymentKey)
+						return Boolean(prior && legacy.wallet && legacy.nonce !== null && legacy.hash &&
+							prior.from.toLowerCase() === legacy.wallet && prior.nonce === legacy.nonce && prior.hash.toLowerCase() === legacy.hash.toLowerCase() &&
+							prior.clReservation?.fingerprint === reservation.fingerprint && prior.clReservation.childId === undefined &&
+							(prior.status === 'cancelled' || prior.status === 'reverted') &&
+							this.txm.isCurrentClTerminal(client,reservation.paymentKey,reservation.fingerprint,undefined,legacy.hash,['cancelled','reverted']))
+					},
+					() => this.txm.hasClJournalHistory(client, reservation.paymentKey))
 				this.clPool?.noteQueue()
-				this.scheduleClDispatch()
 				return null
 			} catch (error) {
 				// A policy or rate refusal returned by the database is already rolled back.
 				// Any unconfirmed SQLite outcome keeps the durable scope intent retained.
 				// A definitely rolled-back refusal is returned as the effect's result, so no intent stays behind; it is thrown after the effect.
-				if (error instanceof ClAdmissionNoCommit || error instanceof ClIntakeBlocked) return error
+				if (error instanceof ClAdmissionNoCommit) return error
 				if (error instanceof SignerError &&
 					(error.code === ErrorCode.POLICY_DENIED || error.code === ErrorCode.RATE_LIMITED || error.code === ErrorCode.INVALID_PARAMS)) return error
 				throw error
@@ -1304,19 +1210,7 @@ export class SignerService {
 			dailyBudgetWei: decision.grant.dailyGasBudgetWei?.[String(chainId)] === undefined ? undefined : BigInt(decision.grant.dailyGasBudgetWei[String(chainId)]!),
 		}
 		const entry: { fingerprint: string; phase: 'queued' | 'signing'; client: string; paymentKey: string } = { fingerprint: identity.fingerprint, phase: 'queued', client, paymentKey: identity.key }
-		const releaseIntake = this.withdrawStop(() => holdClaimIntake(this.config.claimStopObservation))
-		try {
-			this.withdrawStop(() => this.openClStop(request, false)).close()
-			this.assertClIntake(pool, authentication, listenerEpoch)
-			this.clWithdrawQueued.set(seen, entry)
-		} finally {
-			try { releaseIntake() }
-			catch (error) {
-				// No handoff has occurred. Do not leave an unserviceable ACCEPTED replay entry.
-				if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
-				throw error
-			}
-		}
+		this.clWithdrawQueued.set(seen, entry)
 		this.clWithdrawRefusals.delete(seen)
 		this.clWithdrawPending++
 		let waiting = true
@@ -1849,27 +1743,6 @@ export class SignerService {
 		return { gasRequestId, capWei, hand: 'replacement' }
 	}
 
-	/** Check at allocation, including reissues already waiting in the FIFO. Missing facts never open the gate. */
-	private clCapacityReady(pool: ClSignerPool): boolean {
-		if (!this.clListenersReady()) return false
-		try {
-			const usable = pool.usableCount()
-			return Number.isSafeInteger(usable) && usable >= 2
-		} catch { return false }
-	}
-
-	private canTakeClLease(pool: ClSignerPool): boolean {
-		if (this.state !== 'unlocked' || !this.clDispatchEnabled() || this.clStop.admissionGeneration() === null ||
-			this.config.clSignerPool?.clusterTopUp !== true || !this.clLineGate.decide(CL_PAYMENT_LINE, 'lease').allow ||
-			pool !== this.clPool || !this.clCapacityReady(pool)) return false
-		try {
-			// Check the same projection as the send path before reserving a Gas slot.
-			this.openClStop({ client: pool.config.client, array: pool.config.keyArray, chainId: CL_CHAIN_ID,
-				to: pool.config.contract, idempotencyKey: 'vdr-settle:cl-pool-stop-check' }).close()
-			return true
-		} catch { return false }
-	}
-
 	private createClCluster(pool: ClSignerPool): WalletCluster {
 		return new WalletCluster({
 			completion: (wallet) => this.clWalletCompletion(wallet),
@@ -1882,8 +1755,8 @@ export class SignerService {
 			},
 			// Queued requests are not leased while the CL scope is stopped. The admission generation is null unless the fence is open.
 			// No wallet is leased while the cluster top-up switch is off, since no cluster wallet could be topped up.
-			mayLease: () => this.canTakeClLease(pool),
-			stateVersion: () => `${this.clListenerGeneration}:${pool.qualificationVersion()}:${this.clCluster?.status().membershipVersion ?? 0}:${this.clLineGate.decide(CL_PAYMENT_LINE, 'lease').allow}:${this.clStop.admissionGeneration() ?? ''}`,
+			mayLease: () => this.state === 'unlocked' && this.clWorker !== undefined && this.clStop.admissionGeneration() !== null && this.config.clSignerPool?.clusterTopUp === true &&
+				this.clLineGate.decide(CL_PAYMENT_LINE, 'lease').allow,
 			audit: (event) => this.audit.write(event as never),
 			// Q_sign is evaluated on queue events only: every enqueue and lease of a cluster request reports here.
 			queueChanged: () => pool.noteQueue(),
@@ -1919,58 +1792,17 @@ export class SignerService {
 		if (!pool || !cluster || this.state !== 'unlocked') return
 		// Unlock is a one-time operator event, so its sweep is never merged into the window of an earlier event.
 		this.gasKeeper.retryClusterHoldsNow()
-		void this.rehydrateClPool(pool, cluster)
+		for (const wallet of pool.activeAddresses()) this.admitClWallet(wallet)
 		this.reassessCancelledWithdraws()
-	}
-
-	private async rehydrateClPool(pool: ClSignerPool, cluster: WalletCluster): Promise<void> {
-		const epoch = pool.currentCacheEpoch()
-		await pool.rehydratePendingFacts(
-			() => this.clReplenisher?.kick('unlock-hydrated'),
-			{ onLaneReady: (lane) => this.onClLaneReady(lane, epoch) },
-		)
-		if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
-		for (const wallet of pool.activeAddresses()) {
-			this.onClLaneReady(pool.laneReadiness(wallet), epoch)
-		}
-		cluster.wake()
-		this.reassessCancelledWithdraws()
-		this.reportQueuedWithdrawReadFault()
-		this.scheduleClDispatch()
-		this.clReplenisher?.kick('unlock-hydrated')
-	}
-
-	private onClLaneReady(lane: ClLaneReadiness, expectedEpoch?: number): void {
-		const pool = this.clPool
-		const cluster = this.clCluster
-		if (!pool || !cluster || this.state !== 'unlocked') return
-		if (expectedEpoch !== undefined && pool.currentCacheEpoch() !== expectedEpoch) return
-		if (!lane.withdraw && !lane.settlement) return
-		cluster.unpark?.(lane.wallet)
-		if (!cluster.hasMember(lane.wallet)) {
-			void this.admitClusterWallet(pool, cluster, lane.wallet).catch((error: unknown) => {
-				this.audit.write({ event: 'cl.cluster.admit_wait', wallet: lane.wallet, reason: (error as Error).message } as never)
-			})
-		} else {
-			cluster.wake()
-			this.reassessCancelledWithdraws()
-			this.scheduleClDispatch()
-			this.clReplenisher?.kick('unlock-hydrated')
-		}
 	}
 
 	/** Reads one member's admin fact after an admission or grant event. A failed read is audited and leaves the member's admin fact unknown. */
 	private noteClAdmin(pool: ClSignerPool, wallet: string, kickSource: 'unlock-hydrated' | 'grant-terminal' = 'unlock-hydrated'): void {
-		const epoch = pool.currentCacheEpoch()
 		pool.readAdmin(wallet).then(() => {
-			if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
-			this.clCluster?.unpark?.(wallet)
 			this.clCluster?.wake()
 			this.reassessCancelledWithdraws()
-			this.scheduleClDispatch()
 			this.clReplenisher?.kick(kickSource)
 		}).catch((error: unknown) => {
-			if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
 			this.clCluster?.wake()
 			this.audit.write({ event: 'cl.pool.admin_read_failed', reason: (error as Error).message } as never)
 			this.reportQueuedWithdrawReadFault()
@@ -2023,15 +1855,25 @@ export class SignerService {
 		const cluster = this.clCluster
 		if (!pool || !cluster || this.state !== 'unlocked') return
 		if (!pool.activeAddresses().some((member) => member.toLowerCase() === wallet.toLowerCase())) return
-		const epoch = pool.currentCacheEpoch()
-		void pool.rehydrateWalletFacts(wallet, (lane) => this.onClLaneReady(lane, epoch)).then(() => {
-			if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
-			this.onClLaneReady(pool.laneReadiness(wallet), epoch)
-			this.reportQueuedWithdrawReadFault()
+		// A grant on a member already in the cluster changes its admin fact only.
+		if (cluster.hasMember(wallet)) {
+			this.noteClAdmin(pool, wallet, 'unlock-hydrated')
+			return
+		}
+		void pool.isRedeemAdmin(wallet).then(async (redeemable) => {
+			this.clCluster?.wake()
+			if (!redeemable) {
+				// redeemAdmin=false is a usableCount fact; kick so replenish can react.
+				this.clReplenisher?.kick('unlock-hydrated')
+				return
+			}
+			// The settlement route reads admin only for an admitted redeemable wallet; withdrawal demand resolves unknown admin facts on demand.
+			this.noteClAdmin(pool, wallet, 'unlock-hydrated')
+			await this.admitClusterWallet(pool, cluster, wallet)
+			// Kick only after balance admission: premature kick races unlock before usableCount is hydrated.
 			this.clReplenisher?.kick('unlock-hydrated')
 		}).catch((error: unknown) => {
-			if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
-			this.audit.write({ event: 'cl.cluster.admit_read_failed', reason: (error as Error).message } as never)
+			this.audit.write({ event: 'cl.cluster.redeem_read_failed', reason: (error as Error).message } as never)
 			this.reportQueuedWithdrawReadFault()
 			this.clReplenisher?.kick('unlock-hydrated')
 		})
@@ -2039,23 +1881,18 @@ export class SignerService {
 
 	/** Reads unknown withdrawal admin facts only on an accepted withdrawal event; no role sweep is added to unlock or dispatch ticks. */
 	private ensureClWithdrawAdminFacts(pool: ClSignerPool, cluster: WalletCluster): void {
-		const epoch = pool.currentCacheEpoch()
 		for (const wallet of pool.activeAddresses()) {
-			const key = `${epoch}:${wallet.toLowerCase()}`
+			const key = wallet.toLowerCase()
 			if (pool.adminFactKnown(wallet) || this.clWithdrawAdminReads.has(key)) continue
 			this.clWithdrawAdminReads.add(key)
 			void pool.readAdmin(wallet).then(async (admin) => {
-				if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
 				if (admin && !cluster.hasMember(wallet)) await this.admitClusterWallet(pool, cluster, wallet)
 			}).catch((error: unknown) => {
-				if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
 				this.audit.write({ event: 'cl.pool.admin_read_failed', reason: (error as Error).message } as never)
 				this.reportQueuedWithdrawReadFault()
 			}).finally(() => {
 				this.clWithdrawAdminReads.delete(key)
-				if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
 				cluster.wake()
-				this.scheduleClDispatch()
 				this.reportQueuedWithdrawReadFault()
 			})
 		}
@@ -2073,7 +1910,6 @@ export class SignerService {
 		if (rec.from.toLowerCase() !== pm.toLowerCase()) return
 		const target = grantedAdminTarget(rec.data)
 		if (target === null || target.toLowerCase() === pm.toLowerCase()) return
-		this.clPool?.invalidateFact(target, 'admin-role-read')
 		this.admitClWallet(target)
 		this.clReplenisher?.kick('grant-terminal')
 	}
@@ -2091,11 +1927,7 @@ export class SignerService {
 		this.clListenersOpened = ready
 		this.guardedClIngress?.setListening(ready)
 		if (ready && changed) this.audit.write({ event: 'cl.listeners.opened' })
-		if (ready && changed) {
-			this.clReplenisher?.kick('event')
-			this.clCluster?.wake()
-			this.scheduleClDispatch()
-		}
+		if (ready && changed) this.clReplenisher?.kick('event')
 		if (!ready) {
 			this.clLineGate.invalidateInFlight(Date.now())
 			if (unexpectedClose && lostReady) this.clReplenisher?.kick('listener-down')
@@ -2149,31 +1981,19 @@ export class SignerService {
 			this.audit.write({ event: 'cl.cluster.topup.disabled', chainId: CL_CLUSTER_CHAIN_ID, address: wallet.toLowerCase() })
 			return
 		}
-		const epoch = pool.currentCacheEpoch()
 		await this.clWalletCompletion(wallet)
-		if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
-		let balance = pool.knownBalance(wallet)
-		if (balance === undefined) {
-			try { balance = await this.gasKeeper.readClusterBalance(wallet) }
-			catch (error) {
-				if (this.state === 'unlocked' && pool.currentCacheEpoch() === epoch) {
-					pool.noteRequiredReadFailure(wallet,'admission-balance-read')
-					this.reportQueuedWithdrawReadFault()
-				}
-				throw error
-			}
-			if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
-			pool.noteBalance(wallet, balance)
+		let balance: bigint
+		try { balance = await this.gasKeeper.readClusterBalance(wallet) }
+		catch (error) {
+			pool.noteRequiredReadFailure(wallet,'admission-balance-read')
+			this.reportQueuedWithdrawReadFault()
+			throw error
 		}
 		if (clusterTopUpNeeded(balance)) {
 			const funded = this.gasKeeper.holdClusterWallet(wallet)
-			if (balance < BigInt(pool.config.minGasBalanceWei)) {
-				await funded
-				if (this.state !== 'unlocked' || pool.currentCacheEpoch() !== epoch) return
-			}
+			if (balance < BigInt(pool.config.minGasBalanceWei)) await funded
 		}
 		cluster.addWallet(wallet)
-		this.scheduleClDispatch()
 	}
 
 	/**
@@ -2189,7 +2009,6 @@ export class SignerService {
 		if (wallet === undefined) return
 		pool.noteBalance(wallet, balanceWei)
 		cluster.wake()
-		this.scheduleClDispatch()
 		this.clReplenisher?.kick('balance')
 		if (!clusterTopUpNeeded(balanceWei)) return
 		this.audit.write({ event: 'cl.cluster.gas.low', chainId, address: wallet.toLowerCase(), balanceWei: balanceWei.toString() } as never)
@@ -2293,300 +2112,55 @@ export class SignerService {
 		}
 	}
 
-	private sanitizeClStopWatchReason(prefix: 'create' | 'runtime_error' | 'abnormal_close', error?: unknown): string {
-		if (prefix === 'abnormal_close') return 'abnormal_close'
-		const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
-		if (typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code)) return `${prefix}:${code}`
-		return prefix === 'create' ? 'create_failed' : 'runtime_error'
-	}
-
-	private clearClStopWatchRebuildTimer(): void {
-		if (this.clStopWatchRebuildTimer) clearTimeout(this.clStopWatchRebuildTimer)
-		this.clStopWatchRebuildTimer = undefined
-	}
-
-	private clearClStopFallbackTimer(): void {
-		if (this.clStopFallbackTimer) clearTimeout(this.clStopFallbackTimer)
-		this.clStopFallbackTimer = undefined
-	}
-
-	private syncClStopFallbackTimer(): void {
-		const shouldArm = this.clDispatchEnabled() && (this.clStopWatchDegraded || this.clStopBlockedJobs.size > 0)
-		if (!shouldArm) {
-			this.clearClStopFallbackTimer()
-			return
-		}
-		if (!this.clStopFallbackTimer) this.armClStopFallbackTimer(this.clStopWatchGeneration)
-	}
-
-	private armClStopFallbackTimer(generation: number): void {
-		if (!this.clDispatchEnabled() || this.clStopWatchGeneration !== generation || this.clStopFallbackTimer) return
-		const timer = setTimeout(() => {
-			if (this.clStopFallbackTimer === timer) this.clStopFallbackTimer = undefined
-			void this.runClStopFallbackCheck(generation)
-		}, 60_000)
-		timer.unref?.()
-		this.clStopFallbackTimer = timer
-	}
-
-	private async runClStopFallbackCheck(generation: number): Promise<void> {
-		if (!this.clDispatchEnabled() || this.clStopWatchGeneration !== generation) return
-		if (this.state === 'unlocked' && this.guardedClIngress?.isListening()) {
-			try {
-				const lease = this.openClStop({
-					client: CL_SCOPE.client,
-					array: CL_SCOPE.array,
-					chainId: CL_CHAIN_ID,
-					to: this.config.clSignerPool?.contract ?? PM_GRANT_VDR,
-					idempotencyKey: 'cl-stop-fallback-recheck',
-					method: 'clStopFallback.recheck',
-				})
-				try { await lease.recheck() }
-				finally { lease.close() }
-			} catch { /* STOP active or observation unavailable; re-evaluate existing jobs below */ }
-			if (!this.clDispatchEnabled() || this.clStopWatchGeneration !== generation) return
-			this.clCluster?.wake()
-			this.scheduleClDispatch()
-			this.clReplenisher?.kick('event')
-		}
-		if (!this.clDispatchQueued && !this.clDispatchRunning) this.syncClStopFallbackTimer()
-	}
-
-	private reportClStopWatchDegraded(reason: string): void {
-		const now = Date.now()
-		const shouldReport = !this.clStopWatchDegraded ||
-			this.clStopWatchDegradedReason !== reason ||
-			this.clStopWatchLastDegradedReportAt === undefined ||
-			now - this.clStopWatchLastDegradedReportAt >= 600_000
-		this.clStopWatchDegraded = true
-		this.clStopWatchDegradedReason = reason
-		if (!shouldReport) return
-		this.clStopWatchLastDegradedReportAt = now
-		this.audit.write({ event: 'cl.stop.watch_degraded', reason })
-		this.alerter.send('warn', 'cl-stop-watch-degraded', `CL STOP projection watcher degraded (${reason})`)
-	}
-
-	private scheduleClStopWatchRebuild(generation: number): void {
-		if (!this.clDispatchEnabled() || this.clStopWatchGeneration !== generation || this.clStopWatchRebuildTimer) return
-		const delayMs = this.clStopWatchBackoffMs
-		this.clStopWatchBackoffMs = Math.min(60_000, this.clStopWatchBackoffMs * 2)
-		const timer = setTimeout(() => {
-			if (this.clStopWatchRebuildTimer === timer) this.clStopWatchRebuildTimer = undefined
-			if (!this.clDispatchEnabled() || this.clStopWatchGeneration !== generation || this.clStopWatcher) return
-			this.attemptStartClStopWatcher(generation, true)
-		}, delayMs)
-		timer.unref?.()
-		this.clStopWatchRebuildTimer = timer
-	}
-
-	private handleClStopWatchFailure(generation: number, prefix: 'create' | 'runtime_error' | 'abnormal_close', error?: unknown): void {
-		if (!this.clDispatchEnabled() || this.clStopWatchGeneration !== generation) return
-		const existing = this.clStopWatcher
-		this.clStopWatcher = undefined
-		if (existing) {
-			try { existing.close() } catch { /* ignore close error on degraded watcher */ }
-		}
-		this.reportClStopWatchDegraded(this.sanitizeClStopWatchReason(prefix, error))
-		this.syncClStopFallbackTimer()
-		this.scheduleClStopWatchRebuild(generation)
-	}
-
-	private async recheckClStopAndSchedule(generation: number): Promise<void> {
-		try {
-			const lease = this.openClStop({
-				client: CL_SCOPE.client,
-				array: CL_SCOPE.array,
-				chainId: CL_CHAIN_ID,
-				to: this.config.clSignerPool?.contract ?? PM_GRANT_VDR,
-				idempotencyKey: 'cl-stop-watcher-recheck',
-				method: 'clStopWatcher.recheck',
-			})
-			try { await lease.recheck() }
-			finally { lease.close() }
-		} catch { /* STOP active or observation unavailable; dispatch still re-evaluates */ }
-		if (!this.clDispatchEnabled() || this.clStopWatchGeneration !== generation) return
-		this.clCluster?.wake()
-		this.scheduleClDispatch()
-		this.clReplenisher?.kick('event')
-	}
-
-	private attemptStartClStopWatcher(generation: number, fromRebuild: boolean): void {
-		const projectionFile = this.config.claimStopObservation?.projectionFile
-		if (!projectionFile || this.clStopWatcher || !this.clDispatchEnabled() || this.clStopWatchGeneration !== generation) return
-		const dir = dirname(projectionFile)
-		const target = basename(projectionFile)
-		try {
-			const watcher = watch(dir, (_eventType, filename) => {
-				if (filename && filename !== target) return
-				this.clCluster?.wake()
-				this.scheduleClDispatch()
-				this.clReplenisher?.kick('event')
-			})
-			watcher.on('error', (error: unknown) => {
-				if (this.clStopWatcher !== watcher) return
-				this.handleClStopWatchFailure(generation, 'runtime_error', error)
-			})
-			watcher.on('close', () => {
-				if (this.clStopWatcher !== watcher) return
-				this.handleClStopWatchFailure(generation, 'abnormal_close')
-			})
-			watcher.unref?.()
-			this.clStopWatcher = watcher
-			this.clearClStopWatchRebuildTimer()
-			const wasDegraded = this.clStopWatchDegraded
-			this.clStopWatchDegraded = false
-			this.clStopWatchDegradedReason = undefined
-			this.clStopWatchLastDegradedReportAt = undefined
-			this.clStopWatchBackoffMs = 1_000
-			this.syncClStopFallbackTimer()
-			if (fromRebuild || wasDegraded) {
-				this.audit.write({ event: 'cl.stop.watch_restored' })
-				void this.recheckClStopAndSchedule(generation)
-			}
-		} catch (error: unknown) {
-			this.handleClStopWatchFailure(generation, 'create', error)
-		}
-	}
-
-	private startClStopWatcher(): void {
-		if (!this.config.claimStopObservation?.projectionFile || this.clStopWatcher) return
-		this.attemptStartClStopWatcher(this.clStopWatchGeneration, false)
-	}
-
-	private clDispatchEnabled(): boolean {
-		return this.clDispatchStarted || this.clWorker !== undefined
-	}
-
-	private scheduleClDispatch(): void {
-		if (!this.clDispatchEnabled()) return
-		if (this.clDispatchRunning) {
-			this.clDispatchPending = true
-			return
-		}
-		if (this.clDispatchQueued) return
-		this.clDispatchQueued = true
-		queueMicrotask(() => {
-			this.clDispatchQueued = false
-			this.runClDispatchLoop()
-		})
-	}
-
-	private runClDispatchLoop(): void {
-		for (let pass = 0; pass < 8; pass++) {
-			this.clDispatchPending = false
-			this.dispatchClJobs()
-			if (!this.clDispatchPending || !this.clDispatchEnabled()) break
-		}
-		this.syncClStopFallbackTimer()
-	}
-
-	private isDispatchBlockingError(error: unknown): boolean {
-		if (isStructuredStopObservationFailure(error)) return true
-		if (!(error instanceof SignerError)) return false
-		const data = error.data as { reason?: unknown; clFailureKind?: unknown } | undefined
-		if (data?.clFailureKind === 'STOP' || data?.clFailureKind === 'O1' || data?.reason === 'stop' || data?.reason === 'line') return true
-		return error.code === ErrorCode.NO_IDLE_KEY || error.message.includes('awaits an eligible signing wallet') ||
-			error.message.includes('waits for a fully qualified signing wallet')
-	}
-
 	private dispatchClJobs(): void {
-		if (!this.guardedClIngress?.isListening() || !this.clDispatchEnabled() || this.state !== 'unlocked' || !this.clPool || !this.clAdmission) return
-		if (this.clDispatchRunning) {
-			this.clDispatchPending = true
-			return
-		}
-		this.clDispatchRunning = true
+		if (!this.guardedClIngress?.isListening() || !this.clWorker || this.state !== 'unlocked' || !this.clPool || !this.clAdmission) return
+		this.recoverClGasRefusalIntents()
+		this.resumeClGasRefusalIntents()
+		// Re-evaluate the queue on every tick, so requests resume when STOP ends without any new event.
+		this.clCluster?.wake()
+		const parallelism = Math.min(32, Math.max(this.clPool.config.maxWallets, this.clPool.config.growAtPending))
+		if (this.clActiveChildren.size >= parallelism) return
 		try {
-			this.recoverClGasRefusalIntents()
-			this.resumeClGasRefusalIntents()
-			// Re-evaluate the queue on event dispatch so requests resume as soon as STOP or line gates open.
-			this.clCluster?.wake()
-			const parallelism = Math.min(32, Math.max(this.clPool.config.maxWallets, this.clPool.config.growAtPending))
-			if (this.clActiveChildren.size >= parallelism) return
-			try {
-				let jobs = this.clAdmission.nextJobs(parallelism, this.clWorkerCursor)
-				if (this.clWorkerCursor !== 0 && jobs.length < parallelism) {
-					this.clWorkerCursor = 0
-					const wrapped = this.clAdmission.nextJobs(parallelism, 0)
-					const seen = new Set(jobs.map((entry) => entry.job.childId))
-					for (const entry of wrapped) {
-						if (jobs.length >= parallelism) break
-						if (!seen.has(entry.job.childId)) {
-							seen.add(entry.job.childId)
-							jobs = [...jobs, entry]
-						}
-					}
-				}
-				// Settlement children leave the admission queue here: a queue event for Q_sign.
-				if (jobs.length > 0) this.clPool.noteQueue()
-				if (jobs.length === 0) this.clWorkerCursor = 0
-				for (const { sequence, job } of jobs) {
+			const jobs = this.clAdmission.nextJobs(parallelism,this.clWorkerCursor)
+			// Settlement children leave the admission queue here: a queue event for Q_sign.
+			if (jobs.length > 0) this.clPool.noteQueue()
+			if (jobs.length === 0) this.clWorkerCursor = 0
+			for (const { sequence, job } of jobs) {
+				if (this.clActiveChildren.size >= parallelism) break
+				this.clWorkerCursor = sequence
+				if (this.clActiveChildren.has(job.childId)) continue
+				this.clActiveChildren.add(job.childId)
+				// The job scope covers preparation only. Waiting for a wallet and sending run outside it.
+				void this.clStop.withWork(CL_SCOPE, async (work) => {
+					if (!work) throw denied('CL background work requires the durable stop scope')
+					return this.runClChild(job, work)
+				}).then((plan) => plan ? this.sendClChild(job, plan) : undefined).catch((error: unknown) => {
+					// Only explicit real pre-sign RPC failures and durable policy refusals enter lastFailure; waits never do.
+					const data = error instanceof SignerError ? error.data as { clLastFailure?: unknown; clFailureKind?: unknown } | undefined : undefined
+					const failure = data?.clLastFailure === true && data.clFailureKind === 'O1' ? (error as Error).message : clParentFailureReason(error)
+					if (failure !== undefined) this.clAdmission?.noteFailure(job, failure)
+					this.audit.write({ event: 'cl.job.wait', paymentKey: job.paymentKey, child: job.childId, reason: (error as Error).message })
+				}).finally(() => this.clActiveChildren.delete(job.childId))
+			}
+			if (this.clActiveChildren.size < parallelism) {
+				const legacyParents = this.clAdmission.nextLegacyParentJobs(512)
+				for (const legacy of legacyParents) {
 					if (this.clActiveChildren.size >= parallelism) break
-					this.clWorkerCursor = sequence
-					if (this.clActiveChildren.has(job.childId)) continue
-					this.clActiveChildren.add(job.childId)
-					let madeProgress = false
-					// The job scope covers preparation only. Waiting for a wallet and sending run outside it.
+					const activeId = 'legacy-parent:' + legacy.reservation.paymentKey
+					if (this.clActiveChildren.has(activeId)) continue
+					this.clActiveChildren.add(activeId)
 					void this.clStop.withWork(CL_SCOPE, async (work) => {
 						if (!work) throw denied('CL background work requires the durable stop scope')
-						return this.runClChild(job, work)
-					}).then(async (plan) => {
-						if (plan) await this.sendClChild(job, plan)
-						this.clStopBlockedJobs.delete(job.childId)
-						madeProgress = true
-					}).catch((error: unknown) => {
-						// Only explicit real pre-sign RPC failures and durable policy refusals enter lastFailure; waits never do.
-						const data = error instanceof SignerError ? error.data as { clLastFailure?: unknown; clFailureKind?: unknown } | undefined : undefined
-						const failure = data?.clLastFailure === true && data.clFailureKind === 'O1' ? (error as Error).message : clParentFailureReason(error)
-						if (failure !== undefined) this.clAdmission?.noteFailure(job, failure)
-						if (this.isDispatchBlockingError(error)) this.clStopBlockedJobs.add(job.childId)
-						else this.clStopBlockedJobs.delete(job.childId)
-						madeProgress = false
-						this.audit.write({ event: 'cl.job.wait', paymentKey: job.paymentKey, child: job.childId, reason: (error as Error).message })
-					}).finally(() => {
-						this.clActiveChildren.delete(job.childId)
-						this.syncClStopFallbackTimer()
-						if (madeProgress || this.clDispatchPending) this.scheduleClDispatch()
-					})
+						return this.runClLegacyParent(legacy.reservation, legacy.call, work)
+					}).then((plan) => plan ? this.sendClLegacyParent(legacy.reservation, plan) : undefined).catch((error: unknown) => {
+						const failure = clParentFailureReason(error)
+						if (failure !== undefined) this.clAdmission?.noteFailure(legacy.reservation, failure)
+						this.audit.write({ event: 'cl.legacy_parent.wait', paymentKey: legacy.reservation.paymentKey, reason: (error as Error).message })
+					}).finally(() => this.clActiveChildren.delete(activeId))
 				}
-				if (this.clActiveChildren.size < parallelism) {
-					const legacyParents = this.clAdmission.nextLegacyParentJobs(512)
-					if (jobs.length === 0 && legacyParents.length === 0 && this.clActiveChildren.size === 0) {
-						this.clStopBlockedJobs.clear()
-						this.syncClStopFallbackTimer()
-					}
-					for (const legacy of legacyParents) {
-						if (this.clActiveChildren.size >= parallelism) break
-						const activeId = 'legacy-parent:' + legacy.reservation.paymentKey
-						if (this.clActiveChildren.has(activeId)) continue
-						this.clActiveChildren.add(activeId)
-						let madeProgress = false
-						void this.clStop.withWork(CL_SCOPE, async (work) => {
-							if (!work) throw denied('CL background work requires the durable stop scope')
-							return this.runClLegacyParent(legacy.reservation, legacy.call, work)
-						}).then(async (plan) => {
-							if (plan) await this.sendClLegacyParent(legacy.reservation, plan)
-							this.clStopBlockedJobs.delete(activeId)
-							madeProgress = true
-						}).catch((error: unknown) => {
-							const failure = clParentFailureReason(error)
-							if (failure !== undefined) this.clAdmission?.noteFailure(legacy.reservation, failure)
-							if (this.isDispatchBlockingError(error)) this.clStopBlockedJobs.add(activeId)
-							else this.clStopBlockedJobs.delete(activeId)
-							madeProgress = false
-							this.audit.write({ event: 'cl.legacy_parent.wait', paymentKey: legacy.reservation.paymentKey, reason: (error as Error).message })
-						}).finally(() => {
-							this.clActiveChildren.delete(activeId)
-							this.syncClStopFallbackTimer()
-							if (madeProgress || this.clDispatchPending) this.scheduleClDispatch()
-						})
-					}
-				}
-			} catch (error) {
-				this.audit.write({ event: 'cl.job.unavailable', reason: (error as Error).message })
 			}
-		} finally {
-			this.clDispatchRunning = false
+		} catch (error) {
+			this.audit.write({ event: 'cl.job.unavailable', reason: (error as Error).message })
 		}
 	}
 
@@ -2637,14 +2211,11 @@ export class SignerService {
 			let eligible = await this.clPool!.assessWallets()
 			let estimated = await this.txm.estimateClGas(plan.request,eligible.wallets)
 			let currentVersion = eligible.version ?? this.clPool!.qualificationVersion()
-			// Converge on the current qualification version with a finite bound so continuous events never spin infinitely.
-			for (let attempt = 0; attempt < 3 && currentVersion !== this.clPool!.qualificationVersion(); attempt++) {
+			// Converge on the current qualification version, as the settlement child does, before the plan is used.
+			while (currentVersion !== this.clPool!.qualificationVersion()) {
 				eligible = await this.clPool!.assessWallets()
 				estimated = await this.txm.estimateClGas(plan.request,eligible.wallets)
 				currentVersion = eligible.version ?? this.clPool!.qualificationVersion()
-			}
-			if (currentVersion !== this.clPool!.qualificationVersion()) {
-				throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet qualification changed during gas estimation; awaiting next event')
 			}
 			qualificationVersion = currentVersion
 			const alternatives = new Map(prior?.status === 'cancelled'
@@ -2663,43 +2234,17 @@ export class SignerService {
 		await this.clCluster!.run('legacy-parent:' + reservation.paymentKey, async (wallet: string, lease: ClusterLease) => {
 			// The gas snapshot this lease simulates with. A refresh replaces currentLimits, so the key-use gate reads the live Map.
 			const leasedLimits = currentLimits
-			const stop = await this.checkSettlementLease(plan.request, wallet, lease)
+			const stop = this.withdrawStop(() => this.openClStop(plan.request))
 			try {
-				await this.txm.send({ ...plan.request, candidates: [wallet], clGasLimits: leasedLimits, clRetryLease: lease,
+				await this.recheckStop(stop)
+				await this.txm.send({ ...plan.request, candidates: [wallet], clGasLimits: leasedLimits,
 					...(guard ? { clRetryGuard: guard } : {}),
-					...(guardSync ? { clRetryGuardSync: guardSync, clRetryGasLimitSync: (from, gasLimit) => currentLimits.get(from) === gasLimit } : {}) })
-			} catch (error) {
-				const data = error instanceof SignerError ? error.data as { clPreSignStop?: unknown; reason?: unknown } | undefined : undefined
-				if (data?.clPreSignStop === true && data.reason === 'stop') throw this.confirmedUnsentError(error, wallet, lease, 'stop-wait')
-				throw error
+					...(guardSync ? { clRetryGuardSync: guardSync, clRetryGasLimitSync: (from, gasLimit) => currentLimits.get(from) === gasLimit, // legacy parent gas snapshot
+						clRetryLease: lease } : {}) })
 			} finally { stop.close() }
 			lease.occupy()
 		}, (wallet) => currentLimits.has(wallet), refreshPlan, undefined,
 			this.clRunGas(clGasRequestIdOf({ client: reservation.client, paymentKey: reservation.paymentKey }), prior))
-	}
-
-	private async checkSettlementLease(request: SendRequest, wallet: string, lease: ClusterLease, job?: ClJobChild): Promise<ClaimStopObservationLease> {
-		let observation: ClaimStopObservationLease | undefined
-		const checkRefusal = () => {
-			if (!job) return
-			let state: 'open' | 'closed'
-			try { state = this.clSettlementGasRefusalState(job) }
-			catch (error) { throw this.confirmedUnsentError(error, wallet, lease, 'durability-unknown') }
-			if (state === 'closed') throw this.confirmedUnsentError(
-				new SignerError(ErrorCode.POLICY_DENIED, 'CL child already durably closed', { reason: 'gas_limit_exceeded' }),
-				wallet, lease, 'gas-limit-refusal')
-		}
-		try {
-			checkRefusal()
-			observation = this.withdrawStop(() => this.openClStop(request))
-			await this.recheckStop(observation)
-			checkRefusal()
-			return observation
-		} catch (error) {
-			observation?.close()
-			if (isStructuredStopObservationFailure(error)) throw this.confirmedUnsentError(error, wallet, lease, 'stop-wait')
-			throw error
-		}
 	}
 
 	private clSettlementGasRefusalState(job: ClJobChild): 'open' | 'closed' {
@@ -2757,13 +2302,10 @@ export class SignerService {
 			let eligible = await this.clPool!.assessWallets()
 			let estimated = await this.txm.estimateClGas(request,eligible.wallets)
 			let qualificationVersion = eligible.version ?? this.clPool!.qualificationVersion()
-			for (let attempt = 0; attempt < 3 && qualificationVersion !== this.clPool!.qualificationVersion(); attempt++) {
+			while (qualificationVersion !== this.clPool!.qualificationVersion()) {
 				eligible = await this.clPool!.assessWallets()
 				estimated = await this.txm.estimateClGas(request,eligible.wallets)
 				qualificationVersion = eligible.version ?? this.clPool!.qualificationVersion()
-			}
-			if (qualificationVersion !== this.clPool!.qualificationVersion()) {
-				throw new SignerError(ErrorCode.UPSTREAM,'CL wallet qualification changed during gas estimation; awaiting next event')
 			}
 			if (this.clSettlementGasRefusalState(job) === 'closed') return
 			let limits = estimated.limits
@@ -2824,13 +2366,10 @@ export class SignerService {
 			let eligible = await this.clPool!.assessWallets()
 			let estimated = await this.txm.estimateClGas(plan.request, eligible.wallets)
 			let currentVersion = eligible.version ?? this.clPool!.qualificationVersion()
-			for (let attempt = 0; attempt < 3 && currentVersion !== this.clPool!.qualificationVersion(); attempt++) {
+			while (currentVersion !== this.clPool!.qualificationVersion()) {
 				eligible = await this.clPool!.assessWallets()
 				estimated = await this.txm.estimateClGas(plan.request, eligible.wallets)
 				currentVersion = eligible.version ?? this.clPool!.qualificationVersion()
-			}
-			if (currentVersion !== this.clPool!.qualificationVersion()) {
-				throw new SignerError(ErrorCode.UPSTREAM, 'CL wallet qualification changed during plan refresh; awaiting next event')
 			}
 			qualificationVersion = currentVersion
 			const alternatives = new Map(prior?.status === 'cancelled'
@@ -2862,12 +2401,19 @@ export class SignerService {
 			qualificationVersion === this.clPool!.qualificationVersion() && currentLimits.has(wallet) &&
 			this.clPool!.isEligibleAtVersion(wallet, 'settlement', qualificationVersion) : undefined
 		await this.clCluster!.run(job.childId, async (wallet: string, lease: ClusterLease) => {
+			if (this.clSettlementGasRefusalState(job) === 'closed') return
+			// The gas snapshot this lease simulates with. A refresh replaces currentLimits, so the key-use gate reads the live Map.
 			const leasedLimits = currentLimits
-			const stop = await this.checkSettlementLease(plan.request, wallet, lease, job)
+			// A failed send-time STOP check is a normal rejected child. The admission ledger retains its original child key,
+			// so dispatch can retry it after STOP without leaving an unobservable Promise in the cluster FIFO.
+			const stop = this.withdrawStop(() => this.openClStop(plan.request))
 			try {
-				try { await this.txm.send({ ...plan.request, candidates: [wallet], clGasLimits: leasedLimits, clRetryLease: lease,
+				await this.recheckStop(stop)
+				if (this.clSettlementGasRefusalState(job) === 'closed') return
+				try { await this.txm.send({ ...plan.request, candidates: [wallet], clGasLimits: leasedLimits,
 					...(guard ? { clRetryGuard: guard } : {}),
-					...(guardSync ? { clRetryGuardSync: guardSync, clRetryGasLimitSync: (from, gasLimit) => currentLimits.get(from) === gasLimit } : {}) }) }
+					...(guardSync ? { clRetryGuardSync: guardSync, clRetryGasLimitSync: (from, gasLimit) => currentLimits.get(from) === gasLimit, // child gas snapshot
+						clRetryLease: lease } : {}) }) }
 				catch (error) {
 					const data = error instanceof SignerError && error.data && typeof error.data === 'object'
 						? error.data as { clLastFailure?: unknown; clFailureKind?: unknown; clPreSignStop?: unknown; reason?: unknown; wallet?: unknown } : undefined
@@ -3087,11 +2633,6 @@ export class SignerService {
 		return this.requireClScopeStop().release(generation, async () => {
 			const evidence = await this.txm.clScopeCoverage()
 			return { ...evidence, unknown: evidence.unknown + (this.pmRewardLibStopReleaseBlocked() ? 1 : 0) }
-		}).then((result) => {
-			this.clCluster?.wake()
-			this.scheduleClDispatch()
-			this.clReplenisher?.kick('event')
-			return result
 		})
 	}
 

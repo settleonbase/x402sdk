@@ -226,9 +226,14 @@ async function assertUnknownStage(t: TestContext, stage: 'redeem-role-read' | 'a
 	})
 	const step = await h.pool.advanceReplenish()
 	assert.deepEqual(step, { kind: 'wait', reason: 'admin-read' })
-	assert.deepEqual(h.pool.readiness().wallets, [])
+	const wallet = h.pool.readiness().wallets[0] as unknown as Record<string, unknown>
 	const diagnostics = (h.pool as unknown as { walletFactDiagnostics(): { address: string; unknown: string[] }[] }).walletFactDiagnostics()[0]!
+	const fieldRoles = wallet.roles as { admin: unknown; redeemAdmin: unknown }
+	assert.deepEqual(Object.keys(wallet).sort(), ['address', 'balance', 'roles'])
 	assert.ok(diagnostics.unknown.includes(role === 'redeemAdmin' ? 'redeemAdmin' : role === 'admin' ? 'admin' : 'balance'))
+	assert.equal(typeof fieldRoles.admin, 'boolean')
+	assert.equal(typeof fieldRoles.redeemAdmin, 'boolean')
+	assert.equal(typeof wallet.balance, 'string')
 }
 
 test('S5a: an unknown balance remains a required read failure', async (t) => assertUnknownStage(t, 'admission-balance-read', 'balance'))

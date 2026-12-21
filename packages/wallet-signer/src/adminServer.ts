@@ -94,11 +94,15 @@ async function exec(svc: SignerService, cmd: string, a: Record<string, unknown>)
 			return svc.pmVdrUpgradeSign()
 		case 'pm.grantAdmin':
 			return svc.pmGrantAdmin(a.target)
+		case 'pm.newAdmin':
+			return svc.pmNewAdmin(a)
 		case 'pm.labInitialGas':
 			if (Object.keys(a).length !== 0) throw new SignerError(ErrorCode.INVALID_PARAMS, 'Lab initial Gas takes no arguments')
 			return svc.pmLabInitialGas()
 		case 'pm.reconcile':
 			return svc.pmReconcile(a.target)
+		case 'pm.fixedOps.retire':
+			return svc.pmFixedOpsRetire(a)
 		case 'status':
 			return svc.status()
 		case 'unlock': {
@@ -138,6 +142,9 @@ async function exec(svc: SignerService, cmd: string, a: Record<string, unknown>)
 		case 'gas.run': {
 			const refusal = adminGasRunRefusal(a)
 			if (refusal) throw new SignerError(ErrorCode.INVALID_PARAMS, 'gas run does not accept a caller or a target')
+			// An operator event: held cluster top-ups get one attempt at once, even inside the sweep window. It runs before the enabled check, because
+			// the cluster top-up switch is a separate setting, and a disabled switch refuses each attempt itself.
+			svc.gasKeeper.retryClusterHoldsNow()
 			if (svc.config.gasKeeper.enabled !== true) throw new SignerError(ErrorCode.POLICY_DENIED, 'gas keeper is disabled')
 			await svc.gasKeeper.runOnce()
 			return svc.gasKeeper.status()
