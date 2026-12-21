@@ -500,29 +500,7 @@
 			"text": "async function cmdInit(): Promise<void> {"
 		}
 	],
-	"markerSegments": [
-		{
-			"file": "config.ts",
-			"spans": 3,
-			"removedLines": 10,
-			"sha256": "a5c4dcbe6a482f8d346a03180a3febed260697b6a373d92d5a911f08aad1da33",
-			"reason": "QA-only configuration key: the interface field, its entry in the known-keys list and its parse. Stripped as pure deletion; the formal build refuses the removed key as an unknown configuration key."
-		},
-		{
-			"file": "wsctl.ts",
-			"spans": 7,
-			"removedLines": 31,
-			"sha256": "9f81912683c8f82b65bff79c8c94d24f598ce7507786b675e6055ce6e1b1adcd",
-			"reason": "QA-only admin CLI options (password from stdin, test vault initialisation) and their readers. Stripped as pure deletion; the formal build refuses the removed options as unknown."
-		},
-		{
-			"file": "txManager.ts",
-			"spans": 2,
-			"removedLines": 8,
-			"sha256": "02fc413d716036155d9931d5a7eb828a216c7363eb64768ffd4bc57c66e1237f",
-			"reason": "QA-only reward library test sender and test pool terminals: the two constructor option fields and the two assignments that read them, each in a marker range. Stripped as pure deletion; the formal build keeps the fixed reward library sender and the finalized pool terminals."
-		}
-	],
+	"markerSegments": [],
 	"genericPatterns": [
 		{
 			"id": "mem-store",
@@ -627,49 +605,49 @@
 			"file": "frozen-source-check.cjs",
 			"literal": "allowUnsafeTestInit",
 			"count": 2,
-			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
 			"reason": "Negative-control plant text only: the NC1 plant line and the NC12 planted src file. Each is written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "unsafe-test-init",
 			"count": 3,
-			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
 			"reason": "Negative-control text only: the NC6 scenario title, the NC6 deployment-file plant and the NC13 release-script plant. Written into copies of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "@qa-",
 			"count": 1,
-			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
 			"reason": "NC2 plant text (an unclosed marker line) written into a copy of the package. Not product code."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "r9.9",
 			"count": 1,
-			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
 			"reason": "Negative-control plant text only: the NC20 planted src comment. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "B9z1",
 			"count": 1,
-			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
 			"reason": "Negative-control plant text only: the NC21 planted test name. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "G9",
 			"count": 1,
-			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
 			"reason": "Negative-control plant text only: the NC22 planted document. Written into a copy of the package, never into the product."
 		},
 		{
 			"file": "frozen-source-check.cjs",
 			"literal": "b9z1",
 			"count": 1,
-			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
 			"reason": "Negative-control plant text only: the NC24 planted test string literal. Written into a copy of the package, never into the product."
 		},
 		{
@@ -739,7 +717,7 @@
 			"file": "frozen-source-check.cjs",
 			"literal": "b9fix2",
 			"count": 1,
-			"sha256": "83533618da8f45b16f7d0163a407aa7ddfe150fb5e9fea8fccfa413cbd29ffa9",
+			"sha256": "9fe790a0de8f39bdf4e7ab1ff07859c5779576a9f3f35409a90fcfee2e1cfd14",
 			"reason": "Negative-control plant text only: the NC26 planted test string literal. Written into a copy of the package, never into the product."
 		},
 		{

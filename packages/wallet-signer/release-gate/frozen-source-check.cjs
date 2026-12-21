@@ -220,14 +220,17 @@ const SCENARIOS = [
 	},
 	{
 		id: 'NC19',
-		text: 'a registered marker segment holding one more line than registered is reported (file sha re-registered in the copy)',
+		text: 'a registered marker segment holding one more line than registered is reported (synthetic segment registered in the copy, file sha re-registered; works with an empty production registry)',
 		plant: (dir) => {
 			const reg = readRegistry(dir)
-			const target = reg.markerSegments[0].file
-			const file = path.join(dir, 'src', target)
+			const rel = firstClosure(dir)
+			const file = path.join(dir, 'src', rel)
+			const { begin, end } = reg.markers
+			fs.appendFileSync(file, `\n${begin}\nconst nc19 = 1 // NCPLANT19\n${end}\n`)
+			reg.markerSegments = [{ file: rel, spans: 1, removedLines: 3, sha256: gate.sha256(file), reason: 'NC19 synthetic fixture' }]
 			const lines = fs.readFileSync(file, 'utf8').split('\n')
-			const end = lines.findIndex((l) => l.trim() === reg.markers.end)
-			lines.splice(end, 0, 'const nc19 = 1 // NCPLANT19')
+			const endAt = lines.findIndex((l) => l.trim() === end)
+			lines.splice(endAt, 0, 'const nc19b = 1 // NCPLANT19')
 			fs.writeFileSync(file, lines.join('\n'))
 			reg.markerSegments[0].sha256 = gate.sha256(file)
 			fs.writeFileSync(path.join(dir, 'release-gate', 'exclusion-list.json'), `${JSON.stringify(reg, null, 2)}\n`)

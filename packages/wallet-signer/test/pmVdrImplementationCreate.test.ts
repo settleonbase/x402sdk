@@ -88,8 +88,10 @@ function fixture(t: test.TestContext) {
 		const manager = new TxManager(
 			{ '224422': { rpcUrls: ['http://127.0.0.1:1'] } },
 			keyring, { write: noop } as unknown as AuditLog, { send: noop } as unknown as Alerter,
-			journal, 0, undefined, { archive: journal + '.old.raw', implementationArchive: archive, testOnlyFrom: PM.address },
+			journal, 0, undefined, { archive: journal + '.old.raw', implementationArchive: archive },
 		)
+		// Test replacement for the removed test-only option: set the fixed sender after construction.
+		Object.assign(manager, { rewardLibFrom: PM.address })
 		const originalStatus = manager.rewardLibStatus.bind(manager)
 		// The production old signature remains in its protected archive. Supply
 		// its independently verified stage/hash at the archive seam for this test.

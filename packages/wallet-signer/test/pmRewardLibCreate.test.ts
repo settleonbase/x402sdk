@@ -69,8 +69,10 @@ function setup(t: test.TestContext, actualSigner = FIXTURE.address) {
 		} as unknown as Keyring
 		const manager = new TxManager(
 			CHAIN_CONFIG, keyring, { write: noop } as unknown as AuditLog, { send: noop } as unknown as Alerter,
-			journal, 0, undefined, { archive, testOnlyFrom: actualSigner },
+			journal, 0, undefined, { archive },
 		)
+		// Test replacement for the removed test-only option: set the fixed sender after construction.
+		Object.assign(manager, { rewardLibFrom: actualSigner })
 		Object.assign(manager.provider(PM_REWARD_LIB_CHAIN), {
 			send: async (method: string) => { assert.equal(method, 'eth_chainId'); return context.chain },
 			getTransactionCount: async () => context.nonce,

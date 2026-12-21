@@ -4,9 +4,6 @@
  * wsadmin group. Passwords and mnemonic words are read from /dev/tty with echo off: never from
  * argv or environment.
  */
-// @qa-begin
-// `--password-stdin` exists for automation/tests only (QA variant; stripped from the formal build).
-// @qa-end
 import './noWebSocket'
 import { openSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { connect } from 'node:net'
@@ -45,16 +42,9 @@ const KNOWN_OPTIONS = new Set([
 	'--chains',
 	'--limit',
 	'--help',
-	// @qa-begin
-	'--password-stdin',
-	'--unsafe-test-init',
-	// @qa-end
 ])
 
 const configPath = opt('--config') ?? process.env.WALLET_SIGNER_CONFIG ?? '/etc/wallet-signer/config.json'
-// @qa-begin
-const passwordStdin = flag('--password-stdin')
-// @qa-end
 
 function tty(): { input: ReadStream; output: WriteStream } {
 	const fd = openSync('/dev/tty', 'r+')
@@ -100,18 +90,8 @@ function ttyWrite(text: string): void {
 	input.destroy()
 }
 
-// @qa-begin
-async function readStdinLine(): Promise<string> {
-	const chunks: Buffer[] = []
-	for await (const c of process.stdin) chunks.push(c as Buffer)
-	return Buffer.concat(chunks).toString('utf8').split('\n')[0]!.replace(/\r$/, '')
-}
-// @qa-end
 
 async function readPassword(prompt: string): Promise<string> {
-	// @qa-begin
-	if (passwordStdin) return readStdinLine()
-	// @qa-end
 	return readHidden(prompt)
 }
 
@@ -145,13 +125,6 @@ async function cmdInit(): Promise<void> {
 	if (existsSync(vaultPath)) throw new Error(`vault already exists at ${vaultPath}; refusing to overwrite`)
 	const restore = flag('--restore')
 	let phrase: string
-	// @qa-begin
-	if (flag('--unsafe-test-init')) {
-		if (!cfg.allowUnsafeTestInit) throw new Error('--unsafe-test-init needs allowUnsafeTestInit in config (tests only)')
-		phrase = newMnemonic()
-		process.stderr.write('WARNING: test vault, mnemonic never shown and not recoverable\n')
-	} else
-	// @qa-end
 	if (restore) {
 		phrase = (await readHidden('Enter the 24 words separated by spaces (hidden): ')).trim().toLowerCase().replace(/\s+/g, ' ')
 		if (!isValidMnemonic(phrase)) throw new Error('invalid mnemonic')
@@ -173,10 +146,6 @@ async function cmdInit(): Promise<void> {
 		}
 	}
 	let password: string
-	// @qa-begin
-	if (passwordStdin) password = await readStdinLine()
-	else
-	// @qa-end
 	{
 		password = await readHidden('New vault password (min 12 chars, hidden): ')
 		const again = await readHidden('Repeat password: ')

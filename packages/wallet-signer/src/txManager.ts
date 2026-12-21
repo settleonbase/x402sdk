@@ -479,10 +479,6 @@ export class TxManager {
 			archive: string
 			implementationArchive?: string
 			upgradeArchive?: string
-			// @qa-begin
-			testOnlyFrom?: string
-			testOnlyPoolTerminals?: PoolTerminals
-			// @qa-end
 		},
 	) {
 		const storage = (archive: string): FixedCreateStorage => ({
@@ -495,10 +491,6 @@ export class TxManager {
 		}
 		this.rewardLibFrom = PM_REWARD_LIB_FROM
 		this.poolTerminals = { rewardLib: FINALIZED_REWARD_LIB, implementation: FINALIZED_VDR_IMPLEMENTATION, upgrade: FINALIZED_VDR_UPGRADE }
-		// @qa-begin
-		this.rewardLibFrom = rewardLib?.testOnlyFrom ?? this.rewardLibFrom
-		this.poolTerminals = (rewardLib?.testOnlyFrom && rewardLib.testOnlyPoolTerminals) || this.poolTerminals
-		// @qa-end
 		for (const [idStr, cfg] of Object.entries(chainCfg)) {
 			const chainId = Number(idStr)
 			const url = cfg.rpcUrls[0]

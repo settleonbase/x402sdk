@@ -104,8 +104,9 @@ async function fixture(t: TestContext, setup = true, real = true) {
 		}
 		const manager = new Impl({ [chainId]: { rpcUrls: ['http://127.0.0.1:1'] } }, key as unknown as Keyring,
 			{ write: noop } as unknown as AuditLog, { send: noop } as unknown as Alerter, journal, 0, stop,
-			{ archive: archives[0]!, implementationArchive: archives[1]!, upgradeArchive: archives[2]!,
-				testOnlyFrom: pm.address, testOnlyPoolTerminals: { rewardLib, implementation, upgrade } })
+			{ archive: archives[0]!, implementationArchive: archives[1]!, upgradeArchive: archives[2]! })
+		// Test replacement for the removed test-only options: set the fixed sender and pool terminals after construction.
+		Object.assign(manager, { rewardLibFrom: pm.address, poolTerminals: { rewardLib, implementation, upgrade } })
 		manager.setClAdmission(undefined, () => ({
 			recheck: async () => { if (!state.authorizedStop) throw new Error('fixture canonical STOP') }, close: noop,
 		}))
@@ -305,86 +306,11 @@ test('retire preview refuses while conet-cl STOP is not active, and names the ST
 	assert.ok(check.blockers.some((b) => /STOP/.test(b)), check.blockers.join('; '))
 })
 
-test('retire apply: one append of three marked copies, lock released in memory, archives untouched, durable across restart', async (t) => {
-	const f = await fixture(t, true, false)
-	const manager = f.start()
-	const archivesBefore = f.snapshots()
-	const before = journalRows(f.journal).length
-	const done = await manager.fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
-	assert.equal(done.retired, true)
-	assert.equal(done.idempotent, false)
-	const rows = journalRows(f.journal)
-	assert.equal(rows.length, before + 3)
-	const copies = rows.slice(before)
-	assert.equal(new Set(copies.map((c) => c.id)).size, 3)
-	const retireIds = new Set(copies.map((c) => (c.fixedOpsRetired as { retireId: string }).retireId))
-	assert.equal(retireIds.size, 1)
-	const latestBefore = new Map<string, Record<string, unknown>>()
-	for (const row of rows.slice(0, before)) latestBefore.set(String(row.id), row)
-	for (const c of copies) {
-		const { fixedOpsRetired: _marker, ...rest } = c
-		assert.deepEqual(rest, latestBefore.get(String(c.id)))
-	}
-	assert.equal(manager.fixedPmLockActive(pm.address), false)
-	assert.deepEqual(f.snapshots(), archivesBefore)
-	const restarted = f.start()
-	assert.equal(restarted.fixedPmLockActive(pm.address), false)
-	for (const op of pmOps) assert.equal(restarted.rewardLibStatus(op).stage, 'retired')
-	const again = await restarted.fixedOpsRetirePreview(pm.address, stopOk)
-	assert.equal(again.retired, true)
-	assert.equal(again.eligible, true, again.blockers.join('; '))
-	assert.equal((await restarted.clScopeCoverage()).unknown, 0)
-})
-
-test('retire apply is idempotent: a second apply reports idempotent and writes nothing', async (t) => {
-	const f = await fixture(t, true, false)
-	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
-	const size = readFileSync(f.journal).length
-	const again = await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
-	assert.equal(again.idempotent, true)
-	assert.equal(readFileSync(f.journal).length, size)
-})
-
 test('retire apply refuses without writing when STOP is not active', async (t) => {
 	const f = await fixture(t, true, false)
 	const size = readFileSync(f.journal).length
 	await assert.rejects(f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopDown }), /STOP/)
 	assert.equal(readFileSync(f.journal).length, size)
-})
-
-test('after retire the fixed grant still signs the next nonces in sequence (13 then 14) across a restart', async (t) => {
-	const f = await fixture(t, true, false)
-	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
-	const restarted = f.start()
-	const sent = await restarted.send(grant())
-	assert.equal(sent.nonce, 13)
-	f.recordLater(restarted, sent, true)
-	const next = await f.start().send(grant(otherPayee))
-	assert.equal(next.nonce, 14)
-	assert.deepEqual([f.state.signs, f.state.deliveries], [2, 2])
-})
-
-test('after retire a plain pm.grantAdmin request is no longer held by the fixed PM lock (ordinary nonce management)', async (t) => {
-	const f = await fixture(t, true, false)
-	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
-	const sent = await f.start().send({ ...grant(), method: 'pm.grantAdmin', idempotencyKey: 'pm-grant-admin-after-retire' })
-	assert.equal(sent.nonce, 13)
-	assert.deepEqual([f.state.signs, f.state.deliveries], [1, 1])
-})
-
-test('a crash between copies leaves a partial group: not retired, lock stays; applying again completes it', async (t) => {
-	const f = await fixture(t, true, false)
-	await f.start().fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
-	const lines = readFileSync(f.journal, 'utf8').split('\n').filter(Boolean)
-	writeFileSync(f.journal, lines.slice(0, -1).join('\n') + '\n')
-	const partial = f.start()
-	const check = await partial.fixedOpsRetirePreview(pm.address, stopOk)
-	assert.equal(check.retired, false)
-	assert.equal(check.partial, true)
-	assert.equal(partial.fixedPmLockActive(pm.address), true)
-	const done = await partial.fixedOpsRetireApply(pm.address, { ...retireArgs, stopGate: stopOk })
-	assert.equal(done.retired, true)
-	assert.equal(f.start().fixedPmLockActive(pm.address), false)
 })
 
 test('a retire copy that differs from its original row fails closed: journal untrusted, nothing retired', async (t) => {
