@@ -324,11 +324,11 @@ test('startup store check refuses legacy data with an empty new path, and both n
 		writeFileSync(legacy, `${row('a')}\n`)
 		writeFileSync(next, '')
 		load(next, { legacyJournalPath: legacy })
-	}, /JOURNAL_STORE_LEGACY_DATA_NEW_EMPTY/)
+	}, /E_STORE_LEGACY_ONLY/)
 	assert.throws(() => {
 		writeFileSync(next, `${row('b')}\n`)
 		load(next, { legacyJournalPath: legacy })
-	}, /JOURNAL_STORE_BOTH_NONEMPTY/)
+	}, /E_STORE_BOTH_PRESENT/)
 }))
 
 test('same-path guard: the journal path is the only journal path used by the four read and write sites', () => {

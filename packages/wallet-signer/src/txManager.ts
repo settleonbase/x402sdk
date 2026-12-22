@@ -3998,7 +3998,10 @@ export class TxManager {
 
 	private checkJournalStore(options?: TxJournalOptions): void {
 		const verdict = journalStoreVerdict(this.journalPath, options?.legacyJournalPath)
-		if (verdict !== 'ok') throw new SignerError(ErrorCode.POLICY_DENIED, `JOURNAL_STORE_${verdict.toUpperCase()}: journal store refused at startup`)
+		if (verdict === 'ok') return
+		// Codes match S62-B store-contract section 4: E_STORE_LEGACY_ONLY, E_STORE_BOTH_PRESENT.
+		const code = verdict === 'legacy_data_new_empty' ? 'E_STORE_LEGACY_ONLY' : 'E_STORE_BOTH_PRESENT'
+		throw new SignerError(ErrorCode.POLICY_DENIED, `[${code}] journal store refused at startup: ${this.journalPath}`)
 	}
 
 	/**
