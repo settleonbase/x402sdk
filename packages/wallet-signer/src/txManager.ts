@@ -12,6 +12,7 @@ import { ErrorCode, SignerError } from './errors'
 import type { Keyring } from './keyring'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
+import { classifyJournalTail, compactJournalFile, forEachJournalLine, journalBytes, journalStoreVerdict, type JournalRowInfo } from './txJournalStream'
 import type { ClaimStopObservationLease } from './claimStopObservation'
 import { clReceiptMatches, clReceiptPaymentKeys, clReceiptSkippedKeys, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isLegacyLabSettlement, isUnifiedClTarget, type ClAdmission, type ClReservation, type ClSettlementObservation, type ClObservedTransactionIdentity, type ClObservationRecordIdentity } from './clAdmission'
 import { isFixedClPoolGrant } from './clSignerPool'
@@ -416,6 +417,33 @@ function rpcFailureDetails(error: unknown): Record<string, unknown> {
 	return {}
 }
 
+/** Startup options for the transaction journal (S62-A). A legacy path with data while the new path is empty refuses startup. */
+export type TxJournalOptions = {
+	legacyJournalPath?: string
+	/** Startup compaction runs when the journal is at least this many bytes. */
+	compactAtBytes?: number
+}
+
+/** Half of the V8 string ceiling (512 MiB): the journal is compacted at startup before it can get near it. */
+export const JOURNAL_COMPACT_AT_BYTES = 256 * 1024 * 1024
+
+const JOURNAL_ROW_STATUSES = ['sent', 'stuck', 'mined', 'reverted', 'rejected', 'cancelled']
+
+/** The loader's acceptance of a journal line: a transaction row or a CL ticket event. */
+function acceptJournalRow(value: unknown): boolean {
+	return isTxRecord(value) || isClTicketEvent(value)
+}
+
+/**
+ * Row info for compaction. Null for any row the summary-level checks would not treat as a plain transaction row,
+ * so that compaction never drops a row that changes what a reload or a coverage check counts.
+ */
+function journalRowInfo(value: unknown): JournalRowInfo | null {
+	if (!isTxRecord(value) || !JOURNAL_ROW_STATUSES.includes(value.status)) return null
+	const scope = value.idempotencyKey && value.client ? idempotencyScopeId(value.client, value.idempotencyKey) : null
+	return { id: value.id, scope }
+}
+
 export class TxManager {
 	private chains = new Map<number, ChainCtx>()
 	private addr = new Map<string, AddrState>()
@@ -480,6 +508,7 @@ export class TxManager {
 			implementationArchive?: string
 			upgradeArchive?: string
 		},
+		journalOptions?: TxJournalOptions,
 	) {
 		const storage = (archive: string): FixedCreateStorage => ({
 			archive, claim: archive + '.claim', reservationUncertain: false, archiveUncertain: false,
@@ -502,6 +531,8 @@ export class TxManager {
 				cfg: { resendAfterMs: cfg.resendAfterMs ?? 60_000, maxResends: cfg.maxResends ?? 3, receiptPollMs: cfg.receiptPollMs ?? 2_000 },
 			})
 		}
+		this.checkJournalStore(journalOptions)
+		this.maybeCompactJournal(journalOptions?.compactAtBytes ?? JOURNAL_COMPACT_AT_BYTES)
 		this.loadJournal()
 	}
 
@@ -3869,31 +3900,39 @@ export class TxManager {
 				}) ?? 0
 			} catch { return 1 }
 		}
-		let text: string
-		try { text = readFileSync(this.journalPath, 'utf8') }
-		catch (error) {
+		const current = new Map<string, TxRecord>()
+		let unknown = 0
+		const addRow = (parsed: unknown) => {
+			if (isClTicketEvent(parsed)) return
+			if (parsed === null || typeof parsed !== 'object') { unknown++; return }
+			const row = parsed as TxRecord
+			if (typeof row.id !== 'string' || !['sent', 'stuck', 'mined', 'reverted', 'rejected', 'cancelled'].includes(row.status)) {
+				unknown++
+				return
+			}
+			current.set(row.id, row)
+		}
+		let tail: Buffer | null
+		try {
+			tail = forEachJournalLine(this.journalPath, (line) => {
+				if (!line.trim()) return
+				let parsed: unknown
+				try { parsed = JSON.parse(line) as unknown } catch { unknown++; return }
+				addRow(parsed)
+			}).tail
+		} catch (error) {
 			const pendingHere = [...this.records.values()].some((record) =>
 				scopeOf(record) !== 'other' && (record.status === 'sent' || record.status === 'stuck'))
-			const unknown = (error as NodeJS.ErrnoException).code === 'ENOENT' && !pendingHere ? 0 : 1
-			return { pending: 0, unknown: unknown + sqliteUnknown() }
-
+			const missing = (error as NodeJS.ErrnoException).code === 'ENOENT' && !pendingHere ? 0 : 1
+			return { pending: 0, unknown: missing + sqliteUnknown() }
 		}
-		if (text && !text.endsWith('\n')) return { pending: 0, unknown: 1 }
-		const current = new Map<string, TxRecord>()
-		let unknown = (this.clJournalTrusted ? 0 : 1) + sqliteUnknown()
-		for (const line of text.split('\n')) {
-			if (!line.trim()) continue
-			try {
-				const parsed = JSON.parse(line) as unknown
-				if (isClTicketEvent(parsed)) continue
-				const row = parsed as TxRecord
-				if (typeof row.id !== 'string' || !['sent', 'stuck', 'mined', 'reverted', 'rejected', 'cancelled'].includes(row.status)) {
-					unknown++
-					continue
-				}
-				current.set(row.id, row)
-			} catch { unknown++ }
+		if (tail) {
+			// A residue (a truncated write) keeps the answer unknown; a whole record without its newline is counted.
+			const verdict = classifyJournalTail(tail, acceptJournalRow)
+			if (verdict.kind === 'residue') return { pending: 0, unknown: 1 }
+			addRow(verdict.value)
 		}
+		unknown += (this.clJournalTrusted ? 0 : 1) + sqliteUnknown()
 		let pending = 0
 		for (const record of current.values()) {
 			if (record.clReservation && record.clHandoffComplete === false) {
@@ -3957,32 +3996,45 @@ export class TxManager {
 		this.fixedRetirePartial = !complete && present.length > 0
 	}
 
+	private checkJournalStore(options?: TxJournalOptions): void {
+		const verdict = journalStoreVerdict(this.journalPath, options?.legacyJournalPath)
+		if (verdict === 'ok') return
+		// Codes match S62-B store-contract section 4: E_STORE_LEGACY_ONLY, E_STORE_BOTH_PRESENT.
+		const code = verdict === 'legacy_data_new_empty' ? 'E_STORE_LEGACY_ONLY' : 'E_STORE_BOTH_PRESENT'
+		throw new SignerError(ErrorCode.POLICY_DENIED, `[${code}] journal store refused at startup: ${this.journalPath}`)
+	}
+
+	/**
+	 * Startup-only compaction (S62-A). It runs before the service accepts requests, so it is not on the signing path.
+	 * A failure keeps the original journal, which stays authoritative, and raises an alert.
+	 */
+	private maybeCompactJournal(thresholdBytes: number): void {
+		if (journalBytes(this.journalPath) < thresholdBytes) return
+		const started = Date.now()
+		const fixed = new Set(this.fixedOpIds())
+		const protect = (value: unknown): boolean => {
+			if (!value || typeof value !== 'object') return false
+			const row = value as { id?: unknown; fixedOpsRetired?: unknown }
+			if (row.fixedOpsRetired !== undefined) return true
+			return typeof row.id === 'string' && fixed.has(row.id)
+		}
+		try {
+			const result = compactJournalFile(this.journalPath, { accept: acceptJournalRow, describe: journalRowInfo, protect })
+			this.audit.write({ event: 'cl.journal.compact', before: result.before, after: result.after, rowsIn: result.rowsIn, rowsDropped: result.rowsDropped, tailKept: result.tailKept, tailSealed: result.tailSealed, ms: Date.now() - started })
+		} catch (err) {
+			this.alerter.send('critical', 'tx-journal-compact', `journal compaction failed; the original journal is kept: ${errorMessage(err)}`)
+		}
+	}
+
 	private loadJournal(): void {
 		if (existsSync(`${this.journalPath}.cl-fence-unknown`)) this.clJournalTrusted = false
 		if (!existsSync(this.journalPath)) return
 		const today = new Date().toISOString().slice(0, 10)
-		const text = readFileSync(this.journalPath, 'utf8')
-		if (text && !text.endsWith('\n')) this.markClJournalUnknown()
-		const completeText = text.endsWith('\n') ? text : text.slice(0, text.lastIndexOf('\n') + 1)
-		for (const line of completeText.split('\n')) {
-			if (!line.trim()) continue
-			let row: unknown
-			try { row = JSON.parse(line) as unknown } catch { this.markClJournalUnknown(); continue }
-			if (isTxRecord(row)) {
-				const rec = row
-				const previous = this.records.get(rec.id)
-				this.records.set(rec.id, rec)
-				if (rec.idempotencyKey && rec.client) {
-					const scope = idempotencyScopeId(rec.client, rec.idempotencyKey)
-					const currentId = this.byKey.get(scope)
-					if (currentId === undefined || currentId === rec.id || (!previous && rec.status === 'sent')) this.byKey.set(scope, rec.id)
-				}
-				const marker = (row as TxRecord & { fixedOpsRetired?: unknown }).fixedOpsRetired
-				if (marker === undefined) this.fixedRetireMarkers.delete(rec.id)
-				else this.noteFixedRetireRow(rec, previous, marker)
-				continue
-			}
-			if (isClTicketEvent(row)) this.loadClTicketEvent(row)
+		const { tail } = forEachJournalLine(this.journalPath, (line) => this.applyJournalLine(line))
+		if (tail) {
+			// A whole record without its newline is kept; a residue (truncated write) is kept in place and keeps the journal untrusted.
+			const verdict = classifyJournalTail(tail, acceptJournalRow)
+			if (verdict.kind === 'record') this.applyJournalRow(verdict.value)
 			else this.markClJournalUnknown()
 		}
 		this.refreshFixedRetire()
@@ -4019,6 +4071,32 @@ export class TxManager {
 			}
 			if (hold > 0n) this.addSpend(rec.chainId, rec.from, hold)
 		}
+	}
+
+	private applyJournalLine(line: string): void {
+		if (!line.trim()) return
+		let row: unknown
+		try { row = JSON.parse(line) as unknown } catch { this.markClJournalUnknown(); return }
+		this.applyJournalRow(row)
+	}
+
+	private applyJournalRow(row: unknown): void {
+		if (isTxRecord(row)) {
+			const rec = row
+			const previous = this.records.get(rec.id)
+			this.records.set(rec.id, rec)
+			if (rec.idempotencyKey && rec.client) {
+				const scope = idempotencyScopeId(rec.client, rec.idempotencyKey)
+				const currentId = this.byKey.get(scope)
+				if (currentId === undefined || currentId === rec.id || (!previous && rec.status === 'sent')) this.byKey.set(scope, rec.id)
+			}
+			const marker = (row as TxRecord & { fixedOpsRetired?: unknown }).fixedOpsRetired
+			if (marker === undefined) this.fixedRetireMarkers.delete(rec.id)
+			else this.noteFixedRetireRow(rec, previous, marker)
+			return
+		}
+		if (isClTicketEvent(row)) this.loadClTicketEvent(row)
+		else this.markClJournalUnknown()
 	}
 
 	private loadClTicketEvent(event: ClTicketEvent): void {
