@@ -49,7 +49,7 @@ import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { ClReplenisher } from './clReplenisher'
 import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
 import { WalletCluster, type ClusterGas, type ClusterLease } from './walletCluster'
-import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
+import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, isTransientWithdrawFault, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
 import { CL_PAYMENT_LINE, ClLineGate } from './clLineGate'
 
 const CL_CHILD_ROLE_VIEW = new Interface([
@@ -1429,8 +1429,10 @@ export class SignerService {
 				} catch { /* an unreadable journal cannot establish a terminal unsigned STOP refusal */ }
 			}
 			const reportStopRefusal = failureKind === 'STOP' && noDurableTransaction
-			const reportRefusal = reportStopRefusal || (failureKind === undefined && data?.reason !== 'gas_limit_exceeded' && data?.reason !== 'stop' &&
-				confirmation?.stage !== 'durability-unknown' && confirmation?.stage !== 'stop-wait')
+			// A transient storage or scope fault says nothing about the key, so it is never kept as its refusal (the answer stays retryable).
+			const transient = isTransientWithdrawFault(error)
+			const reportRefusal = !transient && (reportStopRefusal || (failureKind === undefined && data?.reason !== 'gas_limit_exceeded' && data?.reason !== 'stop' &&
+				confirmation?.stage !== 'durability-unknown' && confirmation?.stage !== 'stop-wait'))
 			if (reportRefusal) this.noteWithdrawRefusal(client, identity.key, error)
 			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: message } as never)
 		})
