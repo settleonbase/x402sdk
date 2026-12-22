@@ -322,7 +322,11 @@ export function clReceiptMatches(to: string, data: string, logs: readonly { addr
 	return proven !== undefined && proven.length === decodePayment(data)[2].length
 }
 
-export type ClAdmissionConfig = { ledgerId: string; ledgerInstanceId?: string; firstSourceBlock?: number; checkpointSha256?: string }
+/**
+ * dbDir is the directory of cl-admission.sqlite. loadConfig sets it to storeDir, so the production path never
+ * opens the store from dataDir. It is not part of the configured identity and is never persisted.
+ */
+export type ClAdmissionConfig = { ledgerId: string; ledgerInstanceId?: string; firstSourceBlock?: number; checkpointSha256?: string; dbDir?: string }
 export type ClAdmissionInitConfig = { ledgerId: string }
 type ClAdmissionOpenMode = 'runtime' | 'import'
 type ClAdmissionInitMode = 'new' | 'import-pending'
@@ -779,7 +783,7 @@ export class ClAdmission {
 	private readonly importMode: boolean
 	constructor(dataDir: string, private readonly config: ClAdmissionConfig, mode: ClAdmissionOpenMode = 'runtime') {
 		this.importMode = mode === 'import'
-		const file = location(dataDir)
+		const file = location(config.dbDir ?? dataDir)
 		if (!existsSync(file)) throw new Error('CL admission ledger has not been provisioned')
 		this.db = new DatabaseSync(file)
 		try {

@@ -1,6 +1,7 @@
 import { normalizeClPaymentTls, type ClPaymentTls } from './clPaymentIngress'
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { getAddress, isAddress } from 'ethers'
 import { CL_POOL_CHAIN_ID, normalizeClSignerPoolConfig, type ClSignerPoolConfig } from './clSignerPool'
@@ -98,6 +99,14 @@ export type Config = {
 	requireMountPoint?: string
 	/** Expected mount source, such as /dev/mapper/secure-x. A different device does not pass. */
 	requireMountSource?: string
+	/**
+	 * Only directory for txjournal.jsonl, typed-data-replay.jsonl and cl-admission.sqlite (+ -wal, -shm), and for
+	 * the journal compaction and archive temporaries. Required with requireMountPoint; must sit off the encrypted
+	 * volume (see assertStoreDir). Absent without requireMountPoint = logDir (dataDir when logDir is absent).
+	 */
+	storeDir?: string
+	/** Expected mount source of storeDir, such as /dev/md4. Required with requireMountPoint. Fail closed. */
+	requireStoreMountSource?: string
 	adminSocket: string
 	/** Mode of admin.sock. 0o660 (default, wsadmin group) or 0o600 (owner only, for a dedicated service). */
 	adminSocketMode?: number
@@ -137,7 +146,7 @@ export type Config = {
 
 /** Top-level keys this loader consumes. Any other key is refused at load time. */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
-	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
+	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'storeDir', 'requireStoreMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
 	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'clWithdrawBatch', 'alerts', 'scryptN', 'keyWaitMs', 'auditDir', 'requireAuditMountSource',
 ])
 
@@ -155,6 +164,16 @@ export function loadConfig(path: string): Config {
 	if (raw.auditDir !== undefined && typeof raw.auditDir !== 'string') throw new Error('config: auditDir must be a string')
 	if (raw.requireAuditMountSource !== undefined && (typeof raw.requireAuditMountSource !== 'string' || raw.auditDir === undefined)) {
 		throw new Error('config: requireAuditMountSource must be a string and needs auditDir (fail closed)')
+	}
+	if (raw.storeDir !== undefined && (typeof raw.storeDir !== 'string' || raw.storeDir === '')) throw new Error('config: storeDir must be a non-empty string')
+	if (raw.requireStoreMountSource !== undefined && (typeof raw.requireStoreMountSource !== 'string' || raw.storeDir === undefined)) {
+		throw new Error('[E_STORE_DIR_REQUIRED] config: requireStoreMountSource must be a string and needs storeDir (fail closed)')
+	}
+	if (raw.requireMountPoint) {
+		// Fail closed: with the encrypted volume configured, the journal, replay and CL store must never fall back to it.
+		if (raw.storeDir === undefined) throw new Error('[E_STORE_DIR_REQUIRED] config: storeDir is required with requireMountPoint')
+		if (raw.requireStoreMountSource === undefined) throw new Error('[E_STORE_SOURCE_REQUIRED] config: requireStoreMountSource is required with requireMountPoint (fail closed)')
+		if (raw.auditDir === undefined) throw new Error('[E_AUDIT_DIR_REQUIRED] config: auditDir is required with requireMountPoint, so audit.jsonl never lands on the encrypted volume')
 	}
 	if (!raw.dataDir) throw new Error('config: dataDir required')
 	if (!raw.adminSocket) throw new Error('config: adminSocket required')
@@ -184,9 +203,12 @@ export function loadConfig(path: string): Config {
 	const deniedAddressesFile = (typeof modernDenied === 'string' ? modernDenied : undefined)
 		?? (typeof legacyDenied === 'string' ? legacyDenied : undefined)
 		?? join(raw.dataDir, 'denied-addresses.json')
+	const storeDir = typeof raw.storeDir === 'string' ? raw.storeDir : (raw.logDir ?? raw.dataDir)
 	return {
 		dataDir: raw.dataDir,
 		logDir: raw.logDir ?? raw.dataDir,
+		storeDir,
+		requireStoreMountSource: typeof raw.requireStoreMountSource === 'string' ? raw.requireStoreMountSource : undefined,
 		auditDir: typeof raw.auditDir === 'string' ? raw.auditDir : undefined,
 		requireAuditMountSource: typeof raw.requireAuditMountSource === 'string' ? raw.requireAuditMountSource : undefined,
 		requireMountPoint: raw.requireMountPoint || undefined,
@@ -201,7 +223,8 @@ export function loadConfig(path: string): Config {
 		pmGrantAdmin: normalizePmGrant(raw.pmGrantAdmin),
 		clSignerPool,
 		registryAllocation: normalizeRegistryAllocation(raw.registryAllocation),
-		clAdmission,
+		// The CL store lives in storeDir; the admission module receives it as dbDir and never builds a path of its own.
+		clAdmission: clAdmission && { ...clAdmission, dbDir: storeDir },
 		claimStopObservation,
 		pmLabInitialGas: normalizePmLabInitialGas(raw.pmLabInitialGas),
 		clScopeStop: raw.clScopeStop === true,
@@ -370,7 +393,9 @@ export function assertDataMount(c: Config): void {
 	if (!mp) return
 	if (!isAbsolute(mp)) throw new Error('config: requireMountPoint must be absolute')
 	const root = resolve(mp)
-	for (const [name, dir] of [['dataDir', c.dataDir], ['logDir', c.logDir]] as const) {
+	// logDir is checked only while it is the audit fallback. With auditDir set, the signer writes nothing there.
+	const checked: [string, string][] = c.auditDir === undefined ? [['dataDir', c.dataDir], ['logDir', c.logDir]] : [['dataDir', c.dataDir]]
+	for (const [name, dir] of checked) {
 		const d = resolve(dir)
 		if (d !== root && !d.startsWith(`${root}/`)) throw new Error(`config: ${name} ${d} is not under requireMountPoint ${root}`)
 	}
@@ -518,12 +543,253 @@ export function assertAuditDir(c: Config, fs: AuditDirFs = REAL_AUDIT_DIR_FS): v
 	}
 }
 
+/** The one directory for the journal, typed-data replay and CL store (see assertStoreDir and assertStoreMigration). */
+export const storeDirOf = (c: Config): string => c.storeDir ?? c.logDir
+
+/** Files that move from the legacy locations into storeDir. The CL store's -wal and -shm are sidecars of it. */
+export const STORE_FILES = ['txjournal.jsonl', 'typed-data-replay.jsonl', 'cl-admission.sqlite'] as const
+/**
+ * Files the signer may find absent, both before and after the migration. typed-data-replay.jsonl does not exist on
+ * the .77 host (measured 2026-12-22 05:29Z); the runtime creates it on its first write. Absent is never an error for these,
+ * no empty file is ever created for them, and an unlisted copy that the runtime wrote later is accepted.
+ * Legacy-only and both-present still refuse for every store file, these included.
+ */
+export const OPTIONAL_STORE_FILES: readonly string[] = ['typed-data-replay.jsonl']
+const STORE_SIDECARS = ['cl-admission.sqlite-wal', 'cl-admission.sqlite-shm'] as const
+/** Append-only files are proven by a prefix hash. The CL database is proven by presence and by its own identity check. */
+const APPEND_ONLY: readonly string[] = ['txjournal.jsonl', 'typed-data-replay.jsonl']
+/** Temporary names left by an interrupted migration. They are never store files: their presence refuses start. */
+export const MIGRATION_PARTIAL_SUFFIX = '.migrating'
+/** Migration proof on the encrypted volume next to the key material, so it does not depend on the store directory. */
+export const MIGRATION_PROOF = 'MIGRATION-PROOF.json'
+
+export type MigrationProofFile = { name: string; kind: 'append' | 'database'; bytes: number; sha256: string }
+export type MigrationProof = { version: 1; mode: 'migrated' | 'fresh'; files: MigrationProofFile[] }
+
+/** Legacy location of a store file: the CL database sat in dataDir, the other two in logDir. */
+export const legacyPathOf = (c: Config, name: string): string => (name === 'cl-admission.sqlite' ? join(c.dataDir, name) : join(c.logDir, name))
+
+/** Filesystem calls the storage checks make. Unit tests supply doubles; the default is the real filesystem. */
+export type StoreFs = AuditDirFs & {
+	exists(path: string): boolean
+	readText(path: string): string
+	sizeOf(path: string): number
+	hashPrefix(path: string, bytes: number): string
+	listDir(path: string): string[]
+}
+
+function hashFilePrefix(path: string, bytes: number): string {
+	const hash = createHash('sha256')
+	const fd = openSync(path, 'r')
+	try {
+		const buf = Buffer.alloc(1 << 20)
+		let pos = 0
+		while (pos < bytes) {
+			const n = readSync(fd, buf, 0, Math.min(buf.length, bytes - pos), pos)
+			if (n <= 0) throw new Error(`${path} is shorter than ${bytes} bytes`)
+			hash.update(buf.subarray(0, n))
+			pos += n
+		}
+	} finally {
+		closeSync(fd)
+	}
+	return hash.digest('hex')
+}
+
+const REAL_STORE_FS: StoreFs = {
+	...REAL_AUDIT_DIR_FS,
+	exists: (path) => existsSync(path),
+	readText: (path) => readFileSync(path, 'utf8'),
+	sizeOf: (path) => statSync(path).size,
+	hashPrefix: hashFilePrefix,
+	listDir: (path) => readdirSync(path),
+}
+
+/**
+ * Throws unless storeDir is a real directory that already exists, is off the encrypted volume, and sits on the
+ * mount source requireStoreMountSource (read from the process's mountinfo, fail closed). Runs only when the
+ * encrypted-volume or store checks are configured. The directory is never created here.
+ */
+export function assertStoreDir(c: Config, fs: StoreFs = REAL_STORE_FS): void {
+	if (c.requireMountPoint === undefined && c.requireStoreMountSource === undefined) return
+	const dir = storeDirOf(c)
+	const refuse = (code: string, why: string): Error => new Error(`[${code}] config: storeDir ${dir} ${why}`)
+	if (c.requireStoreMountSource === undefined) throw refuse('E_STORE_SOURCE_REQUIRED', 'needs requireStoreMountSource (fail closed)')
+	if (!isAbsolute(dir) || resolve(dir) !== dir) throw refuse('E_STORE_DIR_INVALID', 'must be an absolute path with no trailing slash and no .. segment')
+	let dirStat: ReturnType<AuditDirFs['lstat']>
+	try {
+		dirStat = fs.lstat(dir)
+	} catch {
+		throw refuse('E_STORE_DIR_INVALID', 'must already exist (the daemon never creates it)')
+	}
+	if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) throw refuse('E_STORE_DIR_INVALID', 'must be a real directory, not a file or a symbolic link')
+	if (fs.realpath(dir) !== dir) throw refuse('E_STORE_DIR_INVALID', 'has a symbolic link in its path')
+	for (const root of AUDIT_DIR_FORBIDDEN_ROOTS) {
+		if (pathUnder(dir, root)) throw refuse('E_STORE_DIR_INVALID', `must not be under ${root}`)
+	}
+	if (c.requireMountPoint && pathUnder(dir, resolve(c.requireMountPoint))) throw refuse('E_STORE_DIR_INVALID', 'must not be under requireMountPoint (the encrypted volume)')
+	const dataRoot = resolve(c.dataDir)
+	if (pathUnder(dir, dataRoot) || pathUnder(dataRoot, dir)) throw refuse('E_STORE_DIR_INVALID', 'must not overlap dataDir')
+	if (c.auditDir !== undefined && (pathUnder(dir, resolve(c.auditDir)) || pathUnder(resolve(c.auditDir), dir))) throw refuse('E_STORE_DIR_INVALID', 'must not overlap auditDir')
+	let dataStat: ReturnType<AuditDirFs['stat']>
+	let storeStat: ReturnType<AuditDirFs['stat']>
+	try {
+		dataStat = fs.stat(c.dataDir)
+		storeStat = fs.stat(dir)
+	} catch {
+		throw refuse('E_STORE_DIR_INVALID', 'cannot be compared with dataDir (dataDir must exist)')
+	}
+	if (c.requireMountPoint !== undefined && storeStat.dev === dataStat.dev) throw refuse('E_STORE_DIR_INVALID', 'is on the same device as dataDir, so it is not off the encrypted volume')
+	let source: string | undefined
+	try {
+		source = mountSourceFromMountinfo(fs.readMountinfo(), dir, true)
+	} catch (e) {
+		throw refuse('E_STORE_MOUNT_UNREADABLE', `mount source cannot be read (${(e as Error).message}); refusing (fail closed)`)
+	}
+	if (source === undefined) throw refuse('E_STORE_MOUNT_UNKNOWN', 'has no mount source in mountinfo; refusing (fail closed)')
+	if (c.requireMountSource !== undefined && source === c.requireMountSource) throw refuse('E_STORE_ON_SECURE_VOLUME', 'is on the encrypted volume source')
+	if (source !== c.requireStoreMountSource) throw refuse('E_STORE_MOUNT_MISMATCH', `is on ${source}, expected ${c.requireStoreMountSource}`)
+	if (dirStat.uid !== dataStat.uid) throw refuse('E_STORE_PERMS', 'owner differs from the dataDir owner')
+	if ((dirStat.mode & 0o077) !== 0) throw refuse('E_STORE_PERMS', 'mode must be 0700 (no group or other access)')
+}
+
+function parseMigrationProof(text: string, refuse: (code: string, why: string) => Error): MigrationProof {
+	let raw: unknown
+	try {
+		raw = JSON.parse(text)
+	} catch {
+		throw refuse('E_STORE_PROOF_INVALID', `${MIGRATION_PROOF} is not valid JSON; refusing (fail closed)`)
+	}
+	const p = raw as Partial<MigrationProof>
+	const shaOk = (v: unknown): boolean => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v)
+	const fileOk = (f: MigrationProofFile): boolean => (STORE_FILES as readonly string[]).includes(f.name) &&
+		f.kind === (APPEND_ONLY.includes(f.name) ? 'append' : 'database') && Number.isSafeInteger(f.bytes) && f.bytes >= 0 && shaOk(f.sha256)
+	if (p.version !== 1 || (p.mode !== 'migrated' && p.mode !== 'fresh') || !Array.isArray(p.files) || !p.files.every(fileOk) ||
+		(p.mode === 'fresh' && p.files.length !== 0) || new Set(p.files.map((f) => f.name)).size !== p.files.length) {
+		throw refuse('E_STORE_PROOF_INVALID', `${MIGRATION_PROOF} has an unknown shape; refusing (fail closed)`)
+	}
+	return p as MigrationProof
+}
+
+/**
+ * Startup state of the store, checked before any file is opened. Nothing here creates a file.
+ * 1. A temporary name from an interrupted copy refuses start (nothing is deleted or promoted here).
+ * 2. A legacy copy beside a store copy, or a legacy copy with no store copy, refuses start.
+ * 3. Never-initialized (no vault.json in dataDir): only an empty store is allowed, so a new machine may create it.
+ * 4. Initialized (vault.json present): MIGRATION-PROOF.json on the encrypted volume is required. Its "migrated"
+ *    form lists every file; each must exist, append-only files must be at least their proven size and match the
+ *    proven prefix hash, and no unlisted file may sit in storeDir. Its "fresh" form (written by wsctl init on an empty
+ *    new machine) allows the files to be absent until the daemon creates them.
+ * An initialized instance never starts on an empty store, a missing proof, or a partial state.
+ */
+export function assertStoreMigration(c: Config, fs: StoreFs = REAL_STORE_FS): void {
+	if (c.requireMountPoint === undefined && c.requireStoreMountSource === undefined) return
+	const store = storeDirOf(c)
+	const refuse = (code: string, why: string): Error => new Error(`[${code}] config: store ${store} ${why}`)
+	if (fs.listDir(store).some((name) => name.endsWith(MIGRATION_PARTIAL_SUFFIX))) {
+		throw refuse('E_STORE_PARTIAL_LEFTOVER', 'holds a migration temporary; refusing until the runbook resolves it (nothing is deleted or promoted here)')
+	}
+	for (const name of STORE_FILES) {
+		const legacy = legacyPathOf(c, name)
+		const next = join(store, name)
+		if (legacy === next) continue
+		const legacyHere = fs.exists(legacy)
+		const nextHere = fs.exists(next)
+		if (legacyHere && nextHere) throw refuse('E_STORE_BOTH_PRESENT', `has ${name} and the legacy copy ${legacy}; refusing (two usable writers must never exist)`)
+		if (legacyHere && !nextHere) throw refuse('E_STORE_LEGACY_ONLY', `lacks ${name} while the legacy copy ${legacy} holds data; refusing, no empty store is created`)
+	}
+	const present = STORE_FILES.filter((name) => fs.exists(join(store, name)))
+	const sidecars = STORE_SIDECARS.filter((name) => fs.exists(join(store, name)))
+	const proofPath = join(c.dataDir, MIGRATION_PROOF)
+	const initialized = fs.exists(join(c.dataDir, 'vault.json'))
+	if (!initialized) {
+		if (fs.exists(proofPath) || present.length > 0 || sidecars.length > 0) {
+			throw refuse('E_STORE_UNINITIALIZED_STATE', 'holds store data or a migration proof but dataDir has no key material (vault.json); refusing')
+		}
+		return
+	}
+	if (!fs.exists(proofPath)) throw refuse('E_STORE_PROOF_MISSING', `dataDir holds key material but no ${MIGRATION_PROOF}; refusing, no empty store is created`)
+	const proof = parseMigrationProof(fs.readText(proofPath), refuse)
+	if (proof.mode === 'fresh') return
+	const listed = new Set(proof.files.map((f) => f.name))
+	// Required files: the journal, and the CL database when CL admission is configured. Each must be listed in the proof.
+	const required = STORE_FILES.filter((name) => !OPTIONAL_STORE_FILES.includes(name) && (name !== 'cl-admission.sqlite' || c.clAdmission !== undefined))
+	for (const name of required) {
+		if (!listed.has(name)) throw refuse('E_STORE_STATE_INCOMPLETE', `migration proof does not list ${name}, which this instance requires`)
+	}
+	for (const f of proof.files) {
+		const path = join(store, f.name)
+		if (!fs.exists(path)) throw refuse('E_STORE_STATE_INCOMPLETE', `lacks ${f.name} listed in the migration proof`)
+		if (f.kind !== 'append') continue
+		if (fs.sizeOf(path) < f.bytes) throw refuse('E_STORE_STATE_INCOMPLETE', `${f.name} is shorter than its proven ${f.bytes} bytes (truncated); refusing`)
+		let digest: string
+		try {
+			digest = fs.hashPrefix(path, f.bytes)
+		} catch (e) {
+			throw refuse('E_STORE_PROOF_MISMATCH', `${f.name} cannot be hashed (${(e as Error).message}); refusing (fail closed)`)
+		}
+		if (digest !== f.sha256) throw refuse('E_STORE_PROOF_MISMATCH', `${f.name} prefix does not match the migration proof; refusing`)
+	}
+	for (const name of present) {
+		if (!listed.has(name) && !OPTIONAL_STORE_FILES.includes(name)) throw refuse('E_STORE_STATE_INCOMPLETE', `holds ${name}, which the migration proof does not list`)
+	}
+	for (const side of sidecars) {
+		const main = side.replace(/-(wal|shm)$/, '')
+		if (!listed.has(main) || !present.includes(main as (typeof STORE_FILES)[number])) throw refuse('E_STORE_STATE_INCOMPLETE', `holds ${side} without its database`)
+	}
+}
+
+/** Single entry for daemon and wsctl startup checks. Audit (assertAuditDir) stays a separate call. */
+export function assertStorage(c: Config, fs: StoreFs = REAL_STORE_FS): void {
+	assertDataMount(c)
+	assertStoreDir(c, fs)
+	assertStoreMigration(c, fs)
+}
+
+/**
+ * Proof of the current store contents, for the runbook after the target check passes. Run only while the signer is
+ * stopped. Append-only files are hashed over their current length; the CL database is recorded by presence.
+ */
+export function buildMigrationProof(c: Config, fs: StoreFs = REAL_STORE_FS): MigrationProof {
+	const store = storeDirOf(c)
+	const files: MigrationProofFile[] = []
+	for (const name of STORE_FILES) {
+		const path = join(store, name)
+		if (!fs.exists(path)) continue
+		const bytes = fs.sizeOf(path)
+		files.push({ name, kind: APPEND_ONLY.includes(name) ? 'append' : 'database', bytes, sha256: fs.hashPrefix(path, bytes) })
+	}
+	return { version: 1, mode: 'migrated', files }
+}
+
+/** Writes the proof atomically on the encrypted volume: temporary name, fsync, rename, fsync of dataDir. */
+export function writeMigrationProof(c: Config, proof: MigrationProof): void {
+	const target = join(c.dataDir, MIGRATION_PROOF)
+	const tmp = `${target}.tmp`
+	const fd = openSync(tmp, 'w', 0o600)
+	try {
+		writeSync(fd, JSON.stringify(proof, null, 2) + '\n')
+		fsyncSync(fd)
+	} finally {
+		closeSync(fd)
+	}
+	renameSync(tmp, target)
+	const dirFd = openSync(c.dataDir, 'r')
+	try {
+		fsyncSync(dirFd)
+	} finally {
+		closeSync(dirFd)
+	}
+}
+
 export const paths = (c: Config) => ({
 	vault: join(c.dataDir, 'vault.json'),
 	registry: join(c.dataDir, 'registry.json'),
 	audit: join(c.auditDir ?? c.logDir, 'audit.jsonl'),
-	journal: join(c.logDir, 'txjournal.jsonl'),
-	typedDataReplay: join(c.logDir, 'typed-data-replay.jsonl'),
+	storeDir: storeDirOf(c),
+	journal: join(storeDirOf(c), 'txjournal.jsonl'),
+	typedDataReplay: join(storeDirOf(c), 'typed-data-replay.jsonl'),
+	clAdmissionDb: join(storeDirOf(c), 'cl-admission.sqlite'),
 	gasState: join(c.dataDir, 'gaskeeper-state.json'),
 	clientState: join(c.dataDir, 'clients-disabled.json'),
 	pmOneShotState: join(c.dataDir, 'pm-oneshot-vdr-gas-0.1.json'),
