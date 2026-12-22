@@ -5,7 +5,7 @@ import type { Fault, ProbeTicket, Target } from './clSignerStandby.js'
 import type { OfferReply, StatusRead } from './clSignerReplyMap.js'
 import { createSignerStandbyDriver, type DriverDeps, type ProbeResult, type ReadStep } from './clSignerStandbyDriver.js'
 import { ClSubmissionPool } from './clSubmissionPool.js'
-import { createSignerProbes, probePostResult, type SignerProbeIo } from './clSignerProbe.js'
+import { createSignerProbes, probePostResult, type ResendEvidence, type SignerProbeIo } from './clSignerProbe.js'
 
 type Body = Readonly<{ requestId: string; rows: readonly string[] }>
 
@@ -66,6 +66,17 @@ const LINE_READS: Array<[string, ClLaneReadinessRead, ReadStep]> = [
 
 const UNAVAILABLE: ClLaneReadinessRead = { kind: 'unavailable', reason: 'signer_socket_not_configured' }
 
+// Every article 31 fact proven. The POST positives below take it; a bare 'no record' without these facts is held by
+// clSignerProbeResend.test.ts, which carries the negative controls.
+const PROVEN: ResendEvidence = {
+	rowsUnpaidLineByLine: true,
+	noInFlight: true,
+	lateSuccessExcluded: true,
+	priorResultKnown: true,
+	historyContinuous: true,
+	noSideEffectOrTrustedFailure: true,
+}
+
 // A fake io: physical requests are answered from queues. The original body and the rebuilt body are distinct
 // objects, so a POST of the wrong body is visible by identity.
 function fakeIo(original: Body = { requestId: 'req-original', rows: ['row-1'] }) {
@@ -92,6 +103,7 @@ function fakeIo(original: Body = { requestId: 'req-original', rows: ['row-1'] })
 			posted.push(body)
 			return postAnswers.shift() ?? { category: 'accepted', code: null, reason: null }
 		},
+		resendEvidence: () => PROVEN,
 	}
 	return { io, statusAnswers, postAnswers, readinessAnswers, posted, counts, flags }
 }

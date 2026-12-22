@@ -20,6 +20,37 @@ export type SignerProbeIo<B> = {
 	rebuild(ticket: ProbeTicket): B
 	// One POST of a body. The classified answer is the only report; there is no separate channel.
 	postBody(body: B, signal: AbortSignal): Promise<OfferReply>
+	// The article 31 facts for a resend of this ticket (S62 addendum one, §D). Read by the caller from the ledger and the signer's proof. Absent,
+	// null, or a throw means not proven, so the resend waits. A bare 'no record' answer is never enough on its own.
+	resendEvidence?(ticket: ProbeTicket, fault: Fault, read: StatusRead): ResendEvidence | null | Promise<ResendEvidence | null>
+}
+
+// The facts that article 31 of the withdraw protocol (CoNET CL 付款协议 ^cl-withdraw-31) requires before a same-key resend. Each one must be
+// proven. A lost or unknown prior result, a possible late success, or a history that cannot show continuity are each a reason to stop.
+export type ResendEvidence = {
+	// The row is confirmed unpaid line by line.
+	rowsUnpaidLineByLine: boolean
+	// Nothing for this key is in flight.
+	noInFlight: boolean
+	// A late success is excluded: no acceptance receipt or signature for this key is known, or the signer proves it was never signed.
+	lateSuccessExcluded: boolean
+	// The prior result is known. A timeout, a broken connection, or an unknown answer is not known.
+	priorResultKnown: boolean
+	// The history is continuous: no gap after a restart, and no rollback.
+	historyContinuous: boolean
+	// Either the signer states the request was not accepted with no side effect, or a trusted failure or replacement proof shows the original cannot succeed.
+	noSideEffectOrTrustedFailure: boolean
+}
+
+// True only when every article 31 fact is proven. Any missing or malformed field, and a missing object, is not proven.
+export function resendPermitted(evidence: ResendEvidence | null | undefined): boolean {
+	if (!evidence) return false
+	return evidence.rowsUnpaidLineByLine === true &&
+		evidence.noInFlight === true &&
+		evidence.lateSuccessExcluded === true &&
+		evidence.priorResultKnown === true &&
+		evidence.historyContinuous === true &&
+		evidence.noSideEffectOrTrustedFailure === true
 }
 
 export type SignerProbes = {
@@ -94,6 +125,15 @@ export function probePostResult(reply: OfferReply): ProbeResult {
 	}
 }
 
+// The article 31 facts of one resend, or null when they cannot be read. A failure to read them is not proven.
+async function resendEvidenceOf<B>(io: SignerProbeIo<B>, ticket: ProbeTicket, fault: Fault, ans: StatusRead): Promise<ResendEvidence | null> {
+	try {
+		return (await io.resendEvidence?.(ticket, fault, ans)) ?? null
+	} catch {
+		return null
+	}
+}
+
 export function createSignerProbes<B>(io: SignerProbeIo<B>): SignerProbes {
 	return {
 		async read(ticket, fault, signal) {
@@ -106,7 +146,16 @@ export function createSignerProbes<B>(io: SignerProbeIo<B>): SignerProbes {
 				}
 				return fault.mode === 'lineProofProbe' ? probeLineStep(read) : probeIntakeStep(read)
 			}
-			return probeReadStep(fault, await io.status(ticket, fault, signal))
+			const ans = await io.status(ticket, fault, signal)
+			// A resend is acted on only when every article 31 fact is proven. Otherwise it waits: the fault and the standby stay, and the next
+			// probe reads again. A payment ticket that is proven may POST the original body (the probe step is 'continue'); a status ticket
+			// that is proven is cleared, and its same-key resend stays with the withdraw engine.
+			if (ans.category === 'resend' && ans.lastFailure !== true) {
+				const proven = resendPermitted(await resendEvidenceOf(io, ticket, fault, ans))
+				if (!proven) return 'wait'
+				if (!isPostFault(fault)) return 'trusted_ready'
+			}
+			return probeReadStep(fault, ans)
 		},
 		async post(ticket, _fault, signal) {
 			return probePostResult(await io.postBody(io.original(ticket), signal))
