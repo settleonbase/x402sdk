@@ -41,8 +41,35 @@ export function withdrawDenied(reason: ClWithdrawDenialReason, error: unknown): 
 		if (error.code !== ErrorCode.POLICY_DENIED || data?.reason !== undefined) return error
 		return denied(error.message, { ...data, reason })
 	}
+	if (reason === 'stop' && isTransientStorageFault(error)) return transientWithdrawUnavailable()
 	if (reason === 'stop' && error instanceof Error) return denied(error.message, { reason })
 	return error
+}
+
+/**
+ * Node errno codes of a storage fault that can clear on its own (full or failing disk, busy file, descriptor pressure). A fault with one of these codes
+ * says nothing about the request, so it is answered as retryable and never kept as a refusal of the key.
+ */
+const TRANSIENT_STORAGE_ERRNO: ReadonlySet<string> = new Set(['EIO', 'ENOSPC', 'EDQUOT', 'EROFS', 'EAGAIN', 'EBUSY', 'EINTR', 'EMFILE', 'ENFILE', 'ENOMEM', 'ETIMEDOUT'])
+
+/** True for a raw Node storage error (not a SignerError) carrying a transient errno. */
+export function isTransientStorageFault(error: unknown): boolean {
+	if (error === null || typeof error !== 'object' || error instanceof SignerError) return false
+	const code = (error as { code?: unknown }).code
+	return typeof code === 'string' && TRANSIENT_STORAGE_ERRNO.has(code)
+}
+
+/** Answers from the marked, retryable UPSTREAM error. Marks are kept in a WeakSet, so no wire field is added. */
+const transientWithdrawErrors = new WeakSet<object>()
+export function transientWithdrawUnavailable(): SignerError {
+	const error = new SignerError(ErrorCode.UPSTREAM, 'CL withdraw storage is temporarily unavailable; retry the same key later')
+	transientWithdrawErrors.add(error)
+	return error
+}
+
+/** True for a transient fault that must not be kept as the key's refusal: a raw transient storage error, or the marked retryable answer. */
+export function isTransientWithdrawFault(error: unknown): boolean {
+	return (error !== null && typeof error === 'object' && transientWithdrawErrors.has(error)) || isTransientStorageFault(error)
 }
 
 /** The CL pool route the STOP observation is bound to: the configured client, key array and settlement contract. */

@@ -67,13 +67,32 @@ function syncDir(path: string): void {
 	try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 
+/**
+ * Creates a new file and makes it durable. A failure removes only the file this call created when it is still zero bytes and is the same inode.
+ * A pre-existing file (O_EXCL refuses it, so it is never opened here), a non-empty file, or a replaced path is kept untouched.
+ */
 function fsyncNew(path: string, value: string): void {
 	const fd = openSync(path, CREATE, 0o600)
+	let made: LockIdentity | undefined
+	let synced = false
 	try {
+		const st = fstatSync(fd)
+		made = { dev: st.dev, ino: st.ino }
 		writeFileSync(fd, value)
 		fsyncSync(fd)
+		synced = true
 	} finally {
 		closeSync(fd)
+		if (!synced && made) removeOwnEmptyFile(path, made)
+	}
+}
+
+function removeOwnEmptyFile(path: string, made: LockIdentity): void {
+	try {
+		const st = lstatSync(path)
+		if (st.isFile() && st.dev === made.dev && st.ino === made.ino && st.size === 0) unlinkSync(path)
+	} catch {
+		// Identity cannot be proven, so the file is kept.
 	}
 }
 

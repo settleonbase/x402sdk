@@ -1,6 +1,7 @@
 import { CL_PAYMENT_PATH, type ClPaymentTls, type VerifiedClRequest } from './clPaymentIngress'
 import type { ScopeWork } from './clScopeStop'
 import { CL_JOB_VERSION } from './clAdmission'
+import { CL_WITHDRAW_VERSION } from './clWithdrawAdmission'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
@@ -369,6 +370,18 @@ function proxiedIdentity(svc: SignerService, req: IncomingMessage, res: ServerRe
 	}
 }
 
+/**
+ * True when an admission answer is the committed ACK of the request: the four fields exactly, the version of the request, ACCEPTED, the same key and a
+ * 0x-prefixed 32-byte fingerprint. Any other shape goes through the ordinary delivery path.
+ */
+export function isCommittedAdmissionAck(committed: { admissionVersion?: unknown; paymentKey?: unknown; requestFingerprint?: unknown; status?: unknown }, params: { admissionVersion?: unknown; idempotencyKey?: unknown }): boolean {
+	const version = params.admissionVersion
+	return Object.keys(committed).sort().join() === 'admissionVersion,paymentKey,requestFingerprint,status' &&
+		(version === CL_JOB_VERSION || version === CL_WITHDRAW_VERSION) && committed.admissionVersion === version &&
+		committed.status === 'ACCEPTED' && committed.paymentKey === params.idempotencyKey &&
+		typeof committed.requestFingerprint === 'string' && /^0x[0-9a-f]{64}$/.test(committed.requestFingerprint)
+}
+
 function sendCommittedAdmissionReceipt(res: ServerResponse, delivery: unknown): Promise<void> {
 	return new Promise<void>((resolve) => {
 		const terminal = () => {
@@ -440,9 +453,7 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 					const committed = await svc.acceptClPayment(client, params as never, authenticatedIngress, work, listenerEpoch)
 					// Admission committed and its durable effect completed. Keep the activity lock
 					// through delivery, without treating an undelivered queue-only ACK as a signature.
-					if (Object.keys(committed).sort().join() === 'admissionVersion,paymentKey,requestFingerprint,status' &&
-						committed.admissionVersion === CL_JOB_VERSION && committed.status === 'ACCEPTED' &&
-						committed.paymentKey === params.idempotencyKey && /^0x[0-9a-f]{64}$/.test(committed.requestFingerprint)) {
+					if (isCommittedAdmissionAck(committed, params)) {
 						return sendCommittedAdmissionReceipt(res, { jsonrpc: '2.0', id: parsed.id, result: committed })
 					}
 					result = committed
