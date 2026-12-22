@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { closeSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -9,7 +10,7 @@ import { forEachJournalLine } from '../src/txJournalStream'
 import { TxManager } from '../src/txManager'
 
 // S62-A large-journal check: a journal past the 512 MiB V8 string ceiling must load through the streaming
-// reader, and startup compaction must bring it back under the threshold. Runs in a private temp directory
+// reader, and a startup load must leave it unchanged (automatic compaction is off by default). Runs in a private temp directory
 // under /private/tmp and deletes it afterwards. Not a product switch; no product code is changed for it.
 
 const ADDR = '0x' + '11'.repeat(20)
@@ -58,18 +59,21 @@ test('a 600 MiB journal: the whole-file read fails, the streaming reader and sta
 		const streamMs = Date.now() - started
 		assert.equal(seen, rows, 'the streaming reader visits every row')
 
-		// Startup load with the default threshold compacts the journal, then loads it.
+		// Startup load with the default threshold: automatic compaction is off, so the journal must stay as it was.
+		const sha = (f: string) => createHash('sha256').update(readFileSync(f)).digest('hex')
+		const before = sha(path)
 		const t0 = Date.now()
 		const manager = new TxManager({ 224422: { rpcUrls: ['http://127.0.0.1:1'] } }, new Keyring(), new AuditLog(join(dir, 'audit-s62a-big.jsonl')),
 			{ send() {} }, path, 1)
 		const loadMs = Date.now() - t0
 		const p = manager as unknown as Record<string, any>
 		try {
-			const after = statSync(path).size
-			assert.ok(after < 1024 * 1024, `the compacted journal is small (${after} bytes)`)
+			assert.equal(statSync(path).size, size, 'startup leaves the journal byte count unchanged')
+			assert.equal(sha(path), before, 'startup leaves the journal sha256 unchanged')
+			assert.equal(existsSync(`${path}.compact-tmp`), false, 'no compaction temp file is left behind')
 			assert.equal(p.records.size, ids.length, 'each id is loaded once, from its last row')
 			for (const id of ids) assert.ok(p.records.has(id))
-			assert.equal(p.clJournalTrusted, true, 'a compacted clean journal stays trusted')
+			assert.equal(p.clJournalTrusted, true, 'a clean journal loads trusted')
 		} finally {
 			manager.stop()
 		}
