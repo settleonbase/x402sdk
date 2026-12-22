@@ -366,6 +366,28 @@ test('same-path: a manager started on a store reads, compacts and appends in tha
 	assert.ok(statSync(path).size > 0)
 }))
 
+test('compaction keeps a truncated residue in place and the journal untrusted; a whole tail record is kept and sealed', withDir(async (dir) => {
+	const residuePath = join(dir, 'residue.jsonl')
+	const cut = '{"id":"x","client":"cl-client","idempotencyKey":"K9","status":"sen'
+	writeFileSync(residuePath, `${row('a', { key: 'K1', status: 'sent', nonce: 1 })}\n${row('a', { key: 'K1', status: 'mined', nonce: 1 })}\n${cut}`)
+	const m = new TxManager({ 224422: { rpcUrls: ['http://127.0.0.1:1'] } }, new Keyring(), new AuditLog(join(dir, 'audit-s62a.jsonl')),
+		{ send() {} }, residuePath, 1, undefined, undefined, { compactAtBytes: 0 })
+	m.stop()
+	const text = readFileSync(residuePath, 'utf8')
+	assert.ok(text.endsWith(cut), 'the residue bytes are kept verbatim at the end of the compacted file')
+	assert.equal(text.split('\n').filter((l) => l.startsWith('{"id":"a"')).length, 2, 'first and last rows of "a" are kept')
+	assert.equal(priv(load(residuePath)).clJournalTrusted, false, 'the compacted residue keeps the journal untrusted')
+
+	const wholePath = join(dir, 'whole.jsonl')
+	writeFileSync(wholePath, `${row('a', { key: 'K1', status: 'sent', nonce: 1 })}\n${row('b', { key: 'K2', status: 'sent', nonce: 2 })}`)
+	const m2 = new TxManager({ 224422: { rpcUrls: ['http://127.0.0.1:1'] } }, new Keyring(), new AuditLog(join(dir, 'audit-s62a.jsonl')),
+		{ send() {} }, wholePath, 1, undefined, undefined, { compactAtBytes: 0 })
+	m2.stop()
+	assert.ok(readFileSync(wholePath, 'utf8').endsWith('\n'), 'a whole tail record is sealed with its newline by compaction')
+	assert.equal(priv(load(wholePath)).clJournalTrusted, true, 'a whole tail record keeps the journal trusted')
+	assert.ok(priv(load(wholePath)).records.has('b'))
+}))
+
 test('startup compaction threshold default is half of 512 MiB', () => {
 	assert.equal(JOURNAL_COMPACT_AT_BYTES, 256 * 1024 * 1024)
 	assert.ok(JOURNAL_COMPACT_AT_BYTES < 536870888, 'the threshold sits below the V8 string ceiling in bytes')
