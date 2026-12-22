@@ -5381,19 +5381,17 @@ function signerProbeIo(): SignerProbeIo<SignerProbeBody> {
 					const identity = clJobIdentity(payment)
 					const expected = payment.clSourceRows.map((row) => withdrawalEventKeyFor(row.blockNumber, row.withdrawalIndex).toLowerCase())
 					const proof = await readClPaymentProof(config.socketPath, identity, expected)
-					const answer = settlementProbeStatus(proof, post)
-					return post && answer.category === 'resend' ? { category: 'wait' } : answer
+					// A resend is decided by the probe step (clSignerProbe.ts read): it waits unless every article 31 fact is proven.
+					return settlementProbeStatus(proof, post)
 				}
 				const intent = config && ticket.key !== null ? peekLatestState().settleIntents.find((item) => item.idempotencyKey === ticket.key) : undefined
 				if (!config || !intent) throw new Error('SIGNER_PROBE_NO_SOURCE')
 				const proof = await readClPaymentProof(config.socketPath, { paymentKey: intent.idempotencyKey, requestFingerprint: intent.requestFingerprint }, intent.eventKeys)
-				const answer = settlementProbeStatus(proof, post)
-				return post && answer.category === 'resend' ? { category: 'wait' } : answer
+				return settlementProbeStatus(proof, post)
 			}
 			const config = readVdrSignerConfig()
 			if (!config || ticket.key === null) throw new Error('SIGNER_PROBE_NO_SOURCE')
-			const answer = withdrawProbeStatus(await readClWithdrawProof(config.socketPath, ticket.key), post)
-			return post && answer.category === 'resend' ? { category: 'wait' } : answer
+			return withdrawProbeStatus(await readClWithdrawProof(config.socketPath, ticket.key), post)
 		},
 		readiness: () => readClLaneReadiness(readVdrSignerConfig()?.socketPath),
 		original: (ticket) => probeBodyOf(ticket),
