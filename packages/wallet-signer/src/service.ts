@@ -15,7 +15,7 @@ import { FunctionFragment, Interface, Transaction, TypedDataEncoder, getAddress,
 import { DefaultAlerter, type Alerter } from './alerts'
 import { AuditLog } from './audit'
 import { canonicalHash } from './canonical'
-import { paths, type Config } from './config'
+import { assertStorage, paths, type Config } from './config'
 import { ErrorCode, SignerError, denied } from './errors'
 import { CL_CLUSTER_CHAIN_ID, clusterTopUpNeeded, GasKeeper, normalizeKeeperState } from './gasKeeper'
 import { createLabInitialGasReadProvider, PM_LAB_INITIAL_GAS_CHAIN_ID, readLabInitialGasPendingNonce, readLabInitialGasSnapshot, runPmLabInitialGas } from './pmLabInitialGas'
@@ -182,10 +182,15 @@ export class SignerService {
 		}
 		this.registry = loadRegistry(this.p.registry)
 		this.clStop = new ClScopeStop(config.dataDir, config.clScopeStop === true)
+		// S62-F: the store checks (S62-B) run before the journal is opened. A refusal here stops the constructor.
+		assertStorage(config)
 		this.txm = new TxManager(config.chains, this.keyring, this.audit, this.alerter, this.p.journal, config.keyWaitMs, this.clStop, {
 			archive: join(config.dataDir, 'vdr-rewardlib-create.signed'),
 			implementationArchive: join(config.dataDir, 'vdr-implementation-create.signed'),
 			upgradeArchive: join(config.dataDir, 'vdr-proxy-upgrade.signed'),
+		}, {
+			// Pre-S62 journal location (base 192066c2: paths().journal was logDir/txjournal.jsonl). Same path = no legacy check.
+			legacyJournalPath: join(config.logDir, 'txjournal.jsonl'),
 		})
 		this.txm.setWalletOwnership(
 			(array,address,recovery) => this.walletBelongsToLine(array,address,recovery),

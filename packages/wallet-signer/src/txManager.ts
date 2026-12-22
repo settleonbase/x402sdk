@@ -532,7 +532,9 @@ export class TxManager {
 			})
 		}
 		this.checkJournalStore(journalOptions)
-		this.maybeCompactJournal(journalOptions?.compactAtBytes ?? JOURNAL_COMPACT_AT_BYTES)
+		// S62-F: startup compaction is OFF by default (capacity decision, store-contract r2: the migration proof pins the
+		// journal prefix). Infinity never triggers. There is no runtime or offline trigger in this release.
+		this.maybeCompactJournal(journalOptions?.compactAtBytes ?? Number.POSITIVE_INFINITY)
 		this.loadJournal()
 	}
 
