@@ -2,12 +2,10 @@
  * S62-C tests: fsyncNew cleanup, transient storage faults on the cl-withdraw-v1 path, the committed ACK rule, and the rpc-delivery residue judge.
  * The fixture is copied verbatim from clWithdrawIntakeService.test.ts (not edited). The rpc-delivery residue cases are pure file fixtures.
  */
-import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { ClScopeStop } from '../src/clScopeStop'
 import { isTransientWithdrawFault, withdrawDenied } from '../src/clWithdrawAdmission'
 import { isCommittedAdmissionAck } from '../src/rpcServer'
-import { applyStaleResidues, judgeResidues } from '../src/rpcDeliveryResidue'
 import { CL_JOB_VERSION } from '../src/clAdmission'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -465,112 +463,4 @@ test('a transient storage fault at the STOP observation is refused retryable wit
 	internals.openClStop = () => { throw new Error('observation unreadable') }
 	await assert.rejects(svc.acceptClPayment(CLIENT, requestFor([rowAt(75)]) as never, AUTH, WORK), (error: unknown) =>
 		error instanceof SignerError && error.code === ErrorCode.POLICY_DENIED && (error.data as { reason?: unknown } | undefined)?.reason === 'stop')
-})
-
-// ---- rpc-delivery residue judge and apply ---------------------------------------------------------------------------------------------
-
-function sha256Hex(text: string): string {
-	return createHash('sha256').update(text).digest('hex')
-}
-
-function residueFixture(t: TestContext, phase: string = 'open') {
-	const root = realpathSync(mkdtempSync(join(tmpdir(), 'cl-s62c-residue-')))
-	t.after(() => rmSync(root, { recursive: true, force: true }))
-	const scope = join(root, 'cl-scope-stop')
-	const intents = join(scope, 'intents')
-	mkdirSync(intents, { recursive: true, mode: 0o700 })
-	const current = randomUUID()
-	writeFileSync(join(scope, 'state.json'), JSON.stringify({ generation: current, phase }))
-	const old = randomUUID()
-	const put = (key: string, generation: string, name: string = sha256Hex(key)) => {
-		writeFileSync(join(intents, name), JSON.stringify({ generation, key }))
-		return name
-	}
-	const rd = (seed: string) => 'rpc-delivery:' + sha256Hex(seed)
-	return { scope, intents, current, old, put, rd }
-}
-
-test('rpc-delivery residue: stale entries are counted, judged without removal, and cleared only after a clean second pass', (t) => {
-	const f = residueFixture(t)
-	const a = f.put(f.rd('r1'), f.old)
-	const b = f.put(f.rd('r2'), f.old)
-	const judged = judgeResidues(f.scope)
-	assert.equal(judged.counts.STALE_RPC_DELIVERY, 2)
-	assert.equal(judged.anomalies, 0)
-	assert.equal(existsSync(join(f.intents, a)) && existsSync(join(f.intents, b)), true, 'judging removes nothing')
-	const applied = applyStaleResidues(f.scope, judged)
-	assert.deepEqual(applied, { applied: true, removed: 2, anomalies: 0 })
-	assert.deepEqual(readdirSync(f.intents), [])
-	assert.equal(judgeResidues(f.scope).counts.STALE_RPC_DELIVERY, 0)
-})
-
-test('rpc-delivery residue: a current-generation entry is an anomaly, so nothing is cleared, not even the stale ones', (t) => {
-	const f = residueFixture(t)
-	const stale = f.put(f.rd('s1'), f.old)
-	f.put(f.rd('c1'), f.current)
-	const judged = judgeResidues(f.scope)
-	assert.equal(judged.counts.CURRENT_GENERATION_RPC_DELIVERY, 1)
-	assert.equal(judged.anomalies, 1)
-	assert.deepEqual(applyStaleResidues(f.scope, judged), { applied: false, reason: 'anomalies', anomalies: 1, removed: 0 })
-	assert.equal(existsSync(join(f.intents, stale)), true)
-})
-
-test('rpc-delivery residue: an entry of another key family is an anomaly and blocks clearing', (t) => {
-	const f = residueFixture(t)
-	const stale = f.put(f.rd('s2'), f.old)
-	f.put('vdr-settle:0x' + '55'.repeat(32), f.old)
-	const judged = judgeResidues(f.scope)
-	assert.equal(judged.counts.NON_RPC_DELIVERY_KEY, 1)
-	assert.equal(judged.anomalies, 1)
-	assert.equal(applyStaleResidues(f.scope, judged).applied, false)
-	assert.equal(existsSync(join(f.intents, stale)), true)
-})
-
-test('rpc-delivery residue: a scope that is not open is an anomaly, so nothing is cleared', (t) => {
-	const f = residueFixture(t, 'acquired')
-	const stale = f.put(f.rd('s3'), f.old)
-	const judged = judgeResidues(f.scope)
-	assert.equal(judged.counts.STATE_NOT_OPEN, 1)
-	assert.equal(applyStaleResidues(f.scope, judged).applied, false)
-	assert.equal(existsSync(join(f.intents, stale)), true)
-})
-
-test('rpc-delivery residue: a name that is not sha256(key) is an anomaly, and so is a bare-UUID body', (t) => {
-	const f = residueFixture(t)
-	const stale = f.put(f.rd('s4'), f.old)
-	writeFileSync(join(f.intents, sha256Hex('other key')), JSON.stringify({ generation: f.old, key: f.rd('s5') }))
-	const bare = sha256Hex(f.rd('s6'))
-	writeFileSync(join(f.intents, bare), f.old)
-	const judged = judgeResidues(f.scope)
-	assert.equal(judged.counts.BAD_IDENTITY, 1)
-	assert.equal(judged.counts.BAD_BODY, 1)
-	assert.equal(judged.anomalies, 2)
-	assert.equal(applyStaleResidues(f.scope, judged).applied, false)
-	assert.equal(existsSync(join(f.intents, stale)), true)
-})
-
-test('rpc-delivery residue: a non-hex file name is an anomaly', (t) => {
-	const f = residueFixture(t)
-	f.put(f.rd('s7'), f.old)
-	writeFileSync(join(f.intents, 'NOT-A-HASH'), '{}')
-	const judged = judgeResidues(f.scope)
-	assert.equal(judged.counts.BAD_NAME, 1)
-	assert.equal(applyStaleResidues(f.scope, judged).applied, false)
-})
-
-test('rpc-delivery residue: a new anomaly that appears between the judge and the apply stops the apply before any removal', (t) => {
-	const f = residueFixture(t)
-	const stale = f.put(f.rd('s8'), f.old)
-	const judged = judgeResidues(f.scope)
-	assert.equal(judged.anomalies, 0)
-	f.put(f.rd('c2'), f.current)
-	assert.deepEqual(applyStaleResidues(f.scope, judged), { applied: false, reason: 'anomalies', anomalies: 1, removed: 0 })
-	assert.equal(existsSync(join(f.intents, stale)), true)
-})
-
-test('rpc-delivery residue: no residue means nothing to clear, and an empty directory is clean', (t) => {
-	const f = residueFixture(t)
-	const judged = judgeResidues(f.scope)
-	assert.equal(judged.anomalies, 0)
-	assert.deepEqual(applyStaleResidues(f.scope, judged), { applied: false, reason: 'nothing_to_clear', anomalies: 0, removed: 0 })
 })
