@@ -252,7 +252,7 @@ import {
 import { IGNORED_UNKNOWN_AMOUNT, IgnoredSidecar, ignoredSidecarPath, isJudgeableIgnoredRow, type IgnoredRow } from './ignoredSidecar'
 import { directChainDeps, directResolveWithBinding, judgeDirectRow, prefetchDirectResolutions, type DirectJudgement, type DirectKey } from './clDirectResolution'
 // S57 per-block lines (clBlockLines, clBlockBatches, clBlockSend, clLightState). The lines replace the three old workers.
-import { createBlockLines, type BlockLines } from './clBlockLines'
+import { createBlockLines, CL_CATCHUP_MAX_BLOCKS, CL_FOLLOW_MAX_BLOCKS, type BlockLines } from './clBlockLines'
 import { planBlockBatches, type BlockBatch, type BlockRow, type RowJudgement } from './clBlockBatches'
 import { createLineSendDeps, type LineSendHost } from './clBlockPorts'
 import { createCatchupLine, type CatchupBlock, type CatchupLine } from './clCatchupWorker'
@@ -6030,6 +6030,9 @@ export function startupStopState(state: DualCursorState, signerControl: DualCurs
 let clBlockLinesMode = false
 /** The running lines. Set once the light state is loaded and the lines start. */
 let clBlockLinesRef: BlockLines | null = null
+/** Per-line in-flight limits given to startValidatorClRewardPayoutReporter; undefined means the line's default. */
+let clFollowMaxBlocksOpt: number | undefined
+let clCatchupMaxBlocksOpt: number | undefined
 let clCatchupLineRef: CatchupLine | null = null
 let clLightStore: LightStateStore | null = null
 let clLightLoad: Promise<ClLightState> | null = null
@@ -6193,6 +6196,9 @@ function startClLightState(ledger: DualCursorState, floor: number, filePath: str
 
 /** Starts the lines once the light state is loaded. Called where the old workers used to start. */
 function startClBlockLines(): void {
+	const followMaxBlocks = clFollowMaxBlocksOpt ?? CL_FOLLOW_MAX_BLOCKS
+	const catchupMaxBlocks = clCatchupMaxBlocksOpt ?? CL_CATCHUP_MAX_BLOCKS
+	logger(Colors.cyan(`[cl-lines] followMaxBlocks=${followMaxBlocks} catchupMaxBlocks=${catchupMaxBlocks}`))
 	const store = clLightStore
 	const load = clLightLoad
 	if (store === null || load === null) {
@@ -6219,6 +6225,8 @@ function startClBlockLines(): void {
 			const lines = createBlockLines<unknown>({
 				store,
 				initial,
+				maxFollowBlocks: followMaxBlocks,
+				maxCatchupBlocks: catchupMaxBlocks,
 				finalizedHead: () => clLinesFinalizedHead(),
 				readBlock: (blockNumber) => clLinesReadBlock(blockNumber),
 				plan: (blockNumber, block, signal) => clLinesPlan(blockNumber, block as RpcBlock, signal),
@@ -6242,7 +6250,19 @@ function startClBlockLines(): void {
 	)
 }
 
-export function startValidatorClRewardPayoutReporter(): void {
+/** Checks one optional per-line limit from the start options: a safe integer from 1 to 32, or the start is refused. */
+function checkLineLimitOption(name: 'followMaxBlocks' | 'catchupMaxBlocks', value: unknown): number | undefined {
+	if (value === undefined) return undefined
+	if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > 32) {
+		throw new Error(`CL_LINES_START_OPTION: ${name} must be an integer from 1 to 32`)
+	}
+	return value as number
+}
+
+export function startValidatorClRewardPayoutReporter(opts?: { followMaxBlocks?: number; catchupMaxBlocks?: number }): void {
+	// Checked before anything else: no writer lease, no signer fault wiring and no state file is touched on a refused start.
+	clFollowMaxBlocksOpt = checkLineLimitOption('followMaxBlocks', opts?.followMaxBlocks)
+	clCatchupMaxBlocksOpt = checkLineLimitOption('catchupMaxBlocks', opts?.catchupMaxBlocks)
 	if (payoutStarted) return
 	if (reporterStopping || reporterStopPromise) throw new Error('STATE_WRITER_STOP_DRAIN_IN_PROGRESS')
 	if (residentStateWriterLease) throw new Error('STATE_WRITER_LEASE_RETAINED; manual review required before restart')

@@ -838,6 +838,8 @@ test('two lanes keep two blocks in flight each (peak exactly 4); the catch-up se
 	made.line.start()
 	const hash = (n: number): string => '0x' + n.toString(16).padStart(2, '0').repeat(32)
 	const lines: BlockLines = createBlockLines<unknown>({
+		// the old window of two blocks per line, given explicitly: the default limits are now 4 for follow and 6 for catch-up
+		maxBlocksPerLine: 2,
 		store,
 		initial: { version: 1, catchupPaidThrough: { block: 100 }, followPaidRanges: [], startBoundary: null, updatedAt: '2026-12-19T00:00:00.000Z' },
 		// the finalized head moves one block per read, so the follow lane always has the next block to send

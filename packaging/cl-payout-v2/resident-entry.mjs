@@ -16,6 +16,35 @@ function fail(msg) {
 	process.exit(2);
 }
 
+// Per-line in-flight limits. Accepts --flag N and --flag=N. Defaults: follow 4, catch-up 6. Anything else exits with code 2.
+const LIMIT_FLAGS = { '--follow-max-blocks': 'followMaxBlocks', '--catchup-max-blocks': 'catchupMaxBlocks' };
+function parseLineLimits(argv) {
+	const out = { followMaxBlocks: 4, catchupMaxBlocks: 6 };
+	const seen = new Set();
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		const eq = arg.indexOf('=');
+		const flag = eq >= 0 ? arg.slice(0, eq) : arg;
+		if (!Object.prototype.hasOwnProperty.call(LIMIT_FLAGS, flag)) fail(`unknown argument ${arg}`);
+		const key = LIMIT_FLAGS[flag];
+		if (seen.has(key)) fail(`${flag} given more than once`);
+		seen.add(key);
+		let raw;
+		if (eq >= 0) {
+			raw = arg.slice(eq + 1);
+		} else {
+			if (i + 1 >= argv.length) fail(`${flag} needs a value`);
+			raw = argv[++i];
+		}
+		if (!/^[1-9]\d*$/.test(raw)) fail(`${flag} must be a positive integer, got '${raw}'`);
+		const n = Number(raw);
+		if (n < 1 || n > 32) fail(`${flag} must be from 1 to 32, got ${n}`);
+		out[key] = n;
+	}
+	return out;
+}
+const lineLimits = parseLineLimits(process.argv.slice(2));
+
 if (globalThis.__conetWebSocketBan !== true) {
 	fail('noWebSocket preload missing: start with node -r ./signer/dist/src/noWebSocket.js');
 }
@@ -47,7 +76,7 @@ process.on('SIGTERM', stopAll);
 process.on('SIGINT', stopAll);
 
 try {
-	reporter.startValidatorClRewardPayoutReporter();
+	reporter.startValidatorClRewardPayoutReporter({ followMaxBlocks: lineLimits.followMaxBlocks, catchupMaxBlocks: lineLimits.catchupMaxBlocks });
 } catch (e) {
 	fail(`start refused: ${e?.message ?? e} (state file untouched)`);
 }

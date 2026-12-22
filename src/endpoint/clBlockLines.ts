@@ -2,8 +2,9 @@
  * Two-line orchestration for the unified CL block loop.
  *
  * The catch-up line walks from the saved watermark B toward A-1, skipping paid follow ranges. The follow line walks from A
- * onward over finalized blocks only. Each line is one block loop (clBlockLoop.ts) that keeps up to CL_LINE_MAX_BLOCKS blocks
- * in flight, and advances them in ascending block order. Both lines share one in-memory light
+ * onward over finalized blocks only. Each line is one block loop (clBlockLoop.ts) with its own in-flight limit: the catch-up
+ * line keeps up to CL_CATCHUP_MAX_BLOCKS blocks and the follow line up to CL_FOLLOW_MAX_BLOCKS by default. Each line advances
+ * its blocks in ascending block order. Both lines share one in-memory light
  * state. An advance computes the next state from the shared state, replaces the shared state, and then waits until the light
  * state store has written it. A failed write marks the state uncertain for the rest of the process: both lines then stop reading
  * and sending. Nothing is retried after an uncertain write.
@@ -16,8 +17,10 @@ import type { BlockBatch } from './clBlockBatches.js'
 import type { ClBlockRef, ClFollowRange } from './clIntervalModel.js'
 import type { ClLightState, LightStateStore } from './clLightState.js'
 
-/** Blocks in flight per line. Both lines use this value. */
-export const CL_LINE_MAX_BLOCKS = 2
+/** Default blocks in flight on the follow line (walks from A onward). */
+export const CL_FOLLOW_MAX_BLOCKS = 4
+/** Default blocks in flight on the catch-up line (walks from B toward A-1). */
+export const CL_CATCHUP_MAX_BLOCKS = 6
 
 export type BlockLinesDeps<TBlock> = {
 	store: LightStateStore
@@ -32,8 +35,15 @@ export type BlockLinesDeps<TBlock> = {
 	pausedBy: () => BlockLinePause
 	sleep: (ms: number, signal: AbortSignal) => Promise<void>
 	log: (line: string) => void
-	/** Blocks in flight per line, a positive integer. Defaults to CL_LINE_MAX_BLOCKS. */
+	/**
+	 * Shared in-flight limit for both lines, a positive integer. Used by a line when its own limit below is not given;
+	 * otherwise the line's own default applies.
+	 */
 	maxBlocksPerLine?: number
+	/** Blocks in flight on the follow line, a positive integer. Falls back to maxBlocksPerLine, then CL_FOLLOW_MAX_BLOCKS. */
+	maxFollowBlocks?: number
+	/** Blocks in flight on the catch-up line, a positive integer. Falls back to maxBlocksPerLine, then CL_CATCHUP_MAX_BLOCKS. */
+	maxCatchupBlocks?: number
 	/**
 	 * Optional read, plan and send for the catch-up line. When given, the catch-up line's reads, batch building and
 	 * sends use these; the follow line keeps readBlock, plan and send above.
@@ -87,10 +97,17 @@ function addFollowBlock(ranges: readonly ClFollowRange[], block: number): ClFoll
 }
 
 export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLines {
-	const maxBlocksPerLine = deps.maxBlocksPerLine ?? CL_LINE_MAX_BLOCKS
-	if (!Number.isInteger(maxBlocksPerLine) || maxBlocksPerLine < 1) {
-		throw new Error('CL_LINES_CONFIG: maxBlocksPerLine must be a positive integer')
+	// Every given limit is checked, including one that a line's own limit overrides.
+	const checkLimit = (name: 'maxBlocksPerLine' | 'maxFollowBlocks' | 'maxCatchupBlocks', value: unknown): void => {
+		if (value !== undefined && (!Number.isInteger(value) || (value as number) < 1)) {
+			throw new Error(`CL_LINES_CONFIG: ${name} must be a positive integer`)
+		}
 	}
+	checkLimit('maxBlocksPerLine', deps.maxBlocksPerLine)
+	checkLimit('maxFollowBlocks', deps.maxFollowBlocks)
+	checkLimit('maxCatchupBlocks', deps.maxCatchupBlocks)
+	const followMaxInFlight = deps.maxFollowBlocks ?? deps.maxBlocksPerLine ?? CL_FOLLOW_MAX_BLOCKS
+	const catchupMaxInFlight = deps.maxCatchupBlocks ?? deps.maxBlocksPerLine ?? CL_CATCHUP_MAX_BLOCKS
 	const ac = new AbortController()
 	let shared: ClLightState = deps.initial
 	let uncertainFlag = false
@@ -243,7 +260,6 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 						batchesOf: (n: number, block: TBlock) => ports.plan(n, block, ac.signal),
 						sendBatch: ports.send,
 					}
-		const options = { maxInFlight: maxBlocksPerLine }
 		lineTasks = [
 			runBlockLine<TBlock, BlockBatch>(
 				{
@@ -254,7 +270,7 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 					advance: advanceCatchup,
 				},
 				ac.signal,
-				options
+				{ maxInFlight: catchupMaxInFlight }
 			),
 			runBlockLine<TBlock, BlockBatch>(
 				{
@@ -264,7 +280,7 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 					advance: advanceFollow,
 				},
 				ac.signal,
-				options
+				{ maxInFlight: followMaxInFlight }
 			),
 		]
 	}

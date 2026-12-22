@@ -667,7 +667,7 @@ function gateSet() {
 	return { wait, release }
 }
 
-test('N1 two lines: each line keeps at most CL_LINE_MAX_BLOCKS blocks in flight, four in total, and the catch-up blocks are read in ascending order', async () => {
+test('N1 two lines: each line keeps at most 2 blocks in flight (maxBlocksPerLine 2), four in total, and the catch-up blocks are read in ascending order', async () => {
 	const fsx = makeFs()
 	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
 	const gs = gateSet()
@@ -681,6 +681,7 @@ test('N1 two lines: each line keeps at most CL_LINE_MAX_BLOCKS blocks in flight,
 		head: () => ({ block: headNow, hash: hashOf(headNow) }),
 		send: async () => 'accepted',
 		over: {
+			maxBlocksPerLine: 2,
 			readBlock: async (n, s) => {
 				started.push(n)
 				inNow += 1
@@ -724,6 +725,7 @@ test('N2 catch-up in flight jumps over a paid follow range: 1001 and 1004 are re
 		head: () => ({ block: 1006, hash: hashOf(6) }),
 		send: async () => 'accepted',
 		over: {
+			maxBlocksPerLine: 2,
 			readBlock: async (n, s) => {
 				started.push(n)
 				await gs.wait(n, s)
@@ -868,6 +870,7 @@ test('N6 stop with four reads in flight across both lines: the lines return and 
 		head: () => ({ block: headNow, hash: hashOf(headNow) }),
 		send: async () => 'accepted',
 		over: {
+			maxBlocksPerLine: 2,
 			readBlock: async (_n, s) => {
 				calls += 1
 				await new Promise<void>((resolve) => s.addEventListener('abort', () => resolve(), { once: true }))
@@ -943,4 +946,211 @@ test('N8 maxBlocksPerLine must be a positive integer: the lines are refused at c
 			/maxBlocksPerLine/
 		)
 	}
+})
+
+// ---- Default in-flight limits (catch-up 6, follow 4), per-line overrides, and checks of every given limit ----
+
+const SPLIT = 1300
+
+/**
+ * Holds the read of each block until it is opened, or until its signal aborts. Counts the blocks each line has in flight
+ * now and at the peak. Keeps, for each taken block, the committed light states at the moment it was taken.
+ */
+function heldLines(split: number, committed: () => ClLightState[]) {
+	const gates = new Map<number, LineGate>()
+	const taken: number[] = []
+	const atTake = new Map<number, ClLightState[]>()
+	const live = { catchup: 0, follow: 0 }
+	const peak = { catchup: 0, follow: 0, total: 0 }
+	const gateOf = (n: number): LineGate => {
+		let g = gates.get(n)
+		if (g === undefined) {
+			g = lineGate()
+			gates.set(n, g)
+		}
+		return g
+	}
+	const readBlock = async (n: number, s: AbortSignal): Promise<BlockBatchInput> => {
+		const side: 'catchup' | 'follow' = n < split ? 'catchup' : 'follow'
+		taken.push(n)
+		atTake.set(n, committed())
+		live[side] += 1
+		peak[side] = Math.max(peak[side], live[side])
+		peak.total = Math.max(peak.total, live.catchup + live.follow)
+		try {
+			if (!s.aborted) {
+				const aborted = new Promise<void>((resolve) => s.addEventListener('abort', () => resolve(), { once: true }))
+				await Promise.race([gateOf(n).promise, aborted])
+			}
+		} finally {
+			live[side] -= 1
+		}
+		return blockOf(n)
+	}
+	return { readBlock, open: (n: number): void => gateOf(n).open(), taken, atTake, live, peak }
+}
+
+test('N9 default limits: catch-up keeps 6 blocks in flight, follow 4, 10 in all at the peak, and a line takes its next block only after a slot is written', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const held = heldLines(SPLIT, () => committedStates(fsx.committed))
+	let headNow = SPLIT
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: headNow, hash: hashOf(headNow % 256) }),
+		send: async () => 'accepted',
+		over: { readBlock: held.readBlock },
+	})
+	lines.start()
+	try {
+		await until(() => held.taken.length > 0, 'boundary set')
+		headNow = SPLIT + 20
+		await until(() => held.live.catchup === 6 && held.live.follow === 4, 'default windows filled')
+		await settleSteps(80)
+		assert.deepEqual({ catchup: held.live.catchup, follow: held.live.follow }, { catchup: 6, follow: 4 }, 'in flight after settling')
+		assert.equal(held.peak.catchup, 6, 'catch-up peak')
+		assert.equal(held.peak.follow, 4, 'follow peak')
+		assert.equal(held.peak.total, 10, 'both lines together at the peak')
+		assert.deepEqual(
+			held.taken.filter((n) => n < SPLIT).sort((a, b) => a - b),
+			[1001, 1002, 1003, 1004, 1005, 1006],
+			'the seventh catch-up block was taken before a slot was freed'
+		)
+		assert.deepEqual(
+			held.taken.filter((n) => n >= SPLIT).sort((a, b) => a - b),
+			[1300, 1301, 1302, 1303],
+			'the fifth follow block was taken before a slot was freed'
+		)
+		// Frees the first catch-up slot: block 1007 may be taken only after block 1001 is written.
+		held.open(1001)
+		await until(() => held.taken.includes(1007), '7th catch-up block taken after a slot frees')
+		const at1007 = held.atTake.get(1007) ?? []
+		assert.ok(
+			at1007.some((st) => st.catchupPaidThrough.block >= 1001),
+			'block 1007 was taken before block 1001 was written'
+		)
+		// Frees the first follow slot: block 1304 may be taken only after block 1300 is written.
+		held.open(1300)
+		await until(() => held.taken.includes(1304), '5th follow block taken after a slot frees')
+		const at1304 = held.atTake.get(1304) ?? []
+		assert.ok(
+			at1304.some((st) => st.followPaidRanges.some((r) => r.from <= 1300 && 1300 <= r.to) || st.catchupPaidThrough.block >= 1300),
+			'block 1304 was taken before block 1300 was written'
+		)
+		assert.equal(held.peak.total, 10, 'the peak stays at 10')
+	} finally {
+		await lines.stop()
+	}
+	assert.equal(lines.uncertain(), false)
+})
+
+/** Starts both lines with the given limits and checks the in-flight count and the peak of each line. */
+async function filledLines(over: Overrides<BlockBatchInput>, expect: { catchup: number; follow: number }): Promise<void> {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const held = heldLines(SPLIT, () => [])
+	let headNow = SPLIT
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: headNow, hash: hashOf(headNow % 256) }),
+		send: async () => 'accepted',
+		over: { ...over, readBlock: held.readBlock },
+	})
+	lines.start()
+	try {
+		await until(() => held.taken.length > 0, 'boundary set')
+		headNow = SPLIT + 20
+		await until(() => held.live.catchup === expect.catchup && held.live.follow === expect.follow, 'both lines filled', 20_000)
+		await settleSteps(60)
+		assert.deepEqual({ catchup: held.live.catchup, follow: held.live.follow }, expect, 'in flight per line after settling')
+		assert.deepEqual({ catchup: held.peak.catchup, follow: held.peak.follow }, expect, 'peak in flight per line')
+	} finally {
+		await lines.stop()
+	}
+}
+
+test('N10 maxBlocksPerLine 3 alone: the shared value is used by both lines, 3 and 3', async () => {
+	await filledLines({ maxBlocksPerLine: 3 }, { catchup: 3, follow: 3 })
+})
+
+test('N11 maxBlocksPerLine 3 with maxFollowBlocks 2: the follow line keeps its own 2, the catch-up line takes the shared 3', async () => {
+	await filledLines({ maxBlocksPerLine: 3, maxFollowBlocks: 2 }, { catchup: 3, follow: 2 })
+})
+
+test('N12 maxCatchupBlocks 5 alone: catch-up 5, and the follow line keeps its default 4', async () => {
+	await filledLines({ maxCatchupBlocks: 5 }, { catchup: 5, follow: 4 })
+})
+
+test('N13 maxFollowBlocks 2 alone: follow 2, and the catch-up line keeps its default 6', async () => {
+	await filledLines({ maxFollowBlocks: 2 }, { catchup: 6, follow: 2 })
+})
+
+test('N14 own limits beat the shared one: maxBlocksPerLine 2 with maxCatchupBlocks 5 and maxFollowBlocks 1 gives 5 and 1', async () => {
+	await filledLines({ maxBlocksPerLine: 2, maxCatchupBlocks: 5, maxFollowBlocks: 1 }, { catchup: 5, follow: 1 })
+})
+
+test('N15 both own limits given and no shared one: 3 for catch-up and 2 for follow', async () => {
+	await filledLines({ maxCatchupBlocks: 3, maxFollowBlocks: 2 }, { catchup: 3, follow: 2 })
+})
+
+test('N16 every given limit must be a positive integer, even when a line limit overrides it: 0, negative, fraction, NaN, Infinity and a string are refused at creation', () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const build = (over: Record<string, unknown>) =>
+		buildLines({
+			store,
+			initial: initialState(1000),
+			head: () => ({ block: 1003, hash: hashOf(3) }),
+			send: async () => 'accepted',
+			over: over as Overrides<BlockBatchInput>,
+		})
+	const bad: unknown[] = [0, -2, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '2']
+	for (const name of ['maxBlocksPerLine', 'maxFollowBlocks', 'maxCatchupBlocks']) {
+		for (const v of bad) {
+			assert.throws(() => build({ [name]: v }), new RegExp(name), `${name} = ${String(v)} must be refused`)
+		}
+	}
+	// Refused although the line limit overrides it.
+	assert.throws(() => build({ maxBlocksPerLine: 0, maxFollowBlocks: 2, maxCatchupBlocks: 3 }), /maxBlocksPerLine/)
+	assert.throws(() => build({ maxFollowBlocks: 0, maxBlocksPerLine: 3 }), /maxFollowBlocks/)
+	assert.throws(() => build({ maxCatchupBlocks: 1.5, maxBlocksPerLine: 2 }), /maxCatchupBlocks/)
+})
+
+test('N17 with the default limits, blocks that finish out of order are written one per block, in ascending order', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: 1020, hash: hashOf(20) }),
+		send: async () => 'accepted',
+		over: {
+			readBlock: async (n) => {
+				// Later blocks finish earlier when the delay differs; the advance order must still be ascending.
+				for (let i = 0; i < (n * 7) % 5; i++) await ONE_MS()
+				return blockOf(n)
+			},
+		},
+	})
+	lines.start()
+	try {
+		await until(() => lines.view().catchupDone, 'catch-up done', 50_000)
+	} finally {
+		await lines.stop()
+	}
+	const seq: number[] = []
+	for (const st of committedStates(fsx.committed)) {
+		const b = st.catchupPaidThrough.block
+		if (seq.length === 0 || seq[seq.length - 1] !== b) seq.push(b)
+	}
+	assert.equal(seq[0], 1000)
+	// The follow block 1020 merges into B once catch-up reaches 1019, so B may jump from 1018 straight to 1020 in one write.
+	for (let i = 1; i < seq.length; i++) {
+		const ok = seq[i] === seq[i - 1]! + 1 || (seq[i] === 1020 && seq[i - 1] === 1018)
+		assert.ok(ok, `written watermark ${seq[i - 1]} then ${seq[i]} is neither the next block nor the merge into 1020`)
+	}
+	assert.ok(seq[seq.length - 1]! >= 1019)
+	assert.equal(lines.uncertain(), false)
 })

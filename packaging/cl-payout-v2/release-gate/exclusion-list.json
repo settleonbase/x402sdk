@@ -198,7 +198,7 @@
     },
     {
       "file": "endpoint/validatorClRewardPayoutReporter.ts",
-      "text": "export function startValidatorClRewardPayoutReporter(): void {"
+      "text": "export function startValidatorClRewardPayoutReporter(opts?: { followMaxBlocks?: number; catchupMaxBlocks?: number }): void {"
     },
     {
       "file": "endpoint/validatorClRewardPayoutReporter.ts",
