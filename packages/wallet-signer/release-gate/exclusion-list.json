@@ -461,6 +461,7 @@
 		"runtimeCode.ts",
 		"service.ts",
 		"txJournal.ts",
+		"txJournalStream.ts",
 		"txManager.ts",
 		"typedDataReplay.ts",
 		"vault.ts",
