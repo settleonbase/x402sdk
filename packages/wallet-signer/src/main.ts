@@ -3,7 +3,7 @@ import './noWebSocket'
 import { createGuardedClIngress, type GuardedClIngress } from './clPaymentIngress'
 import { mkdirSync } from 'node:fs'
 import { startAdminFromConfig } from './adminServer'
-import { assertAuditDir, assertDataMount, loadConfig, type Config } from './config'
+import { assertAuditDir, assertStorage, loadConfig, storeDirOf, type Config } from './config'
 import { makeListenerSink, startRpcServers } from './rpcServer'
 import { SignerService } from './service'
 
@@ -17,7 +17,8 @@ function main(): void {
 	let config: Config
 	try {
 		config = loadConfig(configPath)
-		assertDataMount(config)
+		// Mount, store directory and migration checks. Refuses to start on a wrong volume or a half-migrated store.
+		assertStorage(config)
 		// Checked only, never created: a missing audit directory refuses to start.
 		assertAuditDir(config)
 	} catch (e) {
@@ -25,7 +26,8 @@ function main(): void {
 		process.exit(1)
 	}
 	mkdirSync(config.dataDir, { recursive: true, mode: 0o700 })
-	mkdirSync(config.logDir, { recursive: true, mode: 0o700 })
+	// With requireMountPoint the store must already exist (assertStoreDir never creates it); otherwise create the dev store dir.
+	if (!config.requireMountPoint) mkdirSync(storeDirOf(config), { recursive: true, mode: 0o700 })
 	let clIngress: GuardedClIngress | undefined
 	if (config.rpc.clPaymentTls) {
 		try { clIngress = createGuardedClIngress(config.rpc.clPaymentTls) }

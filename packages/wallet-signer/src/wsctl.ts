@@ -7,10 +7,10 @@
 import './noWebSocket'
 import { openSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { connect } from 'node:net'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute } from 'node:path'
 import { ReadStream, WriteStream } from 'node:tty'
 import { randomInt } from 'node:crypto'
-import { assertDataMount, loadConfig, paths } from './config'
+import { assertStorage, loadConfig, paths, storeDirOf, writeMigrationProof } from './config'
 import { bindClAdmissionInstance, ClAdmission, initializeClAdmission, readClAdmissionSetup } from './clAdmission'
 import { isValidMnemonic, mnemonicToEntropyBytes, newMnemonic } from './hd'
 import { createVaultJson, openVault } from './vault'
@@ -120,7 +120,7 @@ function print(v: unknown): void {
 async function cmdInit(): Promise<void> {
 	const cfg = loadConfig(configPath)
 	// Never write a vault to the root disk because the encrypted volume is not mounted yet.
-	assertDataMount(cfg)
+	assertStorage(cfg)
 	const vaultPath = paths(cfg).vault
 	if (existsSync(vaultPath)) throw new Error(`vault already exists at ${vaultPath}; refusing to overwrite`)
 	const restore = flag('--restore')
@@ -156,6 +156,8 @@ async function cmdInit(): Promise<void> {
 	const json = await createVaultJson(entropy, password, cfg.scryptN)
 	entropy.fill(0)
 	writeFileSync(vaultPath, json, { mode: 0o600, flag: 'wx' })
+	// A new machine with the encrypted volume configured records that its store starts empty. Without this proof the daemon refuses to start.
+	if (cfg.requireMountPoint !== undefined || cfg.requireStoreMountSource !== undefined) writeMigrationProof(cfg, { version: 1, mode: 'fresh', files: [] })
 	const address = JSON.parse(json).address as string
 	print({ vault: vaultPath, pm: `0x${address.replace(/^0x/, '')}`, scryptN: cfg.scryptN, next: 'start the service and run: wsctl unlock' })
 }
@@ -188,7 +190,7 @@ function printClIdentityHandoff(status: string, cfg: ReturnType<typeof loadConfi
 
 async function cmdClInit(): Promise<void> {
 	const cfg = loadConfig(configPath)
-	assertDataMount(cfg)
+	assertStorage(cfg)
 	const admission = cfg.clAdmission
 	if (!admission) throw new Error('cl-init requires clAdmission.ledgerId in the protected config')
 	if (admission.ledgerInstanceId || admission.firstSourceBlock !== undefined || admission.checkpointSha256 !== undefined) {
@@ -198,11 +200,11 @@ async function cmdClInit(): Promise<void> {
 	requireOfflineClConfirmation()
 	let instanceId: string
 	try {
-		instanceId = initializeClAdmission(cfg.dataDir, { ledgerId: admission.ledgerId })
+		instanceId = initializeClAdmission(storeDirOf(cfg), { ledgerId: admission.ledgerId })
 		printClIdentityHandoff('initialized-new-ledger', cfg, instanceId)
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error
-		const existing = readClAdmissionSetup(cfg.dataDir, admission.ledgerId)
+		const existing = readClAdmissionSetup(storeDirOf(cfg), admission.ledgerId)
 		if (existing.provisioningState !== 'ready-new') throw new Error('CL database exists in a different or incomplete initialization state; use its matching offline recovery command')
 		printClIdentityHandoff('existing-init-config-handoff-pending', cfg, existing.ledgerInstanceId)
 	}
@@ -210,19 +212,19 @@ async function cmdClInit(): Promise<void> {
 
 async function cmdClBindInstance(): Promise<void> {
 	const cfg = loadConfig(configPath)
-	assertDataMount(cfg)
+	assertStorage(cfg)
 	const admission = cfg.clAdmission
 	if (!admission || admission.ledgerInstanceId || admission.firstSourceBlock === undefined) {
 		throw new Error('cl-bind-instance requires an unbound legacy config with ledgerId and firstSourceBlock')
 	}
 	requireOfflineClConfirmation()
-	const instanceId = bindClAdmissionInstance(cfg.dataDir, admission)
+	const instanceId = bindClAdmissionInstance(storeDirOf(cfg), admission)
 	printClIdentityHandoff('bound-existing-ledger', cfg, instanceId)
 }
 
 async function cmdClImportCheckpoint(): Promise<void> {
 	const cfg = loadConfig(configPath)
-	assertDataMount(cfg)
+	assertStorage(cfg)
 	const admission = cfg.clAdmission
 	const checkpointPath = opt('--checkpoint')
 	if (!admission || admission.ledgerInstanceId || admission.firstSourceBlock === undefined || !admission.checkpointSha256 ||
@@ -232,19 +234,19 @@ async function cmdClImportCheckpoint(): Promise<void> {
 	requireOfflineClConfirmation()
 	const document = readFileSync(checkpointPath)
 	let setup: { ledgerInstanceId: string; provisioningState: string }
-	const dbPath = join(cfg.dataDir, 'cl-admission.sqlite')
+	const dbPath = paths(cfg).clAdmissionDb
 	if (!existsSync(dbPath)) {
-		const ledgerInstanceId = initializeClAdmission(cfg.dataDir, { ledgerId: admission.ledgerId }, 'import-pending')
+		const ledgerInstanceId = initializeClAdmission(storeDirOf(cfg), { ledgerId: admission.ledgerId }, 'import-pending')
 		setup = { ledgerInstanceId, provisioningState: 'pending-import' }
 	} else {
-		setup = readClAdmissionSetup(cfg.dataDir, admission.ledgerId)
+		setup = readClAdmissionSetup(storeDirOf(cfg), admission.ledgerId)
 	}
 	if (setup.provisioningState !== 'pending-import' && setup.provisioningState !== 'ready-imported') {
 		throw new Error('CL store is not in the explicit checkpoint-import state; refusing to overwrite it')
 	}
-	const importer = new ClAdmission(cfg.dataDir, { ledgerId: admission.ledgerId, ledgerInstanceId: setup.ledgerInstanceId }, 'import')
+	const importer = new ClAdmission(storeDirOf(cfg), { ledgerId: admission.ledgerId, ledgerInstanceId: setup.ledgerInstanceId, dbDir: storeDirOf(cfg) }, 'import')
 	try { importer.importCheckpoint(admission, document) } finally { importer.close() }
-	const committed = readClAdmissionSetup(cfg.dataDir, admission.ledgerId)
+	const committed = readClAdmissionSetup(storeDirOf(cfg), admission.ledgerId)
 	if (committed.provisioningState !== 'ready-imported') throw new Error('CL checkpoint import did not reach a committed state')
 	print({ status: 'checkpoint-imported', checkpointSha256: admission.checkpointSha256, provisioningState: committed.provisioningState })
 	printClIdentityHandoff('imported-legacy-ledger', cfg, committed.ledgerInstanceId)
@@ -252,14 +254,14 @@ async function cmdClImportCheckpoint(): Promise<void> {
 
 async function cmdClVerifyInstance(): Promise<void> {
 	const cfg = loadConfig(configPath)
-	assertDataMount(cfg)
+	assertStorage(cfg)
 	const admission = cfg.clAdmission
 	if (!admission?.ledgerInstanceId) throw new Error('cl-verify-instance requires the protected config instance binding')
-	const state = readClAdmissionSetup(cfg.dataDir, admission.ledgerId)
+	const state = readClAdmissionSetup(storeDirOf(cfg), admission.ledgerId)
 	if (!['ready-new','ready-imported','ready-bound'].includes(state.provisioningState)) throw new Error('CL ledger initialization or migration is incomplete')
 	const observed = state.ledgerInstanceId
 	if (observed !== admission.ledgerInstanceId) throw new Error('CL configured and on-disk instance bindings do not match')
-	print({ status: 'instance-binding-match', ledgerId: admission.ledgerId, ledgerInstanceId: observed, database: join(cfg.dataDir, 'cl-admission.sqlite') })
+	print({ status: 'instance-binding-match', ledgerId: admission.ledgerId, ledgerInstanceId: observed, database: paths(cfg).clAdmissionDb })
 }
 
 async function main(): Promise<void> {
