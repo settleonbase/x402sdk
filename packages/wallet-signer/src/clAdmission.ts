@@ -507,6 +507,7 @@ export function initializeClAdmission(dataDir: string, config: ClAdmissionInitCo
 				PRIMARY KEY (client,payment_key,child_id), UNIQUE(wallet,nonce),
 				FOREIGN KEY(client,payment_key) REFERENCES jobs(client,payment_key));
 			CREATE INDEX child_dispatch ON children(state);
+			CREATE INDEX requests_state ON requests(state);
 			CREATE TABLE paid_events (event_key TEXT PRIMARY KEY, tx_hash TEXT NOT NULL,
 				FOREIGN KEY(event_key) REFERENCES events(event_key));
 			CREATE TABLE migration_checkpoint (digest TEXT PRIMARY KEY);
@@ -675,6 +676,29 @@ export function clParentFailureReason(error: unknown): string | undefined {
 	return error.message
 }
 
+/** Index for the state-filtered admission scans (nextLegacyParentJobs, unresolvedSigningClaims). Additive: no table, row or pragma change. */
+const REQUEST_STATE_INDEX = 'requests_state'
+const CREATE_REQUEST_STATE_INDEX = `CREATE INDEX ${REQUEST_STATE_INDEX} ON requests(state)`
+function ensureRequestStateIndex(db: DatabaseSync): void {
+	const present = (): boolean => {
+		const rows = db.prepare("SELECT tbl_name FROM sqlite_master WHERE type='index' AND name=?").all(REQUEST_STATE_INDEX) as { tbl_name: string }[]
+		if (rows.length === 0) return false
+		const columns = (db.prepare(`PRAGMA index_info(${REQUEST_STATE_INDEX})`).all() as { name: string }[]).map((row) => row.name)
+		const entry = (db.prepare('PRAGMA index_list(requests)').all() as { name: string; unique: number; partial: number }[])
+			.find((row) => row.name === REQUEST_STATE_INDEX)
+		if (rows[0]!.tbl_name !== 'requests' || columns.join(',') !== 'state' || !entry || entry.unique !== 0 || entry.partial !== 0) {
+			throw new Error('CL admission requests_state index does not match the supported definition')
+		}
+		return true
+	}
+	if (present()) return
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		if (!present()) db.exec(CREATE_REQUEST_STATE_INDEX)
+		db.exec('COMMIT')
+	} catch (error) { try { db.exec('ROLLBACK') } catch { /* The transaction may already be closed. */ } throw error }
+}
+
 function ensureClRequestRows(db: DatabaseSync, importMode: boolean): void {
 	const validate = (): { rows: boolean; marker: boolean } => {
 		const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((row) => row.name))
@@ -840,6 +864,7 @@ export class ClAdmission {
 			if (!this.importMode) {
 				const integrity = this.db.prepare('PRAGMA integrity_check').get() as { integrity_check?: string } | undefined
 				if (integrity?.integrity_check !== 'ok') throw new Error('CL admission ledger integrity check failed')
+				ensureRequestStateIndex(this.db)
 				const hasRefusalTable = migrationTables.has('cl_gas_limit_refusals')
 				const hasActivationMarker = migrationTables.has('cl_gas_limit_refusal_schema')
 				if (hasActivationMarker && !hasRefusalTable) throw new Error('CL gas-limit refusal evidence table is missing after S6 activation')

@@ -2540,13 +2540,21 @@ export class TxManager {
 			// Protocol 49 minute rechecks run first, inside the same ticking guard; a failure is logged and never stops the tick (review O-3).
 			try { await this.runClLineRechecks(Date.now()) }
 			catch (error) { process.stderr.write(`[tx] CL line recheck: ${errorMessage(error)}\n`) }
+			// The stop state is read at most once per tick, and only when a terminal CL record needs it. The value is reused for the
+			// rest of this tick; the locked recheck below and track() still read it live.
+			let tickStopped: boolean | undefined
+			const stoppedThisTick = (): boolean => {
+				if (tickStopped === undefined) {
+					tickStopped = typeof this.clStop?.admissionGeneration === 'function' && this.clStop.admissionGeneration() === null
+				}
+				return tickStopped
+			}
 			for (const rec of [...this.records.values()]) {
 				const clRecord = this.isClCancellationCandidate(rec)
 				if (!clRecord && rec.status !== 'sent') continue
 				if (rec.clReservation && this.hasActiveClS5Fault(rec.id)) continue
 				const terminal = rec.status === 'cancelled' || rec.status === 'reverted' || rec.status === 'mined'
-				const stoppedTerminalClRecord = terminal && clRecord &&
-					typeof this.clStop?.admissionGeneration === 'function' && this.clStop.admissionGeneration() === null
+				const stoppedTerminalClRecord = terminal && clRecord && stoppedThisTick()
 				const needsFeeSettlement = terminal && clRecord && (rec.feeWei === undefined || rec.feeSettled === false)
 				if (rec.status !== 'sent' && rec.status !== 'stuck' && !(rec.clHandoffComplete === false) && !stoppedTerminalClRecord && !needsFeeSettlement) continue
 				const ticket = rec.idempotencyKey ? this.clTicketForPayment(rec.client, rec.idempotencyKey) : undefined
