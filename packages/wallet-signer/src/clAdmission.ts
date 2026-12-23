@@ -798,6 +798,8 @@ export class ClAdmission {
 	private readonly db: DatabaseSync
 	/** Failure record per parent, keyed by client and payment key. Memory only: a restart forgets it. */
 	private readonly failures = new Map<string, { hashes: string[]; cancelledHashes: string[]; lastFailure?: ClFailureNote }>()
+	/** Memory only: results of pure functions of raw text, used by gasLimitRefusalJobs and pruned to each round's rows. */
+	private readonly gasLimitMemo = new Map<string, unknown>()
 	private readonly unpersistedConflictLocks = new Set<string>()
 	private readonly pendingConflictPairs = new Map<string,string[]>()
 	private readonly conflictPairsAfterCommit = new Map<string,string[]>()
@@ -1378,17 +1380,97 @@ export class ClAdmission {
 			WHERE g.child_id<>'' ORDER BY g.rowid`).all() as {
 			client: string; payment_key: string; fingerprint: string; payload: string; child_id: string; indexes: string
 		}[]
-		return rows.map((row) => {
-			const child: ClJobChild = {
-				client: row.client, paymentKey: row.payment_key, fingerprint: row.fingerprint, childId: row.child_id,
-				indexes: JSON.parse(row.indexes) as number[], call: JSON.parse(row.payload) as ClJobCall,
-			}
-			const groups = this.gasLimitRefusals(child.client,child.paymentKey,child.fingerprint)
-			if (!groups.some((group) => JSON.stringify(group.eventKeys) === JSON.stringify(this.childPayees(child).map((payee) => payee.eventKey)))) {
-				throw new SignerError(ErrorCode.UPSTREAM,'CL gas-limit recovery intent lacks matching durable child evidence')
-			}
-			return child
+		// Pure functions of raw text (payload JSON, indexes JSON, payment key) are memoized by that text and survive
+		// rounds only while the round still uses them. Every mutable fact (markers, parent, child state and hash,
+		// paid/skipped rows, duplicate keys) is read again each round; each parent is evaluated once per round.
+		const memo = this.gasLimitMemo
+		const used = new Set<string>()
+		const memoized = <T>(key: string, compute: () => T): T => {
+			used.add(key)
+			if (memo.has(key)) return memo.get(key) as T
+			const value = compute()
+			memo.set(key, value)
+			return value
+		}
+		// A throw is never memoized, so a malformed row fails in the same place and with the same error as before.
+		const parsedCall = (payload: string): ClJobCall => memoized(`C\u0000${payload}`, () => JSON.parse(payload) as ClJobCall)
+		const fingerprintOf = (payload: string, call: ClJobCall): string => memoized(`F\u0000${payload}`, () => clJobFingerprint(call))
+		const decodedKeys = (payload: string, call: ClJobCall): { keys: readonly unknown[]; lower: string[] } => memoized(`D\u0000${payload}`, () => {
+			const [, , keys] = decodePayment(call.data) as unknown as [unknown, unknown, readonly unknown[]]
+			return { keys, lower: keys.map((key) => String(key).toLowerCase()) }
 		})
+		const childKeyOf = (paymentKey: string, indexesText: string, indexes: number[]): string =>
+			memoized(`K\u0000${paymentKey}\u0000${indexesText}`, () => childKey(paymentKey, indexes))
+		// The event keys childPayees would report for this child. It also reads each source beneficiary, as childPayees does.
+		// Stored as the JSON text that the comparison below uses, so each row is compared in constant time.
+		const payeeKeys = (payload: string, call: ClJobCall, indexesText: string, indexes: number[]): string =>
+			memoized(`E\u0000${payload}\u0000${indexesText}`, () => {
+				const { keys } = decodedKeys(payload, call)
+				return JSON.stringify(indexes.map((index) => {
+					void call.sources[index]!.beneficiary
+					return String(keys[index]).toLowerCase()
+				}))
+			})
+		const statements = {
+			markers: this.db.prepare("SELECT child_id,event_keys,request_fingerprint FROM cl_gas_limit_refusals WHERE client=? AND payment_key=? AND child_id<>'' ORDER BY rowid"),
+			parent: this.db.prepare('SELECT r.fingerprint,j.payload FROM requests r JOIN jobs j USING(client,payment_key) WHERE r.client=? AND r.payment_key=?'),
+			child: this.db.prepare('SELECT indexes,state,hash FROM children WHERE client=? AND payment_key=? AND child_id=?'),
+			settled: this.db.prepare('SELECT 1 FROM paid_events WHERE event_key=? UNION ALL SELECT 1 FROM skipped_events WHERE event_key=? LIMIT 1'),
+		}
+		// Same result, order and throws as gasLimitRefusals(client, paymentKey, fingerprint), with the pure parts memoized.
+		const evaluateParent = (client: string, paymentKey: string, fingerprint: string): { code: number; reason: 'gas_limit_exceeded'; eventKeys: string[] }[] => {
+			const markers = statements.markers.all(client,paymentKey) as { child_id: string; event_keys: string; request_fingerprint: string }[]
+			if (!markers.length) return []
+			const parent = statements.parent.get(client,paymentKey) as { fingerprint: string; payload: string } | undefined
+			if (!parent || parent.fingerprint !== fingerprint) throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit proof has no matching durable parent')
+			const call = parsedCall(parent.payload)
+			if (fingerprintOf(parent.payload,call) !== fingerprint) throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit proof parent fingerprint is inconsistent')
+			const expectedKeys = decodedKeys(parent.payload,call).lower
+			const seen = new Set<string>()
+			return markers.map((marker) => {
+				let eventKeys: string[]
+				try {
+					if (marker.request_fingerprint !== fingerprint) throw new Error('gas-limit refusal fingerprint does not match')
+					eventKeys = JSON.parse(marker.event_keys) as string[]
+					const child = statements.child.get(client,paymentKey,marker.child_id) as { indexes: string; state: string; hash: string | null } | undefined
+					if (!child || child.state !== 'held' || child.hash !== null) throw new Error('closed child no longer matches refusal')
+					const indexes = JSON.parse(child.indexes) as number[]
+					if (indexes.length < 2 || childKeyOf(paymentKey,child.indexes,indexes) !== marker.child_id ||
+						JSON.stringify(indexes.map((index) => expectedKeys[index])) !== JSON.stringify(eventKeys) ||
+						eventKeys.some((key: unknown) => typeof key !== 'string' || seen.has(key) ||
+							statements.settled.get(key,key) !== undefined)) {
+						throw new Error('refusal rows do not match the current held child')
+					}
+				} catch {
+					throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit proof does not match durable uncompleted child evidence')
+				}
+				for (const key of eventKeys) seen.add(key)
+				return { code: ErrorCode.POLICY_DENIED, reason: 'gas_limit_exceeded', eventKeys }
+			})
+		}
+		const parentGroups = new Map<string, Set<string>>()
+		try {
+			return rows.map((row) => {
+				// Same order as before: the child's indexes, then its parent payload, then the parent proof, then the child's payee keys.
+				const indexes = JSON.parse(row.indexes) as number[]
+				const call = parsedCall(row.payload)
+				const parentKey = `${row.client}\u0000${row.payment_key}`
+				let groupKeys = parentGroups.get(parentKey)
+				if (!groupKeys) {
+					groupKeys = new Set(evaluateParent(row.client,row.payment_key,row.fingerprint).map((group) => JSON.stringify(group.eventKeys)))
+					parentGroups.set(parentKey,groupKeys)
+				}
+				const payees = payeeKeys(row.payload,call,row.indexes,indexes)
+				if (!groupKeys.has(payees)) {
+					throw new SignerError(ErrorCode.UPSTREAM,'CL gas-limit recovery intent lacks matching durable child evidence')
+				}
+				return {
+					client: row.client, paymentKey: row.payment_key, fingerprint: row.fingerprint, childId: row.child_id, indexes, call,
+				}
+			})
+		} finally {
+			for (const key of memo.keys()) if (!used.has(key)) memo.delete(key)
+		}
 	}
 
 	gasLimitRefusalIntentOutcomeByChild(childId: string): 'committed' | 'not-committed' | 'unknown' {
