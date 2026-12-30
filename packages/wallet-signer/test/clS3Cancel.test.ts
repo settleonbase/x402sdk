@@ -1165,6 +1165,41 @@ test('a certain first-broadcast refusal of a signed withdrawal keeps the nonce r
 	assert.deepEqual(f.broadcasts.slice(broadcastsBeforeReplacementTick), [next.cancel!.raw], 'the next tick broadcasts only the replacement raw, never the refused original raw')
 })
 
+test('the cancellation that an explicit first-broadcast refusal leads to is from the same wallet and nonce, to itself, for zero value and empty data', async (t) => {
+	// Added segment (ruling): the entry is the explicit refusal of 1133; this asserts the fields of the cancellation it hands off to.
+	const f = managerFixture(t)
+	let refuse = true
+	Object.assign(f.txm.provider(CHAIN), {
+		getTransactionCount: async () => 0,
+		getTransaction: async () => null,
+		broadcastTransaction: async (raw: string) => {
+			f.broadcasts.push(raw)
+			if (refuse) throw new Error('insufficient funds for gas * price + value')
+			return { hash: Transaction.from(raw).hash! }
+		},
+	})
+	const request = makeWithdraw()
+	const send: SendRequest = {
+		client: CLIENT, array: ARRAY, chainId: CHAIN, candidates: [f.wallet.address], to: CL_WITHDRAW_TARGET,
+		data: request.data, value: 0n, gasLimit: 200_000n, maxGas: 200_000n, idempotencyKey: request.paymentKey,
+		maxInflightPerKey: 1, method: 'cl.withdrawNativeBatch', skipSimulation: true,
+	}
+	await assert.rejects(f.txm.send(send))
+	const pending = f.txm.get({ idempotencyKey: request.paymentKey, client: CLIENT })!
+	assert.equal(pending.firstBroadcastRejected, true, 'the explicit refusal entry is recorded')
+	refuse = false
+	await f.internals.tick()
+	const next = f.txm.get({ idempotencyKey: request.paymentKey, client: CLIENT })!
+	assert.ok(next.cancel, 'the refusal flag leads to a cancellation')
+	const cancel = Transaction.from(next.cancel!.raw)
+	assert.equal(cancel.from, f.wallet.address, 'signed by the same wallet')
+	assert.equal(cancel.to, f.wallet.address, 'the recipient is the signing wallet itself')
+	assert.equal(cancel.nonce, pending.nonce, 'the same nonce')
+	assert.equal(cancel.value, 0n, 'zero value')
+	assert.equal(cancel.data, '0x', 'empty data')
+	assert.equal(cancel.chainId, BigInt(CHAIN))
+})
+
 test('a finalized original payment after a first-broadcast refusal is mined without a cancellation signature', async (t) => {
 	const f = managerFixture(t)
 	Object.assign(f.txm.provider(CHAIN), {

@@ -569,7 +569,7 @@
 			"id": "inject",
 			"line": "All network and send effects are injected for offline tests.",
 			"count": 1,
-			"sha256": "14088c769145bdfd69345b2088f8993c6c3ebe5258db85839e20add89fe812d8",
+			"sha256": "92070d86a78cabf4ff0c5912ef10268372972b9bc21991aff7abf308fc4e1513",
 			"reason": "Gate false positive, judged one by one: the word appears in a doc comment on runPmLabInitialGas(deps). Production wiring passes real read and send implementations (service.ts:740). The function has no test branch and no test-double symbol. This is a dependency-injection seam, which the design notes list as a known limit that cannot be proven automatically."
 		},
 		{

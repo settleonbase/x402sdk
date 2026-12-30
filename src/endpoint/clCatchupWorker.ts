@@ -12,6 +12,7 @@
 import { Worker, isMainThread, parentPort, workerData, type MessagePort } from 'node:worker_threads'
 import { ethers } from 'ethers'
 import { createBlockSender, type BlockSendOutcome } from './clBlockSend'
+import { clTlsFaultLine, setClPaymentTlsSink } from './clPaymentHttps'
 import type { BlockBatch } from './clBlockBatches'
 import type { WithdrawBatchRow } from './clWithdrawBatch'
 import type { WithdrawIntentRecord } from './clWithdrawIntents'
@@ -116,6 +117,8 @@ function runCatchupThread(port: MessagePort, data: CatchupWorkerData): void {
 	let bootstrapped = false
 	let chainChecked = false
 	const log = (line: string): void => port.postMessage({ t: 'log', line } satisfies FromThread)
+	// The TLS observer is module state of this thread, so the thread installs its own: a fault here is relayed to the main logger as the same fixed line.
+	setClPaymentTlsSink((fault) => log(clTlsFaultLine(fault)))
 
 	/** Asks the main thread and waits for its answer to this id. Only the matching answer counts, and only once. */
 	const ask = (msg: AskedByThread): Promise<unknown> => {

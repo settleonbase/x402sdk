@@ -44,7 +44,7 @@ import { TxManager, verifiedClWithdrawGasRefusal, type SendRequest, type SendRes
 import { TypedDataReplayLog, resolveTypedDataNonce } from './typedDataReplay'
 import { openVault, readVaultFile } from './vault'
 
-import { assertClaimStopActive, openClaimStopObservation, type ClaimStopObservationLease } from './claimStopObservation'
+import { assertClaimStopActive, openClaimStopObservation, setClaimStopFaultSink, type ClaimStopObservationLease } from './claimStopObservation'
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { ClReplenisher } from './clReplenisher'
 import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
@@ -175,6 +175,8 @@ export class SignerService {
 		this.walletAllocator = new WalletAllocator(this.p.registry,config.registryAllocation)
 		this.alerter = alerter ?? new DefaultAlerter(config.alerts)
 		this.audit = new AuditLog(this.p.audit)
+		// STOP observation faults reach the audit log from startup. A failed audit write never relaxes a refusal.
+		setClaimStopFaultSink((event) => { this.audit.write({ ...event }) })
 		this.policy = Policy.load(config.policyFile)
 		this.loadDenied()
 		if (existsSync(this.p.clientState)) {

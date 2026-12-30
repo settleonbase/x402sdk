@@ -394,7 +394,7 @@ test('a batch that meets STOP after it is queued and signed is never broadcast (
 	assert.equal(raws.length, 0, 'zero broadcasts after STOP')
 	assert.equal(signatures.count, 1, 'the signing check passed before STOP, so the one signature is the durable original')
 	assert.equal(observed.calls(), 4, 'admission, sender, signing and broadcast each read the observation once')
-	assert.equal(record.status, 'sent', 'the signed record waits for the replay and is not abandoned')
+	assert.equal(record.status, 'signed', 'the signed record waits for the replay and is not abandoned') // D007: zero broadcasts, so this record must never be recorded as sent
 })
 
 // Linux only: the real CL fence needs /usr/bin/flock, which darwin lacks. Evidence stays pending on a Linux host.

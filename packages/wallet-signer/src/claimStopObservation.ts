@@ -8,6 +8,98 @@ const stopDenied = (message: string) => denied(message,{ reason:'stop', clFailur
 const isStopDenied = (error: unknown): boolean => error instanceof SignerError && error.code === ErrorCode.POLICY_DENIED &&
 	(error.data as { reason?: unknown; clFailureKind?: unknown } | undefined)?.reason === 'stop' &&
 	(error.data as { clFailureKind?: unknown } | undefined)?.clFailureKind === 'STOP'
+/**
+ * Fixed sub-cause tokens for the "Claim STOP state unavailable" exits. Only these whitelisted constants, an errno code and a
+ * simple syscall name leave this module: never a path, key, address or raw message. The refusal itself is unchanged.
+ */
+const FAULT_TOKENS: ReadonlyMap<string, string> = new Map([
+	['projection changed before open', 'generation.before_open'],
+	['projection changed during read', 'generation.read'],
+	['projection changed during open read', 'generation.open_read'],
+	['projection generation changed', 'generation.recheck'],
+	['projection bytes changed', 'generation.bytes'],
+	['projection path rebound', 'path.rebound'],
+	['writer generation changed', 'writer.generation'],
+	['writer changed after challenge', 'writer.after_challenge'],
+	['final projection generation changed', 'generation.final'],
+	['final projection bytes or path changed', 'generation.final_bytes'],
+	['projection metadata invalid', 'metadata'],
+	['projection size invalid', 'metadata.size'],
+	['projection bounded read invalid', 'read.bounded'],
+	['projection not canonical', 'parse.canonical'],
+	['projection control invalid', 'parse.control'],
+	['projection stop invalid', 'parse.stop'],
+	['legacy open projection refused', 'parse.legacy_open'],
+	['projection schema invalid', 'parse.schema'],
+	['writer projection invalid', 'writer.projection'],
+	['projection group binding invalid', 'binding.group'],
+	['shared observation directory invalid', 'binding.directory'],
+	['linux process identity unavailable', 'writer.platform'],
+	['boot identity mismatch', 'writer.boot'],
+	['proc stat invalid', 'writer.proc_stat'],
+	['process generation mismatch', 'writer.process'],
+	['process uid mismatch', 'writer.uid'],
+	['writer lease fd invalid', 'writer.lease_fd'],
+	['writer kernel lease unavailable', 'writer.flock'],
+	['writer kernel lease rebound', 'writer.lease_rebound'],
+	['challenge socket binding invalid', 'challenge.socket'],
+	['challenge timeout', 'challenge.parent_timeout'],
+	['challenge live is false', 'challenge.live_false'],
+	['challenge peer credentials mismatch', 'challenge.peer_credentials'],
+	['challenge child exited', 'challenge.child_exit'],
+	['challenge child signaled', 'challenge.child_signal'],
+	['challenge child spawn failed', 'challenge.spawn'],
+	['challenge response oversized', 'challenge.oversized'],
+	['challenge peer authentication failed', 'challenge.auth'],
+	['challenge response invalid', 'challenge.response'],
+	['reporter challenge identity mismatch', 'challenge.identity'],
+])
+
+export type ClaimStopFaultEvent = Readonly<{
+	/** Exit 95 has its own event name: it is a reverse check, not a payment recheck. */
+	event: 'cl.stop.recheck_failed' | 'cl.stop.assert_failed'
+	site: 95 | 126 | 177 | 188
+	cause: string
+	errno?: string
+	syscall?: string
+	exitCode?: number
+	signal?: string
+}>
+
+let faultSink: ((event: ClaimStopFaultEvent) => void) | undefined
+
+/** Optional audit sink. A failing sink never relaxes the refusal. */
+export function setClaimStopFaultSink(sink: ((event: ClaimStopFaultEvent) => void) | undefined): void {
+	faultSink = sink
+}
+
+/** A challenge failure: a fixed token message, and for a child process only its exit code or signal. No stderr, path or payload is carried. */
+class ChallengeFault extends Error {
+	constructor(message: string, readonly exitCode?: number, readonly signal?: string) { super(message) }
+}
+
+function faultCause(error: unknown): { cause: string; errno?: string; syscall?: string; exitCode?: number; signal?: string } {
+	if (!error || typeof error !== 'object') return { cause: 'other' }
+	if (error instanceof ChallengeFault) {
+		return { cause: FAULT_TOKENS.get(error.message) ?? 'challenge.other', ...(error.exitCode !== undefined ? { exitCode: error.exitCode } : {}), ...(error.signal !== undefined ? { signal: error.signal } : {}) }
+	}
+	const { message, code, syscall } = error as { message?: unknown; code?: unknown; syscall?: unknown }
+	if (typeof message === 'string' && FAULT_TOKENS.has(message)) return { cause: FAULT_TOKENS.get(message)! }
+	if (typeof code === 'string' && /^E[A-Z0-9]{1,20}$/.test(code)) {
+		return { cause: 'io', errno: code, ...(typeof syscall === 'string' && /^[a-z]{1,20}$/.test(syscall) ? { syscall } : {}) }
+	}
+	return { cause: 'other' }
+}
+
+/** The four unavailable exits: same refusal class and message as before, with the real sub-cause kept in data and the audit sink. */
+function unavailableAt(site: ClaimStopFaultEvent['site'], error: unknown): SignerError {
+	const fault = faultCause(error)
+	try { faultSink?.({ event: site === 95 ? 'cl.stop.assert_failed' : 'cl.stop.recheck_failed', site, ...fault }) } catch { /* audit loss keeps the refusal */ }
+	return denied('Claim STOP state unavailable', {
+		reason: 'stop', clFailureKind: 'STOP', clSite: site, clCause: fault.cause,
+		...(fault.errno ? { clErrno: fault.errno } : {}), ...(fault.syscall ? { clSyscall: fault.syscall } : {}),
+	})
+}
 
 export type ClaimStopObservation = Readonly<{
 	client: string
@@ -92,7 +184,7 @@ export function assertClaimStopActive(observation: ClaimStopObservation): void {
 		assertNoStopFence(absolute)
 	} catch (error) {
 		if (isStopDenied(error)) throw error
-		throw stopDenied('Claim STOP state unavailable')
+		throw unavailableAt(95, error)
 	} finally {
 		if (fd !== undefined) closeSync(fd)
 	}
@@ -123,7 +215,7 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 		assertSharedObservationPaths(observation, absolute, writerLeaseFile, challengeSocket)
 	} catch (error) {
 		if (isStopDenied(error)) throw error
-		throw stopDenied('Claim STOP state unavailable')
+		throw unavailableAt(126, error)
 	}
 	let fd: number | undefined
 	try {
@@ -157,12 +249,14 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 					const pathAfter = lstatSync(absolute)
 					if (!sameStableFile(beforeFd, fdAfter) || !sameStableFile(beforeFd, pathAfter)) throw new Error('projection path rebound')
 					const parsed = parseProjection(bytes, observation, writerLeaseFile)
-					if (parsed.stop || !sameWriter(parsed.writer, initial.writer)) throw new Error('writer generation changed')
+					if (parsed.stop) throw stopDenied('Claim STOP is active')
+						if (!sameWriter(parsed.writer, initial.writer)) throw new Error('writer generation changed')
 					const socketBefore = assertChallengeSocket(challengeSocket, observation.expectedUid!, observation.expectedGid!)
 					await challengeReporter(challengeSocket, initial.writer!, observation.expectedGid!)
 					assertChallengeSocket(challengeSocket, observation.expectedUid!, observation.expectedGid!, socketBefore)
 					const finalLive = parseProjection(originalBytes, observation, writerLeaseFile)
-					if (finalLive.stop || !sameWriter(finalLive.writer, initial.writer)) throw new Error('writer changed after challenge')
+					if (finalLive.stop) throw stopDenied('Claim STOP is active')
+						if (!sameWriter(finalLive.writer, initial.writer)) throw new Error('writer changed after challenge')
 					assertNoStopFence(absolute)
 					const finalFdBefore = fstatSync(heldFd)
 					const finalPathBefore = lstatSync(absolute)
@@ -173,8 +267,9 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 					if (!finalBytes.equals(originalBytes) || !sameStableFile(beforeFd, finalFdAfter) || !sameStableFile(beforeFd, finalPathAfter)) {
 						throw new Error('final projection bytes or path changed')
 					}
-				} catch {
-					throw stopDenied('Claim STOP state unavailable')
+				} catch (error) {
+						if (isStopDenied(error)) throw error
+						throw unavailableAt(177, error)
 				}
 			},
 			close(): void {
@@ -185,7 +280,7 @@ export function openClaimStopObservation(record: ClaimRecordIdentity, observatio
 		})
 	} catch (error) {
 		if (isStopDenied(error)) throw error
-		throw stopDenied('Claim STOP state unavailable')
+		throw unavailableAt(188, error)
 	} finally {
 		if (fd !== undefined) closeSync(fd)
 	}
@@ -379,17 +474,19 @@ export async function challengeReporter(socketPath: string, writer: ClaimStopWri
 		})
 		const chunks: Buffer[] = []
 		let total = 0
-		const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('challenge timeout')) }, 1500)
-		child.on('error', error => { clearTimeout(timer); reject(error) })
+		const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new ChallengeFault('challenge timeout')) }, 1500)
+		child.on('error', () => { clearTimeout(timer); reject(new ChallengeFault('challenge child spawn failed')) })
 		child.stdin.on('error', () => undefined)
 		child.stdout.on('data', chunk => {
 			const bytes = Buffer.from(chunk); total += bytes.length
 			if (total > 4096) { child.kill('SIGKILL'); clearTimeout(timer); reject(new Error('challenge response oversized')); return }
 			chunks.push(bytes)
 		})
-		child.on('close', code => {
+		child.on('close', (code, signal) => {
 			clearTimeout(timer)
-			if (code !== 0) { reject(new Error('challenge peer authentication failed')); return }
+			if (code === null) { reject(new ChallengeFault('challenge child signaled', undefined, signal ?? undefined)); return }
+			if (code === 21) { reject(new ChallengeFault('challenge peer credentials mismatch', code)); return }
+			if (code !== 0) { reject(new ChallengeFault('challenge child exited', code)); return }
 			try { resolvePromise(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { reject(new Error('challenge response invalid')) }
 		})
 		child.stdin.end(JSON.stringify(cfg))
@@ -399,5 +496,6 @@ export async function challengeReporter(socketPath: string, writer: ClaimStopWri
 		reply.v !== 1 || reply.nonce !== nonce || reply.pid !== writer.pid || reply.uid !== writer.uid ||
 		reply.bootId !== writer.bootId || reply.startTicks !== writer.startTicks || reply.generation !== writer.generation ||
 		reply.lockDev !== writer.lockDev || reply.lockIno !== writer.lockIno || reply.witnessDev !== writer.witnessDev ||
-		reply.witnessIno !== writer.witnessIno || reply.live !== true) throw new Error('reporter challenge identity mismatch')
+		reply.witnessIno !== writer.witnessIno) throw new Error('reporter challenge identity mismatch')
+	if (reply.live !== true) throw new ChallengeFault('challenge live is false')
 }

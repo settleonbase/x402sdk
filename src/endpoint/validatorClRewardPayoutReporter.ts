@@ -180,11 +180,12 @@ import {
 } from './claimStopControl'
 import { CL_SOURCE_BLOCK_CAP_WEI } from './clLimits'
 import { ClSubmissionPool, gasState, noteGasSignal, type OfferLease, type PoolOfferOutcome, type SubmissionDraft, type SubmissionKey } from './clSubmissionPool'
-import { signerFaultStandby, signerStandbyView, standbyCounts, type DriverDeps, type SignerEvent, type SignerStandbyDriver } from './clSignerStandbyDriver'
+import { signerFaultStandby, signerStandbyAlertLine, signerStandbyView, standbyCounts, type DriverDeps, type SignerEvent, type SignerStandbyDriver } from './clSignerStandbyDriver'
 import { blockCapAdmittedIndexes, CL_BLOCK_CAP_REASON, type BlockCapRow } from './clBlockCap'
 import { gasStandbyOf, laneMaySend, readClLaneReadiness, type ClLaneReadinessRead } from './clLaneReadiness'
 import { regroupSettlementDrafts } from './clRegroupWiring'
 import { createSignerStandbyRuntime, SignerStandbyRefused, type SignerStandbyRuntime } from './clSignerStandbyRuntime'
+import { clTlsFaultLine, setClPaymentTlsSink } from './clPaymentHttps'
 import { createSignerProbes, isPostFault, settlementProbeStatus, type SignerProbeIo } from './clSignerProbe'
 import {
 	createProofTooLargeGate,
@@ -5419,6 +5420,8 @@ let signerStandbyRuntime: SignerStandbyRuntime | null = null
  * the positions and drops the requests not yet handed to the signer. A stop ends the tick and the source; a start builds a new driver.
  */
 function wireSignerFaultStandby(): void {
+	// Observation only: the CL payment TLS classification is written to the log; a throw there changes no payment.
+	setClPaymentTlsSink((fault) => { logger(Colors.yellow(clTlsFaultLine(fault))) })
 	if (signerStandbyRuntime) return
 	const probes = createSignerProbes(signerProbeIo())
 	const deps: DriverDeps = {
@@ -5429,7 +5432,7 @@ function wireSignerFaultStandby(): void {
 		read: probes.read,
 		post: probes.post,
 		permitted: () => peekLatestState().signerControl?.stop !== true,
-		alert: (code) => logger(Colors.red(`[validatorClRewardPayout] ALERT signer_standby_${code}`)),
+		alert: (code, detail) => logger(Colors.red(signerStandbyAlertLine(code, detail))),
 		probeTimeoutMs: 60_000,
 	}
 	const runtime = createSignerStandbyRuntime(deps, {

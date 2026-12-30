@@ -61,6 +61,7 @@ const PRELOAD_SOURCE = `
 globalThis.__conetWebSocketBan = true
 const http = require('http')
 const mod = require(process.env.CATCHUP_TEST_TLS_MODULE)
+const realSendOriginal = mod.sendAuthenticatedClPayment
 const exchange = (method, key, body, authHeaders, signal) => new Promise((resolve, reject) => {
   const req = http.request(process.env.CATCHUP_TEST_TLS_URL + '/' + method.toLowerCase(), { method }, (res) => {
     let data = ''
@@ -86,6 +87,12 @@ if (process.env.CATCHUP_TEST_BUSY_ON_GET_MS) {
     if (method === 'GET') { const end = Date.now() + busyMs; while (Date.now() < end) { /* busy computation */ } }
     return real(method, key, b, h, s)
   }, config, body, beforePost, signal)
+}
+if (process.env.CATCHUP_TEST_TLS_FAULT_AFTER_MS) {
+  // One production payment call from inside the thread, against a closed port: the real exchange observes the connect fault.
+  setTimeout(() => {
+    realSendOriginal({ port: Number(process.env.CATCHUP_TEST_TLS_FAULT_PORT), serverName: "signer.test", serverCertSha256: "ab".repeat(32), ca: process.env.CONET_VALIDATOR_CL_PAYMENT_TLS_CA, cert: process.env.CONET_VALIDATOR_CL_PAYMENT_TLS_CERT, key: process.env.CONET_VALIDATOR_CL_PAYMENT_TLS_KEY, requestKey: process.env.CONET_VALIDATOR_CL_PAYMENT_REQUEST_KEY }, Buffer.from("{}")).then(() => undefined, () => undefined)
+  }, Number(process.env.CATCHUP_TEST_TLS_FAULT_AFTER_MS))
 }
 if (process.env.CATCHUP_TEST_EXIT_AFTER_MS) setTimeout(() => process.exit(1), Number(process.env.CATCHUP_TEST_EXIT_AFTER_MS))
 if (process.env.CATCHUP_TEST_BEACON_MAP) {
@@ -873,5 +880,29 @@ test('two lanes keep two blocks in flight each (peak exactly 4); the catch-up se
 		await made.line.stop()
 		await closeRig(rig)
 		rmSync(dir, { recursive: true, force: true })
+	}
+})
+
+// ---------- item 5 (PM-01): a CL payment TLS fault raised inside the catch-up thread reaches the main logger once, as the fixed line ----------
+
+test('a CL payment TLS fault raised inside the catch-up thread reaches the main logger once, as the fixed sanitized line', async () => {
+	const rig = await startRig({ CATCHUP_TEST_TLS_FAULT_AFTER_MS: '300', CATCHUP_TEST_TLS_FAULT_PORT: '1' })
+	const { execFileSync } = require('node:child_process') as typeof import('node:child_process')
+	const certPath = path.join(rig.dir, 'cert.pem')
+	execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', path.join(rig.dir, 'tls-key.pem'), '-out', certPath, '-days', '1', '-subj', '/CN=signer.test'], { stdio: 'ignore' })
+	writeFileSync(path.join(rig.dir, 'ca.pem'), readFileSync(certPath))
+	const state = newState()
+	const { line, logs } = lineFor(state)
+	try {
+		line.start()
+		const deadline = Date.now() + 8_000
+		while (Date.now() < deadline && !logs.some((l) => l.includes('CL payment TLS fault'))) await new Promise((resolve) => setTimeout(resolve, 50))
+		await new Promise((resolve) => setTimeout(resolve, 300))
+		const faults = logs.filter((l) => l.includes('CL payment TLS fault'))
+		assert.equal(faults.length, 1, `thread log: ${logs.join(' | ')}`)
+		assert.match(faults[0] ?? '', /^\[validatorClRewardPayout\] CL payment TLS fault method=(GET|POST) phase=connect code=ECONNREFUSED$/)
+	} finally {
+		await line.stop()
+		await closeRig(rig)
 	}
 })

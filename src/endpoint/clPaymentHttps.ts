@@ -31,9 +31,38 @@ function readPrivateKey(file: string): Buffer {
 	} finally { closeSync(descriptor) }
 }
 
+/** Observe-only classification of a TLS exchange failure. Messages are unchanged; the sink receives only these fixed fields. */
+export type ClTlsPhase = 'connect' | 'tls' | 'request' | 'response'
+export type ClTlsFault = { method: 'GET' | 'POST'; phase: ClTlsPhase; code: string }
+export type ClTlsSink = (fault: ClTlsFault) => void
+const TLS_CODES: ReadonlySet<string> = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE',
+	'ERR_TLS_CERT_ALTNAME_INVALID', 'ERR_TLS_HANDSHAKE_TIMEOUT', 'ERR_SSL_WRONG_VERSION_NUMBER', 'CERT_HAS_EXPIRED',
+	'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'])
+const CONNECT_CODES: ReadonlySet<string> = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE'])
+let clTlsSink: ClTlsSink | undefined
+/** Installs the optional observer. Its exceptions are swallowed: observation never changes the exchange. */
+export function setClPaymentTlsSink(sink: ClTlsSink | undefined): void { clTlsSink = sink }
+function observeTls(fault: ClTlsFault): void { try { clTlsSink?.(fault) } catch { /* observation only */ } }
+function tlsErrorCode(error: unknown): string {
+	const code = (error as { code?: unknown } | null)?.code
+	return typeof code === 'string' && TLS_CODES.has(code) ? code : 'other'
+}
+const LOG_TOKEN = /^[A-Za-z0-9_./:-]{1,32}$/
+function logToken(value: string | undefined, fallback: string): string {
+	return typeof value === 'string' && LOG_TOKEN.test(value) ? value : fallback
+}
+/** The log line of one TLS exchange failure: method, phase and fixed code. Any other text, such as a host or an address, is written as `other`. */
+export function clTlsFaultLine(fault: ClTlsFault): string {
+	return `[validatorClRewardPayout] CL payment TLS fault method=${logToken(fault.method, 'other')} phase=${logToken(fault.phase, 'other')} code=${logToken(fault.code, 'other')}`
+}
+
 function exchange(config: ClPaymentHttps, method: 'GET'|'POST', key: Buffer, body?: Buffer,
 	authHeaders?: Record<string,string>, signal?: AbortSignal): Promise<string> {
 	return new Promise((resolve,reject) => {
+		const fail = (phase: ClTlsPhase, code: string, message: string) => {
+			observeTls({ method, phase, code })
+			reject(Object.assign(new Error(message), { clTls: { method, phase, code } }))
+		}
 		const req = request({
 			host: '127.0.0.1', family: 4, port: config.port, path: PAYMENT_PATH, method, agent: false,
 			signal,
@@ -51,22 +80,31 @@ function exchange(config: ClPaymentHttps, method: 'GET'|'POST', key: Buffer, bod
 			},
 			headers: body ? { 'content-type': 'application/json', 'content-length': String(body.length), ...authHeaders } : undefined,
 		}, (res) => {
-			if (res.statusCode !== 200) { res.destroy(); reject(new Error('CL payment TLS response unavailable')); return }
+			if (res.statusCode !== 200) { res.destroy(); fail('response', 'status', 'CL payment TLS response unavailable'); return }
 			const chunks: Buffer[] = []
 			let length = 0
 			res.on('data', (part: Buffer) => {
 				length += part.length
-				if (length > MAX_REPLY) { res.destroy(); reject(new Error('CL payment TLS response exceeds limit')); return }
+				if (length > MAX_REPLY) { res.destroy(); fail('response', 'limit', 'CL payment TLS response exceeds limit'); return }
 				chunks.push(part)
 			})
-			res.on('aborted', () => reject(new Error('CL payment TLS response interrupted')))
-			res.on('error', reject)
+			res.on('aborted', () => fail('response', 'interrupted', 'CL payment TLS response interrupted'))
+			res.on('error', (error) => { observeTls({ method, phase: 'response', code: tlsErrorCode(error) }); reject(error) })
 			res.on('end', () => res.complete ? resolve(Buffer.concat(chunks).toString('utf8')) :
-				reject(new Error('CL payment TLS response interrupted')))
+				fail('response', 'incomplete', 'CL payment TLS response interrupted'))
 		})
 		const deadline = setTimeout(() => req.destroy(new Error('CL payment TLS request timed out')), 5000)
 		req.once('close', () => clearTimeout(deadline))
-		req.once('error', () => reject(new Error('CL payment TLS request unavailable')))
+		req.once('error', (error) => {
+			const message = (error as Error).message
+			if (message === 'CL payment TLS request timed out') fail('request', 'timeout', 'CL payment TLS request unavailable')
+			else if (message === 'CL payment server SAN or certificate pin mismatch') fail('tls', 'identity', 'CL payment TLS request unavailable')
+			else {
+				const code = tlsErrorCode(error)
+				const phase: ClTlsPhase = CONNECT_CODES.has(code) ? 'connect' : code.startsWith('ERR_') || code.startsWith('CERT') || code.includes('CERT') || code.startsWith('DEPTH') || code.startsWith('SELF') || code.startsWith('UNABLE') ? 'tls' : 'request'
+				fail(phase, code, 'CL payment TLS request unavailable')
+			}
+		})
 		req.end(body)
 	})
 }
