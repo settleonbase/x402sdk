@@ -22,7 +22,7 @@ export type ProbeResult = Extract<StandbyEvent, { type: 'probeResult' }>['result
 export type ReadStep = ProbeResult | 'continue'
 export type AlertCode = Extract<StandbyAction, { type: 'alert' }>['code']
 // Driver-only alert: a probe read that waited three times in a row for the same fault. It changes no standby state.
-export type DriverAlertCode = AlertCode | 'probe_wait_repeated'
+export type DriverAlertCode = AlertCode | 'probe_wait_repeated' | 'probe_failed'
 export type AlertDetail = { mode: Fault['mode']; lane: Lane; reasonClass: string; keyHash: string }
 const WAIT_REPEAT_ALERT_AT = 3
 
@@ -217,7 +217,16 @@ export function createSignerStandbyDriver(deps: DriverDeps): SignerStandbyDriver
 			// The result is the probe's one answer. Its note applies only while this ticket is still the active one.
 			await reduceWith(() => ({ type: 'probeResult', epoch, attemptId, fault, result: result as ProbeResult }), { ticket, fault, note, result })
 		}
+		// Warning only: one fixed-field alert per ticket. It never changes the standby state.
+		const warnFailure = (reasonClass: 'probe_timeout' | 'probe_exception'): void => {
+			try {
+				deps.alert('probe_failed', { mode: fault.mode, lane: fault.target.lane, reasonClass, keyHash: keyHash(fault.target.key) })
+			} catch {
+				// Delivery may fail; the standby is unchanged.
+			}
+		}
 		const timer = setTimeout(() => {
+			if (!settled) warnFailure('probe_timeout')
 			controller.abort()
 			settle('wait', 'reset').catch(() => undefined)
 		}, deps.probeTimeoutMs)
@@ -264,6 +273,7 @@ export function createSignerStandbyDriver(deps: DriverDeps): SignerStandbyDriver
 			// Step 5: exactly one result. A non-wait POST answer clears the run; a POST wait is not a read wait and counts nothing.
 			await settle(result, result === 'wait' ? 'hold' : 'reset')
 		} catch {
+			if (!settled) warnFailure('probe_exception')
 			await settle('wait', 'reset').catch(() => undefined)
 		} finally {
 			clearTimeout(timer)

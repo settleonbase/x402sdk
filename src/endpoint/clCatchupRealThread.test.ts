@@ -10,7 +10,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -24,6 +24,16 @@ import { createLightStateStore, type ClLightState, type LightStateStore } from '
 import { HttpBeaconPubkeySource } from './guardianChainVerify'
 import { defaultProjectPubkeysFile, loadProjectPubkeys, GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT } from './clProjectPubkeys'
 import { getEventListeners } from 'node:events'
+
+/** The pubkey file of the source tree. A compiled tree has no deployments folder beside it, so CL_SRC_DIR names the source root (as LAB_SRC_DIR does in other suites). */
+function projectPubkeysFile(): string {
+	const fromTree = defaultProjectPubkeysFile()
+	if (existsSync(fromTree)) return fromTree
+	return path.join(process.env.CL_SRC_DIR || path.join(__dirname, '..', '..', '..'), 'deployments', 'conet-lab-mining-pool-pubkeys.json')
+}
+
+// The catch-up worker reads the same list through its own default path: the documented override makes the worker, and any thread it starts, read this file.
+if (!process.env.CONET_CL_PROJECT_PUBKEYS_FILE) process.env.CONET_CL_PROJECT_PUBKEYS_FILE = projectPubkeysFile()
 import { isMainThread } from 'node:worker_threads'
 import { clJobIdentity, CL_JOB_VERSION, encodeGuardedSettlement, VDR_CHAIN_ID, type ClJobPayment } from './vdrPayoutSigner'
 import type { BlockBatch } from './clBlockBatches'
@@ -341,13 +351,14 @@ function withdrawBatch(key: string, blockNumber = 101): BlockBatch {
  * The main side of the line: the judgments of the reporter's send host, with the real offer book. The leave answer is set by the test:
  * a function that returns the answer for the call, so a test can make the answer late, refused, or never given.
  */
-function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer: () => boolean; facts: unknown[]; done: OfferDone[] }) {
+function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer: () => boolean; facts: unknown[]; done: OfferDone[]; settled: { target: LineTarget; result: string }[] }) {
 	const book = createOfferBook<unknown>(64)
 	const host: LineSendHost = {
 		paused: () => state.paused,
 		standby: () => state.paused === 'signer_fault_standby',
 		permitSettlement: async (payment) => {
 			book.remember(payment.idempotencyKey, payment)
+			return 'send'
 		},
 		permitWithdraw: async (key, rows) => {
 			const record: WithdrawIntentRecord = { key, rows: [...rows], status: 'OPEN', unknownRun: 0, reverts: 0, revertHash: null }
@@ -355,6 +366,7 @@ function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer
 			return record
 		},
 		leave: (target: LineTarget) => !state.stopping && state.paused === null && state.leaveAnswer(),
+		settled: async (target, result) => { state.settled.push({ target, result }) },
 		fact: async (events) => { state.facts.push(events) },
 		readiness: async () => undefined,
 		offerDone: async (done) => {
@@ -383,7 +395,7 @@ function lineFor(state: Parameters<typeof mainHost>[0], execArgv: string[] = [])
 }
 
 function newState(): Parameters<typeof mainHost>[0] {
-	return { paused: null, stopping: false, leaveAnswer: () => true, facts: [], done: [] }
+	return { paused: null, stopping: false, leaveAnswer: () => true, facts: [], done: [], settled: [] }
 }
 
 /** A pending send ends either with its outcome or, when the thread stops or ends, with a rejection. Both mean not accepted here. */
@@ -695,7 +707,7 @@ test('stopping the block lines and the catch-up thread together, with a block re
 // ---------- the batches are built on the thread from a chain block; they match the main-thread plan; each is sent once ----------
 
 test('the thread builds the batches from a block as the main thread does, and each batch is sent once with its own data', async () => {
-	const projectKeys = loadProjectPubkeys(defaultProjectPubkeysFile(), GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
+	const projectKeys = loadProjectPubkeys(projectPubkeysFile(), GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
 	const beacon: Record<string, string> = { '1': BOUND_KEY, '2': projectKeys[0], '3': OUTSIDE_KEY }
 	const rig = await startRig({ CATCHUP_TEST_BEACON_MAP: JSON.stringify(beacon) })
 	const restoreBeacon = patchBeaconInProcess(beacon)
@@ -778,7 +790,8 @@ test('a catch-up call leaves no abort listener on the caller signal, after compl
 // ---------- wiring guard on the reporter ----------
 
 test('the reporter wires the catch-up port to the catch-up thread send, not to the main-thread sender', () => {
-	const source = readFileSync(path.join(__dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
+	const reporterSource = existsSync(path.join(__dirname, 'validatorClRewardPayoutReporter.ts')) ? path.join(__dirname, 'validatorClRewardPayoutReporter.ts') : path.join(__dirname, '..', '..', '..', 'src', 'endpoint', 'validatorClRewardPayoutReporter.ts')
+	const source = readFileSync(reporterSource, 'utf8')
 	const start = source.indexOf('function startClBlockLines(')
 	assert.ok(start >= 0, 'startClBlockLines is present')
 	const end = source.indexOf('\n}\n', start)

@@ -20,7 +20,8 @@ import { planBlockBatches, type BlockBatch, type BlockRow, type RowJudgement } f
 import { readVdrSignerConfig } from './vdrPayoutSigner'
 import { CL_WITHDRAW_CHAIN_ID } from './clWithdrawBatch'
 import type { ClPayLane } from './clPayClassify'
-import { sendClJobPayment, type ClJobPayment } from './vdrPayoutSigner'
+import { ClSettleHold, sendClJobPayment, settleReplyResult, type ClJobPayment } from './vdrPayoutSigner'
+import type { ClPostContext } from './clPaymentHttps'
 import { offerClWithdraw, readClWithdrawProof } from './clWithdrawSigner'
 import { offerReplyEvent, settlementReplyOf } from './clSignerReplyMap'
 import { withdrawProofEvents, proofToStatus } from './clWithdrawProofStatus'
@@ -582,12 +583,14 @@ export type LineSendHost = {
 	paused: () => string | null
 	/** True while the signer fault standby is in force. */
 	standby: () => boolean
-	/** Asked before a settlement offer, asynchronously. Throws when the main thread refuses. The main thread registers the payment here. */
-	permitSettlement: (payment: ClJobPayment) => Promise<void>
+	/** Asked before a settlement offer, asynchronously. Throws when the main thread refuses. 'accepted' means the gate proved the acceptance: nothing is posted. */
+	permitSettlement: (payment: ClJobPayment) => Promise<'send' | 'accepted'>
 	/** Asked before a withdraw offer. Returns the record to offer, registered by the main thread. Throws when refused. */
 	permitWithdraw: (key: string, rows: readonly WithdrawBatchRow[]) => Promise<WithdrawIntentRecord>
-	/** Asked at the moment the request is about to leave, synchronously. False means the POST must not happen. */
-	leave: (target: LineTarget) => boolean
+	/** Asked at the moment the request is about to leave, synchronously. ctx carries the attempt (nonce, generation, digest, signing time) for a settlement. False means the POST must not happen. */
+	leave: (target: LineTarget, ctx?: ClPostContext) => boolean
+	/** Records the result of a settlement attempt that left: accepted, an explicit refusal, or unknown. Called once per attempt that left. */
+	settled: (target: LineTarget, result: 'accepted' | 'refused' | 'unknown') => Promise<void>
 	/** Reports signer events to the main thread's standby driver and resolves once they are processed. */
 	fact: (events: ReadonlyArray<SignerEvent | null | undefined>) => Promise<void>
 	/** Reports one readiness read for a lane (the main thread reports its events and notes gas standby). */
@@ -603,6 +606,18 @@ export function leaveRefused(): never {
 	throw new SignerStandbyRefused()
 }
 
+/**
+ * Records the result of one send. A failure to record it never replaces the send's own outcome: the host reports the failure with a fixed code,
+ * the attempt stays unresolved, and the caller goes on with its original error or its acceptance.
+ */
+async function settledWithoutMasking(host: LineSendHost, target: LineTarget, result: 'accepted' | 'refused' | 'unknown'): Promise<void> {
+	try {
+		await host.settled(target, result)
+	} catch {
+		// The host has already reported the fixed code; the raw error is not kept or logged here.
+	}
+}
+
 /** The send ports of one line, with the same order of checks as the reporter's sender before the catch-up thread was added. */
 export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sleep'], log: BlockSendDeps['log']): BlockSendDeps {
 	return {
@@ -611,17 +626,27 @@ export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sle
 			const config = readVdrSignerConfig()
 			if (!config) throw new Error('CL_LINES_SIGNER_NOT_CONFIGURED')
 			const target: LineTarget = { lane: 'settlement', key: payment.idempotencyKey }
-			await host.permitSettlement(payment)
+			if ((await host.permitSettlement(payment)) === 'accepted') {
+				// Proved by the gate: nothing is posted, the block moves on, and no signer reply is reported (standby is not released here).
+				await host.offerDone({ lane: 'settlement', key: target.key, accepted: true })
+				return
+			}
 			try {
-				await sendClJobPayment(config, payment, host.standby, () => {
-					if (!host.leave(target)) leaveRefused()
-				}, signal)
+				await sendClJobPayment(config, payment, host.standby, (ctx) => {
+					if (!host.leave(target, ctx)) leaveRefused()
+				}, signal, async () => {
+					// The first offer was refused with -32002 before acceptance: recorded as refused, then the next attempt is authorized.
+					await settledWithoutMasking(host, target, 'refused')
+					if ((await host.permitSettlement(payment)) === 'accepted') throw new ClSettleHold(['already_accepted'], false)
+				})
 			} catch (error) {
-				// A standby refusal is no signer answer: nothing is reported, and the sender takes it as not accepted.
-				if (error instanceof SignerStandbyRefused) throw error
+				// A standby refusal or a hold is no signer answer: nothing is reported, and the sender takes it as not accepted.
+				if (error instanceof SignerStandbyRefused || error instanceof ClSettleHold) throw error
+				await settledWithoutMasking(host, target, settleReplyResult(error))
 				await host.fact([offerReplyEvent(target, settlementReplyOf(error))])
 				throw error
 			}
+			await settledWithoutMasking(host, target, 'accepted')
 			await host.offerDone({ lane: 'settlement', key: target.key, accepted: true })
 			await host.fact([offerReplyEvent(target, { category: 'accepted', code: null, reason: undefined })])
 		},

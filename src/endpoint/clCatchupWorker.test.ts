@@ -3,14 +3,14 @@
  * module, and a real worker started with the vendor WebSocket ban preloaded. No network, chain or file access.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { answerLeaveCell, awaitLeaveCell, createCatchupLine, type CatchupWorkerData } from './clCatchupWorker.js'
 import type { LineSendHost } from './clBlockPorts.js'
 
-const SOURCE = readFileSync(path.join(__dirname, 'clCatchupWorker.ts'), 'utf8')
+const SOURCE = readFileSync(existsSync(path.join(__dirname, 'clCatchupWorker.ts')) ? path.join(__dirname, 'clCatchupWorker.ts') : path.join(__dirname, '..', '..', '..', 'src', 'endpoint', 'clCatchupWorker.ts'), 'utf8')
 
 function freshCell(value = 0): Int32Array {
 	const cell = new Int32Array(new SharedArrayBuffer(4))
@@ -96,6 +96,7 @@ function stubHost(): LineSendHost {
 		permitSettlement: async () => unused(),
 		permitWithdraw: async () => unused(),
 		leave: () => false,
+		settled: async () => undefined,
 		fact: async () => undefined,
 		readiness: async () => undefined,
 		offerDone: async () => undefined,
