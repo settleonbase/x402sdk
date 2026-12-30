@@ -629,6 +629,70 @@ export function callClJobRpc<T>(socketPath: string, method: string, params: obje
 	})
 }
 
+/** The signer's answer to signer_sealClAttempt. The instance and the max nonce rowid are the ledger identity the seal was taken against. */
+export type ClAttemptSealAnswer = { outcome: 'accepted' | 'sealed' | 'unknown'; instanceId: string; maxNonceRowid: number | null }
+/** The signer identity seen at startup (or the last correlated seal). A seal from another instance, or a lower rowid, means wait. */
+export type ClSealBaseline = { instanceId: string; maxNonceRowid: number | null }
+
+const SEAL_REPLY_FIELDS = 'instanceId,maxNonceRowid,outcome'
+const SEAL_INSTANCE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+/** Strict parse of one correlated seal reply. Any other shape throws, and the caller waits. */
+export function parseClAttemptSeal(raw: string, id: string): ClAttemptSealAnswer {
+	const reply: unknown = JSON.parse(raw)
+	if (!isPlainRecord(reply) || reply.jsonrpc !== '2.0' || reply.id !== id || Object.hasOwn(reply, 'error') || !isPlainRecord(reply.result)) {
+		throw new Error('seal reply is not a correlated result')
+	}
+	const result = reply.result
+	if (Object.keys(result).sort().join(',') !== SEAL_REPLY_FIELDS) throw new Error('seal reply fields are not the signer seal')
+	if (result.outcome !== 'accepted' && result.outcome !== 'sealed' && result.outcome !== 'unknown') throw new Error('seal outcome is unknown')
+	if (typeof result.instanceId !== 'string' || !SEAL_INSTANCE_ID.test(result.instanceId)) throw new Error('seal instance is malformed')
+	const rowid = result.maxNonceRowid
+	if (rowid !== null && (typeof rowid !== 'number' || !Number.isSafeInteger(rowid) || rowid < 0)) throw new Error('seal rowid is malformed')
+	return { outcome: result.outcome, instanceId: result.instanceId, maxNonceRowid: rowid }
+}
+
+/** The seal call over the trusted Unix channel. A rejection (timeout, refusal, malformed reply) means unknown: the caller keeps waiting. */
+export function sealClAttempt(socketPath: string, params: { paymentKey: string; requestFingerprint: string; generation: string; eventKeys: string[]; attempts: { nonce: string; signedAt: number; generation: string }[] }): Promise<ClAttemptSealAnswer> {
+	return callClJobRpc(socketPath, 'signer_sealClAttempt', params, parseClAttemptSeal, 2_000)
+}
+
+/** True when a seal answer agrees with the baseline: same instance, and the rowid has not gone backwards. */
+export function sealAnswerAgrees(baseline: ClSealBaseline, answer: ClAttemptSealAnswer): boolean {
+	if (answer.instanceId !== baseline.instanceId) return false
+	if (baseline.maxNonceRowid === null) return true
+	return answer.maxNonceRowid !== null && answer.maxNonceRowid >= baseline.maxNonceRowid
+}
+
+/**
+ * The six proofs before a settlement key may be sent again. Each field is one proof; any failing one adds a fixed reason code and the key waits.
+ * An empty list means every proof holds. The reasons carry no key, address, nonce or raw error.
+ */
+export type ClSealWaitInput = {
+	/** The intent record is present, complete and verified. */
+	intentVerified: boolean
+	/** Every recorded attempt carries its nonce, generation and digest. */
+	attemptsComplete: boolean
+	/** The key was not sent before the seal switch was on. */
+	sentBeforeSwitch: boolean
+	/** No unsealed attempt is left over from a prior process. */
+	priorProcessUnsealed: boolean
+	/** A signer instance baseline was read at startup; null means none. */
+	baseline: ClSealBaseline | null
+	/** No event key of this key is still unresolved under another payment key. */
+	eventKeyUnresolvedElsewhere: boolean
+}
+export function clSealWaitReasons(input: ClSealWaitInput): string[] {
+	const reasons: string[] = []
+	if (!input.intentVerified) reasons.push('intent_unverified')
+	if (!input.attemptsComplete) reasons.push('attempt_incomplete')
+	if (input.sentBeforeSwitch) reasons.push('sent_before_switch')
+	if (input.priorProcessUnsealed) reasons.push('prior_unsealed')
+	if (input.baseline === null) reasons.push('no_signer_baseline')
+	if (input.eventKeyUnresolvedElsewhere) reasons.push('cross_key_unresolved')
+	return reasons
+}
+
 export async function sendClJobPayment(config: VdrSignerConfig, payment: ClJobPayment, standby: () => boolean, onLeave?: () => void, signal?: AbortSignal): Promise<void> {
 	const guarded = config.guardedPayment
 	if (!guarded || !isGuardedSettlement(payment.data)) throw new Error('authenticated guarded CL payment is unavailable')

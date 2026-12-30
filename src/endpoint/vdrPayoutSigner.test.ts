@@ -6,6 +6,10 @@ import {
 	buildVdrSignerTx,
 	classifySignerError,
 	classifyStatusRequestError,
+	clSealWaitReasons,
+	type ClSealWaitInput,
+	parseClAttemptSeal,
+	sealAnswerAgrees,
 	readVdrSignerConfig,
 	sendClJobPayment,
 	SETTLE_SELECTOR,
@@ -82,4 +86,59 @@ test('v3 batch shape: zero entries, 30 entries and unequal arrays are refused; 1
 	assert.doesNotThrow(() => assertSettleBatchShape([1n], [1n], [HASH]))
 	const twentyNine = thirty.slice(0, 29)
 	assert.doesNotThrow(() => assertSettleBatchShape(twentyNine, twentyNine, twentyNine.map(() => HASH)))
+})
+
+// Attempt seal, CL side. Counter-proofs for the six proofs and the seal reply. Not compiled or run in this seat.
+const SEAL_INSTANCE = '123e4567-e89b-42d3-a456-426614174000'
+function sealReply(id: string, result: Record<string, unknown>): string {
+	return JSON.stringify({ jsonrpc: '2.0', id, result })
+}
+const HOLDING: ClSealWaitInput = {
+	intentVerified: true,
+	attemptsComplete: true,
+	sentBeforeSwitch: false,
+	priorProcessUnsealed: false,
+	baseline: { instanceId: SEAL_INSTANCE, maxNonceRowid: 7 },
+	eventKeyUnresolvedElsewhere: false,
+}
+
+test('the six proofs all holding leave no wait reason', () => {
+	assert.deepEqual(clSealWaitReasons(HOLDING), [])
+})
+
+test('each of the six proofs, removed alone, makes the key wait with its own reason', () => {
+	const cases: [Partial<ClSealWaitInput>, string][] = [
+		[{ intentVerified: false }, 'intent_unverified'],
+		[{ attemptsComplete: false }, 'attempt_incomplete'],
+		[{ sentBeforeSwitch: true }, 'sent_before_switch'],
+		[{ priorProcessUnsealed: true }, 'prior_unsealed'],
+		[{ baseline: null }, 'no_signer_baseline'],
+		[{ eventKeyUnresolvedElsewhere: true }, 'cross_key_unresolved'],
+	]
+	for (const [change, reason] of cases) {
+		assert.deepEqual(clSealWaitReasons({ ...HOLDING, ...change }), [reason], `removing ${reason} must wait with only that reason`)
+	}
+})
+
+test('a seal reply is accepted only as a correlated result with exact fields', () => {
+	const id = 'seal-1'
+	assert.deepEqual(parseClAttemptSeal(sealReply(id, { outcome: 'sealed', instanceId: SEAL_INSTANCE, maxNonceRowid: 8 }), id),
+		{ outcome: 'sealed', instanceId: SEAL_INSTANCE, maxNonceRowid: 8 })
+	assert.throws(() => parseClAttemptSeal(sealReply('other', { outcome: 'sealed', instanceId: SEAL_INSTANCE, maxNonceRowid: 8 }), id), /correlated/)
+	assert.throws(() => parseClAttemptSeal(sealReply(id, { outcome: 'sealed', instanceId: SEAL_INSTANCE, maxNonceRowid: 8, extra: 1 }), id), /fields/)
+	assert.throws(() => parseClAttemptSeal(sealReply(id, { outcome: 'maybe', instanceId: SEAL_INSTANCE, maxNonceRowid: 8 }), id), /outcome/)
+	assert.throws(() => parseClAttemptSeal(sealReply(id, { outcome: 'sealed', instanceId: 'not-a-uuid', maxNonceRowid: 8 }), id), /instance/)
+	assert.throws(() => parseClAttemptSeal(sealReply(id, { outcome: 'sealed', instanceId: SEAL_INSTANCE, maxNonceRowid: -1 }), id), /rowid/)
+	assert.throws(() => parseClAttemptSeal(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32011 } }), id), /correlated/)
+})
+
+test('a seal from another instance, or a rowid that went backwards, does not agree with the baseline', () => {
+	const baseline = { instanceId: SEAL_INSTANCE, maxNonceRowid: 7 }
+	assert.equal(sealAnswerAgrees(baseline, { outcome: 'sealed', instanceId: SEAL_INSTANCE, maxNonceRowid: 8 }), true)
+	assert.equal(sealAnswerAgrees(baseline, { outcome: 'sealed', instanceId: '00000000-0000-4000-8000-000000000000', maxNonceRowid: 8 }), false,
+		'an instance change means wait')
+	assert.equal(sealAnswerAgrees(baseline, { outcome: 'sealed', instanceId: SEAL_INSTANCE, maxNonceRowid: 6 }), false,
+		'a rowid regression means wait')
+	assert.equal(sealAnswerAgrees({ instanceId: SEAL_INSTANCE, maxNonceRowid: null }, { outcome: 'sealed', instanceId: SEAL_INSTANCE, maxNonceRowid: 1 }), true)
+	assert.equal(sealAnswerAgrees(baseline, { outcome: 'sealed', instanceId: SEAL_INSTANCE, maxNonceRowid: null }), false)
 })
