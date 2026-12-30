@@ -298,7 +298,7 @@ export type TxRecord = {
 	cancel?: CancelRecord
 	/** A definite refusal of the first payment broadcast; never replay that original raw on a later tick. */
 	firstBroadcastRejected?: boolean
-	/** First accepted broadcast (ISO time), written once. Absent until the provider accepted the first raw; the observation clock still starts at createdAt. */
+	/** First accepted broadcast (ISO time), written once. Absent until the provider accepted the first raw; the observation clock starts at the later of createdAt and this time. */
 	firstAcceptedAt?: string
 	/** Fixed code of an unverified first broadcast. The row stays delivering and is never sent again automatically. */
 	clDeliveryCode?: string
@@ -2080,7 +2080,8 @@ export class TxManager {
 							resends: 0,
 							createdAt: now,
 							updatedAt: now,
-							lastSentAt: Date.now(),
+							// A CL delivery row is written signed with lastSentAt 0: it has not been handed to the provider. Other records keep the send-time stamp.
+							lastSentAt: isClDeliveryRecord({ chainId: req.chainId, to: req.to, data: req.data, clReservation: req.clReservation }) ? 0 : Date.now(),
 							budgetWei: req.dailyBudgetWei !== undefined ? budgetCost.toString() : clBudgetedRoute ? '0' : undefined,
 							budgetDay: clBudgetedRoute ? budgetReservationDay : undefined,
 							feeCapWei: req.maxGasPriceWei?.toString(),
@@ -2232,13 +2233,22 @@ export class TxManager {
 
 	/**
 	 * Replay of a parked signed row, reached only from the trackClCancellation replay branch under its gates. It makes one first broadcast under its
-	 * own effect key and no second broadcast. A STOP failure propagates as on the baseline replay.
+	 * own effect key and no second broadcast. A STOP failure or a held state before the send is a held outcome and the intent clears; a failure
+	 * after the send, or any other error, is rethrown. A rejected outcome is recorded as unproven (delivering, PROVIDER_REJECTED) and is never replayed or cancelled here.
 	 */
 	private async replaySignedCl(ctx: ChainCtx, rec: TxRecord, work: ScopeWork): Promise<void> {
-		const attempt = await work.effect('cl-payment-replay:' + rec.id, () => this.clFirstAttempt(ctx, rec), (result) => result.kind !== 'keep')
+		const attempt = await work.effect('cl-payment-replay:' + rec.id, async (): Promise<ClDeliveryAttempt> => {
+			try { return await this.clFirstAttempt(ctx, rec) }
+			catch (error) {
+				// Still this signed record, same raw and hash: nothing was sent, so the attempt is held and its intent clears normally. Any other failure is rethrown unchanged.
+				const current = this.records.get(rec.id)
+				if (current?.status === 'signed' && current.raw === rec.raw && current.hash === rec.hash) return { kind: 'held', code: '' }
+				throw error
+			}
+		}, (result) => result.kind !== 'keep')
 		if (attempt.kind === 'accepted') { this.recordClAccepted(rec); return }
 		if (attempt.kind === 'held') return
-		if (attempt.kind === 'rejected') { this.recordClRejected(rec, attempt.code); return }
+		// A rejected outcome also lands here: the row stays delivering with its code and is only observed. The nonce stays occupied until a person handles it.
 		if (this.recordClUnproven(rec, attempt.code)) this.audit.write({ event: 'tx.cl_payment.replay_wait', client: rec.client, nonce: rec.nonce, id: rec.id, reason: attempt.code })
 	}
 
@@ -2252,8 +2262,38 @@ export class TxManager {
 		const current = this.records.get(rec.id)
 		// Class 5: only a signed row with the same raw and hash is delivered; a concurrent delivery sends nothing.
 		if (!current || current.status !== 'signed' || current.raw !== rec.raw || current.hash !== rec.hash) return { kind: 'held', code: '' }
-		this.save({ ...current, status: 'delivering', updatedAt: new Date().toISOString() })
+		this.save({ ...current, status: 'delivering', lastSentAt: Date.now(), updatedAt: new Date().toISOString() })
 		return this.clProviderCall(ctx, rec)
+	}
+
+	/**
+	 * Gates of the signed first broadcast, in order. Any unmet or unreadable gate returns false: nothing is broadcast or cancelled and the row stays signed.
+	 * Common gate: the record state, the payment line, the STOP recheck, and the latest and pending account nonces both equal the row's nonce.
+	 * Then the in-memory identity recheck, then the business gate. A settlement (clReservation) needs no unresolved child evidence and a durable
+	 * signed binding; a withdraw batch (no clReservation) needs only the common gate. The guarded settlement check is already at the entry of trackClCancellation.
+	 */
+	private async signedFirstBroadcastGates(ctx: ChainCtx, rec: TxRecord): Promise<boolean> {
+		if (rec.firstAcceptedAt !== undefined || rec.cancel !== undefined || rec.firstBroadcastRejected === true) return false
+		if (this.clLineDenies('broadcast', rec)) return false
+		try { await this.checkClStop(rec) }
+		catch { return false }
+		try {
+			const latest = await ctx.provider.getTransactionCount(rec.from, 'latest')
+			const pending = await ctx.provider.getTransactionCount(rec.from, 'pending')
+			if (latest !== rec.nonce || pending !== rec.nonce) return false
+		} catch { return false }
+		if (this.records.get(rec.id) !== rec || rec.status !== 'signed') return false
+		if (!rec.clReservation) return true
+		const admission = this.clAdmission
+		if (!admission) return false
+		try {
+			if (admission.hasUnresolvedChildEvidence(rec.clReservation, rec.hash)) return false
+			admission.recordSigned(rec.clReservation, rec.from, rec.nonce, rec.hash)
+		} catch (error) {
+			this.audit.write({ event: 'tx.cl_payment.replay_wait', client: rec.client, nonce: rec.nonce, id: rec.id, reason: errorMessage(error) })
+			return false
+		}
+		return true
 	}
 
 	/** The second broadcast of the same raw, reached only without a scope work after a keep outcome. Same gates, in the same order, as the first. */
@@ -3297,7 +3337,10 @@ export class TxManager {
 			return
 		}
 
-		const age = Date.now() - Date.parse(rec.createdAt)
+		// Observation basis: the later of createdAt and firstAcceptedAt, so a time never moves earlier and no cancel comes sooner than before.
+		// An unparseable time (NaN) returns here: no replay and no cancellation.
+		const basis = rec.firstAcceptedAt === undefined ? Date.parse(rec.createdAt) : Math.max(Date.parse(rec.createdAt), Date.parse(rec.firstAcceptedAt))
+		const age = Date.now() - basis
 		if (!Number.isFinite(age)) return
 		const originalReceipt = await this.ownReceipt(ctx, rec)
 		if (originalReceipt === 'error' || originalReceipt === 'settles') return
@@ -3312,18 +3355,18 @@ export class TxManager {
 			return
 		}
 		if (await this.markStuckIfNonceTaken(ctx, rec)) return
+		// Signed first broadcast: a CL delivery row still signed has never been handed to the provider. lastSentAt and resendAfterMs are not read
+		// here, and the observation age above does not gate it (an unparseable time has already returned). Every unmet gate returns without a broadcast or a cancellation; the row stays signed.
+		if (rec.status === 'signed' && isClDeliveryRecord(rec)) {
+			if (!await this.signedFirstBroadcastGates(ctx, rec)) return
+			await this.replaySignedCl(ctx, rec, work)
+			return
+		}
 		if (age < 60_000 && rec.firstBroadcastRejected !== true) {
 			// Line gate (protocol 49): a held line does not replay the original raw.
 			if (this.clLineDenies('broadcast', rec)) return
 			if (Date.now() - rec.lastSentAt < ctx.cfg.resendAfterMs) return
 			await this.checkClStop(rec)
-			if (rec.status === 'signed') {
-				if (rec.clReservation) this.clAdmission!.recordSigned(rec.clReservation, rec.from, rec.nonce, rec.hash)
-				const replay = { ...rec, lastSentAt: Date.now(), updatedAt: new Date().toISOString() }
-				this.save(replay)
-				await this.replaySignedCl(ctx, replay, work)
-				return
-			}
 			// A sent replay re-checks the line after the STOP review and again right before the provider call: a hold that arrives
 			// in between sends nothing and writes no lastSentAt.
 			if (this.clLineDenies('broadcast', rec)) return
