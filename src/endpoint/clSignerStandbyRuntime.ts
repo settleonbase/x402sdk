@@ -1,4 +1,5 @@
 import { createSignerStandbyDriver, signerFaultStandby, type DriverDeps, type SignerStandbyDriver } from './clSignerStandbyDriver.js'
+import type { ClPostContext } from './clPaymentHttps.js'
 
 // Runtime of the signer fault standby. It owns the one-second tick, registers the fault source the scans read, and gates every
 // non-probe signer send. The pure driver (clSignerStandbyDriver.ts) decides; this module only runs the timer and the gate.
@@ -15,8 +16,9 @@ export class SignerStandbyRefused extends Error {
 	}
 }
 
-// The raw signer send, with the same shape as the signer's offer send. beforePost runs once the request is about to leave.
-export type RawSend = (body: Buffer, beforePost: () => void, signal?: AbortSignal) => Promise<string>
+// The raw signer send, with the same shape as the signer's offer send. beforePost runs once the request is about to leave, with the
+// request's nonce, generation and body digest (optional so a caller that ignores them still compiles).
+export type RawSend = (body: Buffer, beforePost: (ctx?: ClPostContext) => void, signal?: AbortSignal) => Promise<string>
 
 export type GatedSignerIo = {
 	// Every non-probe send. In standby it is refused before the raw io is reached, so beforePost never runs and nothing leaves.

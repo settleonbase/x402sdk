@@ -1,4 +1,4 @@
-import { readClPaymentHttps, sendAuthenticatedClPayment, type ClPaymentHttps } from './clPaymentHttps'
+import { readClPaymentHttps, sendAuthenticatedClPayment, type ClPaymentHttps, type ClPostContext } from './clPaymentHttps'
 import { request as httpRequest } from 'node:http'
 import type { IncomingMessage } from 'node:http'
 import { randomUUID } from 'node:crypto'
@@ -388,7 +388,7 @@ export function offerMarkedLeaving(lane: SignerLane, key: string): boolean {
 }
 
 /** Sends one signed offer body and returns the raw answer. `beforePost` is called once the request is about to leave. */
-export type ClOfferSend = (body: Buffer, beforePost: () => void, signal?: AbortSignal) => Promise<string>
+export type ClOfferSend = (body: Buffer, beforePost: (ctx?: ClPostContext) => void, signal?: AbortSignal) => Promise<string>
 export type ClOfferReply = { raw: string; id: string; retried: boolean }
 
 function isGenerationConflict(raw: string, id: string): boolean {
@@ -407,9 +407,9 @@ function isGenerationConflict(raw: string, id: string): boolean {
  * Posts one offer. A generation conflict (-32002) is retried once under a new id: the body is rebuilt with the new id, and the business key is
  * unchanged. A second conflict is returned as it is, and the caller classes it as counted.
  */
-export async function postClOffer(send: ClOfferSend, lane: SignerLane, key: string, body: (id: string) => Buffer, onLeave?: () => void, signal?: AbortSignal): Promise<ClOfferReply> {
-	const beforePost = (): void => {
-		onLeave?.()
+export async function postClOffer(send: ClOfferSend, lane: SignerLane, key: string, body: (id: string) => Buffer, onLeave?: (ctx?: ClPostContext) => void, signal?: AbortSignal): Promise<ClOfferReply> {
+	const beforePost = (ctx?: ClPostContext): void => {
+		onLeave?.(ctx)
 		markOfferLeaving(lane, key)
 	}
 	const firstId = randomUUID()
@@ -637,23 +637,27 @@ export async function sendClJobPayment(config: VdrSignerConfig, payment: ClJobPa
 	await sendClJobPaymentVia(io.send, payment, onLeave, signal)
 }
 
-/** The probe port of the settlement route: exempt from the standby gate, used only by the standby driver's probes. */
-export function settlementProbeSend(config: VdrSignerConfig, standby: () => boolean): ClOfferSend {
+/**
+ * The probe port of the settlement route: exempt from the standby gate, used only by the standby driver's probes.
+ * attemptSeal (off by default) passes the probe's abort signal through to the POST, so a cancelled probe is not sent. Off, the call is the baseline call.
+ */
+export function settlementProbeSend(config: VdrSignerConfig, standby: () => boolean, attemptSeal = false): ClOfferSend {
 	const guarded = config.guardedPayment
 	if (!guarded) throw new Error('authenticated guarded CL payment is unavailable')
-	return gatedSignerIo((body, beforePost) => sendAuthenticatedClPayment(guarded, body, beforePost), standby).probe
+	return gatedSignerIo((body, beforePost, signal) => sendAuthenticatedClPayment(guarded, body, beforePost, attemptSeal ? signal : undefined), standby).probe
 }
 
 /**
  * One probe POST of a settlement offer, classed by the shared table. Nothing is thrown: the answer, or a transport failure, is the result.
  * A probe never reports to the lanes; the standby driver takes the class as its probe result.
  */
-export async function postClJobProbe(send: ClOfferSend, payment: ClJobPayment): Promise<OfferReply> {
+export async function postClJobProbe(send: ClOfferSend, payment: ClJobPayment, onLeave?: (ctx?: ClPostContext) => void, signal?: AbortSignal): Promise<OfferReply> {
 	if (!isGuardedSettlement(payment.data)) throw new Error('authenticated guarded CL payment is unavailable')
 	const identity = clJobIdentity(payment)
 	let offer: ClOfferReply
 	try {
-		offer = await postClOffer(send, 'settlement', payment.idempotencyKey, (id) => clJobBody(payment, id))
+		// onLeave is the probe's persistence entry (the seal needs it before the POST leaves). postClOffer re-checks signal before sending.
+		offer = await postClOffer(send, 'settlement', payment.idempotencyKey, (id) => clJobBody(payment, id), onLeave, signal)
 	} catch (error) {
 		return { category: signerFaultCategory(error), code: null, reason: undefined }
 	}

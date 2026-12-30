@@ -1,7 +1,7 @@
 import { constants, openSync, fstatSync, closeSync, readFileSync } from 'node:fs'
 import { request } from 'node:https'
 import { checkServerIdentity } from 'node:tls'
-import { createPrivateKey, createPublicKey, randomBytes, sign, X509Certificate } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, randomBytes, sign, X509Certificate } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 
 const PAYMENT_PATH = '/cl/v1/payment'
@@ -113,10 +113,16 @@ function exchange(config: ClPaymentHttps, method: 'GET'|'POST', key: Buffer, bod
 export type ClPaymentExchange = (method: 'GET'|'POST', key: Buffer, body?: Buffer, authHeaders?: Record<string,string>, signal?: AbortSignal) => Promise<string>
 
 /**
+ * What beforePost receives the moment a POST is about to leave: the request nonce, the generation it was signed under, and the SHA-256 (hex) of
+ * the body. The seal needs all three; the wire bytes do not depend on them.
+ */
+export type ClPostContext = { nonce: string; generation: string; digest: string }
+
+/**
  * One complete signed offer over a given exchange: the generation is read, the request is signed under it, and the request is posted. Every
  * call reads the generation again. The public sendAuthenticatedClPayment passes the real TLS exchange.
  */
-export async function sendAuthenticatedClPaymentVia(exchangeWith: ClPaymentExchange, config: ClPaymentHttps, body: Buffer, beforePost?: () => void, signal?: AbortSignal): Promise<string> {
+export async function sendAuthenticatedClPaymentVia(exchangeWith: ClPaymentExchange, config: ClPaymentHttps, body: Buffer, beforePost?: (ctx: ClPostContext) => void, signal?: AbortSignal): Promise<string> {
 	const tlsKey = readPrivateKey(config.key)
 	try {
 		if (signal?.aborted) throw new Error('CL payment request aborted')
@@ -138,7 +144,7 @@ export async function sendAuthenticatedClPaymentVia(exchangeWith: ClPaymentExcha
 			const prefix = Buffer.from(['conet-cl-request-v1','POST',PAYMENT_PATH,ready.generation,time,nonce,''].join('\n'),'ascii')
 			const signature = sign(null,Buffer.concat([prefix,body]),key).toString('base64url')
 			if (signal?.aborted) throw new Error('CL payment request aborted')
-			beforePost?.()
+			beforePost?.({ nonce, generation: ready.generation, digest: createHash('sha256').update(body).digest('hex') })
 			if (signal?.aborted) throw new Error('CL payment request aborted')
 			return await exchangeWith('POST',tlsKey,body,{
 				'x-conet-cl-generation': ready.generation, 'x-conet-cl-time': time,
@@ -148,6 +154,6 @@ export async function sendAuthenticatedClPaymentVia(exchangeWith: ClPaymentExcha
 	} finally { tlsKey.fill(0) }
 }
 
-export function sendAuthenticatedClPayment(config: ClPaymentHttps, body: Buffer, beforePost?: () => void, signal?: AbortSignal): Promise<string> {
+export function sendAuthenticatedClPayment(config: ClPaymentHttps, body: Buffer, beforePost?: (ctx: ClPostContext) => void, signal?: AbortSignal): Promise<string> {
 	return sendAuthenticatedClPaymentVia((method, key, payload, headers, requestSignal) => exchange(config, method, key, payload, headers, requestSignal), config, body, beforePost, signal)
 }

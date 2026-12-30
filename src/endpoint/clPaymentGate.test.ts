@@ -4,7 +4,7 @@
  * leave must leave it at zero. No network, chain or signer socket is used.
  */
 import assert from 'node:assert/strict'
-import { generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -47,6 +47,31 @@ function scripted(gate: Promise<void>): { exchange: ClPaymentExchange; posts: ()
 function refused(e: unknown): boolean {
 	return e instanceof SignerStandbyRefused
 }
+
+test('beforePost receives the nonce, generation and body digest, and the POST carries the same nonce', async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), 'cl-gate-ctx-'))
+	try {
+		const config = identity(dir)
+		const body = Buffer.from('{"key":"s59-context"}')
+		const postHeaders: Record<string, string>[] = []
+		const exchange: ClPaymentExchange = async (method, _key, _payload, authHeaders) => {
+			if (method === 'GET') return JSON.stringify({ generation: GENERATION })
+			postHeaders.push(authHeaders ?? {})
+			return 'ok'
+		}
+		const seen: { nonce: string; generation: string; digest: string }[] = []
+		await sendAuthenticatedClPaymentVia(exchange, config, body, (ctx) => {
+			seen.push(ctx)
+		})
+		assert.equal(seen.length, 1, 'beforePost runs once per POST')
+		assert.equal(seen[0].generation, GENERATION)
+		assert.match(seen[0].nonce, /^[0-9a-f]{48}$/)
+		assert.equal(seen[0].digest, createHash('sha256').update(body).digest('hex'), 'the digest is the SHA-256 of the posted body')
+		assert.equal(postHeaders[0]['x-conet-cl-nonce'], seen[0].nonce, 'the POST carries the nonce the context names')
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
 
 test('STOP during the GET: no POST leaves, and after release the same key is sent exactly once', async () => {
 	const dir = mkdtempSync(path.join(tmpdir(), 'cl-gate-'))
