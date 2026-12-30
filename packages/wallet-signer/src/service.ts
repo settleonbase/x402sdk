@@ -1599,34 +1599,43 @@ export class SignerService {
 	 * clAttemptSeal on. Answers accepted, sealed or unknown; unknown writes nothing, and the caller keeps waiting. During STOP the scope lock is
 	 * refused, which throws. The intent check runs under that same scope lock, immediately before the ledger transaction.
 	 */
-	async sealClAttempt(client: string, p: { paymentKey: unknown; requestFingerprint: unknown; generation: unknown; eventKeys: unknown; attempts: unknown },
+	async sealClAttempt(client: string, p: { keyArray: unknown; to: unknown; data: unknown; clSourceRows: unknown; generation: unknown; attempts: unknown },
 		trustedUnix: boolean): Promise<ClAttemptSealReply> {
-		if (!trustedUnix || this.config.clSignerPool?.client !== client || !this.clAdmission || this.config.clAttemptSeal !== true) {
+		if (!trustedUnix || this.config.clSignerPool?.client !== client || !this.clAdmission || !this.clPool || this.config.clAttemptSeal !== true) {
 			throw denied('CL attempt seal is unavailable')
 		}
 		this.authorizeClient(client)
 		const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
-		const sealKeys = ['attempts', 'eventKeys', 'generation', 'paymentKey', 'requestFingerprint']
+		// The caller sends the original payment content only. Key, fingerprint and event rows are recomputed here; nothing else is accepted.
+		const sealKeys = ['attempts', 'clSourceRows', 'data', 'generation', 'keyArray', 'to']
 		if (!p || Object.keys(p).sort().join() !== sealKeys.join() ||
-			typeof p.paymentKey !== 'string' || !/^vdr-settle:0x[0-9a-f]{64}$/.test(p.paymentKey) ||
-			typeof p.requestFingerprint !== 'string' || !/^0x[0-9a-f]{64}$/.test(p.requestFingerprint) ||
+			typeof p.keyArray !== 'string' || typeof p.to !== 'string' || typeof p.data !== 'string' || !isGuardedClSettlement(p.data) ||
 			typeof p.generation !== 'string' || !UUID.test(p.generation) ||
-			!Array.isArray(p.eventKeys) || p.eventKeys.length > 64 || p.eventKeys.some((key) => typeof key !== 'string' || !/^[ -~]{1,200}$/.test(key)) ||
-			!Array.isArray(p.attempts) || p.attempts.length === 0 || p.attempts.length > 64 ||
+			!Array.isArray(p.attempts) || p.attempts.length > 64 ||
 			p.attempts.some((a: unknown) => !a || typeof a !== 'object' || Object.keys(a).sort().join() !== 'generation,nonce,signedAt' ||
 				typeof (a as { generation: unknown }).generation !== 'string' || !UUID.test((a as { generation: string }).generation) ||
 				typeof (a as { nonce: unknown }).nonce !== 'string' || !/^[0-9a-f]{48}$/.test((a as { nonce: string }).nonce) ||
 				!Number.isSafeInteger((a as { signedAt: unknown }).signedAt))) {
 			throw new SignerError(ErrorCode.INVALID_PARAMS, 'invalid CL attempt seal request')
 		}
-		const request = {
-			client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint, generation: p.generation,
-			eventKeys: p.eventKeys as string[], attempts: p.attempts as ClSealAttempt[],
-		}
+		if (!this.clPool.matches(client, p.keyArray, CL_CHAIN_ID, p.to)) throw denied('CL intent does not match the configured settlement route', { reason: 'route' })
+		// The same derivation as acceptClPayment: the key is the hash of the calldata, and the fingerprint covers the recomputed sources.
+		const { rows, sources } = clJobSourceRows(p.data, p.clSourceRows)
+		const call: ClJobCall = { array: p.keyArray, to: getAddress(p.to), data: p.data.toLowerCase(), sources }
+		const paymentKey = `vdr-settle:${keccak256(p.data)}`
+		const fingerprint = clJobFingerprint(call)
+		const attempts = p.attempts as ClSealAttempt[]
+		const generation = p.generation as string
 		const clAdmission = this.clAdmission
+		// One synchronous block under the scope lock: the intent read, the signer history read, the generation read and the seal.
+		// A read error on the intent throws here, and the caller treats that as unknown.
 		return this.clStop.withWork(CL_SCOPE, () => {
-			const intentPending = this.clStop.hasIntent('cl-admission:' + request.paymentKey)
-			return clAdmission.sealAttempt({ ...request, signerGeneration: this.clStop.admissionGeneration(), intentPending })
+			const intentPending = this.clStop.hasIntent('cl-admission:' + paymentKey)
+			const signerHistory = !this.txm.clJournalTrustedNow() || this.txm.hasClJournalHistory(client, paymentKey)
+			return clAdmission.sealAttempt({
+				client, paymentKey, fingerprint, generation, signerGeneration: this.clStop.admissionGeneration(),
+				intentPending, signerHistory, rows, attempts,
+			})
 		})
 	}
 

@@ -137,7 +137,7 @@ export type Config = {
 	clScopeStop?: boolean
 	/** Enables the cl-withdraw-v1 batch intake. Off by default; needs clScopeStop and clSignerPool. */
 	clWithdrawBatch?: boolean
-	/** Enables the CL attempt seal (signer_sealClAttempt over the trusted Unix channel). Off by default; needs clScopeStop and clSignerPool. */
+	/** Enables the CL attempt seal (signer_sealClAttempt over the trusted Unix channel). Off by default; needs clScopeStop, clSignerPool and clAdmission. */
 	clAttemptSeal?: boolean
 	alerts: { webhookUrl?: string; host?: string }
 	/** Fresh vaults use this scrypt N. 2^18 in production. */
@@ -198,7 +198,7 @@ export function loadConfig(path: string): Config {
 	}
 	if (clSignerPool && !raw.chains[String(CL_POOL_CHAIN_ID)]) throw new Error('config: CL signer pool chain is not configured')
 	if (raw.clWithdrawBatch === true && (raw.clScopeStop !== true || !clSignerPool)) throw new Error('config: clWithdrawBatch requires clScopeStop and clSignerPool')
-	if (raw.clAttemptSeal === true && (raw.clScopeStop !== true || !clSignerPool || !clAdmission)) throw new Error('config: clAttemptSeal requires clScopeStop and clSignerPool')
+	if (raw.clAttemptSeal === true && (raw.clScopeStop !== true || !clSignerPool || !clAdmission)) throw new Error('config: clAttemptSeal requires clScopeStop, clSignerPool and clAdmission')
 	const legacyDenied = (raw as { compromisedFile?: unknown }).compromisedFile
 	const modernDenied = raw.deniedAddressesFile
 	if (typeof legacyDenied === 'string' && typeof modernDenied === 'string' && legacyDenied !== modernDenied) {
