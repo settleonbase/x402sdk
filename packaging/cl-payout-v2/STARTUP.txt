@@ -70,3 +70,12 @@
   - 服务器在包目录内用 npm ci --omit=dev --ignore-scripts 安装运行期依赖。
   - BUILD-INFO 为 deps=nm 的构建不可发布（仅供本地复现）；可发布的构建须为 deps=npm-ci。
   - 依赖中的 ws 由 ethers 间接安装，守护进程不调用；运行时由预加载的 noWebSocket 守卫拦截。
+
+十一、签封开关 --cl-attempt-seal
+  - 启动参数：仅接受 --cl-attempt-seal on 或 --cl-attempt-seal=on。缺省为关闭。缺值、重复或其他取值退出码为 2，不启动。
+  - 开关开启后，从开关生效起按单调时钟计 60 秒的启动窗口。窗口内零结算授权、零 POST、零尝试记录写入；窗口结束后才放行。
+  - 开关开启时，缺少请求上下文的结算一律拒绝离开。旧路径 postAutonomousPayment 在开关开启时拒绝发送，与门禁保护相同。
+  - 签字机跨键清除：首发与明确拒绝后的重发，均需签字机答复 crossKeyClear 为真。字段缺失或为假，一律等待并报警，不自动放行。
+  - 已受理（accepted）只在付款证明逐行可信并通过后前移。未证明、有 lastFailure 或全批 Gas 拒绝、存在未核实挂起，一律等待并报警；待位不自动释放。
+  - SKIPPED 行按已受理前移（不计为已付款），每次前移均告警 skipped_row_accepted；历史失败哈希仅使未完结批次仍等待；已完结批次（全部 PAID 或 SKIPPED，父状态 SETTLED 或 HELD）不受其影响。
+  - 本节不改变表、键、受理流程与 systemd 模板。

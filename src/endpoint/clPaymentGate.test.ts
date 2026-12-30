@@ -59,7 +59,7 @@ test('beforePost receives the nonce, generation and body digest, and the POST ca
 			postHeaders.push(authHeaders ?? {})
 			return 'ok'
 		}
-		const seen: { nonce: string; generation: string; digest: string }[] = []
+		const seen: { nonce: string; generation: string; digest: string; signedAt: number }[] = []
 		await sendAuthenticatedClPaymentVia(exchange, config, body, (ctx) => {
 			seen.push(ctx)
 		})
@@ -68,6 +68,8 @@ test('beforePost receives the nonce, generation and body digest, and the POST ca
 		assert.match(seen[0].nonce, /^[0-9a-f]{48}$/)
 		assert.equal(seen[0].digest, createHash('sha256').update(body).digest('hex'), 'the digest is the SHA-256 of the posted body')
 		assert.equal(postHeaders[0]['x-conet-cl-nonce'], seen[0].nonce, 'the POST carries the nonce the context names')
+		assert.equal(Number.isSafeInteger(seen[0].signedAt), true, 'signedAt is a safe integer of milliseconds')
+		assert.equal(seen[0].signedAt, Number(postHeaders[0]['x-conet-cl-time']), 'signedAt is the same instant as the time header')
 	} finally {
 		rmSync(dir, { recursive: true, force: true })
 	}

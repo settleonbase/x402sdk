@@ -17,6 +17,7 @@ import type { BlockBatch } from './clBlockBatches'
 import type { WithdrawBatchRow } from './clWithdrawBatch'
 import type { WithdrawIntentRecord } from './clWithdrawIntents'
 import type { ClLaneReadinessRead } from './clLaneReadiness'
+import type { ClPostContext } from './clPaymentHttps'
 import type { SignerEvent } from './clSignerStandbyDriver'
 import type { ClJobPayment } from './vdrPayoutSigner'
 import {
@@ -74,7 +75,8 @@ type FromThread =
 	| { t: 'fact'; id: string; events: ReadonlyArray<SignerEvent | null | undefined> }
 	| { t: 'readiness'; id: string; lane: 'withdraw' | 'settlement'; read: ClLaneReadinessRead }
 	| { t: 'offerDone'; id: string; done: OfferDone }
-	| { t: 'leave'; id: string; sab: SharedArrayBuffer; target: LineTarget }
+	| { t: 'leave'; id: string; sab: SharedArrayBuffer; target: LineTarget; ctx?: ClPostContext }
+	| { t: 'settled'; id: string; target: LineTarget; result: 'accepted' | 'refused' | 'unknown' }
 
 /** The messages the thread asks the main thread with; the id is added when they are sent. */
 type AskedByThread = Exclude<FromThread, { t: 'ready' | 'log' | 'done' | 'leave' }> extends infer M ? M extends { id: string } ? Omit<M, 'id'> : never : never
@@ -130,21 +132,22 @@ function runCatchupThread(port: MessagePort, data: CatchupWorkerData): void {
 	}
 
 	/** Synchronous leave: asks the main thread, then waits on the cell for its answer (see awaitLeaveCell). */
-	const leaveSync = (target: LineTarget): boolean => {
+	const leaveSync = (target: LineTarget, ctx?: ClPostContext): boolean => {
 		const cell = new Int32Array(new SharedArrayBuffer(4))
-		port.postMessage({ t: 'leave', id: 'w' + ++seq, sab: cell.buffer as SharedArrayBuffer, target } satisfies FromThread)
+		port.postMessage({ t: 'leave', id: 'w' + ++seq, sab: cell.buffer as SharedArrayBuffer, target, ctx } satisfies FromThread)
 		return awaitLeaveCell(cell, LEAVE_WAIT_MS)
 	}
 
 	const host: LineSendHost = {
 		paused: () => paused,
 		standby: () => paused === 'signer_fault_standby',
-		permitSettlement: async (payment) => {
-			await ask({ t: 'permit', payload: { lane: 'settlement', payment } })
-		},
+		permitSettlement: async (payment) => (await ask({ t: 'permit', payload: { lane: 'settlement', payment } })) as 'send' | 'accepted',
 		permitWithdraw: async (key, rows) =>
 			(await ask({ t: 'permit', payload: { lane: 'withdraw', key, rows } })) as WithdrawIntentRecord,
 		leave: leaveSync,
+		settled: async (target, result) => {
+			await ask({ t: 'settled', target, result })
+		},
 		fact: async (events) => {
 			await ask({ t: 'fact', events })
 		},
@@ -305,7 +308,7 @@ export function createCatchupLine(opts: CatchupLineOptions): CatchupLine {
 	const answerLeave = (msg: Extract<FromThread, { t: 'leave' }>): void => {
 		let ok = false
 		try {
-			ok = opts.host.leave(msg.target)
+			ok = opts.host.leave(msg.target, msg.ctx)
 		} catch {
 			ok = false
 		}
@@ -333,8 +336,7 @@ export function createCatchupLine(opts: CatchupLineOptions): CatchupLine {
 			case 'permit':
 				respond(w, msg.id, async () => {
 					if (msg.payload.lane === 'settlement') {
-						await opts.host.permitSettlement(msg.payload.payment)
-						return undefined
+						return opts.host.permitSettlement(msg.payload.payment)
 					}
 					return opts.host.permitWithdraw(msg.payload.key, msg.payload.rows)
 				})
@@ -347,6 +349,9 @@ export function createCatchupLine(opts: CatchupLineOptions): CatchupLine {
 				return
 			case 'offerDone':
 				respond(w, msg.id, () => opts.host.offerDone(msg.done))
+				return
+			case 'settled':
+				respond(w, msg.id, () => opts.host.settled(msg.target, msg.result))
 				return
 			case 'leave':
 				answerLeave(msg)
