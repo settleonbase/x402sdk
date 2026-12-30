@@ -6,7 +6,23 @@ import { AbiCoder, FunctionFragment, Interface, getAddress, id, keccak256, toUtf
 import { ErrorCode, SignerError } from './errors'
 import type { VerifiedClRequest } from './clPaymentIngress'
 
-const settle = new Interface(['function settleNodeRewards(uint256[] guardianIds,uint256[] amounts,bytes32[] eventKeys)'])
+/** One unsealed attempt of a parent key: the nonce it was signed under, its signing time, and the generation it was signed in. */
+export type ClSealAttempt = { nonce: string; signedAt: number; generation: string }
+export type ClAttemptSealInput = {
+	client: string
+	paymentKey: string
+	fingerprint: string
+	generation: string
+	/** The generation the signer holds now (null when the scope is stopped or unavailable). */
+	signerGeneration: string | null
+	/** True when a cl-admission intent for this key is pending, read under the scope lock. */
+	intentPending: boolean
+	eventKeys: readonly string[]
+	attempts: readonly ClSealAttempt[]
+}
+export type ClAttemptSealReply = { outcome: 'accepted' | 'sealed' | 'unknown'; instanceId: string; maxNonceRowid: number | null }
+
+const settle =new Interface(['function settleNodeRewards(uint256[] guardianIds,uint256[] amounts,bytes32[] eventKeys)'])
 const selector = settle.getFunction('settleNodeRewards')!.selector
 const guarded = new Interface(['function settleNodeRewardsGuarded(uint256[] guardianIds,uint256[] amounts,bytes32[] eventKeys,address[] expectedBeneficiaries)'])
 export const CL_GUARDED_SELECTOR = guarded.getFunction('settleNodeRewardsGuarded')!.selector
@@ -1724,6 +1740,51 @@ export class ClAdmission {
 			if (marker === 'open') this.db.prepare('UPDATE preflights SET closed=1 WHERE client=? AND payment_key=? AND fingerprint=?')
 				.run(reservation.client, reservation.paymentKey, reservation.fingerprint)
 			return true
+		})
+	}
+
+	/**
+	 * Attempt seal (signer_sealClAttempt). All ledger checks and the nonce writes run in one BEGIN IMMEDIATE transaction.
+	 * The caller checks the cl-admission intent while it holds the scope lock, so no admission can begin between that check and this call.
+	 * Any doubt answers 'unknown' and writes nothing. request_nonces has no delete or update statement, so a sealed nonce stays used.
+	 * This method never touches preflights writes; closeGasCap and startPreflight are unchanged.
+	 */
+	sealAttempt(input: ClAttemptSealInput): ClAttemptSealReply {
+		return this.write(() => {
+			const identity = this.db.prepare('SELECT instance_id,provisioning_state FROM identity').get() as
+				{ instance_id: unknown; provisioning_state: unknown } | undefined
+			const maxRow = (): number | null =>
+				(this.db.prepare('SELECT max(rowid) AS m FROM request_nonces').get() as { m: number | null }).m
+			const instanceId = typeof identity?.instance_id === 'string' ? identity.instance_id : ''
+			const reply = (outcome: ClAttemptSealReply['outcome']): ClAttemptSealReply => ({ outcome, instanceId, maxNonceRowid: maxRow() })
+			const unknown = () => reply('unknown')
+			// Only a ready-new ledger is provably free of legacy history. ready-bound, pending-import and ready-imported stay unknown.
+			if (!identity || !CL_INSTANCE_ID.test(instanceId) || identity.provisioning_state !== 'ready-new') return unknown()
+			if (input.signerGeneration === null || input.generation !== input.signerGeneration) return unknown()
+			if (input.intentPending) return unknown()
+			const requested = this.db.prepare('SELECT fingerprint FROM requests WHERE client=? AND payment_key=?')
+				.get(input.client, input.paymentKey) as { fingerprint: string } | undefined
+			if (requested) return requested.fingerprint === input.fingerprint ? reply('accepted') : unknown()
+			for (const table of ['jobs', 'children', 'preflights']) {
+				if (this.db.prepare(`SELECT 1 FROM ${table} WHERE client=? AND payment_key=? LIMIT 1`).get(input.client, input.paymentKey) !== undefined) return unknown()
+			}
+			for (const eventKey of input.eventKeys) {
+				if (this.db.prepare('SELECT 1 FROM events WHERE event_key=? LIMIT 1').get(eventKey) !== undefined) return unknown()
+			}
+			if (input.attempts.length === 0) return unknown()
+			const seen = new Set<string>()
+			for (const attempt of input.attempts) {
+				if (attempt.generation !== input.generation || !/^[0-9a-f]{48}$/.test(attempt.nonce) || seen.has(attempt.nonce) ||
+					!Number.isSafeInteger(attempt.signedAt) || attempt.signedAt < 0) return unknown()
+				seen.add(attempt.nonce)
+				if (this.db.prepare('SELECT 1 FROM request_nonces WHERE nonce=? LIMIT 1').get(attempt.nonce) !== undefined) return unknown()
+			}
+			const insert = this.db.prepare('INSERT INTO request_nonces (nonce,signed_at) VALUES (?,?)')
+			for (const attempt of input.attempts) {
+				// A duplicate or missing row here would be a broken invariant. Throwing rolls the whole seal back.
+				if (insert.run(attempt.nonce, attempt.signedAt).changes !== 1) throw new SignerError(ErrorCode.UPSTREAM, 'CL attempt seal did not persist every nonce')
+			}
+			return reply('sealed')
 		})
 	}
 

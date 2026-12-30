@@ -71,7 +71,7 @@ function isStructuredStopObservationFailure(error: unknown): boolean {
 	return (error.data as { reason?: unknown; clFailureKind?: unknown }).reason === 'stop' &&
 		(error.data as { clFailureKind?: unknown }).clFailureKind === 'STOP'
 }
-import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, ClAdmissionNoCommit, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, clGasLimitRefusal, CL_WITHDRAW_MAX_GAS_PRICE_GWEI, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
+import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, ClAdmissionNoCommit, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, clGasLimitRefusal, CL_WITHDRAW_MAX_GAS_PRICE_GWEI, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation, type ClSealAttempt, type ClAttemptSealReply } from './clAdmission'
 import { ClCompletionWaiters } from './clCompletionWaiters'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
@@ -1592,6 +1592,42 @@ export class SignerService {
 		// A route that does not offer the canonical batch (including a missing fee ceiling) has no bound to report.
 		if (!this.clPolicyShape().batch) return 0
 		return Math.min(CL_WITHDRAW_MAX_ITEMS, clBatchMaxItems(grant.allow, route.contract))
+	}
+
+	/**
+	 * signer_sealClAttempt: seals a parent key's unsealed attempts. Only the trusted Unix channel and the CL pool client reach it, and only with
+	 * clAttemptSeal on. Answers accepted, sealed or unknown; unknown writes nothing, and the caller keeps waiting. During STOP the scope lock is
+	 * refused, which throws. The intent check runs under that same scope lock, immediately before the ledger transaction.
+	 */
+	async sealClAttempt(client: string, p: { paymentKey: unknown; requestFingerprint: unknown; generation: unknown; eventKeys: unknown; attempts: unknown },
+		trustedUnix: boolean): Promise<ClAttemptSealReply> {
+		if (!trustedUnix || this.config.clSignerPool?.client !== client || !this.clAdmission || this.config.clAttemptSeal !== true) {
+			throw denied('CL attempt seal is unavailable')
+		}
+		this.authorizeClient(client)
+		const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+		const sealKeys = ['attempts', 'eventKeys', 'generation', 'paymentKey', 'requestFingerprint']
+		if (!p || Object.keys(p).sort().join() !== sealKeys.join() ||
+			typeof p.paymentKey !== 'string' || !/^vdr-settle:0x[0-9a-f]{64}$/.test(p.paymentKey) ||
+			typeof p.requestFingerprint !== 'string' || !/^0x[0-9a-f]{64}$/.test(p.requestFingerprint) ||
+			typeof p.generation !== 'string' || !UUID.test(p.generation) ||
+			!Array.isArray(p.eventKeys) || p.eventKeys.length > 64 || p.eventKeys.some((key) => typeof key !== 'string' || !/^[ -~]{1,200}$/.test(key)) ||
+			!Array.isArray(p.attempts) || p.attempts.length === 0 || p.attempts.length > 64 ||
+			p.attempts.some((a: unknown) => !a || typeof a !== 'object' || Object.keys(a).sort().join() !== 'generation,nonce,signedAt' ||
+				typeof (a as { generation: unknown }).generation !== 'string' || !UUID.test((a as { generation: string }).generation) ||
+				typeof (a as { nonce: unknown }).nonce !== 'string' || !/^[0-9a-f]{48}$/.test((a as { nonce: string }).nonce) ||
+				!Number.isSafeInteger((a as { signedAt: unknown }).signedAt))) {
+			throw new SignerError(ErrorCode.INVALID_PARAMS, 'invalid CL attempt seal request')
+		}
+		const request = {
+			client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint, generation: p.generation,
+			eventKeys: p.eventKeys as string[], attempts: p.attempts as ClSealAttempt[],
+		}
+		const clAdmission = this.clAdmission
+		return this.clStop.withWork(CL_SCOPE, () => {
+			const intentPending = this.clStop.hasIntent('cl-admission:' + request.paymentKey)
+			return clAdmission.sealAttempt({ ...request, signerGeneration: this.clStop.admissionGeneration(), intentPending })
+		})
 	}
 
 	/**
