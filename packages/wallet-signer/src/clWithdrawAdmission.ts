@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { AbiCoder, Interface, getAddress, isAddress, keccak256 } from 'ethers'
 import { ErrorCode, SignerError, denied } from './errors'
 import { CL_CHAIN_ID, CL_WITHDRAW_BATCH_SELECTOR, CL_WITHDRAW_MAX_ITEMS, isClWithdrawBatchCall } from './clAdmission'
@@ -17,7 +18,7 @@ export const CL_WITHDRAW_REFUSAL_MAX = 512
  * is the chain, target or wallet route; `policy` is the configuration or the canonical batch rule; `key_conflict` is a
  * key already bound to a different request.
  */
-export type ClWithdrawDenialReason = 'stop' | 'route' | 'policy' | 'key_conflict'
+export type ClWithdrawDenialReason = 'stop' | 'route' | 'policy' | 'key_conflict' | 'isolated'
 export type ClWithdrawFailureKind = 'STOP' | 'PRICE' | 'BUDGET' | 'INSUFFICIENT_BALANCE' | 'BROADCAST_REJECTED' | 'S3_PENDING' | 'O1'
 
 export function classifyClWithdrawFailure(error: unknown): ClWithdrawFailureKind | undefined {
@@ -204,4 +205,169 @@ export function clWithdrawRequeues(error: unknown, wallet: string): boolean {
 	if (!(error instanceof SignerError)) return false
 	if (error.code === ErrorCode.GAS_PRICE_TOO_HIGH) return true
 	return (error.data as { preSignWallet?: unknown } | undefined)?.preSignWallet === wallet
+}
+
+/** D010 fixed isolation list: first 12 hex of SHA-256 of the lowercase UTF-8 payment key. Fixed constant; not configurable. */
+export const ISOLATED_KEY_PREFIXES: ReadonlySet<string> = new Set([
+	'02313cc481aa',
+	'07ecb0cb2e7b',
+	'099ad0e1cc67',
+	'0b61e192852d',
+	'0c67d79a44fe',
+	'0d07990c3269',
+	'0f7bcbd992e7',
+	'136585451d28',
+	'150714ff16a4',
+	'15a474aa9ee2',
+	'16cf63f3ea1e',
+	'1856c6b04d52',
+	'18e026f54880',
+	'1ce95f03bd99',
+	'1e53f22b6dbc',
+	'1eb144470e5a',
+	'20269a72b191',
+	'20f88bcc7117',
+	'22b75f2ee545',
+	'22c17169f0f0',
+	'24f3751ad99a',
+	'267fa23d4b03',
+	'29a7b1a46985',
+	'2d62a69c6185',
+	'2da6e170b533',
+	'307c7fcc26df',
+	'36bd12c9434d',
+	'36cff7c74271',
+	'3a3fc142bbc0',
+	'3cc420794386',
+	'3fb94074d055',
+	'3fea1d2b9eda',
+	'454babe40bb6',
+	'45a8ebd920c3',
+	'47a23d3404b1',
+	'4872ba98087f',
+	'4b77f36519f2',
+	'4f4c9c756d1b',
+	'515cc00b1a41',
+	'5169f2663e11',
+	'520fa562d727',
+	'52289779f1f5',
+	'53302db47228',
+	'5fc98dbd5faa',
+	'6029a9f71319',
+	'60f914a29813',
+	'636f76965d37',
+	'6857a95da65f',
+	'72ed8622e33e',
+	'76076b91d38a',
+	'76211e689f5f',
+	'76b7e058102f',
+	'77b7bbd6a24e',
+	'7ddfed1c6bc9',
+	'7eaf7ab4847c',
+	'7f0b16646490',
+	'835090e87e95',
+	'847800ceae42',
+	'89986d3fff0d',
+	'8c4cc3b35ed6',
+	'8fc721eef21f',
+	'91a9b5caa20a',
+	'9579d63ffa7c',
+	'95e35599154e',
+	'9bd0bd1a9792',
+	'a2c5efd8a57c',
+	'a2d1fb6ff2aa',
+	'a430289a26d7',
+	'a4b39c051dfb',
+	'a6873035fab2',
+	'ab5f3b1da0ae',
+	'ab630184079c',
+	'ac3db69b5de0',
+	'ad26791e2391',
+	'adbd239b9c85',
+	'b02c4d8e9dd5',
+	'b26bdd84cc08',
+	'b3626227db5e',
+	'b6b8c8b8dcfe',
+	'b6f4179c9e24',
+	'b82d133db9dd',
+	'b84475103314',
+	'b9bba206e113',
+	'bb4a372dd450',
+	'bc632acb577b',
+	'be5448b25257',
+	'bf70a05c5694',
+	'c2ded2f61a8c',
+	'c83676c8b757',
+	'c8e611cb43a2',
+	'cb96f424c122',
+	'd016ef75fdd2',
+	'd650730c8eb8',
+	'd719ed63b875',
+	'd76f7161144d',
+	'd969a195c34c',
+	'db78795bf0ca',
+	'dbf630c42d68',
+	'dd2395fb1818',
+	'e02b9740ddea',
+	'e1dc55d1b506',
+	'e2cdeb5acb93',
+	'e3cf74e16c2e',
+	'e454661e27fd',
+	'e7d1a16232b9',
+	'e84bae3624ea',
+	'e8f3141f54a1',
+	'ecdf4b82609f',
+	'edc134bbc753',
+	'f0aa21a285ff',
+	'fa422921483c',
+	'fd07690fda85',
+]) as ReadonlySet<string>
+/** D010 fixed isolation list: source blocks of rows that must never be paid by the cl-withdraw-v1 batch. */
+export const ISOLATED_SOURCE_BLOCKS: ReadonlySet<number> = new Set([
+	2145390,
+	2525341,
+	2525342,
+	2525343,
+	2525344,
+	2525345,
+	2525346,
+	2525347,
+	2525348,
+	2525349,
+	2525350,
+	2525351,
+	2525352,
+	2525353,
+	2525354,
+	2525355,
+	2525356,
+	2525357,
+	2525358,
+	2525359,
+	2525360,
+	2525361,
+	2525362,
+	2525363,
+]) as ReadonlySet<number>
+
+/** Digest of a payment key as the fixed list keys it: first 12 hex of SHA-256 of the lowercase UTF-8 text. */
+export function isolatedKeyDigest(key: string): string {
+	return createHash('sha256').update(key.toLowerCase(), 'utf8').digest('hex').slice(0, 12)
+}
+
+/** True when the payment key is on the isolated list. Lists are parameters for tests only; production calls pass nothing. */
+export function isIsolatedPaymentKey(key: string, keys: ReadonlySet<string> = ISOLATED_KEY_PREFIXES): boolean {
+	return keys.has(isolatedKeyDigest(key))
+}
+
+/** True when any row of the batch lies in an isolated source block. A batch is refused whole, never split. */
+export function isIsolatedBatch(rows: readonly ClWithdrawRow[], key: string,
+	keys: ReadonlySet<string> = ISOLATED_KEY_PREFIXES, blocks: ReadonlySet<number> = ISOLATED_SOURCE_BLOCKS): boolean {
+	return isIsolatedPaymentKey(key, keys) || rows.some((row) => blocks.has(row.blockNumber))
+}
+
+/** Test injections can only add to the fixed list, never replace or shrink it: the union of the fixed list and the injected set. */
+export function withIsolationUnion<T>(extra: ReadonlySet<T> | undefined, fixed: ReadonlySet<T>): ReadonlySet<T> {
+	if (extra === undefined) return fixed
+	return new Set<T>([...fixed, ...extra])
 }
