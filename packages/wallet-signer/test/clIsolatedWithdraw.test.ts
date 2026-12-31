@@ -262,7 +262,7 @@ async function fixture(t: TestContext, opts: Opts = {}) {
 	worker = setInterval(() => internals.dispatchClJobs(), 500)
 	worker.unref()
 	internals.clWorker = worker
-	return { svc, internals, members, raws, signatures: countSignatures(t) }
+	return { svc, internals, members, raws, signatures: countSignatures(t), dir, listener }
 }
 
 /** Replaces only the STOP observation of this instance with an open lease. Positive tests use it; refusal tests keep the real one. */
@@ -538,4 +538,71 @@ test('D010 S6 (structure): the isolation check sits only on the withdraw intake,
 	assert.ok(settle >= 0 && withdraw >= 0 && check >= 0, 'markers found')
 	assert.ok(check > withdraw, 'the check is inside acceptClWithdraw')
 	assert.ok(!src.slice(settle, withdraw).includes('isIsolatedBatch('), 'the settlement branch carries no isolation check')
+})
+
+// ---- Same-directory rebuild and cancelled records (fixed constants; the injection set is memory-only and is not carried across a rebuild). ----
+
+test('D010 S2 (same directory rebuild): a service rebuilt on the same persistent directory still refuses source block 2145390 as isolated, also when the stop ledger is unreadable; nothing is queued, read as a nonce, signed or broadcast', async (t) => {
+	const first = await fixture(t)
+	openStopForTest(first.internals)
+	const request = requestFor([{ blockNumber: 2145390, withdrawalIndex: 1, to: POOL, amountWei: 1n }])
+	await assert.rejects(first.svc.acceptClPayment(CLIENT, request as never, AUTH, WORK), FIXED_BLOCK_REFUSED)
+	first.svc.stop()
+	await new Promise<void>((done) => first.listener.close(() => done()))
+	await sleep(400)
+	const rebuilt = new SignerService(loadConfig(join(first.dir, 'config.json')), undefined, { isListening: () => true } as unknown as GuardedClIngress)
+	try {
+		await rebuilt.unlock(PASSWORD)
+		const internals = rebuilt as unknown as Internals
+		// The same post-unlock setup the fixture does: cluster, admission reads for the members, wallets, and the open STOP observation.
+		internals.clCluster = internals.createClCluster(internals.clPool)
+		const members = internals.activeAddresses(ARRAY)
+		const pool = internals.clPool as unknown as { readAdmin(address: string): Promise<boolean>; noteBalance(address: string, balance: bigint): void }
+		for (const member of members) {
+			await pool.readAdmin(member)
+			pool.noteBalance(member, 100n)
+		}
+		for (const member of members) internals.clCluster.addWallet(member)
+		openStopForTest(internals)
+		const sends = recordSends(internals)
+		writeFileSync(join(first.dir, 'cl-scope-stop', 'state.json'), 'not a ledger {')
+		nonceReads = 0
+		await assert.rejects(rebuilt.acceptClPayment(CLIENT, request as never, AUTH, WORK), FIXED_BLOCK_REFUSED)
+		await assert.rejects(rebuilt.acceptClPayment(CLIENT, request as never, AUTH, WORK), FIXED_BLOCK_REFUSED)
+		await sleep(300)
+		assert.equal(sends.length, 0, 'nothing is queued or sent')
+		assert.equal(nonceReads, 0, 'no nonce is read')
+		assert.equal(first.signatures.count, 0, 'no signature')
+		assert.equal(first.raws.length, 0, 'no broadcast')
+	} finally {
+		rebuilt.stop()
+	}
+})
+
+test('D010 S3c: a same-key cancelled record is not changed and not retried when the key is isolated: refused as isolated before the dedupe, no nonce, signature or broadcast; a non-listed cancelled key is not refused as isolated', async (t) => {
+	const { svc, internals, raws, signatures } = await fixture(t)
+	openStopForTest(internals)
+	const txm = internals.txm as unknown as { save(rec: unknown): void; get(q: unknown): unknown }
+	const isolated = requestFor([{ blockNumber: 2145390, withdrawalIndex: 1, to: POOL, amountWei: 1n }])
+	const control = requestFor([{ blockNumber: 999, withdrawalIndex: 1, to: POOL, amountWei: 1n }])
+	const cancelledFor = (key: string) => ({
+		id: `${CHAIN}:0x0000000000000000000000000000000000000001:0`, client: CLIENT, array: ARRAY, chainId: CHAIN,
+		from: '0x0000000000000000000000000000000000000001', to: CONTRACT, data: '0x', value: '0', nonce: 0, gasLimit: '200000', type: 2,
+		maxFeePerGas: '4', maxPriorityFeePerGas: '1', hash: '0x' + '11'.repeat(32), hashes: ['0x' + '11'.repeat(32)], raw: '0x02',
+		idempotencyKey: key, status: 'cancelled', resends: 0, createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
+		lastSentAt: 0, clHandoffComplete: true,
+	})
+	txm.save(cancelledFor(isolated.idempotencyKey))
+	txm.save(cancelledFor(control.idempotencyKey))
+	const before = JSON.stringify(txm.get({ idempotencyKey: isolated.idempotencyKey, client: CLIENT }))
+	nonceReads = 0
+	await assert.rejects(svc.acceptClPayment(CLIENT, isolated as never, AUTH, WORK), FIXED_BLOCK_REFUSED)
+	await sleep(300)
+	assert.equal(JSON.stringify(txm.get({ idempotencyKey: isolated.idempotencyKey, client: CLIENT })), before, 'the cancelled record is unchanged')
+	assert.equal(nonceReads, 0, 'no nonce is read or allocated')
+	assert.equal(signatures.count, 0, 'no signature')
+	assert.equal(raws.length, 0, 'no broadcast')
+	const controlOutcome = await svc.acceptClPayment(CLIENT, control as never, AUTH, WORK).then(() => 'accepted', (e: unknown) => isolatedReason(e)?.reason ?? 'other refusal')
+	assert.notEqual(controlOutcome, 'isolated', 'the non-listed cancelled key is not refused as isolated')
+	process.stdout.write(` control outcome: ${controlOutcome}\n`)
 })
