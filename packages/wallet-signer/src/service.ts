@@ -1636,11 +1636,35 @@ export class SignerService {
 		return this.clStop.withWork(CL_SCOPE, () => {
 			const intentPending = this.clStop.hasIntent('cl-admission:' + paymentKey)
 			const signerHistory = !this.txm.clJournalTrustedNow() || this.txm.hasClJournalHistory(client, paymentKey)
+			const signerSettled = signerHistory && this.clSettledForSeal(client, paymentKey, fingerprint, rows.map((row) => row.eventKey))
 			return clAdmission.sealAttempt({
 				client, paymentKey, fingerprint, generation, signerGeneration: this.clStop.admissionGeneration(),
-				intentPending, signerHistory, rows, attempts,
+				intentPending, signerHistory, signerSettled, rows, attempts,
 			})
 		})
+	}
+
+	/**
+	 * KB-121: whether the trusted journal and the ledger prove this exact key fully paid. Every recomputed event has one PAID row, and each row's
+	 * hash is a mined record of this key. Any doubt or error answers false, which keeps the key unknown. It reads no chain and writes nothing.
+	 */
+	private clSettledForSeal(client: string, paymentKey: string, fingerprint: string, eventKeys: readonly string[]): boolean {
+		try {
+			const minedHashes = this.txm.clSettledRecordHashes(client, paymentKey, fingerprint)
+			if (minedHashes === null) return false
+			const proof = this.getClPaymentProof(client, { paymentKey, requestFingerprint: fingerprint }, true)
+			if (proof.status !== 'SETTLED' || proof.gasLimitRefusals.length !== 0) return false
+			if (this.clAdmission!.failureOf(client, paymentKey).lastFailure !== undefined) return false
+			const missing = new Set(eventKeys)
+			if (missing.size === 0 || missing.size !== eventKeys.length || proof.rows.length !== eventKeys.length) return false
+			for (const row of proof.rows) {
+				const txHash = (row as { txHash?: string }).txHash
+				if (row.status !== 'PAID' || txHash === undefined || !minedHashes.has(txHash.toLowerCase()) || !missing.delete(row.eventKey)) return false
+				// The hash belongs to the one child that carries this exact event, not merely to some mined record of the key.
+				if (this.clAdmission!.currentChildForEvent({ client, paymentKey, fingerprint }, row.eventKey, txHash) === undefined) return false
+			}
+			return missing.size === 0
+		} catch { return false }
 	}
 
 	/**
