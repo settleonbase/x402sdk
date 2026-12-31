@@ -182,6 +182,24 @@ test('accepted payment POST finishes the intake fault through the driver', async
 	assert.equal(h.driver.current().entry, 'none')
 })
 
+test('isolated withdraw POST returns through the driver: this key intake fault ends, no standby, and no later POST for the key', async () => {
+	const fake = fakeIo()
+	// The signer's fixed isolation refusal, as the classifier hands it to the probe (code -32003, reason isolated, class signer_at_once).
+	fake.postAnswers.push({ category: 'signer_at_once', code: -32003, reason: 'isolated' })
+	const h = harness(fake.io)
+	await raiseAndProbe(h, INTAKE_FAULT)
+
+	assert.equal(fake.posted.length, 1, 'exactly one POST for the key')
+	assert.deepEqual(h.postResults, ['returned'], 'an isolated withdraw POST returns, it does not wait')
+	assert.equal(h.driver.current().obligations.length, 0, 'the intake fault of this key ends')
+	assert.equal(h.driver.current().entry, 'none', 'no lane stands by')
+
+	h.setNow(START_MS + 120_000)
+	await h.driver.tick()
+	await settle()
+	assert.equal(fake.posted.length, 1, 'no later POST for the key after the fault is cleared')
+})
+
 test('a POST answer held back as wait leaves the intake fault and the standby in place', async () => {
 	const fake = fakeIo()
 	fake.postAnswers.push({ category: 'counted', code: -32001, reason: undefined })

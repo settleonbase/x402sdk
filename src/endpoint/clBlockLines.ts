@@ -22,6 +22,15 @@ export const CL_FOLLOW_MAX_BLOCKS = 4
 /** Default blocks in flight on the catch-up line (walks from B toward A-1). */
 export const CL_CATCHUP_MAX_BLOCKS = 6
 
+/**
+ * D010 R5 isolation fence. firstBlocked is the first block the catch-up line may never read, prefetch, send or advance over.
+ * startFloor is the lowest block the follow line may start from when the fence is in use. Production passes this one constant;
+ * it is never read from the environment, configuration or arguments. The fence applies to the catch-up line only.
+ */
+export type IsolationFence = { firstBlocked: number; startFloor: number }
+/** The one production fence: 2145388 is the first block never read by the catch-up line; the follow start floor is 2811208. */
+export const CL_ISOLATION_FENCE: IsolationFence = { firstBlocked: 2145388, startFloor: 2811208 }
+
 export type BlockLinesDeps<TBlock> = {
 	store: LightStateStore
 	/** Already read from the light state file, or built from the legacy ledger. */
@@ -49,6 +58,10 @@ export type BlockLinesDeps<TBlock> = {
 	 * sends use these; the follow line keeps readBlock, plan and send above.
 	 */
 	catchupPorts?: Pick<BlockLinesDeps<TBlock>, 'readBlock' | 'plan' | 'send'>
+	/** The isolation fence for the catch-up line and the follow start rule. Undefined keeps the original rules. */
+	isolation?: IsolationFence
+	/** Canonical hash of one block on this node. null means it cannot be read. Required when isolation is given. */
+	blockHashAt?: (blockNumber: number, signal: AbortSignal) => Promise<string | null>
 }
 
 export type BlockLines = {
@@ -147,11 +160,22 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 		return p
 	}
 
-	const catchupDone = (): boolean => boundary !== null && shared.catchupPaidThrough.block >= boundary - 1
+	/** Highest block the catch-up line may read: A-1, and below the isolation fence when one is given. */
+	const catchupCeiling = (): number | null => {
+		if (boundary === null) return null
+		return deps.isolation === undefined ? boundary - 1 : Math.min(boundary - 1, deps.isolation.firstBlocked - 1)
+	}
+
+	const catchupDone = (): boolean => {
+		const ceiling = catchupCeiling()
+		return ceiling !== null && shared.catchupPaidThrough.block >= ceiling
+	}
 
 	/** Lowest block that is neither paid nor in flight on this line, and below A. */
 	const catchupNext = (inFlight: ReadonlySet<number>): number | null => {
 		if (boundary === null) return null
+		const ceiling = catchupCeiling()
+		if (ceiling === null) return null
 		let n = shared.catchupPaidThrough.block + 1
 		for (;;) {
 			const cover = shared.followPaidRanges.find((r) => r.from <= n && n <= r.to)
@@ -165,7 +189,7 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 			}
 			break
 		}
-		return n <= boundary - 1 ? n : null
+		return n <= ceiling ? n : null
 	}
 
 	const refreshHead = (): void => {
@@ -303,16 +327,48 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 		}
 		const B = shared.catchupPaidThrough.block
 		const maxEnd = shared.followPaidRanges.reduce((m, r) => Math.max(m, r.to), -1)
-		if (head.block <= B || head.block <= maxEnd) {
-			deps.log(`[cl-lines] ALERT CL_LINES_BOUNDARY: A=${head.block} B=${B} maxPaidEnd=${maxEnd}; lines not started`)
-			return
-		}
-		boundary = head.block
-		knownHead = head.block
-		shared = {
-			...shared,
-			startBoundary: { block: head.block, hash: head.hash },
-			updatedAt: new Date().toISOString(),
+		const fence = deps.isolation
+		if (fence === undefined) {
+			if (head.block <= B || head.block <= maxEnd) {
+				deps.log(`[cl-lines] ALERT CL_LINES_BOUNDARY: A=${head.block} B=${B} maxPaidEnd=${maxEnd}; lines not started`)
+				return
+			}
+			boundary = head.block
+			knownHead = head.block
+			shared = {
+				...shared,
+				startBoundary: { block: head.block, hash: head.hash },
+				updatedAt: new Date().toISOString(),
+			}
+		} else {
+			// D010 R5 2.4 and 2.5: the follow line starts at the highest paid end + 1, never at the head. Each refusal alerts and writes nothing.
+			const start = Math.max(B, maxEnd) + 1
+			const refuse = (why: string): void => {
+				deps.log(`[cl-lines] ALERT CL_LINES_START_REFUSED: ${why}; lines not started`)
+			}
+			if (start < fence.startFloor) return refuse(`start below the isolation floor (start=${start})`)
+			if (start > head.block) return refuse(`start above the finalized head (start=${start} head=${head.block})`)
+			let covered = B
+			for (const r of shared.followPaidRanges) {
+				if (covered + 1 <= r.from - 1 && r.from - 1 >= fence.startFloor) return refuse('hole at or above the isolation floor')
+				covered = Math.max(covered, r.to)
+			}
+			if (deps.blockHashAt === undefined) return refuse('no block hash reader')
+			let startHash: string | null = null
+			try {
+				startHash = await deps.blockHashAt(start, ac.signal)
+			} catch (e) {
+				deps.log(`[cl-lines] start block hash read failed: ${errorText(e)}`)
+			}
+			if (ac.signal.aborted) return
+			if (startHash === null) return refuse(`start block hash unreadable (start=${start})`)
+			boundary = start
+			knownHead = head.block
+			shared = {
+				...shared,
+				startBoundary: { block: start, hash: startHash },
+				updatedAt: new Date().toISOString(),
+			}
 		}
 		try {
 			await persist()

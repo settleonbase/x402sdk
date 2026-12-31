@@ -23,7 +23,7 @@ import type { ClPayLane } from './clPayClassify'
 import { ClSettleHold, sendClJobPayment, settleReplyResult, type ClJobPayment } from './vdrPayoutSigner'
 import type { ClPostContext } from './clPaymentHttps'
 import { offerClWithdraw, readClWithdrawProof } from './clWithdrawSigner'
-import { offerReplyEvent, settlementReplyOf } from './clSignerReplyMap'
+import { isIsolatedRefusal, offerReplyEvent, settlementReplyOf } from './clSignerReplyMap'
 import { withdrawProofEvents, proofToStatus } from './clWithdrawProofStatus'
 import { withdrawStatusForSender } from './clBlockWiring'
 import { readClLaneReadiness, laneMaySend, type ClLaneReadinessRead } from './clLaneReadiness'
@@ -31,7 +31,13 @@ import { SignerStandbyRefused } from './clSignerStandbyRuntime'
 import type { SignerEvent } from './clSignerStandbyDriver'
 import type { WithdrawBatchRow } from './clWithdrawBatch'
 import type { WithdrawIntentRecord } from './clWithdrawIntents'
-import type { BlockSendDeps } from './clBlockSend'
+import type { BlockSendDeps, OfferAnswer } from './clBlockSend'
+import { CL_WITHDRAW_ISOLATED_ERROR } from './clBlockSend'
+
+/** The message of a thrown value, as the worker hands it over (a worker error is its text). */
+function errorMessageOf(e: unknown): string {
+	return e instanceof Error ? e.message : String(e)
+}
 
 /** Pure env config (no ../util, no ~/.master.json). Fail closed when missing or not http(s). Never echo the raw URL. */
 export function requireClaimRpcUrlEnv(): string {
@@ -661,11 +667,19 @@ export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sle
 			return laneMaySend(read, host.standby())
 		},
 		withdrawFunded: async (totalWei) => (await host.rpc().getBalance(host.vdr())) >= totalWei,
-		offerWithdraw: async ({ key, rows }, signal) => {
+		offerWithdraw: async ({ key, rows }, signal): Promise<OfferAnswer> => {
 			const config = readVdrSignerConfig()
 			if (!config) return 'not_accepted'
-			const record = await host.permitWithdraw(key, rows)
+			let record: WithdrawIntentRecord
+			try {
+				record = await host.permitWithdraw(key, rows)
+			} catch (e) {
+				// An isolated key is refused in the main thread before any POST: no request leaves, nothing is recorded.
+				if (errorMessageOf(e) === CL_WITHDRAW_ISOLATED_ERROR) return 'isolated'
+				throw e
+			}
 			const target: LineTarget = { lane: 'withdraw', key }
+			let isolated = false
 			const outcome = await offerClWithdraw(
 				config.guardedPayment,
 				config.keyArray,
@@ -675,10 +689,17 @@ export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sle
 				() => {
 					if (!host.leave(target)) leaveRefused()
 				},
-				(cls) => host.fact([offerReplyEvent(target, cls)]),
+				(cls) => {
+					if (isIsolatedRefusal(cls.code, cls.reason)) isolated = true
+					return host.fact([offerReplyEvent(target, cls)])
+				},
 				signal
 			)
 			// The dispositions follow the engine (clWithdrawEngine.ts offerRecord and returnRecord), without its sidecar.
+			if (isolated) {
+				await host.offerDone({ lane: 'withdraw', key, outcome: 'isolated' })
+				return 'isolated'
+			}
 			await host.offerDone({ lane: 'withdraw', key, outcome: outcome.kind })
 			return outcome.kind === 'accepted' ? 'accepted' : 'not_accepted'
 		},

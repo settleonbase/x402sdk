@@ -1,0 +1,556 @@
+/**
+ * D010 R5 red tests for the isolation fence (copy of the block line harness, with new cases appended). The real single-block loop, the real batch
+ * planner, the real batch sender and the real light state store run on top of an in-memory file system. The signer, the
+ * block reads and the judgements are synthetic stubs. No file, chain or network access.
+ */
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { createBlockLines, CL_ISOLATION_FENCE, type BlockLines, type BlockLinesDeps } from './clBlockLines.js'
+import { createLightStateStore, parseLightState, type ClLightState, type LightStateFs } from './clLightState.js'
+import {
+	planBlockBatches,
+	type BlockBatch,
+	type BlockBatchDeps,
+	type BlockBatchInput,
+	type BlockRow,
+	type BlockWithdrawalInput,
+	type RowJudgement,
+} from './clBlockBatches.js'
+import { createBlockSender, type BlockSendDeps, type WithdrawSignerStatus } from './clBlockSend.js'
+import { withdrawalEventKeyFor } from './clRewardBill.js'
+import type { ClJobPayment } from './vdrPayoutSigner.js'
+import type { BlockLinePause } from './clBlockLoop.js'
+
+const ONE_MS = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve))
+const VDR = '0x' + '11'.repeat(20)
+const POOL = '0x' + '22'.repeat(20)
+const PROJ = '0x' + '33'.repeat(20)
+const BENEFICIARY = '0x' + '44'.repeat(20)
+const KEY_ARRAY = 'synthetic-key-array'
+const CHAIN = 224422
+const MILLI = '1000000'
+const STARTED_AT = '2026-12-18T00:00:00.000Z'
+const LIGHT_PATH = '/virtual/cl/state.light.json'
+
+function hashOf(n: number): string {
+	return '0x' + n.toString(16).padStart(2, '0').repeat(32)
+}
+
+function initialState(B: number, ranges: { from: number; to: number }[] = []): ClLightState {
+	return { version: 1, catchupPaidThrough: { block: B }, followPaidRanges: ranges, startBoundary: null, updatedAt: STARTED_AT }
+}
+
+function wd(index: number, amount: string = MILLI, address: string = VDR): BlockWithdrawalInput {
+	return { index, validatorIndex: 1000 + index, address, amount }
+}
+
+function blockOf(n: number, withdrawals: BlockWithdrawalInput[] = []): BlockBatchInput {
+	return { number: n, withdrawals }
+}
+
+async function until(cond: () => boolean, label: string, maxIters = 200_000): Promise<void> {
+	for (let i = 0; i < maxIters; i++) {
+		if (cond()) return
+		await ONE_MS()
+	}
+	throw new Error(`timeout waiting for: ${label}`)
+}
+
+async function settleSteps(n: number): Promise<void> {
+	for (let i = 0; i < n; i++) await ONE_MS()
+}
+
+/** In-memory file system for the light state store. Records every committed body in order. */
+function makeFs(failRenameOn = -1) {
+	const files = new Map<string, string>()
+	const tmpBodies = new Map<string, string>()
+	const committed: string[] = []
+	const counter = { renames: 0 }
+	const fsp = {
+		open: async (p: string, flag: string) => {
+			if (flag === 'w') {
+				return {
+					writeFile: async (text: string) => {
+						tmpBodies.set(p, text)
+					},
+					sync: async () => {},
+					close: async () => {},
+				}
+			}
+			return { sync: async () => {}, close: async () => {} }
+		},
+		rename: async (from: string, to: string) => {
+			counter.renames += 1
+			if (counter.renames === failRenameOn) throw new Error('synthetic rename failure')
+			const body = tmpBodies.get(from)
+			if (body === undefined) throw new Error('synthetic: no temporary body')
+			files.set(to, body)
+			committed.push(body)
+		},
+		readFile: async (p: string) => {
+			const v = files.get(p)
+			if (v === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+			return v
+		},
+	}
+	return { fsp: fsp as unknown as LightStateFs, files, committed }
+}
+
+function committedStates(committed: string[]): ClLightState[] {
+	return committed.map((text) => parseLightState(JSON.parse(text) as unknown, 0))
+}
+
+function planDeps(opts: { judge?: (rows: readonly BlockRow[]) => Promise<RowJudgement[]>; excluded?: (k: string) => boolean } = {}): BlockBatchDeps {
+	return {
+		vdr: VDR,
+		keyArray: KEY_ARRAY,
+		chainId: CHAIN,
+		poolAddress: POOL,
+		projectWalletAddress: PROJ,
+		// Even withdrawal index: settlement for the guardian with that index. Odd: pool withdrawal.
+		judge:
+			opts.judge ??
+			(async (rows) =>
+				rows.map((r): RowJudgement =>
+					r.withdrawalIndex % 2 === 0 ? { kind: 'settlement', guardianId: BigInt(r.validatorIndex) } : { kind: 'withdraw', lane: 'pool' }
+				)),
+		beneficiaries: async (ids) => ids.map(() => BENEFICIARY),
+		excluded: opts.excluded ?? (() => false),
+	}
+}
+
+function makeSigner(failSettle: (attempt: number) => boolean = () => false, onFail?: (attempt: number) => void) {
+	const sig = {
+		attempts: [] as ClJobPayment[],
+		accepted: [] as ClJobPayment[],
+		withdrawStatuses: new Map<string, WithdrawSignerStatus>(),
+		offers: [] as string[],
+	}
+	const sendSettlement = async (payment: ClJobPayment): Promise<void> => {
+		sig.attempts.push(payment)
+		if (failSettle(sig.attempts.length)) {
+			onFail?.(sig.attempts.length)
+			throw new Error('synthetic signer refusal')
+		}
+		sig.accepted.push(payment)
+	}
+	const sendDeps: BlockSendDeps = {
+		paused: () => null,
+		sendSettlement,
+		withdrawStatus: async (key) => sig.withdrawStatuses.get(key) ?? 'UNKNOWN',
+		withdrawReady: async () => true,
+		withdrawFunded: async () => true,
+		offerWithdraw: async (batch) => {
+			sig.offers.push(batch.key)
+			sig.withdrawStatuses.set(batch.key, 'SENT')
+			return 'accepted'
+		},
+		sleep: async () => {
+			await ONE_MS()
+		},
+		log: () => {},
+	}
+	return { sig, send: createBlockSender(sendDeps) }
+}
+
+const fastSleep = async (_ms: number, signal: AbortSignal): Promise<void> => {
+	if (signal.aborted) return
+	await ONE_MS()
+}
+
+type Overrides<TBlock> = Partial<BlockLinesDeps<TBlock>>
+
+/** Builds the lines with a block table, a finalized head source and a planner that records its calls. */
+const READ_CAP = 5000
+
+function buildLines(opts: {
+	store: ReturnType<typeof createLightStateStore>
+	initial: ClLightState
+	head: () => { block: number; hash: string } | null
+	blocks?: Map<number, BlockBatchInput>
+	plan?: BlockBatchDeps
+	send: (batch: BlockBatch, signal: AbortSignal) => Promise<'accepted' | 'not_accepted'>
+	pausedBy?: () => BlockLinePause
+	logs?: string[]
+	over?: Overrides<BlockBatchInput>
+}) {
+	const reads: number[] = []
+	const overflow = { value: false }
+	const planned: BlockBatch[] = []
+	const logs = opts.logs ?? []
+	const pdeps = opts.plan ?? planDeps()
+	const deps: BlockLinesDeps<BlockBatchInput> = {
+		store: opts.store,
+		initial: opts.initial,
+		finalizedHead: async () => opts.head(),
+		readBlock: async (n) => {
+			// Overrun guard: a line that reads far past the test's range is stopped and flagged, never left to exhaust memory.
+			if (reads.length >= READ_CAP) {
+				overflow.value = true
+				return null
+			}
+			reads.push(n)
+			return opts.blocks?.get(n) ?? blockOf(n)
+		},
+		plan: async (n, block) => {
+			const out = await planBlockBatches(block, { ...pdeps, judge: pdeps.judge, beneficiaries: pdeps.beneficiaries, excluded: pdeps.excluded })
+			void n
+			planned.push(...out.batches)
+			return out.batches
+		},
+		send: opts.send,
+		pausedBy: opts.pausedBy ?? (() => null),
+		sleep: fastSleep,
+		log: (line) => logs.push(line),
+		...opts.over,
+	}
+	return { lines: createBlockLines(deps), reads, planned, logs, overflow }
+}
+
+
+// ---- D010 R5 cases. The fence is the production constant CL_ISOLATION_FENCE, passed in through the dependencies. ----
+type Counted = { followReads: number[]; catchupReads: number[] }
+
+function fenceOver(extra: Partial<BlockLinesDeps<BlockBatchInput>> = {}): Partial<BlockLinesDeps<BlockBatchInput>> {
+	return { isolation: CL_ISOLATION_FENCE, blockHashAt: async (n) => hashOf(n % 256), ...extra }
+}
+
+/** Highest paid block of a state: the catch-up watermark or the highest follow range end. */
+function paidTop(state: ClLightState): number {
+	return Math.max(state.catchupPaidThrough.block, ...state.followPaidRanges.map((r) => r.to))
+}
+
+test('R1 (C4) a paid range starts above a hole at or above 2811208: the lines do not start, nothing is read or written, ALERT is logged', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	const { reads, lines } = buildLines({
+		store,
+		initial: initialState(2145386, [{ from: 2811220, to: 2811240 }]),
+		head: () => ({ block: 2811300, hash: hashOf(9) }),
+		send: async () => 'accepted',
+		logs,
+		over: fenceOver(),
+	})
+	lines.start()
+	await settleSteps(300)
+	await lines.stop()
+	assert.equal(reads.length, 0, 'no block read')
+	assert.equal(fsx.committed.length, 0, 'nothing written')
+	assert.ok(logs.some((l) => l.includes('ALERT') && l.includes('hole at or above')), 'alert names the hole')
+})
+
+test('R1a (C4) the start below 2811208 is refused: no read, no write, no retreat to the head', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	const { reads, lines } = buildLines({
+		store,
+		initial: initialState(2145386),
+		head: () => ({ block: 2811300, hash: hashOf(9) }),
+		send: async () => 'accepted',
+		logs,
+		over: fenceOver(),
+	})
+	lines.start()
+	await settleSteps(300)
+	await lines.stop()
+	assert.equal(reads.length, 0)
+	assert.equal(fsx.committed.length, 0)
+	assert.ok(logs.some((l) => l.includes('ALERT') && l.includes('below the isolation floor')))
+})
+
+test('R1b (control) the 15 legacy holes below 2811208 are no refusal basis: the follow line starts at 2811208 and walks on to the head', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	const { lines, reads } = buildLines({
+		store,
+		initial: initialState(2145386, [{ from: 2800100, to: 2800200 }, { from: 2811100, to: 2811207 }]),
+		head: () => ({ block: 2811210, hash: hashOf(3) }),
+		send: async () => 'accepted',
+		logs,
+		over: fenceOver(),
+	})
+	lines.start()
+	await until(() => paidTop(lines.view().state) >= 2811210, 'follow reaches the head')
+	await lines.stop()
+	assert.ok(!logs.some((l) => l.includes('REFUSED')), 'no refusal')
+	assert.equal(lines.view().state.startBoundary?.block, 2811208, 'start is the highest paid end + 1')
+	assert.ok(reads.every((n) => n >= 2811208 || n === 2145387), 'follow reads only from 2811208 (catch-up may read 2145387)')
+	assert.equal(lines.view().state.catchupPaidThrough.block, 2145387, 'catch-up stops at the fence')
+})
+
+test('R3 (C2) the catch-up line stops at 2145387: it never reads, prefetches or sends 2145388 and above, while the follow line walks 2811208 on', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const signer = makeSigner()
+	const catchupReads: number[] = []
+	const followBlocks = new Map<number, BlockBatchInput>([
+		[2811208, blockOf(2811208, [wd(1)])],
+		[2811209, blockOf(2811209, [wd(3)])],
+	])
+	const plan = planDeps()
+	const catchupBlocks = new Map<number, BlockBatchInput>([
+		[2145387, blockOf(2145387, [wd(1)])],
+		[2145388, blockOf(2145388, [wd(1)])],
+		[2145389, blockOf(2145389, [wd(1)])],
+		[2145390, blockOf(2145390, [wd(1)])],
+		[2145391, blockOf(2145391, [wd(3)])],
+	])
+	const overruns: number[] = []
+	let stopper: BlockLines | null = null
+	const { lines, reads, planned, overflow } = buildLines({
+		store,
+		initial: initialState(2145386, [{ from: 2811100, to: 2811207 }]),
+		head: () => ({ block: 2811209, hash: hashOf(4) }),
+		blocks: followBlocks,
+		send: signer.send,
+		over: fenceOver({
+			catchupPorts: {
+				readBlock: async (n) => {
+					catchupReads.push(n)
+					if (n >= CL_ISOLATION_FENCE.firstBlocked) {
+						overruns.push(n)
+						if (stopper !== null) void stopper.stop()
+						return null
+					}
+					return catchupBlocks.get(n) ?? blockOf(n)
+				},
+				plan: async (_n, block) => (await planBlockBatches(block, plan)).batches,
+				send: signer.send,
+			},
+		}),
+	})
+	stopper = lines
+	lines.start()
+	await until(() => paidTop(lines.view().state) >= 2811209 || overruns.length > 0, 'follow reaches 2811209 or the fence is overrun')
+	await lines.stop()
+	assert.deepEqual(overruns, [], 'no catch-up read at or above 2145388')
+	assert.equal(overflow.value, false, 'no read-cap overrun')
+	assert.deepEqual(catchupReads.filter((n) => n < CL_ISOLATION_FENCE.firstBlocked), [2145387], 'catch-up reads exactly 2145387 below the fence')
+	assert.ok(reads.every((n) => n >= 2811208), 'follow never reads below 2811208: ' + reads.join(','))
+	assert.equal(lines.view().state.catchupPaidThrough.block, 2145387, 'catch-up watermark stops at the fence')
+	void planned
+})
+
+// ---- C6: the follow line receives an isolated answer for block 2811209: it stays in place, never skips, and never moves the lines into a global standby. ----
+test('C6 (stub) the follow line stays in place on 2811209 when its withdrawal is isolated: no skip past it, no uncertain state. Standby is not proven here: see clIsolatedStandby.test.ts', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const signer = makeSigner()
+	const planOf = new Map<BlockBatch, number>()
+	const pauses: string[] = []
+	let isolatedCalls = 0
+	const { lines } = buildLines({
+		store,
+		initial: initialState(2145386, [{ from: 2811100, to: 2811207 }]),
+		head: () => ({ block: 2811210, hash: hashOf(5) }),
+		blocks: new Map<number, BlockBatchInput>([
+			[2811208, blockOf(2811208, [wd(1)])],
+			[2811209, blockOf(2811209, [wd(3)])],
+			[2811210, blockOf(2811210, [wd(5)])],
+		]),
+		pausedBy: () => {
+			pauses.push('poll')
+			return null
+		},
+		send: async (batch, signal) => {
+			if (planOf.get(batch) === 2811209) {
+				isolatedCalls += 1
+				return 'not_accepted'
+			}
+			return signer.send(batch, signal)
+		},
+		over: fenceOver({
+			plan: async (n, block) => {
+				const out = await planBlockBatches(block, planDeps())
+				for (const b of out.batches) planOf.set(b, n)
+				return out.batches
+			},
+		}),
+	})
+	lines.start()
+	await settleSteps(400)
+	await lines.stop()
+	const top = paidTop(lines.view().state)
+	assert.ok(top <= 2811208, 'the follow line never advances past the isolated block 2811209: top ' + top)
+	assert.equal(lines.uncertain(), false, 'no uncertain state')
+	assert.ok(isolatedCalls >= 1, 'block 2811209 was reached and stopped in place')
+	// The stub's send answers not_accepted, not the signer's raw body: this case proves the in-place stop only.
+	// Zero standby from the raw JSON-RPC body is asserted in clIsolatedStandby.test.ts, through the real classifier and reducer.
+	assert.ok(pauses.length >= 1, 'the pause source was polled (the stub records each poll)')
+})
+
+test('R1c (C4) two paid ranges, [2811127-2811207] and [2811220-2811240], leave the hole 2811208-2811219 at the floor: the lines do not start, nothing is read or written, ALERT is logged', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	const { reads, lines } = buildLines({
+		store,
+		initial: initialState(2145386, [
+			{ from: 2811127, to: 2811207 },
+			{ from: 2811220, to: 2811240 },
+		]),
+		head: () => ({ block: 2811300, hash: hashOf(9) }),
+		send: async () => 'accepted',
+		logs,
+		over: fenceOver(),
+	})
+	lines.start()
+	await settleSteps(300)
+	await lines.stop()
+	assert.equal(reads.length, 0, 'no block read')
+	assert.equal(fsx.committed.length, 0, 'nothing written')
+	assert.ok(logs.some((l) => l.includes('ALERT') && l.includes('hole at or above')), 'alert names the hole')
+})
+
+test('R2 (C3) restart after a SENT withdrawal at 2811208: the same key is looked up and found paid, nothing is signed again, and the follow line is past 2811208', async () => {
+	const blocks = new Map<number, BlockBatchInput>([[2811208, blockOf(2811208, [wd(1), wd(3)])]])
+	const head = () => ({ block: 2811208, hash: hashOf(3) })
+	// The restart starts again from the same initial watermark (paid through 2811207, not advanced): the same key must be found paid, not re-signed.
+	const seed = initialState(2145386, [{ from: 2811100, to: 2811207 }])
+	const run1 = makeSigner()
+	const fs1 = makeFs()
+	const first = buildLines({
+		store: createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fs1.fsp }),
+		initial: seed,
+		head,
+		blocks,
+		send: run1.send,
+		over: fenceOver(),
+	})
+	first.lines.start()
+	await until(() => paidTop(first.lines.view().state) >= 2811208, 'run one pays 2811208')
+	await first.lines.stop()
+	const offers1 = [...run1.sig.offers]
+	assert.equal(offers1.length, 1, 'run one offers the withdrawal once')
+
+	const run2 = makeSigner()
+	const lookups: string[] = []
+	const seen = new Map<string, WithdrawSignerStatus>()
+	for (const k of offers1) seen.set(k, 'SENT')
+	class Counting extends Map<string, WithdrawSignerStatus> {
+		override get(k: string): WithdrawSignerStatus | undefined {
+			lookups.push(k)
+			return super.get(k)
+		}
+	}
+	run2.sig.withdrawStatuses = new Counting([...seen])
+	const fs2 = makeFs()
+	const second = buildLines({
+		store: createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fs2.fsp }),
+		initial: seed,
+		head,
+		blocks,
+		send: run2.send,
+		over: fenceOver(),
+	})
+	second.lines.start()
+	await settleSteps(300)
+	await second.lines.stop()
+	assert.equal(run2.sig.offers.length, 0, 'no re-sign of the SENT withdrawal after restart')
+	assert.ok(lookups.some((k) => offers1.includes(k)), 'the same key was looked up before any offer')
+	assert.ok(paidTop(second.lines.view().state) >= 2811208, 'the follow line is past 2811208 after restart')
+})
+
+test('R2b (C3) a restart with a receiving address that changed makes a new key: the new key is a different payment, and no SENT key is reused', async () => {
+	const seedA = planDeps()
+	const withdrawOf = async (vdr: string) =>
+		(await planBlockBatches(blockOf(2811208, [{ index: 1, validatorIndex: 1001, address: vdr, amount: MILLI }]), { ...seedA, vdr })).batches.map((b) => (b.lane === 'withdraw' ? b.key : null)).filter((k): k is string => k !== null)
+	const oldKeys = await withdrawOf(VDR)
+	const newKeys = await withdrawOf('0x' + '55'.repeat(20))
+	assert.ok(oldKeys.length === 1 && newKeys.length === 1)
+	assert.notEqual(oldKeys[0], newKeys[0], 'a changed receiving address changes the key, which is recorded, not hidden')
+})
+
+// ---------- C3 restart, in one process: two new instances of the lines and the sender, the second started from the first run's state file on disk ----------
+
+test('C3 (stub; new instances in one process, not a whole-process restart) CL restart at 2145387: the fixed-refused key is offered once per run with the same key, the watermark stays at 2145386, nothing at 2145388 and above is read or offered, and the follow line resumes at the first run\'s paid end + 1', async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), 'cl-restart-'))
+	const statePath = path.join(dir, 'state.light.json')
+	const blocks = new Map<number, BlockBatchInput>()
+	blocks.set(2145387, blockOf(2145387, [wd(1)]))
+	for (const n of [2145388, 2145389, 2145390, 2145391, 2811208, 2811209, 2811210, 2811211, 2811212]) blocks.set(n, blockOf(n, [wd(1)]))
+	const senderFor = () => {
+		const offers: { key: string; block: number }[] = []
+		const statuses = new Map<string, WithdrawSignerStatus>()
+		const sendDeps: BlockSendDeps = {
+			paused: () => null,
+			sendSettlement: async () => {
+				throw new Error('no settlement in this case')
+			},
+			withdrawStatus: async (key) => statuses.get(key) ?? 'UNKNOWN',
+			withdrawReady: async () => true,
+			withdrawFunded: async () => true,
+			// The stub signer refuses the fixed key of 2145387 as isolated; every other withdrawal is accepted.
+			offerWithdraw: async (batch) => {
+				const block = batch.rows[0].block
+				offers.push({ key: batch.key, block })
+				if (block === 2145387) return 'isolated'
+				statuses.set(batch.key, 'SENT')
+				return 'accepted'
+			},
+			sleep: async () => {
+				await ONE_MS()
+			},
+			log: () => {},
+		}
+		return { offers, send: createBlockSender(sendDeps) }
+	}
+	const runOnce = (head: { block: number; hash: string }, initial: ClLightState) => {
+		const sender = senderFor()
+		const built = buildLines({
+			store: createLightStateStore({ path: statePath, minBlock: 0 }),
+			initial,
+			head: () => head,
+			blocks,
+			send: sender.send,
+			over: fenceOver(),
+		})
+		return { ...built, sender }
+	}
+	const first = runOnce({ block: 2811210, hash: hashOf(3) }, initialState(2145386, [{ from: 2811100, to: 2811207 }]))
+	try {
+		first.lines.start()
+		try {
+			await until(() => paidTop(first.lines.view().state) >= 2811210 && first.sender.offers.some((o) => o.block === 2145387), 'run one reaches 2811210 and offers 2145387')
+		} catch (e) {
+			throw new Error(`${String(e)}; state ${JSON.stringify(first.lines.view().state)}; offers ${JSON.stringify(first.sender.offers)}; reads ${first.reads.slice(0, 30).join(',')}; logs ${first.logs.slice(-8).join(' | ')}`)
+		}
+		await first.lines.stop()
+		const disk1 = parseLightState(JSON.parse(readFileSync(statePath, 'utf8')) as unknown, 0)
+		const second = runOnce({ block: 2811212, hash: hashOf(3) }, disk1)
+		try {
+			second.lines.start()
+			await until(() => paidTop(second.lines.view().state) >= 2811212 && second.sender.offers.some((o) => o.block === 2145387), 'run two offers 2145387 and reaches 2811212')
+			await second.lines.stop()
+
+			const off1 = first.sender.offers.filter((o) => o.block === 2145387)
+			const off2 = second.sender.offers.filter((o) => o.block === 2145387)
+			assert.equal(off1.length, 1, 'run one POSTs the fixed-refused key once')
+			assert.equal(off2.length, 1, 'run two POSTs it once, in its own process')
+			assert.equal(off2[0].key, off1[0].key, 'the same key in both runs')
+			assert.equal(disk1.catchupPaidThrough.block, 2145386, 'the watermark on disk after run one is 2145386')
+			assert.equal(second.lines.view().state.catchupPaidThrough.block, 2145386, 'the watermark after run two is still 2145386')
+			for (const [label, run] of [['run one', first], ['run two', second]] as const) {
+				assert.deepEqual(run.reads.filter((n) => n >= 2145388 && n < 2811208), [], `${label}: no read at 2145388 to 2811207`)
+				assert.deepEqual(run.sender.offers.filter((o) => o.block >= 2145388 && o.block < 2811208), [], `${label}: no offer at 2145388 to 2811207`)
+			}
+			const t1 = paidTop(disk1)
+			assert.ok(t1 >= 2811210, `run one paid through 2811210, got ${t1}`)
+			const follow2 = second.reads.filter((n) => n >= 2811208)
+			assert.equal(follow2[0], t1 + 1, 'run two resumes the follow line at the first run\'s paid end + 1')
+			assert.deepEqual(follow2, Array.from({ length: follow2.length }, (_, i) => t1 + 1 + i), 'run two follow reads are contiguous, no gap')
+			assert.deepEqual(second.sender.offers.filter((o) => o.block >= 2811208 && o.block <= t1), [], 'no follow block at or below the paid end is offered again')
+		} finally {
+			await second.lines.stop()
+		}
+	} finally {
+		await first.lines.stop()
+		rmSync(dir, { recursive: true, force: true })
+	}
+})

@@ -6,7 +6,7 @@
 import type { ClLaneReadinessRead } from './clLaneReadiness.js'
 import type { Fault, ProbeTicket } from './clSignerStandby.js'
 import type { ProbeResult, ReadStep } from './clSignerStandbyDriver.js'
-import { trustedNoPaymentRecord, type OfferReply, type StatusRead } from './clSignerReplyMap.js'
+import { isIsolatedRefusal, trustedNoPaymentRecord, type OfferReply, type StatusRead } from './clSignerReplyMap.js'
 import type { ClPaymentProof } from './vdrPayoutSigner.js'
 
 export type SignerProbeIo<B> = {
@@ -158,7 +158,10 @@ export function createSignerProbes<B>(io: SignerProbeIo<B>): SignerProbes {
 			return probeReadStep(fault, ans)
 		},
 		async post(ticket, _fault, signal) {
-			return probePostResult(await io.postBody(io.original(ticket), signal))
+			const reply = await io.postBody(io.original(ticket), signal)
+			// A withdraw key met by the isolation refusal returns at once: only this key's intake probe ends, and no lane stands by.
+			if (ticket.lane === 'withdraw' && isIsolatedRefusal(reply.code, reply.reason)) return 'returned'
+			return probePostResult(reply)
 		},
 	}
 }

@@ -160,6 +160,8 @@ export function classifyWithdrawStatusAnswer(answer: WithdrawStatusAnswer): Sign
 			if (refusal.reason === 'route' || refusal.reason === 'policy') return 'lane_at_once'
 			if (refusal.reason === 'stop') return 'counted'
 			if (refusal.reason === 'key_conflict') return 'return_rows'
+			// The isolation refusal of the signer's second gate arrives as {code -32003, reason other, detail 'isolated'} only: the rows return.
+			if (refusal.code === -32003 && refusal.reason === 'other' && refusal.detail === 'isolated') return 'return_rows'
 			return 'signer_at_once'
 		}
 		default:

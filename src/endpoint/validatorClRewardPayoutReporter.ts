@@ -211,6 +211,7 @@ import {
 	readinessReadOf,
 	retainedProofFailureEvents,
 	retainedReadCategory,
+	isIsolatedRefusal,
 	settlementReplyOf,
 	trustedNoPaymentRecord,
 } from './clSignerReplyMap'
@@ -267,11 +268,11 @@ import {
 import { IGNORED_UNKNOWN_AMOUNT, IgnoredSidecar, ignoredSidecarPath, isJudgeableIgnoredRow, type IgnoredRow } from './ignoredSidecar'
 import { directChainDeps, directResolveWithBinding, judgeDirectRow, prefetchDirectResolutions, type DirectJudgement, type DirectKey } from './clDirectResolution'
 // S57 per-block lines (clBlockLines, clBlockBatches, clBlockSend, clLightState). The lines replace the three old workers.
-import { createBlockLines, CL_CATCHUP_MAX_BLOCKS, CL_FOLLOW_MAX_BLOCKS, type BlockLines } from './clBlockLines'
+import { createBlockLines, CL_CATCHUP_MAX_BLOCKS, CL_FOLLOW_MAX_BLOCKS, CL_ISOLATION_FENCE, type BlockLines } from './clBlockLines'
 import { planBlockBatches, type BlockBatch, type BlockRow, type RowJudgement } from './clBlockBatches'
 import { createLineSendDeps, type LineSendHost } from './clBlockPorts'
 import { createCatchupLine, type CatchupBlock, type CatchupLine } from './clCatchupWorker'
-import { createBlockSender } from './clBlockSend'
+import { CL_WITHDRAW_ISOLATED_ERROR, createBlockSender } from './clBlockSend'
 import { createLightStateStore, lightStateFromV3Ledger, type ClLightState, type LightStateStore } from './clLightState'
 import { createOfferBook, excludedFromLedger, withdrawStatusForSender, type OfferBook } from './clBlockWiring'
 import { withdrawalEventKeyFor } from './clRewardBill'
@@ -5461,7 +5462,14 @@ function signerProbeIo(): SignerProbeIo<SignerProbeBody> {
 			if (!config?.guardedPayment) throw new Error('SIGNER_PROBE_NO_SOURCE')
 			assertWithdrawSendable(body.record, config.keyArray)
 			if (body.keyArray !== config.keyArray || !withdrawMemo.notAdmitted.delete(body.record.key)) throw new Error('WITHDRAW_PROBE_NOT_AUTHORIZED')
-			return postClWithdrawProbe(withdrawProbeSend(config.guardedPayment, signerFaultPauseNow), body.keyArray, body.vdr, body.record, signal)
+			const reply = await postClWithdrawProbe(withdrawProbeSend(config.guardedPayment, signerFaultPauseNow), body.keyArray, body.vdr, body.record, signal)
+			// A probe POST that meets the isolation refusal isolates the key in this process, the same as an offer does.
+			if (isIsolatedRefusal(reply.code, reply.reason)) {
+				clLinesWithdrawIsolated.add(body.record.key)
+				clLinesWithdrawBook.forget(body.record.key)
+				withdrawMemo.notAdmitted.delete(body.record.key)
+			}
+			return reply
 		},
 	}
 }
@@ -6105,6 +6113,8 @@ const CL_LINES_BOOK_CAP = 256
 const clLinesSettlementBook: OfferBook<ClJobPayment> = createOfferBook<ClJobPayment>(CL_LINES_BOOK_CAP)
 /** Withdraw records handed to the signer and not yet accepted. Memory only; never written to the sidecar. */
 const clLinesWithdrawBook: OfferBook<WithdrawIntentRecord> = createOfferBook<WithdrawIntentRecord>(CL_LINES_BOOK_CAP)
+// The main thread's isolated withdraw keys (the signer's fixed refusal, or a probe POST that met it). It survives a catch-up thread rebuild.
+const clLinesWithdrawIsolated = new Set<string>()
 
 function clLinesRpc(): ethers.JsonRpcProvider {
 	clLinesProvider ??= createClaimRpcProvider()
@@ -6225,6 +6235,8 @@ function mainLineHost(): LineSendHost {
 		permitWithdraw: async (key, rows) => {
 			clLinesTransportGate()
 			if (clLinesPausedBy() !== null) throw new SyntheticSignerDispatchBlocked('CLAIM_LINES_PAUSED')
+			// An isolated key is refused here, before any record is kept or any POST is made.
+			if (clLinesWithdrawIsolated.has(key)) throw new Error(CL_WITHDRAW_ISOLATED_ERROR)
 			const record: WithdrawIntentRecord = clLinesWithdrawBook.get(key) ?? { key, rows: [...rows], status: 'OPEN', unknownRun: 0, reverts: 0, revertHash: null }
 			clLinesWithdrawBook.remember(key, record)
 			return record
@@ -6275,6 +6287,12 @@ function mainLineHost(): LineSendHost {
 			// The dispositions follow the engine (clWithdrawEngine.ts offerRecord and returnRecord), without its sidecar.
 			switch (done.outcome) {
 				case 'accepted':
+					clLinesWithdrawBook.forget(key)
+					withdrawMemo.notAdmitted.delete(key)
+					return
+				case 'isolated':
+					// The key is isolated for good in this process: it is never handed to the signer again, and its record is dropped.
+					clLinesWithdrawIsolated.add(key)
 					clLinesWithdrawBook.forget(key)
 					withdrawMemo.notAdmitted.delete(key)
 					return
@@ -6345,7 +6363,7 @@ function startClBlockLines(): void {
 				data: { kind: 'cl-catchup', vdr: clLinesVdr(), pool: pinnedMiningPoolAddress, project: pinnedProjectWalletAddress, excludedKeys: [...explicitHoldSets(peekLatestState()).all] },
 				host: mainLineHost(),
 				paused: () => clLinesPausedBy(),
-				canRead: (blockNumber) => blockNumber <= clLinesFinalized,
+				canRead: (blockNumber) => blockNumber <= clLinesFinalized && blockNumber < CL_ISOLATION_FENCE.firstBlocked,
 				log: (line) => logger(line),
 			})
 			clCatchupLineRef = catchup
@@ -6356,6 +6374,11 @@ function startClBlockLines(): void {
 				maxFollowBlocks: followMaxBlocks,
 				maxCatchupBlocks: catchupMaxBlocks,
 				finalizedHead: () => clLinesFinalizedHead(),
+				isolation: CL_ISOLATION_FENCE,
+				blockHashAt: async (blockNumber) => {
+					const b = await clLinesReadBlock(blockNumber)
+					return typeof b?.hash === 'string' ? b.hash : null
+				},
 				readBlock: (blockNumber) => clLinesReadBlock(blockNumber),
 				plan: (blockNumber, block, signal) => clLinesPlan(blockNumber, block as RpcBlock, signal),
 				send: async (batch, signal) => toBatchSend(batch, signal),
