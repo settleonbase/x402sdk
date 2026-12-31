@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Interface, Transaction, keccak256 } from 'ethers'
 import { initializeClAdmission } from '../src/clAdmission'
-import { clWithdrawKey, clWithdrawStopIdentity, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, ISOLATED_KEY_PREFIXES, isIsolatedPaymentKey, type ClWithdrawRow } from '../src/clWithdrawAdmission'
+import { clWithdrawKey, clWithdrawStopIdentity, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, ISOLATED_KEY_PREFIXES, ISOLATED_SOURCE_BLOCKS, isIsolatedPaymentKey, type ClWithdrawRow } from '../src/clWithdrawAdmission'
 import type { GuardedClIngress, VerifiedClRequest } from '../src/clPaymentIngress'
 import { loadConfig } from '../src/config'
 import { ErrorCode, SignerError } from '../src/errors'
@@ -328,12 +328,20 @@ test('D010 key digest is SHA-256 of the lowercase UTF-8 payment key, first 12 he
 	assert.equal(digest!('VDR-WITHDRAW:0xABC').length, 12)
 })
 
+/** Adds digests to the exported fixed set for one case only; the cleanup removes exactly the digests this case added. */
+function temporaryKeys(t: { after(fn: () => void): void }, digests: string[]): void {
+	const set = ISOLATED_KEY_PREFIXES as unknown as Set<string>
+	const added = digests.filter((d) => !set.has(d))
+	for (const d of added) set.add(d)
+	t.after(() => { for (const d of added) set.delete(d) })
+}
+
 test('D010 S1: a key on the isolated list is refused at intake as POLICY_DENIED reason isolated, again on resubmit; nothing is queued, leased or signed', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const sends = recordSends(internals)
 	const request = requestFor([rowAt(1), rowAt(2)])
-	;(svc as unknown as { isolatedKeys: Set<string> }).isolatedKeys = new Set([isolatedDigest(request.idempotencyKey)])
+	temporaryKeys(t, [isolatedDigest(request.idempotencyKey)])
 	await assert.rejects(svc.acceptClPayment(CLIENT, request as never, AUTH, WORK), (e: unknown) => {
 		const r = isolatedReason(e); return r?.code === ErrorCode.POLICY_DENIED && r.reason === 'isolated'
 	})
@@ -349,10 +357,9 @@ test('D010 S4: a batch with any row in an isolated source block is refused whole
 	const { svc, internals, raws, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const sends = recordSends(internals)
-	const inBlock = { blockNumber: 500, withdrawalIndex: 1, to: POOL, amountWei: 1n }
+	const inBlock = { blockNumber: 2145390, withdrawalIndex: 1, to: POOL, amountWei: 1n }
 	const other = { blockNumber: 600, withdrawalIndex: 2, to: PROJECT, amountWei: 2n }
-	const request = requestFor([inBlock, other])
-	;(svc as unknown as { isolatedBlocks: Set<number> }).isolatedBlocks = new Set([500])
+	const request = requestFor([other, inBlock]) // rows must be strictly ascending by block
 	await assert.rejects(svc.acceptClPayment(CLIENT, request as never, AUTH, WORK), (e: unknown) => isolatedReason(e)?.reason === 'isolated')
 	await sleep(300)
 	assert.equal(sends.length, 0)
@@ -364,9 +371,7 @@ test('D010 S5 control: rows in the adjacent blocks 499 and 501 and a key not on 
 	const { svc, internals } = await fixture(t)
 	openStopForTest(internals)
 	const sends = recordSends(internals)
-	;(svc as unknown as { isolatedBlocks: Set<number> }).isolatedBlocks = new Set([500])
-	;(svc as unknown as { isolatedKeys: Set<string> }).isolatedKeys = new Set(['000000000000'])
-	const rows = [{ blockNumber: 499, withdrawalIndex: 1, to: POOL, amountWei: 1n }, { blockNumber: 501, withdrawalIndex: 1, to: PROJECT, amountWei: 2n }]
+	const rows = [{ blockNumber: 2145389, withdrawalIndex: 1, to: POOL, amountWei: 1n }, { blockNumber: 2145391, withdrawalIndex: 1, to: PROJECT, amountWei: 2n }]
 	const request = requestFor(rows)
 	const result = await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
 	assert.equal((result as { status: string }).status, 'ACCEPTED')
@@ -377,8 +382,8 @@ test('D010 S5 control: rows in the adjacent blocks 499 and 501 and a key not on 
 test('D010 S3: calling the transaction manager directly with an isolated key is refused before any nonce, signature or broadcast', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t)
 	const request = requestFor([rowAt(1), rowAt(2)])
-	const txm = internals.txm as unknown as { sendWithin(req: unknown): Promise<unknown>; isolatedKeys?: Set<string> }
-	;(txm as { isolatedKeys?: Set<string> }).isolatedKeys = new Set([isolatedDigest(request.idempotencyKey)])
+	const txm = internals.txm as unknown as { sendWithin(req: unknown): Promise<unknown> }
+	temporaryKeys(t, [isolatedDigest(request.idempotencyKey)])
 	const send = {
 		client: CLIENT, array: ARRAY, chainId: CHAIN, candidates: internals.activeAddresses(ARRAY), to: CONTRACT,
 		data: request.data, value: 0n, idempotencyKey: request.idempotencyKey, method: 'withdrawNativeBatch(address[],uint256[])',
@@ -449,9 +454,11 @@ test('D010 S7 second gate through the service: the intake gate passes the key (A
 	const request = requestFor([rowAt(1), rowAt(2)])
 	const key = request.idempotencyKey
 	// The key is not on the fixed list, so only the injected transaction-manager set can refuse it (the intake gate stays open).
-	assert.equal(isIsolatedPaymentKey(key, ISOLATED_KEY_PREFIXES), false, 'the key is not on the fixed list')
-	const txm = internals.txm as unknown as { isolatedKeys?: Set<string>; get(q: unknown): unknown }
-	txm.isolatedKeys = new Set([isolatedDigest(key)])
+	assert.equal(isIsolatedPaymentKey(key), false, 'the key is not on the fixed list')
+	// The intake gate runs first with the fixed list only; the key is added to the fixed set after intake, right before the second gate.
+	const txm = internals.txm as unknown as { send(req: unknown, ...rest: unknown[]): Promise<unknown>; get(q: unknown): unknown }
+	const originalSend = txm.send.bind(txm)
+	txm.send = (req: unknown, ...rest: unknown[]) => { temporaryKeys(t, [isolatedDigest(key)]); return originalSend(req, ...rest) }
 	const seen = CLIENT + '\n' + key
 	const first = await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
 	assert.equal(first.status, 'ACCEPTED', 'the intake gate passes the key')
@@ -503,8 +510,8 @@ test('D010 S2b: the fixed block refusal does not read the stop ledger, so an unr
 test('D010 S3b: a refused isolated key leaves no transaction record and allocates no nonce; the direct path refuses again on a second call', async (t) => {
 	const { internals, signatures, raws } = await fixture(t)
 	const request = requestFor([rowAt(1), rowAt(2)])
-	const txm = internals.txm as unknown as { sendWithin(req: unknown): Promise<unknown>; get(q: unknown): unknown; isolatedKeys?: Set<string> }
-	txm.isolatedKeys = new Set([isolatedDigest(request.idempotencyKey)])
+	const txm = internals.txm as unknown as { sendWithin(req: unknown): Promise<unknown>; get(q: unknown): unknown }
+	temporaryKeys(t, [isolatedDigest(request.idempotencyKey)])
 	const send = {
 		client: CLIENT, array: ARRAY, chainId: CHAIN, candidates: internals.activeAddresses(ARRAY), to: CONTRACT,
 		data: request.data, value: 0n, idempotencyKey: request.idempotencyKey, method: 'withdrawNativeBatch(address[],uint256[])',
@@ -631,4 +638,27 @@ test('D010 S3c: a same-key cancelled record for an isolated key is refused as is
 	assert.equal(probe.message, 'CL withdraw terminal history has no retained retry proof', 'the control is refused by the original rule, not by isolation')
 	assert.equal(probe.reason, null, 'the control carries no isolated reason')
 	assert.equal(probe.nonceReads, 0, 'the control reads no nonce')
+})
+
+test('D010 lists after the cases: 112 keys and 24 blocks, the sorted content equal to the owner reference (pinned SHA-256 of the canonical text)', () => {
+	const keys = [...ISOLATED_KEY_PREFIXES].sort().join('\n')
+	const blocks = [...ISOLATED_SOURCE_BLOCKS].sort((a, b) => a - b).join('\n')
+	assert.equal(ISOLATED_KEY_PREFIXES.size, 112)
+	assert.equal(ISOLATED_SOURCE_BLOCKS.size, 24)
+	assert.equal(createHash('sha256').update(keys).digest('hex'), 'eaab3aab0b0bd515d7119dc38ffacfa04bc2b715118e8c1fe994af9453ca38e7')
+	assert.equal(createHash('sha256').update(blocks).digest('hex'), '508c4d22de8fe6f8448ad1abfde4bcdb6360e87d787e83d20976281129bededa')
+})
+
+test('D010 injection fields are inert: same-named instance fields change no decision; the fixed block list still refuses', async (t) => {
+	const { svc, internals } = await fixture(t)
+	openStopForTest(internals)
+	const instance = svc as unknown as { isolatedKeys?: Set<string>; isolatedBlocks?: Set<number> }
+	instance.isolatedBlocks = new Set([500])
+	instance.isolatedKeys = new Set(['000000000000'])
+	;(internals.txm as unknown as { isolatedKeys?: Set<string> }).isolatedKeys = new Set(['000000000000'])
+	const notFixed = requestFor([{ blockNumber: 500, withdrawalIndex: 1, to: POOL, amountWei: 1n }])
+	const accepted = await svc.acceptClPayment(CLIENT, notFixed as never, AUTH, WORK)
+	assert.equal((accepted as { status: string }).status, 'ACCEPTED', 'a block named only on the instance does not refuse')
+	const fixed = requestFor([{ blockNumber: 2145390, withdrawalIndex: 1, to: POOL, amountWei: 1n }])
+	await assert.rejects(svc.acceptClPayment(CLIENT, fixed as never, AUTH, WORK), FIXED_BLOCK_REFUSED)
 })

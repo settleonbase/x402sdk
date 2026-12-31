@@ -49,7 +49,7 @@ import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { ClReplenisher } from './clReplenisher'
 import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
 import { WalletCluster, type ClusterGas, type ClusterLease } from './walletCluster'
-import { withIsolationUnion, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, ISOLATED_KEY_PREFIXES, ISOLATED_SOURCE_BLOCKS, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, isIsolatedBatch, isTransientWithdrawFault, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
+import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, isIsolatedBatch, isTransientWithdrawFault, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
 import { CL_PAYMENT_LINE, ClLineGate } from './clLineGate'
 
 const CL_CHILD_ROLE_VIEW = new Interface([
@@ -113,9 +113,6 @@ function parseFixedOpsRetireArgs(args: unknown): { action: 'preview' | 'apply'; 
 }
 
 export class SignerService {
-	/** Test-only injection points for the D010 lists. Production never sets them; the fixed constants apply when they are undefined. */
-	isolatedKeys?: ReadonlySet<string>
-	isolatedBlocks?: ReadonlySet<number>
 	private readonly rewardLibInstance = newRewardLibInstance()
 	state: ServiceState = 'locked'
 	readonly keyring = new Keyring()
@@ -1141,8 +1138,8 @@ export class SignerService {
 		const chainId = p.chainId === undefined ? CL_CHAIN_ID : Number(p.chainId)
 		const identity = parseClWithdrawRequest(p, pool.config.contract, chainId)
 		if (!pool.matches(client, identity.array, chainId, identity.to)) throw denied('CL withdraw does not match the configured route', { reason: 'route' })
-		// D010: the fixed isolation lists refuse the whole batch before the duplicate check, the queue and any lease. Test instances may inject their own sets.
-		if (isIsolatedBatch(identity.rows, identity.key, withIsolationUnion(this.isolatedKeys, ISOLATED_KEY_PREFIXES), withIsolationUnion(this.isolatedBlocks, ISOLATED_SOURCE_BLOCKS))) {
+		// D010: the fixed isolation lists refuse the whole batch before the duplicate check, the queue and any lease.
+		if (isIsolatedBatch(identity.rows, identity.key)) {
 			throw denied('CL withdraw is on the isolation list', { reason: 'isolated' })
 		}
 		if (!this.clPolicyShape().batch) throw denied('CL withdraw requires the canonical batch policy rule', { reason: 'policy' })

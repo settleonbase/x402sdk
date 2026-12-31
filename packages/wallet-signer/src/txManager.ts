@@ -9,7 +9,7 @@ import type { AuditLog } from './audit'
 import { bigintReplacer } from './audit'
 import type { ChainConfig } from './config'
 import { ErrorCode, SignerError, denied } from './errors'
-import { ISOLATED_KEY_PREFIXES, isIsolatedPaymentKey, withIsolationUnion } from './clWithdrawAdmission'
+import { isIsolatedPaymentKey } from './clWithdrawAdmission'
 import type { Keyring } from './keyring'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
@@ -457,8 +457,6 @@ function journalRowInfo(value: unknown): JournalRowInfo | null {
 type ClDeliveryAttempt = { kind: 'accepted' | 'held' | 'rejected' | 'keep' | 'unproven'; code: string }
 
 export class TxManager {
-	/** Test-only injection point for the D010 key list. Production never sets it; the fixed constant applies when undefined. */
-	isolatedKeys?: ReadonlySet<string>
 	private chains = new Map<number, ChainCtx>()
 	private addr = new Map<string, AddrState>()
 	private records = new Map<string, TxRecord>()
@@ -1749,7 +1747,7 @@ export class TxManager {
 
 	private async sendWithin(req: SendRequest, work?: ScopeWork): Promise<SendResult> {
 		// D010: an isolated key never reaches nonce allocation, signing, a new record or a broadcast, whatever the caller did before.
-		if (isIsolatedPaymentKey(req.idempotencyKey ?? '', withIsolationUnion(this.isolatedKeys, ISOLATED_KEY_PREFIXES))) {
+		if (isIsolatedPaymentKey(req.idempotencyKey ?? '')) {
 			throw denied('CL withdraw is on the isolation list', { reason: 'isolated' })
 		}
 		if (req.ticketRef !== undefined && !req.idempotencyKey) {
