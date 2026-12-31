@@ -6,12 +6,16 @@ import test from 'node:test'
 const SKIP_REASON = '目标符号自 9dc154c2 起不存在（sendConfiguredSettle、UnresolvedWithdrawal 未定义；scanBlocksIntoPending 为未导出的局部函数），覆盖的承接用例已移出主线'
 
 /** Runnable v3 part of the former reporter case: the reporter reaches the signer only through sendClJobPayment. */
-test('v3 reporter reaches the signer only through sendClJobPayment: no withSettleWallet, shiftSettleConet or settleContractPool', () => {
+test('v3 reporter never posts a settlement itself: the only sender is clBlockPorts, and the legacy path always refuses', () => {
 	const reporter = readFileSync(path.join(process.env.LAB_SRC_DIR || __dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
 	assert.equal(reporter.includes('withSettleWallet('), false)
 	assert.equal(reporter.includes('shiftSettleConet('), false)
 	assert.doesNotMatch(reporter, /from ['"][^'"]*settleContractPool['"]/)
-	assert.match(reporter, /sendClJobPayment\(/)
+	const dir = process.env.LAB_SRC_DIR || __dirname
+	const ports = readFileSync(path.join(dir, 'clBlockPorts.ts'), 'utf8')
+	assert.equal(reporter.includes('sendClJobPayment('), false)
+	assert.equal((ports.match(/await sendClJobPayment\(/g) ?? []).length, 1)
+	assert.match(reporter, /async function postAutonomousPayment\([^\n]*\{\n(?:\t[^\n]*\n){1,5}\tthrow new SignerStandbyRefused\(\)\n\}/)
 })
 
 // Skipped. Original assertions and their v3 coverage:

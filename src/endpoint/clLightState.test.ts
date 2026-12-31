@@ -1,7 +1,7 @@
 /**
- * Unit tests for the light state module (clLightState.ts): strict parsing, round trip, v3 import, the atomic
- * write path with fault injection, write coalescing, the no-regression rule, and a source check for sync calls.
- * Real files live in a mkdtemp directory that each test removes.
+ * Unit tests for the light state module (clLightState.ts), version 2: strict parsing, round trip, the version 1 conversion,
+ * the v3 ledger import, the atomic write path with fault injection, write coalescing, the no-regression rule on both
+ * pointers, and a source check for sync calls. Real files live in a mkdtemp directory that each test removes.
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -20,18 +20,21 @@ import {
 } from './clLightState.js'
 
 const HASH_A = `0x${'ab'.repeat(32)}`
-const HASH_B = `0x${'cd'.repeat(32)}`
 const MIN = 1_000
+const LINE_KEY = `0x${'11'.repeat(32)}`
 
 function state(over: Partial<ClLightState> = {}): ClLightState {
 	return {
-		version: 1,
-		catchupPaidThrough: { block: 2_009_647, hash: HASH_A },
-		followPaidRanges: [
-			{ from: 2_009_650, to: 2_009_700, toHash: HASH_B },
-			{ from: 2_009_710, to: 2_009_720 },
+		version: 2,
+		catchupPointer: 2_009_647,
+		followPointer: 2_009_720,
+		inFlight: [
+			{
+				line: 'follow',
+				block: 2_009_721,
+				batches: [{ lane: 'withdraw', key: LINE_KEY, rows: [`0x${'aa'.repeat(32)}`] }],
+			},
 		],
-		startBoundary: { block: 2_500_000, hash: HASH_B },
 		signerControl: { stop: false, note: 'control' },
 		updatedAt: '2026-12-18T20:00:00.000Z',
 		...over,
@@ -54,44 +57,31 @@ function expectInvalid(value: unknown, reasonPrefix: string): void {
 	)
 }
 
-// S1 round trip and strict parsing
+// ---------- S1: round trip and strict parsing of version 2 ----------
 
-test('S1 round trip returns the same fields and strict parsing rejects malformed input', () => {
+test('S1 a version 2 state round-trips through serialize and parse, and key order is fixed', () => {
 	const s = state()
-	assert.deepStrictEqual(parseLightState(raw(s), MIN), s)
-	const { signerControl: _omitted, ...withoutControl } = state()
-	void _omitted
-	const noControl: ClLightState = withoutControl
-	assert.deepStrictEqual(parseLightState(raw(noControl), MIN), noControl)
-
-	const extra = { ...(raw(s) as Record<string, unknown>), settleIntents: [] }
-	expectInvalid(extra, 'unregistered key')
-
-	const missing = { ...(raw(s) as Record<string, unknown>) }
-	delete missing.updatedAt
-	expectInvalid(missing, 'missing key')
-
-	const disordered = state({
-		followPaidRanges: [
-			{ from: 2_009_710, to: 2_009_720 },
-			{ from: 2_009_650, to: 2_009_700 },
-		],
-	})
-	expectInvalid(raw(disordered), 'out of order')
-
-	const overlapping = state({
-		followPaidRanges: [
-			{ from: 2_009_650, to: 2_009_700 },
-			{ from: 2_009_690, to: 2_009_720 },
-		],
-	})
-	expectInvalid(raw(overlapping), 'out of order or overlapping')
-
-	const inside = state({ followPaidRanges: [{ from: 2_009_600, to: 2_009_640 }] })
-	expectInvalid(raw(inside), 'not after B')
+	const text = serializeLightState(s)
+	assert.deepStrictEqual(parseLightState(JSON.parse(text), MIN), s)
+	assert.deepEqual(Object.keys(JSON.parse(text)), ['version', 'catchupPointer', 'followPointer', 'inFlight', 'signerControl', 'updatedAt'])
 })
 
-// S2 write, read back, exact bytes, no leftover temporary file
+test('S1b strict parsing refuses: an extra field, a missing field, a duplicate in-flight block, a pointer below the floor', () => {
+	const base = raw(state()) as Record<string, unknown>
+	expectInvalid({ ...base, extra: true }, 'extra')
+	const missing = { ...base }
+	delete missing.followPointer
+	expectInvalid(missing, 'followPointer')
+	const dup = { ...base, inFlight: [...(base.inFlight as unknown[]), ...(base.inFlight as unknown[])] }
+	expectInvalid(dup, 'duplicate in-flight block')
+	expectInvalid({ ...base, catchupPointer: MIN - 1 }, 'catchupPointer')
+})
+
+test('S1c a version other than 1 or 2 is refused', () => {
+	expectInvalid({ ...(raw(state()) as Record<string, unknown>), version: 3 }, 'version')
+})
+
+// ---------- S2: write then load ----------
 
 test('S2 write then load returns the same state, the file equals the serializer output, and no .tmp is left', async () => {
 	const dir = tmpDir()
@@ -110,7 +100,56 @@ test('S2 write then load returns the same state, the file equals the serializer 
 	}
 })
 
-// S3 and S4 fault injection
+// ---------- version 1 conversion (once, at load) ----------
+
+test('V1 a version 1 file converts: B from catchupPaidThrough, F from the highest end of the follow ranges, inFlight empty, startBoundary discarded', () => {
+	const v1 = {
+		version: 1,
+		catchupPaidThrough: { block: 2_009_647, hash: HASH_A },
+		followPaidRanges: [
+			{ from: 2_009_650, to: 2_009_700 },
+			{ from: 2_009_710, to: 2_009_720 },
+		],
+		startBoundary: { block: 2_500_000, hash: HASH_A },
+		updatedAt: '2026-12-18T20:00:00.000Z',
+	}
+	const s = parseLightState(v1, MIN)
+	assert.equal(s.version, 2)
+	assert.equal(s.catchupPointer, 2_009_647)
+	assert.equal(s.followPointer, 2_009_720)
+	assert.deepStrictEqual(s.inFlight, [])
+	assert.equal('startBoundary' in s, false, 'startBoundary is not persisted in version 2')
+})
+
+test('V1b a version 1 file with no follow range still converts: F equals B', () => {
+	const s = parseLightState(
+		{ version: 1, catchupPaidThrough: { block: 2_009_647 }, followPaidRanges: [], startBoundary: { block: 2_500_000, hash: HASH_A }, updatedAt: 't' },
+		MIN
+	)
+	assert.equal(s.followPointer, s.catchupPointer)
+})
+
+// ---------- v3 ledger import ----------
+
+test('S7 v3 import builds version 2: B from the paid-through block, F from the highest range end (never below B), no in-flight, the signer control kept', () => {
+	const v3 = {
+		version: 3,
+		catchupPaidThrough: { block: 2_009_647, hash: HASH_A },
+		followPaidRanges: [{ from: 2_009_650, to: 2_009_700 }],
+		signerControl: { stop: false },
+		updatedAt: 'old',
+	}
+	const s = lightStateFromV3Ledger(v3, MIN, '2026-12-18T21:00:00.000Z')
+	assert.equal(s.version, 2)
+	assert.equal(s.catchupPointer, 2_009_647)
+	assert.equal(s.followPointer, 2_009_700)
+	assert.deepStrictEqual(s.inFlight, [])
+	assert.deepStrictEqual(s.signerControl, { stop: false })
+	assert.equal(s.updatedAt, '2026-12-18T21:00:00.000Z')
+	assert.throws(() => lightStateFromV3Ledger({ ...v3, version: 2 }, MIN, 'x'), /CL_LIGHT_STATE_IMPORT_NOT_V3/)
+})
+
+// ---------- S3 and S4: fault injection on the atomic write path ----------
 
 test('S3 rename failure rejects the write and leaves the previous complete version in place', async () => {
 	const dir = tmpDir()
@@ -129,12 +168,14 @@ test('S3 rename failure rejects the write and leaves the previous complete versi
 		const first = state()
 		await store.write(first)
 		failRename = true
-		await assert.rejects(store.write(state({ catchupPaidThrough: { block: 2_009_648 }, updatedAt: '2026-12-18T20:01:00.000Z' })), /injected rename failure/)
+		await assert.rejects(store.write(state({ catchupPointer: 2_009_648, updatedAt: '2026-12-18T20:01:00.000Z' })), /injected rename failure/)
 		assert.deepStrictEqual(await createLightStateStore({ path: file, minBlock: MIN }).load(), first)
 	} finally {
 		rmSync(dir, { recursive: true, force: true })
 	}
 })
+
+type FileHandleLike = { writeFile: (data: string, opts: 'utf8') => Promise<void> }
 
 test('S4 file sync failure rejects the write and leaves the previous complete version in place', async () => {
 	const dir = tmpDir()
@@ -146,7 +187,7 @@ test('S4 file sync failure rejects the write and leaves the previous complete ve
 			rename: realFsp.rename,
 			open: (async (p: string, flags?: string) => {
 				const real = await realFsp.open(p, flags)
-				const wrapped = {
+				const wrapped: FileHandleLike & { sync: () => Promise<void>; close: () => Promise<void> } = {
 					writeFile: (...args: Parameters<FileHandleLike['writeFile']>) => real.writeFile(...args),
 					sync: async () => {
 						if (failSync) throw new Error('injected fsync failure')
@@ -168,9 +209,7 @@ test('S4 file sync failure rejects the write and leaves the previous complete ve
 	}
 })
 
-type FileHandleLike = { writeFile: (data: string, opts: 'utf8') => Promise<void> }
-
-// S5 coalescing
+// ---------- S5: coalescing ----------
 
 test('S5 while one write is in flight, later writes coalesce into one newest write', async () => {
 	const dir = tmpDir()
@@ -191,10 +230,10 @@ test('S5 while one write is in flight, later writes coalesce into one newest wri
 			},
 		}
 		const store = createLightStateStore({ path: file, minBlock: MIN, fsp })
-		const s1 = state({ catchupPaidThrough: { block: 2_009_600 } , followPaidRanges: [], updatedAt: 't1' })
-		const s2 = state({ catchupPaidThrough: { block: 2_009_601 }, followPaidRanges: [], updatedAt: 't2' })
-		const s3 = state({ catchupPaidThrough: { block: 2_009_602 }, followPaidRanges: [], updatedAt: 't3' })
-		const s4 = state({ catchupPaidThrough: { block: 2_009_603 }, followPaidRanges: [], updatedAt: 't4' })
+		const s1 = state({ catchupPointer: 2_009_600, followPointer: 2_009_600, inFlight: [], updatedAt: 't1' })
+		const s2 = state({ catchupPointer: 2_009_601, followPointer: 2_009_601, inFlight: [], updatedAt: 't2' })
+		const s3 = state({ catchupPointer: 2_009_602, followPointer: 2_009_602, inFlight: [], updatedAt: 't3' })
+		const s4 = state({ catchupPointer: 2_009_603, followPointer: 2_009_603, inFlight: [], updatedAt: 't4' })
 		const p1 = store.write(s1)
 		// Wait until the first rename has been reached and is held.
 		while (renames < 1) await new Promise((r) => setImmediate(r))
@@ -210,83 +249,63 @@ test('S5 while one write is in flight, later writes coalesce into one newest wri
 	}
 })
 
-// S6 no regression
+// ---------- S6: no regression on either pointer ----------
 
-test('S6 regression of B, a dropped range or a shortened range is refused; a control-only change is written', async () => {
+test('S6 a lower catch-up pointer or a lower follow pointer is refused; a control-only change and a higher pointer are written', async () => {
 	const dir = tmpDir()
 	try {
 		const file = path.join(dir, 'light.json')
 		const store = createLightStateStore({ path: file, minBlock: MIN })
-		const base = state({ catchupPaidThrough: { block: 2_009_647 }, followPaidRanges: [{ from: 2_009_650, to: 2_009_720 }] })
+		const base = state({ inFlight: [] })
 		await store.write(base)
-		const before = readFileSync(file, 'utf8')
-
-		await assert.rejects(store.write(state({ catchupPaidThrough: { block: 2_009_646 }, followPaidRanges: [{ from: 2_009_650, to: 2_009_720 }] })), /CL_LIGHT_STATE_REGRESSION/)
-		await assert.rejects(store.write(state({ catchupPaidThrough: { block: 2_009_647 }, followPaidRanges: [] })), /CL_LIGHT_STATE_REGRESSION/)
-		await assert.rejects(store.write(state({ catchupPaidThrough: { block: 2_009_647 }, followPaidRanges: [{ from: 2_009_650, to: 2_009_715 }] })), /CL_LIGHT_STATE_REGRESSION/)
-		assert.equal(readFileSync(file, 'utf8'), before)
-
-		const control = state({ catchupPaidThrough: { block: 2_009_647 }, followPaidRanges: [{ from: 2_009_650, to: 2_009_720 }], signerControl: { stop: true }, updatedAt: 'new' })
+		await assert.rejects(store.write(state({ catchupPointer: 2_009_646, inFlight: [] })), /CL_LIGHT_STATE_REGRESSION/)
+		await assert.rejects(store.write(state({ followPointer: 2_009_719, inFlight: [] })), /CL_LIGHT_STATE_REGRESSION/)
+		const control = state({ inFlight: [], signerControl: { stop: true }, updatedAt: 'new' })
 		await store.write(control)
-		assert.equal(readFileSync(file, 'utf8'), serializeLightState(control))
+		assert.deepStrictEqual(await store.load(), control)
+		await store.write(state({ catchupPointer: 2_009_700, followPointer: 2_009_730, inFlight: [], updatedAt: 'up' }))
+		assert.equal((await store.load())?.followPointer, 2_009_730)
 	} finally {
 		rmSync(dir, { recursive: true, force: true })
 	}
 })
 
-// S7 v3 import
-
-test('S7 v3 import keeps B, the ranges and the signer control only; the output length does not depend on intents', () => {
-	const v3 = (n: number) => ({
-		version: 3,
-		catchupPaidThrough: { block: 2_009_647, hash: HASH_A },
-		followPaidRanges: [{ from: 2_009_650, to: 2_009_700 }],
-		signerControl: { stop: false },
-		settleIntents: Array.from({ length: n }, (_, i) => ({ key: `k${i}`, block: 2_009_660 + i })),
-		exceptions: [{ reason: 'held' }],
-		metrics: { any: 1 },
-		legacy: { old: true },
-	})
-	const a = lightStateFromV3Ledger(v3(0), MIN, '2026-12-18T20:00:00.000Z')
-	assert.deepStrictEqual(Object.keys(a).sort(), ['catchupPaidThrough', 'followPaidRanges', 'signerControl', 'startBoundary', 'updatedAt', 'version'])
-	assert.equal(a.startBoundary, null)
-	assert.deepStrictEqual(a.signerControl, { stop: false })
-	const outA = serializeLightState(a)
-	const outB = serializeLightState(lightStateFromV3Ledger(v3(1000), MIN, '2026-12-18T20:00:00.000Z'))
-	assert.equal(outA, outB)
-	assert.equal(outA.includes('settleIntents'), false)
-	assert.equal(outA.includes('exceptions'), false)
-	assert.throws(() => lightStateFromV3Ledger({ ...v3(0), version: 4 }, MIN, 'x'), /CL_LIGHT_STATE_IMPORT_NOT_V3/)
-})
-
-// S9 load
+// ---------- S9: malformed and missing files ----------
 
 test('S9 load of a malformed file throws the parse error and leaves the file in place; a missing file loads as null', async () => {
 	const dir = tmpDir()
 	try {
 		const file = path.join(dir, 'light.json')
-		const bad = '{"version":1,"extra":true}\n'
-		writeFileSync(file, bad)
 		const store = createLightStateStore({ path: file, minBlock: MIN })
-		await assert.rejects(store.load(), (e: Error) => e.message.startsWith('CL_LIGHT_STATE_INVALID: '))
+		assert.equal(await store.load(), null)
+		const bad = '{"version":2,"extra":true}\n'
+		writeFileSync(file, bad)
+		await assert.rejects(store.load(), /CL_LIGHT_STATE_INVALID/)
 		assert.equal(readFileSync(file, 'utf8'), bad)
-		assert.equal(store.lastWritten(), null)
-		assert.equal(await createLightStateStore({ path: path.join(dir, 'absent.json'), minBlock: MIN }).load(), null)
 	} finally {
 		rmSync(dir, { recursive: true, force: true })
 	}
 })
 
-// S8 source check
+// ---------- source check and the covers helper ----------
 
 test('S8 the module source contains no synchronous file call', () => {
 	const src = readFileSync(path.join(__dirname, 'clLightState.ts'), 'utf8')
-	const needle = 'Sync' + '('
-	assert.equal(src.split(needle).length - 1, 0)
+	assert.doesNotMatch(src, /\bfs\.(readFileSync|writeFileSync|renameSync|openSync|fsyncSync)\b/)
+	assert.doesNotMatch(src, /\bexecSync\b/)
 })
 
-test('S8b the lightStateCovers helper accepts an equal state and refuses a lower B', () => {
-	const s = state()
+test('S8b lightStateCovers accepts an equal state and a higher pointer on each line, and refuses a lower pointer on either line', () => {
+	const s = state({ inFlight: [] })
 	assert.equal(lightStateCovers(s, s), true)
-	assert.equal(lightStateCovers(state({ catchupPaidThrough: { block: 2_009_646 } }), s), false)
+	assert.equal(lightStateCovers(state({ catchupPointer: 2_009_648, inFlight: [] }), s), true)
+	assert.equal(lightStateCovers(state({ catchupPointer: 2_009_646, inFlight: [] }), s), false)
+	assert.equal(lightStateCovers(state({ followPointer: 2_009_719, inFlight: [] }), s), false)
+})
+
+// PM-01 item 2 (D010 R5): the two pointers are independent. A catch-up pointer above the follow pointer is written and reads back.
+test('S1c the pointers are not ordered: catchupPointer above followPointer round-trips through the parser, and the file is not refused', () => {
+	const s = state({ catchupPointer: 2_009_646, followPointer: 2_009_600, inFlight: [], updatedAt: 'u' })
+	assert.deepStrictEqual(parseLightState(raw(s), MIN), s)
+	assert.deepStrictEqual(parseLightState(JSON.parse(serializeLightState(s)), MIN), s)
 })

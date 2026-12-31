@@ -1,14 +1,16 @@
 /**
  * Single-batch sender for the unified CL block line.
  *
- * Pure control flow. Every side effect is passed in by the caller. A settlement batch is accepted when the signer
- * accepts its request. A withdraw batch is accepted only when the signer reports it SENT or MINED: until then the
- * sender waits on the signer's status for that key, and an UNKNOWN key is offered again with the same batch object
- * and the same business key. Nothing here reads a file or an environment variable, keeps module state, or starts a
- * timer of its own.
+ * Pure control flow. Every side effect is passed in by the caller. A settlement batch is accepted when the signer accepts its
+ * request. A withdraw batch is accepted only when the signer reports it SENT or MINED: after an offer is accepted, the sender
+ * polls the signer's status for that key, at most withdrawMaxPolls times. If the status is still not settled after that, the
+ * verdict is 'unknown' (the result is not known, not 'not paid'). An UNKNOWN key is offered again with the same batch object and
+ * the same business key. A pause is reported as 'paused' and never as a failure. Nothing here reads a file or an environment
+ * variable, keeps module state, or starts a timer of its own.
  */
 import type { ClJobPayment } from './vdrPayoutSigner'
 import type { WithdrawBatchRow } from './clWithdrawBatch'
+import type { BlockSendVerdict } from './clBlockLoop'
 import { createHash } from 'node:crypto'
 
 export type SendableBatch =
@@ -17,7 +19,8 @@ export type SendableBatch =
 
 export type WithdrawSignerStatus = 'QUEUED' | 'SIGNING' | 'SENT' | 'MINED' | 'REVERTED' | 'STUCK' | 'UNKNOWN' | 'UNAVAILABLE'
 
-export type BlockSendOutcome = 'accepted' | 'not_accepted'
+/** The verdict of one offer. See BlockSendVerdict in clBlockLoop.ts ('deferred' is not counted, and the batch is sent again). */
+export type BlockSendOutcome = BlockSendVerdict
 
 /** The signer's answer to one offer. 'isolated' is the D010 POLICY_DENIED refusal with reason exactly isolated, on the withdraw lane only. */
 export type OfferAnswer = 'accepted' | 'not_accepted' | 'isolated'
@@ -47,9 +50,13 @@ export type BlockSendDeps = {
 	log: (line: string) => void
 }
 
-export type BlockSendOptions = { withdrawPollMs?: number }
+export type BlockSendOptions = {
+	withdrawPollMs?: number
+	/** Non-terminal status polls allowed after an offer (or on a key found pending) before the verdict is 'unknown'. */
+	withdrawMaxPolls?: number
+}
 
-export const BLOCK_SEND_DEFAULTS: Required<BlockSendOptions> = { withdrawPollMs: 2_000 }
+export const BLOCK_SEND_DEFAULTS: Required<BlockSendOptions> = { withdrawPollMs: 2_000, withdrawMaxPolls: 15 }
 
 const MESSAGE_MAX_CHARS = 120
 
@@ -59,17 +66,20 @@ function errorText(e: unknown): string {
 }
 
 /**
- * Builds the sender. Options are checked here: withdrawPollMs must be a positive safe integer, or the call throws
- * CL_BLOCK_SEND_OPTION before any batch is seen.
+ * Builds the sender. Options are checked here: withdrawPollMs and withdrawMaxPolls must be positive safe integers, or the call
+ * throws CL_BLOCK_SEND_OPTION before any batch is seen.
  */
 export function createBlockSender(
 	deps: BlockSendDeps,
 	options: BlockSendOptions = {}
 ): (batch: SendableBatch, signal: AbortSignal) => Promise<BlockSendOutcome> {
 	const pollMs = options.withdrawPollMs ?? BLOCK_SEND_DEFAULTS.withdrawPollMs
+	const maxPolls = options.withdrawMaxPolls ?? BLOCK_SEND_DEFAULTS.withdrawMaxPolls
 	if (!Number.isSafeInteger(pollMs) || pollMs < 1) throw new Error('CL_BLOCK_SEND_OPTION')
+	if (!Number.isSafeInteger(maxPolls) || maxPolls < 1) throw new Error('CL_BLOCK_SEND_OPTION')
 
 	const sendSettlementBatch = async (payment: ClJobPayment, signal: AbortSignal): Promise<BlockSendOutcome> => {
+		if (deps.paused() !== null) return 'paused'
 		try {
 			await deps.sendSettlement(payment, signal)
 			return 'accepted'
@@ -87,10 +97,15 @@ export function createBlockSender(
 		}
 	}
 
-	// Waiting for the signer to report SENT or MINED. Each round checks abort and pause, sleeps, then reads the status.
+	/**
+	 * Polls the signer for one key until it reports SENT or MINED. At most maxPolls non-terminal polls; then 'unknown'.
+	 * A pause returns 'paused' at once. UNKNOWN means the signer does not have the key: 'not_accepted' (the caller offers again).
+	 */
 	const waitWithdraw = async (key: string, signal: AbortSignal): Promise<BlockSendOutcome> => {
+		let polls = 0
 		for (;;) {
-			if (signal.aborted || deps.paused() !== null) return 'not_accepted'
+			if (signal.aborted) return 'not_accepted'
+			if (deps.paused() !== null) return 'paused'
 			try {
 				await deps.sleep(pollMs, signal)
 			} catch {
@@ -103,14 +118,18 @@ export function createBlockSender(
 				case 'MINED':
 					return 'accepted'
 				case 'REVERTED':
-					deps.log(`[cl-send] lane=withdraw outcome=reverted key=${key}`)
+					deps.log(`[cl-send] lane=withdraw outcome=reverted key=${keyDigest(key)}`)
 					return 'not_accepted'
 				case 'UNKNOWN':
 					// The signer does not have this key: the caller offers the same batch again.
 					return 'not_accepted'
+				case 'UNAVAILABLE':
+					// The signer's answer cannot be trusted right now. Not counted: the batch waits and is sent again.
+					return 'deferred'
 				default:
-					// QUEUED, SIGNING, STUCK and UNAVAILABLE keep waiting.
-					continue
+					// QUEUED, SIGNING and STUCK keep polling, up to the budget.
+					polls += 1
+					if (polls >= maxPolls) return 'unknown'
 			}
 		}
 	}
@@ -121,11 +140,12 @@ export function createBlockSender(
 	const offerWithdraw = async (key: string, rows: readonly WithdrawBatchRow[], signal: AbortSignal): Promise<BlockSendOutcome> => {
 		if (isolatedKeys.has(key)) return 'not_accepted'
 		try {
-			if (!(await deps.withdrawReady(signal))) return 'not_accepted'
+			// Readiness and funding are global conditions: not counted, the batch waits and is offered again.
+			if (!(await deps.withdrawReady(signal))) return 'deferred'
 			const total = rows.reduce((sum, row) => sum + row.amountWei, 0n)
 			if (!(await deps.withdrawFunded(total, signal))) {
-				deps.log(`[cl-send] lane=withdraw outcome=shortfall key=${key}`)
-				return 'not_accepted'
+				deps.log(`[cl-send] lane=withdraw outcome=shortfall key=${keyDigest(key)}`)
+				return 'deferred'
 			}
 			const answer = await deps.offerWithdraw({ key, rows }, signal)
 			if (answer === 'isolated') {
@@ -150,12 +170,16 @@ export function createBlockSender(
 			case 'QUEUED':
 			case 'SIGNING':
 			case 'STUCK':
+				// The key is already with the signer from an earlier offer: wait on it, never offer it again.
 				return waitWithdraw(key, signal)
 			case 'REVERTED':
-				deps.log(`[cl-send] lane=withdraw outcome=reverted key=${key}`)
+				deps.log(`[cl-send] lane=withdraw outcome=reverted key=${keyDigest(key)}`)
 				return 'not_accepted'
 			case 'UNKNOWN':
 				return offerWithdraw(key, rows, signal)
+			case 'UNAVAILABLE':
+				// Not counted: nothing is offered while the signer's answer cannot be trusted.
+				return 'deferred'
 			default:
 				return 'not_accepted'
 		}
@@ -163,7 +187,7 @@ export function createBlockSender(
 
 	return async (batch: SendableBatch, signal: AbortSignal): Promise<BlockSendOutcome> => {
 		if (signal.aborted) return 'not_accepted'
-		if (deps.paused() !== null) return 'not_accepted'
+		if (deps.paused() !== null) return 'paused'
 		if (batch.lane === 'settlement') return sendSettlementBatch(batch.payment, signal)
 		return sendWithdrawBatch(batch.key, batch.rows, signal)
 	}

@@ -137,8 +137,6 @@ export type Config = {
 	clScopeStop?: boolean
 	/** Enables the cl-withdraw-v1 batch intake. Off by default; needs clScopeStop and clSignerPool. */
 	clWithdrawBatch?: boolean
-	/** Enables the CL attempt seal (signer_sealClAttempt over the trusted Unix channel). Off by default; needs clScopeStop, clSignerPool and clAdmission. */
-	clAttemptSeal?: boolean
 	alerts: { webhookUrl?: string; host?: string }
 	/** Fresh vaults use this scrypt N. 2^18 in production. */
 	scryptN: number
@@ -149,7 +147,7 @@ export type Config = {
 /** Top-level keys this loader consumes. Any other key is refused at load time. */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'storeDir', 'requireStoreMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
-	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'clWithdrawBatch', 'clAttemptSeal', 'alerts', 'scryptN', 'keyWaitMs', 'auditDir', 'requireAuditMountSource',
+	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'clWithdrawBatch', 'alerts', 'scryptN', 'keyWaitMs', 'auditDir', 'requireAuditMountSource',
 ])
 
 export function loadConfig(path: string): Config {
@@ -163,7 +161,6 @@ export function loadConfig(path: string): Config {
 	if (raw.pmRewardLibCreate !== undefined && typeof raw.pmRewardLibCreate !== 'boolean') throw new Error('config: pmRewardLibCreate must be boolean')
 	if (raw.clScopeStop !== undefined && typeof raw.clScopeStop !== 'boolean') throw new Error('config: clScopeStop must be boolean')
 	if (raw.clWithdrawBatch !== undefined && typeof raw.clWithdrawBatch !== 'boolean') throw new Error('config: clWithdrawBatch must be boolean')
-	if (raw.clAttemptSeal !== undefined && typeof raw.clAttemptSeal !== 'boolean') throw new Error('config: clAttemptSeal must be boolean')
 	if (raw.auditDir !== undefined && typeof raw.auditDir !== 'string') throw new Error('config: auditDir must be a string')
 	if (raw.requireAuditMountSource !== undefined && (typeof raw.requireAuditMountSource !== 'string' || raw.auditDir === undefined)) {
 		throw new Error('config: requireAuditMountSource must be a string and needs auditDir (fail closed)')
@@ -198,7 +195,6 @@ export function loadConfig(path: string): Config {
 	}
 	if (clSignerPool && !raw.chains[String(CL_POOL_CHAIN_ID)]) throw new Error('config: CL signer pool chain is not configured')
 	if (raw.clWithdrawBatch === true && (raw.clScopeStop !== true || !clSignerPool)) throw new Error('config: clWithdrawBatch requires clScopeStop and clSignerPool')
-	if (raw.clAttemptSeal === true && (raw.clScopeStop !== true || !clSignerPool || !clAdmission)) throw new Error('config: clAttemptSeal requires clScopeStop, clSignerPool and clAdmission')
 	const legacyDenied = (raw as { compromisedFile?: unknown }).compromisedFile
 	const modernDenied = raw.deniedAddressesFile
 	if (typeof legacyDenied === 'string' && typeof modernDenied === 'string' && legacyDenied !== modernDenied) {
@@ -233,7 +229,6 @@ export function loadConfig(path: string): Config {
 		pmLabInitialGas: normalizePmLabInitialGas(raw.pmLabInitialGas),
 		clScopeStop: raw.clScopeStop === true,
 		clWithdrawBatch: raw.clWithdrawBatch === true,
-		clAttemptSeal: raw.clAttemptSeal === true,
 		pmOneShot: normalizePmOneShot((raw as { pmOneShot?: unknown }).pmOneShot),
 		pmRewardLibCreate: raw.pmRewardLibCreate === true,
 		pmVdrImplementationCreate: raw.pmVdrImplementationCreate === true,

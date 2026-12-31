@@ -71,7 +71,7 @@ function isStructuredStopObservationFailure(error: unknown): boolean {
 	return (error.data as { reason?: unknown; clFailureKind?: unknown }).reason === 'stop' &&
 		(error.data as { clFailureKind?: unknown }).clFailureKind === 'STOP'
 }
-import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, ClAdmissionNoCommit, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, clGasLimitRefusal, CL_WITHDRAW_MAX_GAS_PRICE_GWEI, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation, type ClSealAttempt, type ClAttemptSealReply } from './clAdmission'
+import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, ClAdmissionNoCommit, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, clGasLimitRefusal, CL_WITHDRAW_MAX_GAS_PRICE_GWEI, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 import { ClCompletionWaiters } from './clCompletionWaiters'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
@@ -1099,7 +1099,7 @@ export class SignerService {
 							(prior.status === 'cancelled' || prior.status === 'reverted') &&
 							this.txm.isCurrentClTerminal(client,reservation.paymentKey,reservation.fingerprint,undefined,legacy.hash,['cancelled','reverted']))
 					},
-					() => this.txm.hasClJournalHistory(client, reservation.paymentKey))
+					() => !this.txm.clJournalTrustedNow())
 				this.clPool?.noteQueue()
 				return null
 			} catch (error) {
@@ -1596,75 +1596,6 @@ export class SignerService {
 		// A route that does not offer the canonical batch (including a missing fee ceiling) has no bound to report.
 		if (!this.clPolicyShape().batch) return 0
 		return Math.min(CL_WITHDRAW_MAX_ITEMS, clBatchMaxItems(grant.allow, route.contract))
-	}
-
-	/**
-	 * signer_sealClAttempt: seals a parent key's unsealed attempts. Only the trusted Unix channel and the CL pool client reach it, and only with
-	 * clAttemptSeal on. Answers accepted, sealed or unknown; unknown writes nothing, and the caller keeps waiting. During STOP the scope lock is
-	 * refused, which throws. The intent check runs under that same scope lock, immediately before the ledger transaction.
-	 */
-	async sealClAttempt(client: string, p: { keyArray: unknown; to: unknown; data: unknown; clSourceRows: unknown; generation: unknown; attempts: unknown },
-		trustedUnix: boolean): Promise<ClAttemptSealReply> {
-		if (!trustedUnix || this.config.clSignerPool?.client !== client || !this.clAdmission || !this.clPool || this.config.clAttemptSeal !== true) {
-			throw denied('CL attempt seal is unavailable')
-		}
-		this.authorizeClient(client)
-		const UUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
-		// The caller sends the original payment content only. Key, fingerprint and event rows are recomputed here; nothing else is accepted.
-		const sealKeys = ['attempts', 'clSourceRows', 'data', 'generation', 'keyArray', 'to']
-		if (!p || Object.keys(p).sort().join() !== sealKeys.join() ||
-			typeof p.keyArray !== 'string' || typeof p.to !== 'string' || typeof p.data !== 'string' || !isGuardedClSettlement(p.data) ||
-			typeof p.generation !== 'string' || !UUID.test(p.generation) ||
-			!Array.isArray(p.attempts) || p.attempts.length > 64 ||
-			p.attempts.some((a: unknown) => !a || typeof a !== 'object' || Object.keys(a).sort().join() !== 'generation,nonce,signedAt' ||
-				typeof (a as { generation: unknown }).generation !== 'string' || !UUID.test((a as { generation: string }).generation) ||
-				typeof (a as { nonce: unknown }).nonce !== 'string' || !/^[0-9a-f]{48}$/.test((a as { nonce: string }).nonce) ||
-				!Number.isSafeInteger((a as { signedAt: unknown }).signedAt))) {
-			throw new SignerError(ErrorCode.INVALID_PARAMS, 'invalid CL attempt seal request')
-		}
-		if (!this.clPool.matches(client, p.keyArray, CL_CHAIN_ID, p.to)) throw denied('CL intent does not match the configured settlement route', { reason: 'route' })
-		// The same derivation as acceptClPayment: the key is the hash of the calldata, and the fingerprint covers the recomputed sources.
-		const { rows, sources } = clJobSourceRows(p.data, p.clSourceRows)
-		const call: ClJobCall = { array: p.keyArray, to: getAddress(p.to), data: p.data.toLowerCase(), sources }
-		const paymentKey = `vdr-settle:${keccak256(p.data)}`
-		const fingerprint = clJobFingerprint(call)
-		const attempts = p.attempts as ClSealAttempt[]
-		const generation = p.generation as string
-		const clAdmission = this.clAdmission
-		// One synchronous block under the scope lock: the intent read, the signer history read, the generation read and the seal.
-		// A read error on the intent throws here, and the caller treats that as unknown.
-		return this.clStop.withWork(CL_SCOPE, () => {
-			const intentPending = this.clStop.hasIntent('cl-admission:' + paymentKey)
-			const signerHistory = !this.txm.clJournalTrustedNow() || this.txm.hasClJournalHistory(client, paymentKey)
-			const signerSettled = signerHistory && this.clSettledForSeal(client, paymentKey, fingerprint, rows.map((row) => row.eventKey))
-			return clAdmission.sealAttempt({
-				client, paymentKey, fingerprint, generation, signerGeneration: this.clStop.admissionGeneration(),
-				intentPending, signerHistory, signerSettled, rows, attempts,
-			})
-		})
-	}
-
-	/**
-	 * KB-121: whether the trusted journal and the ledger prove this exact key fully paid. Every recomputed event has one PAID row, and each row's
-	 * hash is a mined record of this key. Any doubt or error answers false, which keeps the key unknown. It reads no chain and writes nothing.
-	 */
-	private clSettledForSeal(client: string, paymentKey: string, fingerprint: string, eventKeys: readonly string[]): boolean {
-		try {
-			const minedHashes = this.txm.clSettledRecordHashes(client, paymentKey, fingerprint)
-			if (minedHashes === null) return false
-			const proof = this.getClPaymentProof(client, { paymentKey, requestFingerprint: fingerprint }, true)
-			if (proof.status !== 'SETTLED' || proof.gasLimitRefusals.length !== 0) return false
-			if (this.clAdmission!.failureOf(client, paymentKey).lastFailure !== undefined) return false
-			const missing = new Set(eventKeys)
-			if (missing.size === 0 || missing.size !== eventKeys.length || proof.rows.length !== eventKeys.length) return false
-			for (const row of proof.rows) {
-				const txHash = (row as { txHash?: string }).txHash
-				if (row.status !== 'PAID' || txHash === undefined || !minedHashes.has(txHash.toLowerCase()) || !missing.delete(row.eventKey)) return false
-				// The hash belongs to the one child that carries this exact event, not merely to some mined record of the key.
-				if (this.clAdmission!.currentChildForEvent({ client, paymentKey, fingerprint }, row.eventKey, txHash) === undefined) return false
-			}
-			return missing.size === 0
-		} catch { return false }
 	}
 
 	/**

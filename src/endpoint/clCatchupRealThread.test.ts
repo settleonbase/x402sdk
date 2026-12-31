@@ -123,7 +123,7 @@ type Ctl = {
 	/** Withdraw keys the fake signer refuses with its fixed isolation refusal (-32003, reason isolated). */
 	isolatedKeys: Set<string>
 	getHold: boolean
-	heldGets: ServerResponse[]
+	heldGets: Array<{ end: (chunk: string) => unknown; destroy: () => unknown }>
 	conflictFirstPost: boolean
 	conflictDelayMs?: number
 	/** The delay of the GET with this 1-based index; used to make completions come out of order. */
@@ -361,7 +361,7 @@ function withdrawBatch(key: string, blockNumber = 101): BlockBatch {
  * The main side of the line: the judgments of the reporter's send host, with the real offer book. The leave answer is set by the test:
  * a function that returns the answer for the call, so a test can make the answer late, refused, or never given.
  */
-function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer: () => boolean; facts: unknown[]; done: OfferDone[]; settled: { target: LineTarget; result: string }[]; isolated?: Set<string> }) {
+function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer: () => boolean; facts: unknown[]; done: OfferDone[]; isolated?: Set<string> }) {
 	const book = createOfferBook<unknown>(64)
 	const host: LineSendHost = {
 		paused: () => state.paused,
@@ -378,7 +378,6 @@ function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer
 			return record
 		},
 		leave: (target: LineTarget) => !state.stopping && state.paused === null && state.leaveAnswer(),
-		settled: async (target, result) => { state.settled.push({ target, result }) },
 		fact: async (events) => { state.facts.push(events) },
 		readiness: async () => undefined,
 		offerDone: async (done) => {
@@ -408,7 +407,7 @@ function lineFor(state: Parameters<typeof mainHost>[0], execArgv: string[] = [],
 }
 
 function newState(): Parameters<typeof mainHost>[0] {
-	return { paused: null, stopping: false, leaveAnswer: () => true, facts: [], done: [], settled: [], isolated: new Set<string>() }
+	return { paused: null, stopping: false, leaveAnswer: () => true, facts: [], done: [], isolated: new Set<string>() }
 }
 
 /** A pending send ends either with its outcome or, when the thread stops or ends, with a rejection. Both mean not accepted here. */
@@ -472,7 +471,9 @@ async function pauseWhileGetHangs(kind: 'settlement' | 'withdraw', pausedValue: 
 		for (const res of rig.tls.heldGets.splice(0)) res.end(JSON.stringify({ generation: randomUUID() }))
 		const outcome = await within(pending, 3000, 'pending send')
 		assert.equal(rig.tls.posts, 0, 'the main thread refuses the leave: no POST')
-		assert.equal(outcome, 'not_accepted')
+		// 'paused' when the thread saw the pause before its check, a counted failure otherwise. Never accepted.
+		assert.notEqual(outcome, 'accepted')
+		assert.ok(outcome === 'paused' || outcome === 'not_accepted', `unexpected verdict ${String(outcome)}`)
 		if (kind === 'settlement') assert.equal(state.facts.length, 0, 'no fact for a send that never reached the POST')
 		// a withdraw first reads the signer's proof, which the line reports as a status observation; no offer answer is reported
 		else assert.ok(!JSON.stringify(state.facts).includes('"accepted"'), `no offer answer reported: ${JSON.stringify(state.facts)}`)
@@ -499,6 +500,52 @@ test('withdraw: a pause set while the GET hangs sends no POST and reports no off
 })
 
 // ---------- generation conflict, then STOP before the second POST ----------
+
+// ---------- verdict pass-through: the thread's 'paused' reaches the main thread unchanged; a sent batch is not re-counted ----------
+
+test('the thread passes the sender verdict through unchanged: a batch sent while the pause is set returns paused, with no POST', async () => {
+	const rig = await startRig()
+	const state = newState()
+	const { line } = lineFor(state)
+	try {
+		line.start()
+		state.paused = 'stop'
+		// the pause reaches the thread on the main thread's next poll; the thread then answers its own check before any POST
+		await new Promise((resolve) => setTimeout(resolve, 300))
+		const v = await within(settle(line.send(settlementBatch('settle-verdict-paused'), new AbortController().signal)), HOLD_LIMIT_MS * 4, 'paused send')
+		assert.equal(v, 'paused', 'the thread must answer paused, not collapse it to not_accepted')
+		assert.equal(rig.tls.posts, 0, 'a paused batch is never POSTed')
+		state.paused = null
+		assert.equal(await within(line.send(settlementBatch('settle-verdict-paused'), new AbortController().signal), HOLD_LIMIT_MS * 4, 'resumed send'), 'accepted')
+		assert.equal(rig.tls.posts, 1, 'the same key is POSTed once after the pause')
+	} finally {
+		await line.stop()
+		await closeRig(rig)
+	}
+})
+
+// ---------- verdict pass-through: the thread's 'paused' reaches the main thread unchanged; the resumed key is POSTed once ----------
+
+test('the thread passes the sender verdict through unchanged: a batch sent while the pause is set returns paused, with no POST', async () => {
+	const rig = await startRig()
+	const state = newState()
+	const { line } = lineFor(state)
+	try {
+		line.start()
+		state.paused = 'stop'
+		// the pause reaches the thread on the main thread's next poll; the thread's own check then answers before any POST
+		await new Promise((resolve) => setTimeout(resolve, 300))
+		const v = await within(settle(line.send(settlementBatch('settle-verdict-paused'), new AbortController().signal)), HOLD_LIMIT_MS * 4, 'paused send')
+		assert.equal(v, 'paused', 'the thread must answer paused, not collapse it to not_accepted')
+		assert.equal(rig.tls.posts, 0, 'a paused batch is never POSTed')
+		state.paused = null
+		assert.equal(await within(line.send(settlementBatch('settle-verdict-paused'), new AbortController().signal), HOLD_LIMIT_MS * 4, 'resumed send'), 'accepted')
+		assert.equal(rig.tls.posts, 1, 'the same key is POSTed once after the pause')
+	} finally {
+		await line.stop()
+		await closeRig(rig)
+	}
+})
 
 test('a generation conflict with a pause set before the second POST leaves exactly one POST and an outcome that is not accepted', async () => {
 	const rig = await startRig()
@@ -721,10 +768,9 @@ test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145
 	const catchupPlanned: AnyBatch[] = []
 	const lines = createBlockLines<unknown>({
 		store,
-		initial: { version: 1, catchupPaidThrough: { block: 2145386 }, followPaidRanges: [{ from: 2811100, to: 2811207 }], startBoundary: null, updatedAt: new Date(0).toISOString() },
+		initial: { version: 2, catchupPointer: 2145386, followPointer: 2811207, inFlight: [], updatedAt: new Date(0).toISOString() },
 		finalizedHead: async () => ({ block: 2811212, hash: hashAt(4) }),
 		isolation: CL_ISOLATION_FENCE,
-		blockHashAt: async (n: number) => hashAt(n % 256),
 		readBlock: async (n: number) => { followReads.push(n); return { number: n } },
 		plan: async (n: number) => (FOLLOW_BLOCKS.includes(n) ? [withdrawBatch(followKey(n), n)] : []),
 		send: async (b: BlockBatch) => { if (b.lane === 'withdraw') followSent.push(b.key); return 'accepted' },
@@ -754,25 +800,24 @@ test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145
 		lines.start()
 		await waitFor(() => catchupHeld && followSent.length >= 1, 10000, 'the follow lane pays 2811208 while the catch-up send is held')
 		followWhileHeld = followSent.slice()
-		assert.ok(lines.view().state.catchupPaidThrough.block < FENCE_FIRST - 1, 'the catch-up send is still pending when the follow lane has paid')
+		assert.ok(lines.view().state.catchupPointer < FENCE_FIRST - 1, 'the catch-up send is still pending when the follow lane has paid')
 		releaseCatchup()
-		await waitFor(() => lines.view().state.catchupPaidThrough.block === FENCE_FIRST - 1 && followSent.length >= FOLLOW_BLOCKS.length, 10000, 'the catch-up lane reaches the fence and the follow lane pays all three blocks')
+		await waitFor(() => lines.view().state.catchupPointer === FENCE_FIRST - 1 && followSent.length >= FOLLOW_BLOCKS.length, 10000, 'the catch-up lane reaches the fence and the follow lane pays all three blocks')
 		await lines.stop()
 		assert.ok(followWhileHeld.length >= 1, 'the follow lane paid at least one block while the catch-up send was pending')
 		assert.deepEqual(followSent, FOLLOW_BLOCKS.map(followKey), 'the follow keys are sent once each, in block order')
 		assert.deepEqual(catchupReads.filter((n) => n >= FENCE_FIRST), [], 'the catch-up readBlock is never called at 2145388 or above')
 		assert.ok(catchupReads.includes(FENCE_FIRST - 1), 'the catch-up readBlock was called for 2145387')
-		const followRange = lines.view().state.followPaidRanges.find((r) => r.from === 2811100)
-		assert.ok(followRange && followRange.to >= 2811210, 'the follow watermark advanced past 2811210 on the same range')
-		assert.equal(lines.view().state.catchupPaidThrough.block, FENCE_FIRST - 1, 'the catch-up watermark stops at 2145387')
+		assert.ok(lines.view().state.followPointer >= 2811210, 'the follow pointer advanced past 2811210')
+		assert.equal(lines.view().state.catchupPointer, FENCE_FIRST - 1, 'the catch-up pointer stops at 2145387')
 		assert.ok(rig.rpc.reads.includes(FENCE_FIRST - 1), '2145387 is read on the thread')
 		assert.deepEqual(rig.rpc.reads.filter((n) => fencedBlocks.includes(n)), [], 'no RPC read for 2145388 to 2145391')
 		assert.ok(catchupPlanned.length >= 2, `2145387 was planned on the thread: ${catchupPlanned.map((b) => b.lane).join(',')}`)
 		assert.equal(rig.tls.posts, catchupPlanned.length, 'the POST count is the batches of 2145387 only: no fenced block is POSTed')
 		assert.deepEqual(followReads.slice(0, 3), [2811208, 2811209, 2811210], 'the follow lane walks 2811208, 2811209, 2811210 in order, with no gap')
 		assert.ok(followReads.every((n) => n >= 2811208), 'the follow lane never reads below 2811208: ' + followReads.join(','))
-		const top = Math.max(...lines.view().state.followPaidRanges.map((r) => r.to))
-		assert.ok(top >= 2811210, 'the follow range advanced to at least 2811210: ' + top)
+		const top = lines.view().state.followPointer
+		assert.ok(top >= 2811210, 'the follow pointer advanced to at least 2811210: ' + top)
 	} finally {
 		await lines.stop()
 		await line.stop()
@@ -864,7 +909,7 @@ test('stopping the block lines and the catch-up thread together, with a block re
 	const hash = (n: number): string => '0x' + n.toString(16).padStart(2, '0').repeat(32)
 	const lines: BlockLines = createBlockLines<unknown>({
 		store,
-		initial: { version: 1, catchupPaidThrough: { block: 100 }, followPaidRanges: [], startBoundary: null, updatedAt: '2026-12-19T00:00:00.000Z' },
+		initial: { version: 2, catchupPointer: 100, followPointer: 100, inFlight: [], updatedAt: '2026-12-19T00:00:00.000Z' },
 		finalizedHead: async () => ({ block: 200, hash: hash(200) }),
 		readBlock: async (n) => ({ n }),
 		plan: async (n) => [settlementBatch(`settle-follow-${n}`, n)],
@@ -1040,7 +1085,7 @@ test('two lanes keep two blocks in flight each (peak exactly 4); the catch-up se
 		load: base.load,
 		lastWritten: base.lastWritten,
 		write: async (st: ClLightState) => {
-			writes.push({ block: st.catchupPaidThrough.block, onMainThread: isMainThread })
+			writes.push({ block: st.catchupPointer, onMainThread: isMainThread })
 			await base.write(st)
 		},
 	}
@@ -1064,7 +1109,7 @@ test('two lanes keep two blocks in flight each (peak exactly 4); the catch-up se
 		// the old window of two blocks per line, given explicitly: the default limits are now 4 for follow and 6 for catch-up
 		maxBlocksPerLine: 2,
 		store,
-		initial: { version: 1, catchupPaidThrough: { block: 100 }, followPaidRanges: [], startBoundary: null, updatedAt: '2026-12-19T00:00:00.000Z' },
+		initial: { version: 2, catchupPointer: 100, followPointer: 100, inFlight: [], updatedAt: '2026-12-19T00:00:00.000Z' },
 		// the finalized head moves one block per read, so the follow lane always has the next block to send
 		finalizedHead: async () => { head = Math.min(head + 10, 400); return { block: head, hash: hash(head) } },
 		readBlock: async (n) => ({ n }),

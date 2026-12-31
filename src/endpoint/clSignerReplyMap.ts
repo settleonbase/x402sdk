@@ -115,6 +115,14 @@ export function trustedNoPaymentRecord(proof: ClPaymentProof): boolean {
 	return proof.status === 'UNKNOWN' && proof.rows.length === 0 && proof.lastFailure === undefined
 }
 
+// The full trusted-empty condition for a resend: UNKNOWN, no row, no last failure, no failure or cancelled hash, no gas-limit refusal.
+// This is the same predicate as trustedEmptyUnknown in vdrPayoutSigner.ts, which is not imported here (a value import would pull the whole
+// signer module into this pure map). vdrPayoutSigner.test.ts pins the two to agree.
+export function trustedEmptyProof(proof: ClPaymentProof): boolean {
+	return proof.status === 'UNKNOWN' && proof.rows.length === 0 && proof.lastFailure === undefined && proof.failures.length === 0 &&
+		proof.cancelledFailures.length === 0 && proof.gasLimitRefusals.length === 0
+}
+
 /**
  * The events of one settlement proof read. A last failure or an untrusted log is a signer fault; the terminal failure hashes of the parent
  * (failures and cancelledFailures, each hash once) count toward its standby.

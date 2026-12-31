@@ -1033,12 +1033,13 @@ test('each refusal of the settlement route carries its own reason, and a rate re
 		const { svc, internal } = await routed(t)
 		internal.policy.checkCall = () => ({ grant: {}, maxGas: '100000' })
 		internal.txm.getTrustedTransaction = () => ({})
-		// The trusted journal holds this parent key but SQLite owns nothing: the query point reports that history, so the route refuses.
-		;(internal.txm as unknown as { hasClJournalHistory(client: string, key: string): boolean }).hasClJournalHistory = () => true
+		// 3.1 (CL-PERF-01): the journal-history query was removed; service.ts now passes !clJournalTrustedNow() to acceptJob's hasSignerHistory.
+		;(internal.txm as unknown as { clJournalTrusted: boolean }).clJournalTrusted = false
 		internal.openClStop = () => ({ recheck: async () => undefined, close: () => undefined })
 		const refusal = await refusalOf(svc, params(), auth)
 		assert.ok(refusal instanceof SignerError)
-		assert.equal(refusal.code, ErrorCode.UPSTREAM, 'signer history without SQLite ownership must not create a new job')
+		assert.equal(refusal.code, ErrorCode.UPSTREAM, 'an untrusted journal must not create a new job')
+		assert.match(refusal.message, /legacy CL signer history has no matching admission owner/, 'the refusal comes from the hasSignerHistory branch of acceptJob, so service.ts reached the journal check')
 	}
 	{
 		const { svc, internal } = await routed(t)

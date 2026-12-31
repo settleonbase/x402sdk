@@ -161,10 +161,10 @@ function harness(over: Partial<Over> = {}, pollMs?: number) {
 	}
 }
 
-test('paused or aborted: not_accepted, and no dependency other than paused is called', async () => {
+test('paused: paused (not counted); aborted: not_accepted; no dependency other than paused is called', async () => {
 	const paused = harness({ paused: () => 'stop' })
-	assert.equal(await paused.sender({ lane: 'settlement', payment: payment('01') }, paused.ac.signal), 'not_accepted')
-	assert.equal(await paused.sender(WD, paused.ac.signal), 'not_accepted')
+	assert.equal(await paused.sender({ lane: 'settlement', payment: payment('01') }, paused.ac.signal), 'paused')
+	assert.equal(await paused.sender(WD, paused.ac.signal), 'paused')
 	assert.equal(paused.calls.paused, 2)
 	for (const name of ALL_DEPS) assert.equal(paused.calls[name], 0, 'paused case: ' + name)
 	assert.equal(paused.logs.length, 0)
@@ -260,20 +260,33 @@ test('offer answered UNKNOWN: not_accepted; the next call offers again with the 
 	assert.equal(h.exhausted(), false)
 })
 
-test('not ready, short of funds, refused offer, or a failing dependency: not_accepted, and nothing sent past the failing step', async () => {
+test('withdraw accepted, never SENT or MINED, default budget: exactly 15 polls after the first read, then unknown; no second offer in the attempt', async () => {
+	assert.equal(BLOCK_SEND_DEFAULTS.withdrawMaxPolls, 15)
+	const h = harness({ statuses: ['UNKNOWN', ...Array.from({ length: 15 }, () => 'QUEUED' as const)] })
+	assert.equal(await h.sender(WD, h.ac.signal), 'unknown')
+	assert.equal(h.calls.withdrawStatus, 16, 'one read before the offer, then exactly 15 polls')
+	assert.equal(h.calls.sleep, 15, 'one sleep before each poll')
+	assert.equal(h.calls.offerWithdraw, 1, 'offered once in this attempt')
+	assert.equal(h.calls.withdrawReady, 1)
+	assert.equal(h.calls.withdrawFunded, 1)
+	assert.deepEqual(h.sleeps, Array.from({ length: 15 }, () => BLOCK_SEND_DEFAULTS.withdrawPollMs))
+	assert.equal(h.exhausted(), false, 'the scripted statuses were all consumed')
+})
+
+test('not ready or short of funds: deferred (not counted), nothing sent; refused offer or a failing dependency: not_accepted, nothing sent past the failing step', async () => {
 	const notReady = harness({ statuses: ['UNKNOWN'], ready: false })
-	assert.equal(await notReady.sender(WD, notReady.ac.signal), 'not_accepted')
+	assert.equal(await notReady.sender(WD, notReady.ac.signal), 'deferred')
 	assert.equal(notReady.calls.withdrawFunded, 0)
 	assert.equal(notReady.calls.offerWithdraw, 0)
 	assert.equal(notReady.calls.sleep, 0)
 	assert.equal(notReady.logs.length, 0)
 
 	const short = harness({ statuses: ['UNKNOWN'], funded: false })
-	assert.equal(await short.sender(WD, short.ac.signal), 'not_accepted')
+	assert.equal(await short.sender(WD, short.ac.signal), 'deferred')
 	assert.deepEqual(short.totals, [3_500_000_000_000_000_000n])
 	assert.equal(short.calls.offerWithdraw, 0)
 	assert.equal(short.calls.sleep, 0)
-	assert.deepEqual(short.logs, ['[cl-send] lane=withdraw outcome=shortfall key=' + KEY])
+	assert.deepEqual(short.logs, ['[cl-send] lane=withdraw outcome=shortfall key=f50aff07c489'])
 
 	const readyThrows = harness({ statuses: ['UNKNOWN'], readyThrows: true })
 	assert.equal(await readyThrows.sender(WD, readyThrows.ac.signal), 'not_accepted')
@@ -310,20 +323,20 @@ test('QUEUED, SIGNING or STUCK on the first read: no send, waits, accepted on SE
 test('REVERTED on the first read or while waiting: not_accepted, no send, one log line', async () => {
 	const first = harness({ statuses: ['REVERTED'] })
 	assert.equal(await first.sender(WD, first.ac.signal), 'not_accepted')
-	assert.deepEqual(first.logs, ['[cl-send] lane=withdraw outcome=reverted key=' + KEY])
+	assert.deepEqual(first.logs, ['[cl-send] lane=withdraw outcome=reverted key=f50aff07c489'])
 	assert.equal(first.calls.offerWithdraw, 0)
 	assert.equal(first.calls.withdrawReady, 0)
 	assert.equal(first.calls.sleep, 0)
 
 	const waiting = harness({ statuses: ['QUEUED', 'REVERTED'] })
 	assert.equal(await waiting.sender(WD, waiting.ac.signal), 'not_accepted')
-	assert.deepEqual(waiting.logs, ['[cl-send] lane=withdraw outcome=reverted key=' + KEY])
+	assert.deepEqual(waiting.logs, ['[cl-send] lane=withdraw outcome=reverted key=f50aff07c489'])
 	assert.equal(waiting.calls.offerWithdraw, 0)
 	assert.equal(waiting.calls.sleep, 1)
 	assert.equal(waiting.calls.withdrawStatus, 2)
 })
 
-test('pause set during the wait, or abort during a sleep: not_accepted', async () => {
+test('pause set during the wait: paused; abort during a sleep: not_accepted', async () => {
 	let pauseCalls = 0
 	const paused = harness({
 		statuses: ['QUEUED', 'QUEUED'],
@@ -332,7 +345,7 @@ test('pause set during the wait, or abort during a sleep: not_accepted', async (
 			return pauseCalls >= 3 ? 'stop' : null
 		},
 	})
-	assert.equal(await paused.sender(WD, paused.ac.signal), 'not_accepted')
+	assert.equal(await paused.sender(WD, paused.ac.signal), 'paused')
 	assert.equal(paused.calls.offerWithdraw, 0)
 	assert.equal(paused.calls.sleep, 1)
 	assert.equal(paused.calls.withdrawStatus, 2)
@@ -344,15 +357,15 @@ test('pause set during the wait, or abort during a sleep: not_accepted', async (
 	assert.equal(aborted.calls.withdrawStatus, 1)
 })
 
-test('UNAVAILABLE or a throwing status read while waiting: keeps waiting and is accepted on SENT; UNAVAILABLE on the first read: not_accepted', async () => {
+test('UNAVAILABLE while waiting, or a throwing status read (mapped to UNAVAILABLE): deferred, not counted, nothing offered; UNAVAILABLE on the first read: deferred', async () => {
 	const waiting = harness({ statuses: ['QUEUED', 'UNAVAILABLE', new Error('status rpc down'), 'SENT'] }, 700)
-	assert.equal(await waiting.sender(WD, waiting.ac.signal), 'accepted')
-	assert.equal(waiting.calls.withdrawStatus, 4)
-	assert.deepEqual(waiting.sleeps, [700, 700, 700])
+	assert.equal(await waiting.sender(WD, waiting.ac.signal), 'deferred')
+	assert.equal(waiting.calls.withdrawStatus, 2)
+	assert.deepEqual(waiting.sleeps, [700])
 	assert.equal(waiting.calls.offerWithdraw, 0)
 
 	const first = harness({ statuses: ['UNAVAILABLE'] })
-	assert.equal(await first.sender(WD, first.ac.signal), 'not_accepted')
+	assert.equal(await first.sender(WD, first.ac.signal), 'deferred')
 	assert.equal(first.calls.withdrawReady, 0)
 	assert.equal(first.calls.offerWithdraw, 0)
 	assert.equal(first.calls.sleep, 0)

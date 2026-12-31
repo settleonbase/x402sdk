@@ -1,14 +1,18 @@
 /**
- * End-to-end and unit tests for the two-line orchestration (clBlockLines.ts). The real single-block loop, the real batch
- * planner, the real batch sender and the real light state store run on top of an in-memory file system. The signer, the
- * block reads and the judgements are synthetic stubs. No file, chain or network access.
+ * End-to-end and unit tests for the two-line orchestration (clBlockLines.ts), on two pointers (light state version 2). The real
+ * single-block loop, the real batch planner, the real batch sender and the real light state store run on top of an in-memory
+ * file system. The signer, the block reads and the judgements are synthetic stubs. No file, chain or network access.
+ *
+ * Waits use the pointers (catchupPointer, followPointer), not catchupDone: catchupDone turns true once every block has been
+ * taken, while blocks may still be in flight. Stopping before a pointer has reached a block would abort that block.
  */
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
-import { createBlockLines, type BlockLines, type BlockLinesDeps } from './clBlockLines.js'
-import { createLightStateStore, parseLightState, type ClLightState, type LightStateFs } from './clLightState.js'
+import { createBlockLines, CL_ISOLATION_FENCE, type BlockLines, type BlockLinesDeps } from './clBlockLines.js'
+import { createLightStateStore, parseLightState, type ClLightState, type ClMarkedBlock, type LightStateFs } from './clLightState.js'
 import {
 	planBlockBatches,
 	type BlockBatch,
@@ -21,7 +25,7 @@ import {
 import { createBlockSender, type BlockSendDeps, type WithdrawSignerStatus } from './clBlockSend.js'
 import { withdrawalEventKeyFor } from './clRewardBill.js'
 import type { ClJobPayment } from './vdrPayoutSigner.js'
-import type { BlockLinePause } from './clBlockLoop.js'
+import type { BlockLinePause, BlockSendVerdict } from './clBlockLoop.js'
 
 const ONE_MS = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve))
 const VDR = '0x' + '11'.repeat(20)
@@ -33,13 +37,16 @@ const CHAIN = 224422
 const MILLI = '1000000'
 const STARTED_AT = '2026-12-18T00:00:00.000Z'
 const LIGHT_PATH = '/virtual/cl/state.light.json'
+/** The production start floor of the isolation fence. */
+const FLOOR = CL_ISOLATION_FENCE.startFloor
 
 function hashOf(n: number): string {
 	return '0x' + n.toString(16).padStart(2, '0').repeat(32)
 }
 
-function initialState(B: number, ranges: { from: number; to: number }[] = []): ClLightState {
-	return { version: 1, catchupPaidThrough: { block: B }, followPaidRanges: ranges, startBoundary: null, updatedAt: STARTED_AT }
+/** A version 2 light state. The follow pointer defaults to the catch-up pointer. */
+function initialState(catchupPointer: number, followPointer: number = catchupPointer, inFlight: ClMarkedBlock[] = []): ClLightState {
+	return { version: 2, catchupPointer, followPointer, inFlight, updatedAt: STARTED_AT }
 }
 
 function wd(index: number, amount: string = MILLI, address: string = VDR): BlockWithdrawalInput {
@@ -98,8 +105,12 @@ function makeFs(failRenameOn = -1) {
 	return { fsp: fsp as unknown as LightStateFs, files, committed }
 }
 
+/**
+ * The committed bodies, read back as written. Not run through the parser: a state may sit with the catch-up pointer above the
+ * follow pointer, and these tests inspect what was written, not whether a restart would accept it.
+ */
 function committedStates(committed: string[]): ClLightState[] {
-	return committed.map((text) => parseLightState(JSON.parse(text) as unknown, 0))
+	return committed.map((text) => JSON.parse(text) as ClLightState)
 }
 
 function planDeps(opts: { judge?: (rows: readonly BlockRow[]) => Promise<RowJudgement[]>; excluded?: (k: string) => boolean } = {}): BlockBatchDeps {
@@ -169,7 +180,7 @@ function buildLines(opts: {
 	head: () => { block: number; hash: string } | null
 	blocks?: Map<number, BlockBatchInput>
 	plan?: BlockBatchDeps
-	send: (batch: BlockBatch, signal: AbortSignal) => Promise<'accepted' | 'not_accepted'>
+	send: (batch: BlockBatch, signal: AbortSignal) => Promise<BlockSendVerdict>
 	pausedBy?: () => BlockLinePause
 	logs?: string[]
 	over?: Overrides<BlockBatchInput>
@@ -201,7 +212,7 @@ function buildLines(opts: {
 	return { lines: createBlockLines(deps), reads, planned, logs }
 }
 
-test('E1 two lines walk three blocks each: the light state moves block by block and every move is written', async () => {
+test('E1 two lines walk three blocks each: the catch-up pointer reaches 1003, the follow pointer reaches 1006, and every advance is written in order', async () => {
 	const fsx = makeFs()
 	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
 	let headCalls = 0
@@ -215,26 +226,28 @@ test('E1 two lines walk three blocks each: the light state moves block by block 
 		send: async () => 'accepted',
 	})
 	lines.start()
-	await until(() => lines.view().state.catchupPaidThrough.block === 1006, 'B reaches 1006')
+	await until(() => lines.view().state.catchupPointer === 1003 && lines.view().state.followPointer === 1006, 'B reaches 1003 and F reaches 1006')
 	await lines.stop()
 	assert.deepEqual([...reads].sort((a, b) => a - b), [1001, 1002, 1003, 1004, 1005, 1006])
 	assert.equal(lines.uncertain(), false)
 	const states = committedStates(fsx.committed)
-	assert.ok(states.length >= 4)
+	assert.ok(states.length >= 1)
 	for (let i = 1; i < states.length; i++) {
-		assert.ok(states[i]!.catchupPaidThrough.block >= states[i - 1]!.catchupPaidThrough.block, 'B moved backwards')
+		assert.ok(states[i]!.catchupPointer >= states[i - 1]!.catchupPointer, 'B moved backwards')
+		assert.ok(states[i]!.followPointer >= states[i - 1]!.followPointer, 'F moved backwards')
 	}
 	const last = states[states.length - 1]!
-	assert.equal(last.catchupPaidThrough.block, 1006)
-	assert.deepEqual(last.followPaidRanges, [])
-	assert.deepEqual(last.startBoundary, { block: 1004, hash: hashOf(1) })
+	assert.equal(last.catchupPointer, 1003)
+	assert.equal(last.followPointer, 1006)
+	assert.deepEqual(last.inFlight, [])
 })
 
-test('E2 the catch-up line reaches the follow range that starts at A, takes its end as B and removes it', async () => {
+test('E2 the two lines are independent: the follow line reaches 1012 while every catch-up read is still held, then the catch-up pointer reaches its ceiling 1009', async () => {
 	const fsx = makeFs()
 	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
 	let headCalls = 0
 	let gateOpen = false
+	let catchupAtGate = -1
 	const reads: number[] = []
 	let target: BlockLines | null = null
 	const lines = createBlockLines<BlockBatchInput>({
@@ -246,10 +259,13 @@ test('E2 the catch-up line reaches the follow range that starts at A, takes its 
 		},
 		readBlock: async (n) => {
 			reads.push(n)
-			// Holds the catch-up line back until the follow line has paid through 1012, so the merge is what ends it.
+			// Holds every catch-up read until the follow pointer has reached 1012, and records the catch-up pointer at that moment.
 			if (!gateOpen && n <= 1009) {
-				await until(() => target !== null && (target.view().state.followPaidRanges.some((r) => r.to >= 1012) || target.view().state.catchupPaidThrough.block >= 1012), 'follow paid 1012')
-				gateOpen = true
+				await until(() => target !== null && target.view().state.followPointer >= 1012, 'follow pointer reached 1012')
+				if (!gateOpen) {
+					gateOpen = true
+					catchupAtGate = target?.view().state.catchupPointer ?? -1
+				}
 			}
 			return blockOf(n)
 		},
@@ -261,37 +277,19 @@ test('E2 the catch-up line reaches the follow range that starts at A, takes its 
 	})
 	target = lines
 	lines.start()
-	await until(() => lines.view().catchupDone && lines.view().state.catchupPaidThrough.block === 1012, 'catch-up merged into 1012')
+	await until(() => lines.view().state.catchupPointer === 1009 && lines.view().state.followPointer === 1012, 'both pointers at their ends')
 	await lines.stop()
+	assert.equal(catchupAtGate, 1000, 'the catch-up pointer moved while its reads were held')
 	assert.deepEqual(reads.filter((n) => n <= 1009).sort((a, b) => a - b), [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009])
 	assert.deepEqual(reads.filter((n) => n >= 1010).sort((a, b) => a - b), [1010, 1011, 1012])
 	const last = committedStates(fsx.committed).at(-1)!
-	assert.equal(last.catchupPaidThrough.block, 1012)
-	assert.deepEqual(last.followPaidRanges, [])
-})
-
-test('E3 an old paid range between B and A is skipped by the catch-up line and its blocks are never read', async () => {
-	const fsx = makeFs()
-	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
-	const { lines, reads } = buildLines({
-		store,
-		initial: initialState(1000, [{ from: 1003, to: 1004 }]),
-		head: () => ({ block: 1007, hash: hashOf(7) }),
-		send: async () => 'accepted',
-	})
-	lines.start()
-	await until(() => lines.view().catchupDone, 'catch-up done')
-	await lines.stop()
-	assert.equal(reads.includes(1003), false)
-	assert.equal(reads.includes(1004), false)
-	assert.deepEqual([...new Set(reads)].filter((n) => n <= 1006).sort((a, b) => a - b), [1001, 1002, 1005, 1006])
-	assert.deepEqual(lines.view().state.followPaidRanges, [])
+	assert.equal(last.catchupPointer, 1009)
+	assert.equal(last.followPointer, 1012)
+	assert.deepEqual(last.inFlight, [])
 })
 
 test('E4 a restart from the same watermark re-plans the block to the same keys; a withdrawal already SENT is not offered again', async () => {
-	const blocks = new Map<number, BlockBatchInput>([
-		[1001, blockOf(1001, [wd(10), wd(11), wd(12)])],
-	])
+	const blocks = new Map<number, BlockBatchInput>([[1001, blockOf(1001, [wd(10), wd(11), wd(12)])]])
 	const head = () => ({ block: 1002, hash: hashOf(2) })
 
 	// First run.
@@ -300,7 +298,7 @@ test('E4 a restart from the same watermark re-plans the block to the same keys; 
 	const store1 = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fs1.fsp })
 	const first = buildLines({ store: store1, initial: initialState(1000), head, blocks, send: run1Signer.send })
 	first.lines.start()
-	await until(() => first.lines.view().catchupDone, 'first run catch-up done')
+	await until(() => first.lines.view().state.catchupPointer >= 1001, 'first run block 1001 accepted')
 	await first.lines.stop()
 	const keys1 = run1Signer.sig.accepted.map((p) => p.idempotencyKey)
 	const offers1 = [...run1Signer.sig.offers]
@@ -314,7 +312,7 @@ test('E4 a restart from the same watermark re-plans the block to the same keys; 
 	const store2 = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fs2.fsp })
 	const second = buildLines({ store: store2, initial: initialState(1000), head, blocks, send: run2Signer.send })
 	second.lines.start()
-	await until(() => second.lines.view().catchupDone, 'second run catch-up done')
+	await until(() => second.lines.view().state.catchupPointer >= 1001, 'second run block 1001 accepted')
 	await second.lines.stop()
 	assert.deepEqual(run2Signer.sig.accepted.map((p) => p.idempotencyKey), keys1)
 	assert.equal(run2Signer.sig.offers.length, 0, 'a SENT withdrawal must not be offered again')
@@ -350,14 +348,14 @@ test('E5 signer fault standby pauses both lines with no sends; after resume the 
 	await settleSteps(60)
 	assert.equal(signer.sig.attempts.length, 3, 'a send happened while paused')
 	paused = null
-	await until(() => lines.view().catchupDone, 'catch-up done after resume')
+	await until(() => lines.view().state.catchupPointer >= 1001, 'block 1001 accepted after resume')
 	await lines.stop()
 	assert.equal(signer.sig.attempts.length, 4)
 	assert.equal(signer.sig.accepted.length, 1)
 	assert.equal(signer.sig.accepted[0]!.idempotencyKey, signer.sig.attempts[0]!.idempotencyKey, 'resend kept the business key')
 })
 
-test('E6 between two batches of one block a stop pause holds the second batch', async () => {
+test('E6 between two batches of one block a stop pause holds the second batch, and the catch-up pointer stays at 1000', async () => {
 	let paused: BlockLinePause = null
 	const signer = makeSigner()
 	const sendTwice = async (batch: BlockBatch, signal: AbortSignal) => {
@@ -381,13 +379,13 @@ test('E6 between two batches of one block a stop pause holds the second batch', 
 	await until(() => signer.sig.accepted.length === 1, 'first batch accepted')
 	await settleSteps(60)
 	assert.equal(signer.sig.attempts.length, 1, 'the second batch was sent while stopped')
-	assert.equal(lines.view().catchupDone, false)
+	assert.equal(lines.view().state.catchupPointer, 1000, 'the block advanced while its second batch was held')
 	assert.equal(planned.filter((b) => b.lane === 'settlement').length, 2, 'the block has two settlement batches (29 and 1)')
 	await lines.stop()
 	assert.equal(signer.sig.attempts.length, 1)
 })
 
-test('E7 a failed light state write marks the state uncertain: no further reads or sends, the ALERT line is written', async () => {
+test('E7 a failed light state write marks the state uncertain: no further reads or sends, the ALERT line is written, and no pointer past 1000 is on disk', async () => {
 	const fsx = makeFs(2)
 	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
 	let sends = 0
@@ -415,7 +413,8 @@ test('E7 a failed light state write marks the state uncertain: no further reads 
 	assert.equal(fsx.committed.length, writesAt, 'flush after uncertain wrote again')
 	assert.ok(logs.some((l) => l.startsWith('[cl-lines] ALERT light state write uncertain: ')), 'ALERT line missing')
 	assert.equal(lines.uncertain(), true)
-	assert.equal(lines.view().catchupDone, false)
+	// Whatever reached the disk before the failed write never moved the catch-up pointer past 1000.
+	assert.ok(committedStates(fsx.committed).every((s) => s.catchupPointer === 1000), 'a catch-up pointer past 1000 was written')
 })
 
 test('E8 a retry row keeps the block unadvanced and sends nothing; the next pass rereads the same block', async () => {
@@ -439,14 +438,14 @@ test('E8 a retry row keeps the block unadvanced and sends nothing; the next pass
 		send: signer.send,
 	})
 	lines.start()
-	await until(() => lines.view().catchupDone, 'catch-up done')
+	await until(() => lines.view().state.catchupPointer >= 1001, 'block 1001 accepted on the second pass')
 	await lines.stop()
 	assert.equal(reads.filter((n) => n === 1001).length, 2, 'the same block was reread')
 	assert.equal(judgeCalls, 2)
 	assert.equal(signer.sig.attempts.length, 1, 'nothing was sent for the retried pass')
 })
 
-test('E9 an excluded row is in no batch on either lane; the other rows of the block are paid and the block advances', async () => {
+test('E9 an excluded row is in no batch on either lane; the other rows of the block are paid and the catch-up block advances', async () => {
 	const signer = makeSigner()
 	const excludedKey = withdrawalEventKeyFor(1001, 11).toLowerCase()
 	const pdeps = planDeps({ excluded: (k) => k === excludedKey })
@@ -462,13 +461,14 @@ test('E9 an excluded row is in no batch on either lane; the other rows of the bl
 		send: signer.send,
 	})
 	lines.start()
-	await until(() => lines.view().catchupDone, 'catch-up done')
+	await until(() => lines.view().state.catchupPointer === 1001 && lines.view().state.followPointer === 1002, 'block 1001 (catch-up) and 1002 (follow) accepted')
 	await lines.stop()
 	const eventKeys = planned.flatMap((b) => (b.lane === 'settlement' ? [...b.eventKeys] : []))
 	assert.equal(planned.some((b) => b.lane === 'withdraw'), false, 'the excluded pool row was planned')
 	assert.equal(eventKeys.includes(excludedKey), false)
 	assert.deepEqual(eventKeys.sort(), [withdrawalEventKeyFor(1001, 10).toLowerCase(), withdrawalEventKeyFor(1001, 12).toLowerCase()].sort())
-	assert.equal(lines.view().state.catchupPaidThrough.block, 1002)
+	assert.equal(lines.view().state.catchupPointer, 1001)
+	assert.equal(lines.view().state.followPointer, 1002)
 })
 
 test('E10 A not after B: the lines do not start, nothing is read or written, CL_LINES_BOUNDARY is logged', async () => {
@@ -497,14 +497,14 @@ test('E10 A not after B: the lines do not start, nothing is read or written, CL_
 	assert.equal(fsx.committed.length, 0)
 })
 
-test('E10b A not after the end of an existing paid range is refused the same way', async () => {
+test('E10b a head not after the follow pointer is refused the same way', async () => {
 	const fsx = makeFs()
 	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
 	let reads = 0
 	const logs: string[] = []
 	const lines = createBlockLines<BlockBatchInput>({
 		store,
-		initial: initialState(1000, [{ from: 1002, to: 1004 }]),
+		initial: initialState(1000, 1004),
 		finalizedHead: async () => ({ block: 1003, hash: hashOf(3) }),
 		readBlock: async () => {
 			reads += 1
@@ -552,7 +552,7 @@ test('E11 an unreadable finalized head is retried with a 2 s start and a 15 s ca
 		log: () => {},
 	})
 	lines.start()
-	await until(() => lines.view().catchupDone, 'catch-up done')
+	await until(() => lines.view().state.followPointer === 1001, 'block 1001 accepted by the follow line')
 	await lines.stop()
 	assert.deepEqual(delays, [2000, 4000, 8000, 15000, 15000])
 	assert.equal(readsBeforeHead, 6, 'a block was read before the head was known')
@@ -598,40 +598,25 @@ test('E13 the module source has no synchronous file call, no timer, no environme
 	assert.equal(/setTimeout|setInterval|process\.env|validatorClRewardPayoutReporter/.test(text), false)
 })
 
-test('E14 an unmerged initial state: the blocks of both paid ranges are never read, the gap blocks are read, paid and advanced', async () => {
+test('E14 a version 1 light state file loads as version 2: catchupPointer is the catch-up B, followPointer is the highest follow range end, and the marker starts empty', async () => {
 	const fsx = makeFs()
 	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
-	const sent: BlockBatch[] = []
-	const { lines, reads, logs } = buildLines({
-		store,
-		initial: initialState(1000, [
-			{ from: 1001, to: 1002 },
-			{ from: 1005, to: 1006 },
-		]),
-		blocks: new Map([
-			[1003, blockOf(1003, [wd(3)])],
-			[1004, blockOf(1004, [wd(5)])],
-		]),
-		head: () => ({ block: 1008, hash: hashOf(8) }),
-		send: async (batch) => {
-			sent.push(batch)
-			return 'accepted'
-		},
-	})
-	lines.start()
-	await until(() => lines.view().catchupDone, 'catch-up done')
-	await lines.stop()
-	for (const n of [1001, 1002, 1005, 1006]) {
-		assert.equal(reads.filter((r) => r === n).length, 0, `paid-range block ${n} was read`)
-	}
-	assert.ok(reads.includes(1003) && reads.includes(1004) && reads.includes(1007), 'gap blocks 1003, 1004 and 1007 must be read')
-	assert.ok(sent.some((b) => b.blockNumber === 1003), 'gap block 1003 must be paid')
-	assert.ok(sent.some((b) => b.blockNumber === 1004), 'gap block 1004 must be paid')
-	assert.equal(sent.some((b) => [1001, 1002, 1005, 1006].includes(b.blockNumber)), false)
-	// B ends at A-1, or further when the follow line has paid block A and merged it into B.
-	assert.ok(lines.view().state.catchupPaidThrough.block >= 1007, 'B must reach A-1 or join the follow range')
-	assert.equal(lines.uncertain(), false)
-	assert.deepEqual(logs.filter((l) => l.includes('ALERT')), [])
+	fsx.files.set(
+		LIGHT_PATH,
+		JSON.stringify({
+			version: 1,
+			catchupPaidThrough: { block: 1000 },
+			followPaidRanges: [
+				{ from: 1003, to: 1004 },
+				{ from: 1006, to: 1008 },
+			],
+			startBoundary: { block: 1002, hash: hashOf(2) },
+			updatedAt: STARTED_AT,
+		})
+	)
+	const loaded = await store.load()
+	// The start boundary is validated, then discarded: the converted state has no such field.
+	assert.deepEqual(loaded, { version: 2, catchupPointer: 1000, followPointer: 1008, inFlight: [], updatedAt: STARTED_AT })
 })
 
 // ---- Two blocks in flight per line (catch-up and follow), ordered advance, catch-up ports ----
@@ -706,49 +691,12 @@ test('N1 two lines: each line keeps at most 2 blocks in flight (maxBlocksPerLine
 			'catch-up blocks not taken in ascending order'
 		)
 		gs.release()
-		await until(() => lines.view().catchupDone, 'catch-up done')
+		await until(() => lines.view().state.catchupPointer === 1009, 'catch-up pointer at its ceiling 1009')
 	} finally {
 		gs.release()
 		await lines.stop()
 	}
 	assert.equal(lines.uncertain(), false)
-})
-
-test('N2 catch-up in flight jumps over a paid follow range: 1001 and 1004 are read together, 1002 and 1003 never', async () => {
-	const fsx = makeFs()
-	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
-	const gs = gateSet()
-	const started: number[] = []
-	const { lines } = buildLines({
-		store,
-		initial: initialState(1000, [{ from: 1002, to: 1003 }]),
-		head: () => ({ block: 1006, hash: hashOf(6) }),
-		send: async () => 'accepted',
-		over: {
-			maxBlocksPerLine: 2,
-			readBlock: async (n, s) => {
-				started.push(n)
-				await gs.wait(n, s)
-				return blockOf(n)
-			},
-		},
-	})
-	lines.start()
-	try {
-		await until(() => started.filter((n) => n < 1006).length === 2, 'two catch-up reads in flight')
-		await settleSteps(60)
-		assert.deepEqual(
-			started.filter((n) => n < 1006),
-			[1001, 1004],
-			'catch-up did not take 1001 and 1004 as the two in-flight blocks'
-		)
-		gs.release()
-		await until(() => lines.view().catchupDone, 'catch-up done')
-	} finally {
-		gs.release()
-		await lines.stop()
-	}
-	assert.equal(started.some((n) => n === 1002 || n === 1003), false, 'a paid block inside the range was read')
 })
 
 test('N3 the follow line never takes a block above the known finalized head, even with slots free', async () => {
@@ -814,7 +762,10 @@ test('N4 catchupPorts given: the catch-up line reads, plans and sends through th
 	})
 	lines.start()
 	try {
-		await until(() => lines.view().catchupDone && mainReads.includes(1003), 'both lines done')
+		await until(
+			() => lines.view().state.catchupPointer >= 1002 && lines.view().state.followPointer >= 1003,
+			'both lines accepted their blocks'
+		)
 		await settleSteps(40)
 	} finally {
 		await lines.stop()
@@ -923,7 +874,7 @@ test('N7 maxBlocksPerLine 1: one block per line, two in total', async () => {
 		assert.equal(started.length, 2, 'more than one block per line was taken')
 		assert.equal(inMax, 2)
 		gs.release()
-		await until(() => lines.view().catchupDone, 'catch-up done')
+		await until(() => lines.view().state.catchupPointer === 1009, 'catch-up pointer at its ceiling 1009')
 	} finally {
 		gs.release()
 		await lines.stop()
@@ -1027,7 +978,7 @@ test('N9 default limits: catch-up keeps 6 blocks in flight, follow 4, 10 in all 
 		await until(() => held.taken.includes(1007), '7th catch-up block taken after a slot frees')
 		const at1007 = held.atTake.get(1007) ?? []
 		assert.ok(
-			at1007.some((st) => st.catchupPaidThrough.block >= 1001),
+			at1007.some((st) => st.catchupPointer >= 1001),
 			'block 1007 was taken before block 1001 was written'
 		)
 		// Frees the first follow slot: block 1304 may be taken only after block 1300 is written.
@@ -1035,7 +986,7 @@ test('N9 default limits: catch-up keeps 6 blocks in flight, follow 4, 10 in all 
 		await until(() => held.taken.includes(1304), '5th follow block taken after a slot frees')
 		const at1304 = held.atTake.get(1304) ?? []
 		assert.ok(
-			at1304.some((st) => st.followPaidRanges.some((r) => r.from <= 1300 && 1300 <= r.to) || st.catchupPaidThrough.block >= 1300),
+			at1304.some((st) => st.followPointer >= 1300),
 			'block 1304 was taken before block 1300 was written'
 		)
 		assert.equal(held.peak.total, 10, 'the peak stays at 10')
@@ -1118,7 +1069,7 @@ test('N16 every given limit must be a positive integer, even when a line limit o
 	assert.throws(() => build({ maxCatchupBlocks: 1.5, maxBlocksPerLine: 2 }), /maxCatchupBlocks/)
 })
 
-test('N17 with the default limits, blocks that finish out of order are written one per block, in ascending order', async () => {
+test('N17 with the default limits, blocks that finish out of order never move a pointer backward, and the catch-up pointer ends at its ceiling 1019', async () => {
 	const fsx = makeFs()
 	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
 	const { lines } = buildLines({
@@ -1128,7 +1079,7 @@ test('N17 with the default limits, blocks that finish out of order are written o
 		send: async () => 'accepted',
 		over: {
 			readBlock: async (n) => {
-				// Later blocks finish earlier when the delay differs; the advance order must still be ascending.
+				// Later blocks finish earlier when the delay differs; a pointer takes the maximum, so it may jump but never goes back.
 				for (let i = 0; i < (n * 7) % 5; i++) await ONE_MS()
 				return blockOf(n)
 			},
@@ -1136,21 +1087,425 @@ test('N17 with the default limits, blocks that finish out of order are written o
 	})
 	lines.start()
 	try {
-		await until(() => lines.view().catchupDone, 'catch-up done', 50_000)
+		await until(() => lines.view().state.catchupPointer === 1019, 'catch-up pointer at 1019', 50_000)
 	} finally {
 		await lines.stop()
 	}
-	const seq: number[] = []
-	for (const st of committedStates(fsx.committed)) {
-		const b = st.catchupPaidThrough.block
-		if (seq.length === 0 || seq[seq.length - 1] !== b) seq.push(b)
+	const states = committedStates(fsx.committed)
+	for (let i = 1; i < states.length; i++) {
+		assert.ok(states[i]!.catchupPointer >= states[i - 1]!.catchupPointer, `catch-up pointer went back: ${states[i - 1]!.catchupPointer} then ${states[i]!.catchupPointer}`)
+		assert.ok(states[i]!.followPointer >= states[i - 1]!.followPointer, `follow pointer went back: ${states[i - 1]!.followPointer} then ${states[i]!.followPointer}`)
 	}
-	assert.equal(seq[0], 1000)
-	// The follow block 1020 merges into B once catch-up reaches 1019, so B may jump from 1018 straight to 1020 in one write.
-	for (let i = 1; i < seq.length; i++) {
-		const ok = seq[i] === seq[i - 1]! + 1 || (seq[i] === 1020 && seq[i - 1] === 1018)
-		assert.ok(ok, `written watermark ${seq[i - 1]} then ${seq[i]} is neither the next block nor the merge into 1020`)
-	}
-	assert.ok(seq[seq.length - 1]! >= 1019)
+	assert.ok(states.every((s) => s.catchupPointer <= 1019), 'catch-up pointer passed its ceiling')
+	assert.equal(states[states.length - 1]!.catchupPointer, 1019)
 	assert.equal(lines.uncertain(), false)
 })
+
+// ---- Isolation fence: the start rule and the catch-up ceiling ----
+
+test('F1 fence: a start one past the finalized head is accepted; the follow line waits for that block, then reads it once it is finalized', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	let headNow = FLOOR - 1
+	const { lines, reads, logs } = buildLines({
+		store,
+		// start = max(B, F) + 1 = FLOOR, which is head + 1 while the head is FLOOR - 1.
+		initial: initialState(2145380, FLOOR - 1),
+		head: () => ({ block: headNow, hash: hashOf(headNow % 256) }),
+		send: async () => 'accepted',
+		over: { isolation: CL_ISOLATION_FENCE },
+	})
+	lines.start()
+	try {
+		await until(() => lines.view().state.catchupPointer === 2145387, 'catch-up reaches the fence ceiling 2145387')
+		await settleSteps(80)
+		assert.equal(reads.includes(FLOOR), false, 'the follow line read a block before it was finalized')
+		assert.equal(logs.some((l) => l.includes('CL_LINES_START_REFUSED')), false, 'a start one past the head was refused')
+		headNow = FLOOR
+		await until(() => lines.view().state.followPointer === FLOOR, 'the follow line accepts the new block')
+	} finally {
+		await lines.stop()
+	}
+	const catchupReads = reads.filter((n) => n < FLOOR).sort((a, b) => a - b)
+	assert.deepEqual(
+		catchupReads,
+		[2145381, 2145382, 2145383, 2145384, 2145385, 2145386, 2145387],
+		'catch-up reads are not exactly the blocks up to the ceiling'
+	)
+	assert.equal(
+		reads.some((n) => n >= 2145388 && n < FLOOR),
+		false,
+		'a block at or above the fence and below the start was read'
+	)
+	assert.equal(lines.uncertain(), false)
+})
+
+test('F2 fence: a start two past the finalized head is refused with CL_LINES_START_REFUSED; nothing is read or written', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	const { lines, reads } = buildLines({
+		store,
+		// start = FLOOR, which is head + 2 while the head is FLOOR - 2.
+		initial: initialState(2145380, FLOOR - 1),
+		head: () => ({ block: FLOOR - 2, hash: hashOf((FLOOR - 2) % 256) }),
+		send: async () => 'accepted',
+		logs,
+		over: { isolation: CL_ISOLATION_FENCE },
+	})
+	lines.start()
+	await until(() => logs.some((l) => l.includes('CL_LINES_START_REFUSED')), 'start refusal logged')
+	await settleSteps(40)
+	await lines.stop()
+	assert.equal(reads.length, 0, 'a block was read after a refused start')
+	assert.equal(fsx.committed.length, 0, 'a state was written after a refused start')
+	assert.equal(lines.uncertain(), false)
+})
+
+test('F3 fence: a start below the startFloor is refused with CL_LINES_START_REFUSED; nothing is read or written', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	const { lines, reads } = buildLines({
+		store,
+		// start = FLOOR - 1, below the floor; the head is far enough above that only the floor applies.
+		initial: initialState(2145380, FLOOR - 2),
+		head: () => ({ block: FLOOR + 5, hash: hashOf(5) }),
+		send: async () => 'accepted',
+		logs,
+		over: { isolation: CL_ISOLATION_FENCE },
+	})
+	lines.start()
+	await until(() => logs.some((l) => l.includes('start below the isolation floor')), 'floor refusal logged')
+	await settleSteps(40)
+	await lines.stop()
+	assert.ok(logs.some((l) => l.includes('CL_LINES_START_REFUSED')))
+	assert.equal(reads.length, 0)
+	assert.equal(fsx.committed.length, 0)
+})
+
+// ---- Source-row ownership: a row owned by another business key abandons the block before any send ----
+
+test('O1 row ownership, withdraw first then settlement: a re-plan that judges the same row as settlement is refused before any send, with one ALERT', async () => {
+	const row = withdrawalEventKeyFor(1001, 11).toLowerCase()
+	// The marker of an earlier run: block 1001 was planned with row 11 as a pool withdrawal.
+	const marker: ClMarkedBlock[] = [{ line: 'catchup', block: 1001, batches: [{ lane: 'withdraw', key: 'synthetic-withdraw-key', rows: [row] }] }]
+	const signer = makeSigner()
+	const pdeps = planDeps({ judge: async (rows) => rows.map((): RowJudgement => ({ kind: 'settlement', guardianId: 7n })) })
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const { lines, logs } = buildLines({
+		store,
+		initial: initialState(1000, 1000, marker),
+		head: () => ({ block: 1002, hash: hashOf(2) }),
+		blocks: new Map([[1001, blockOf(1001, [wd(11)])]]),
+		plan: pdeps,
+		send: signer.send,
+	})
+	lines.start()
+	await until(() => logs.some((l) => l.includes('ROW_OWNED_BY_OTHER_KEY')), 'ownership ALERT')
+	await settleSteps(60)
+	await lines.stop()
+	assert.equal(logs.filter((l) => l.includes('ALERT') && l.includes('ROW_OWNED_BY_OTHER_KEY')).length, 1, 'one ALERT for the block')
+	assert.equal(logs.some((l) => l.includes('MARKED_BATCH_NOT_IN_PLAN')), false, 'the ownership refusal comes first')
+	assert.ok(logs.some((l) => l.includes('line=catchup block=1001')), 'the ALERT does not name the block')
+	assert.equal(signer.sig.attempts.length, 0, 'a settlement was sent for an owned row')
+	assert.equal(signer.sig.offers.length, 0, 'a withdrawal was offered for an owned row')
+	assert.equal(lines.view().state.catchupPointer, 1000, 'the block advanced')
+	assert.deepEqual(lines.view().state.inFlight, marker, 'the marker of the block changed')
+	assert.equal(lines.uncertain(), false)
+})
+
+test('O2 row ownership, settlement first then withdraw: a re-plan that judges the same row as a pool withdrawal is refused before any send, with one ALERT', async () => {
+	const row = withdrawalEventKeyFor(1001, 11).toLowerCase()
+	// The marker of an earlier run: block 1001 was planned with row 11 as a settlement.
+	const marker: ClMarkedBlock[] = [{ line: 'catchup', block: 1001, batches: [{ lane: 'settlement', key: 'synthetic-settlement-key', rows: [row] }] }]
+	const signer = makeSigner()
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const { lines, logs } = buildLines({
+		store,
+		initial: initialState(1000, 1000, marker),
+		head: () => ({ block: 1002, hash: hashOf(2) }),
+		blocks: new Map([[1001, blockOf(1001, [wd(11)])]]),
+		send: signer.send,
+	})
+	lines.start()
+	await until(() => logs.some((l) => l.includes('ROW_OWNED_BY_OTHER_KEY')), 'ownership ALERT')
+	await settleSteps(60)
+	await lines.stop()
+	assert.equal(logs.filter((l) => l.includes('ALERT') && l.includes('ROW_OWNED_BY_OTHER_KEY')).length, 1, 'one ALERT for the block')
+	assert.equal(logs.some((l) => l.includes('MARKED_BATCH_NOT_IN_PLAN')), false, 'the ownership refusal comes first')
+	assert.equal(signer.sig.attempts.length, 0, 'a settlement was sent')
+	assert.equal(signer.sig.offers.length, 0, 'a withdrawal was offered for an owned row')
+	assert.equal(lines.view().state.catchupPointer, 1000, 'the block advanced')
+	assert.deepEqual(lines.view().state.inFlight, marker, 'the marker of the block changed')
+	assert.equal(lines.uncertain(), false)
+})
+
+// ---- Re-plan of the same block merges into its marker entry ----
+
+test('M1 a re-plan of the same block merges into its marker entry: the old batch stays and the new key is appended', async () => {
+	const oldRow = withdrawalEventKeyFor(1001, 10).toLowerCase()
+	const newRow = withdrawalEventKeyFor(1001, 11).toLowerCase()
+	const marker: ClMarkedBlock[] = [{ line: 'catchup', block: 1001, batches: [{ lane: 'withdraw', key: 'synthetic-old-key', rows: [oldRow] }] }]
+	const signer = makeSigner()
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000, 1000, marker),
+		head: () => ({ block: 1002, hash: hashOf(2) }),
+		blocks: new Map([[1001, blockOf(1001, [wd(11)])]]),
+		send: signer.send,
+	})
+	lines.start()
+	await until(() => lines.view().state.catchupPointer === 1001, 'block 1001 accepted')
+	await lines.stop()
+	assert.equal(signer.sig.offers.length, 1, 'the new withdrawal was offered once')
+	const newKey = signer.sig.offers[0]!
+	const merged = committedStates(fsx.committed).some((s) =>
+		s.inFlight.some(
+			(b) =>
+				b.line === 'catchup' &&
+				b.block === 1001 &&
+				b.batches.length === 2 &&
+				b.batches[0]!.key === 'synthetic-old-key' &&
+				b.batches[1]!.key === newKey &&
+				b.batches[1]!.rows.includes(newRow)
+		)
+	)
+	assert.ok(merged, 'no written state holds both the old batch and the new key')
+	assert.equal(lines.uncertain(), false)
+})
+
+// ---- Exhaustion: a batch that uses up its counted offers gives the block up ----
+
+test('X1 exhaustion: the exhausted batch gets one ALERT (结果未决), each batch never offered gets one (未发送), the slot is released, and the block is not advanced', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const offered: string[] = []
+	const logs: string[] = []
+	// Block 1001: row 10 is a settlement, row 11 a pool withdrawal. Settlement comes first in the batch order.
+	const { lines, reads } = buildLines({
+		store,
+		initial: initialState(1000),
+		head: () => ({ block: 1003, hash: hashOf(3) }),
+		blocks: new Map([[1001, blockOf(1001, [wd(10), wd(11)])]]),
+		logs,
+		send: async (batch) => {
+			offered.push(batch.lane === 'settlement' ? 'settlement' : batch.pay)
+			return 'not_accepted'
+		},
+		over: { maxOffers: 2, maxCatchupBlocks: 1 },
+	})
+	lines.start()
+	await until(() => lines.view().state.catchupPointer === 1002, 'block 1002 accepted after block 1001 was given up')
+	await lines.stop()
+	const alerts = logs.filter((l) => l.includes('ALERT 放弃区块'))
+	assert.equal(alerts.length, 2, 'one ALERT for the exhausted batch and one for the batch never offered')
+	assert.ok(
+		alerts[0]!.includes('block=1001') &&
+			alerts[0]!.includes('type=settlement') &&
+			alerts[0]!.includes('attempts=2') &&
+			alerts[0]!.includes('reason=OFFER_EXHAUSTED') &&
+			alerts[0]!.includes('结果未决'),
+		'the exhausted batch line is wrong'
+	)
+	assert.ok(
+		alerts[1]!.includes('block=1001') &&
+			alerts[1]!.includes('type=withdraw-pool') &&
+			alerts[1]!.includes('reason=BLOCK_GIVEN_UP') &&
+			alerts[1]!.includes('未发送'),
+		'the batch never offered line is wrong'
+	)
+	assert.deepEqual(offered, ['settlement', 'settlement'], 'the settlement was not offered exactly maxOffers times, or the withdrawal was offered')
+	assert.equal(
+		committedStates(fsx.committed).some((s) => s.catchupPointer === 1001),
+		false,
+		'the given-up block was advanced'
+	)
+	assert.ok(reads.includes(1002), 'the slot was not released: block 1002 was never taken')
+	assert.equal(lines.uncertain(), false)
+})
+
+// ---------- PM-01 rulings on the seven module items (D010 R5 round 2) ----------
+
+/** The ALERT key digest: the first 12 hex characters of sha256 over the lowercase key (clBlockSend.ts keyDigest). */
+function digest12(key: string): string {
+	return createHash('sha256').update(key.toLowerCase()).digest('hex').slice(0, 12)
+}
+
+test('H1 (PM-01 item 1, V4 assertion) restart: a marked block at or below its pointer gets one RESTART_HOLE ALERT per batch, and is never read or sent', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	const sent: BlockBatch[] = []
+	const hole: ClMarkedBlock = { line: 'catchup', block: 1003, batches: [{ lane: 'withdraw', key: 'Hole-Key-AAAA', rows: ['0xdead0001'] }] }
+	// The catch-up pointer is already past block 1003: it was accepted out of order before the restart.
+	const { lines, reads } = buildLines({
+		store,
+		initial: initialState(1005, 1005, [hole]),
+		head: () => ({ block: 1007, hash: hashOf(7) }),
+		logs,
+		send: async (batch) => {
+			sent.push(batch)
+			return 'accepted'
+		},
+	})
+	lines.start()
+	try {
+		await until(() => lines.view().state.catchupPointer === 1006 && lines.view().state.followPointer === 1007, 'both pointers reach their ends')
+	} finally {
+		await lines.stop()
+	}
+	const holeAlerts = logs.filter((l) => l.includes('RESTART_HOLE'))
+	assert.equal(holeAlerts.length, 1, 'one RESTART_HOLE ALERT for the one batch of the held block')
+	assert.ok(
+		holeAlerts[0]!.includes('line=catchup') &&
+			holeAlerts[0]!.includes('block=1003') &&
+			holeAlerts[0]!.includes(`key=${digest12('Hole-Key-AAAA')}`) &&
+			holeAlerts[0]!.includes('reason=RESTART_HOLE') &&
+			holeAlerts[0]!.includes('结果未决'),
+		'the RESTART_HOLE line is wrong'
+	)
+	assert.equal(reads.includes(1003), false, 'the held block was read')
+	assert.equal(
+		sent.some((b) => (b.lane === 'withdraw' ? b.key : b.payment.idempotencyKey) === 'Hole-Key-AAAA'),
+		false,
+		'the held block was sent'
+	)
+	assert.equal(logs.some((l) => l.includes('ALERT') && l.includes('ROW_OWNED_BY_OTHER_KEY')), false)
+})
+
+test('H2 (PM-01 item 7) a re-plan without a marked batch: one MARKED_BATCH_NOT_IN_PLAN ALERT, the old key is never sent, and the block still plans and sends its new batch', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	const sent: BlockBatch[] = []
+	const marked: ClMarkedBlock = { line: 'catchup', block: 1001, batches: [{ lane: 'withdraw', key: 'Old-Key-BBBB', rows: ['0xold00001'] }] }
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000, 1000, [marked]),
+		head: () => ({ block: 1002, hash: hashOf(2) }),
+		blocks: new Map([[1001, blockOf(1001, [wd(10)])]]),
+		logs,
+		send: async (batch) => {
+			sent.push(batch)
+			return 'accepted'
+		},
+	})
+	lines.start()
+	try {
+		await until(() => lines.view().state.catchupPointer === 1001 && lines.view().state.followPointer === 1002, 'both pointers reach their ends')
+	} finally {
+		await lines.stop()
+	}
+	const alerts = logs.filter((l) => l.includes('MARKED_BATCH_NOT_IN_PLAN'))
+	assert.equal(alerts.length, 1, 'one ALERT for the marked batch the plan no longer has')
+	assert.ok(
+		alerts[0]!.includes('line=catchup') &&
+			alerts[0]!.includes('block=1001') &&
+			alerts[0]!.includes(`key=${digest12('Old-Key-BBBB')}`) &&
+			alerts[0]!.includes('结果未决'),
+		'the MARKED_BATCH_NOT_IN_PLAN line is wrong'
+	)
+	assert.equal(
+		sent.some((b) => (b.lane === 'withdraw' ? b.key : b.payment.idempotencyKey) === 'Old-Key-BBBB'),
+		false,
+		'the marked batch the plan dropped was sent'
+	)
+	assert.ok(sent.length >= 1, 'the new batch of block 1001 was not sent')
+})
+
+test('H3 (PM-01 item 7) an empty re-plan still alerts for each marked batch: one MARKED_BATCH_NOT_IN_PLAN ALERT, nothing sent for the block', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	const sent: BlockBatch[] = []
+	const marked: ClMarkedBlock = { line: 'catchup', block: 1001, batches: [{ lane: 'withdraw', key: 'Old-Key-CCCC', rows: ['0xold00002'] }] }
+	const { lines } = buildLines({
+		store,
+		initial: initialState(1000, 1000, [marked]),
+		head: () => ({ block: 1002, hash: hashOf(2) }),
+		// Block 1001 now has no withdrawal at all: the plan for it is empty.
+		blocks: new Map([[1001, blockOf(1001, [])]]),
+		logs,
+		send: async (batch) => {
+			sent.push(batch)
+			return 'accepted'
+		},
+	})
+	lines.start()
+	try {
+		await until(() => lines.view().state.catchupPointer === 1001, 'catch-up reaches block 1001')
+	} finally {
+		await lines.stop()
+	}
+	assert.equal(logs.filter((l) => l.includes('MARKED_BATCH_NOT_IN_PLAN')).length, 1, 'an empty plan did not alert for the marked batch')
+	assert.equal(
+		sent.some((b) => (b.lane === 'withdraw' ? b.key : b.payment.idempotencyKey) === 'Old-Key-CCCC'),
+		false,
+		'the marked batch was sent after an empty re-plan'
+	)
+})
+
+test('H4 (PM-01 item 2) catch-up above follow: the start is max(both)+1, nothing is refused, and the committed state reads back', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	let headNow = FLOOR + 2
+	const { lines } = buildLines({
+		store,
+		// start = max(2811210, 2811208) + 1 = 2811211, one past the head: allowed.
+		initial: initialState(FLOOR + 2, FLOOR),
+		head: () => ({ block: headNow, hash: hashOf(headNow % 256) }),
+		logs,
+		send: async () => 'accepted',
+		over: { isolation: CL_ISOLATION_FENCE },
+	})
+	lines.start()
+	try {
+		await settleSteps(60)
+		assert.equal(logs.some((l) => l.includes('CL_LINES_START_REFUSED') || l.includes('CL_LINES_BOUNDARY')), false, 'the start was refused')
+		headNow = FLOOR + 3
+		await until(() => lines.view().state.followPointer === FLOOR + 3, 'follow reaches 2811211 from the start max(both)+1')
+	} finally {
+		await lines.stop()
+	}
+	const last = fsx.committed[fsx.committed.length - 1]!
+	const back = parseLightState(JSON.parse(last), 0)
+	assert.equal(back.catchupPointer, FLOOR + 2)
+	assert.equal(back.followPointer, FLOOR + 3)
+})
+
+test('H5 (PM-01 item 6) the isolated block is the highest and nothing follows it: when its withdrawal is exhausted the follow pointer stays on the block before it', async () => {
+	const fsx = makeFs()
+	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
+	const logs: string[] = []
+	const { lines } = buildLines({
+		store,
+		initial: initialState(FLOOR - 1, FLOOR - 1),
+		head: () => ({ block: FLOOR + 1, hash: hashOf(1) }),
+		blocks: new Map([[FLOOR + 1, blockOf(FLOOR + 1, [wd(5)])]]),
+		logs,
+		send: async () => 'not_accepted',
+		over: { isolation: CL_ISOLATION_FENCE, maxOffers: 2 },
+	})
+	lines.start()
+	try {
+		await until(() => logs.some((l) => l.includes('reason=OFFER_EXHAUSTED')), 'the withdrawal of the highest block is exhausted')
+		await settleSteps(200)
+	} finally {
+		await lines.stop()
+	}
+	assert.equal(lines.view().state.followPointer, FLOOR, 'the follow pointer moved past a block whose result is undecided')
+	assert.equal(
+		committedStates(fsx.committed).some((s) => s.followPointer >= FLOOR + 1),
+		false,
+		'a state with the follow pointer past the exhausted block was written'
+	)
+	const alert = logs.find((l) => l.includes('reason=OFFER_EXHAUSTED'))!
+	assert.ok(alert.includes(`block=${FLOOR + 1}`) && alert.includes('结果未决'), 'the exhaustion ALERT is wrong')
+})
+

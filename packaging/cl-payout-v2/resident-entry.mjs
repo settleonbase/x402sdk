@@ -18,27 +18,12 @@ function fail(msg) {
 
 // Per-line in-flight limits. Accepts --flag N and --flag=N. Defaults: follow 4, catch-up 6. Anything else exits with code 2.
 const LIMIT_FLAGS = { '--follow-max-blocks': 'followMaxBlocks', '--catchup-max-blocks': 'catchupMaxBlocks' };
-// The CL attempt switch: only --cl-attempt-seal on, or --cl-attempt-seal=on. Absent means off. Parsed by parseAttemptSeal; skipped here.
-const ATTEMPT_FLAG = '--cl-attempt-seal';
-function parseAttemptSeal(argv) {
-	let on = null;
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i];
-		const eq = arg.indexOf('=');
-		const flag = eq >= 0 ? arg.slice(0, eq) : arg;
-		if (flag !== ATTEMPT_FLAG) continue;
-		if (on !== null) fail(`${ATTEMPT_FLAG} given more than once`);
-		let raw;
-		if (eq >= 0) {
-			raw = arg.slice(eq + 1);
-		} else {
-			if (i + 1 >= argv.length) fail(`${ATTEMPT_FLAG} needs a value`);
-			raw = argv[++i];
-		}
-		if (raw !== 'on') fail(`${ATTEMPT_FLAG} accepts only 'on', got '${raw}'`);
-		on = true;
+// The CL attempt switch (--cl-attempt-seal) is removed (D010 3.5). Any form of it refuses the start, before anything is touched.
+function refuseRemovedAttemptSeal(argv) {
+	for (const arg of argv) {
+		const flag = arg.indexOf('=') >= 0 ? arg.slice(0, arg.indexOf('=')) : arg;
+		if (flag === '--cl-attempt-seal') fail('--cl-attempt-seal was removed (D010 3.5): remove it from the start arguments; start refused');
 	}
-	return on === true;
 }
 function parseLineLimits(argv) {
 	const out = { followMaxBlocks: 4, catchupMaxBlocks: 6 };
@@ -47,10 +32,6 @@ function parseLineLimits(argv) {
 		const arg = argv[i];
 		const eq = arg.indexOf('=');
 		const flag = eq >= 0 ? arg.slice(0, eq) : arg;
-		if (flag === ATTEMPT_FLAG) {
-			if (eq < 0) i++;
-			continue;
-		}
 		if (!Object.prototype.hasOwnProperty.call(LIMIT_FLAGS, flag)) fail(`unknown argument ${arg}`);
 		const key = LIMIT_FLAGS[flag];
 		if (seen.has(key)) fail(`${flag} given more than once`);
@@ -69,8 +50,8 @@ function parseLineLimits(argv) {
 	}
 	return out;
 }
+refuseRemovedAttemptSeal(process.argv.slice(2));
 const lineLimits = parseLineLimits(process.argv.slice(2));
-const attemptSeal = parseAttemptSeal(process.argv.slice(2));
 
 if (globalThis.__conetWebSocketBan !== true) {
 	fail('noWebSocket preload missing: start with node -r ./signer/dist/src/noWebSocket.js');
@@ -103,13 +84,10 @@ process.on('SIGTERM', stopAll);
 process.on('SIGINT', stopAll);
 
 try {
-	// The switch field is passed only when it is on; with the switch off the call is the same as before this change.
 	reporter.startValidatorClRewardPayoutReporter({
 		followMaxBlocks: lineLimits.followMaxBlocks,
 		catchupMaxBlocks: lineLimits.catchupMaxBlocks,
-		...(attemptSeal ? { clAttemptSeal: true } : {}),
 	});
-	console.log(`[resident-entry] CL_ATTEMPT_SEAL ${attemptSeal ? 'on' : 'off'}`);
 } catch (e) {
 	fail(`start refused: ${e?.message ?? e} (state file untouched)`);
 }

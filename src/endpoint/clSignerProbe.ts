@@ -6,7 +6,7 @@
 import type { ClLaneReadinessRead } from './clLaneReadiness.js'
 import type { Fault, ProbeTicket } from './clSignerStandby.js'
 import type { ProbeResult, ReadStep } from './clSignerStandbyDriver.js'
-import { isIsolatedRefusal, trustedNoPaymentRecord, type OfferReply, type StatusRead } from './clSignerReplyMap.js'
+import { isIsolatedRefusal, trustedEmptyProof, type OfferReply, type StatusRead } from './clSignerReplyMap.js'
 import type { ClPaymentProof } from './vdrPayoutSigner.js'
 
 export type SignerProbeIo<B> = {
@@ -20,37 +20,9 @@ export type SignerProbeIo<B> = {
 	rebuild(ticket: ProbeTicket): B
 	// One POST of a body. The classified answer is the only report; there is no separate channel.
 	postBody(body: B, signal: AbortSignal): Promise<OfferReply>
-	// The article 31 facts for a resend of this ticket (S62 addendum one, §D). Read by the caller from the ledger and the signer's proof. Absent,
-	// null, or a throw means not proven, so the resend waits. A bare 'no record' answer is never enough on its own.
-	resendEvidence?(ticket: ProbeTicket, fault: Fault, read: StatusRead): ResendEvidence | null | Promise<ResendEvidence | null>
-}
-
-// The facts that article 31 of the withdraw protocol (CoNET CL 付款协议 ^cl-withdraw-31) requires before a same-key resend. Each one must be
-// proven. A lost or unknown prior result, a possible late success, or a history that cannot show continuity are each a reason to stop.
-export type ResendEvidence = {
-	// The row is confirmed unpaid line by line.
-	rowsUnpaidLineByLine: boolean
-	// Nothing for this key is in flight.
-	noInFlight: boolean
-	// A late success is excluded: no acceptance receipt or signature for this key is known, or the signer proves it was never signed.
-	lateSuccessExcluded: boolean
-	// The prior result is known. A timeout, a broken connection, or an unknown answer is not known.
-	priorResultKnown: boolean
-	// The history is continuous: no gap after a restart, and no rollback.
-	historyContinuous: boolean
-	// Either the signer states the request was not accepted with no side effect, or a trusted failure or replacement proof shows the original cannot succeed.
-	noSideEffectOrTrustedFailure: boolean
-}
-
-// True only when every article 31 fact is proven. Any missing or malformed field, and a missing object, is not proven.
-export function resendPermitted(evidence: ResendEvidence | null | undefined): boolean {
-	if (!evidence) return false
-	return evidence.rowsUnpaidLineByLine === true &&
-		evidence.noInFlight === true &&
-		evidence.lateSuccessExcluded === true &&
-		evidence.priorResultKnown === true &&
-		evidence.historyContinuous === true &&
-		evidence.noSideEffectOrTrustedFailure === true
+	// Whether a same-key resend of this ticket is proven, given the status read that asked for it. Only a true answer lets the resend go on.
+	// Anything else, a false, a non-boolean, a missing hook or a throw, keeps the standby and the fault (the resend waits).
+	resendProven?(ticket: ProbeTicket, fault: Fault, read: StatusRead): boolean | Promise<boolean>
 }
 
 export type SignerProbes = {
@@ -63,12 +35,13 @@ export function isPostFault(fault: Fault): boolean {
 	return fault.mode === 'paymentHook' || (fault.mode === 'intakeProbe' && fault.target.key !== null)
 }
 
-// The status of one settlement proof read, for the probe steps. A last failure or an untrusted log is a signer fault. A proof with no record
-// is a resend. A record the signer holds is accepted for a POST and waits for a status read; anything else waits.
+// The status of one settlement proof read, for the probe steps. A last failure or an untrusted log is a signer fault. A trusted empty proof
+// (the full trustedEmptyUnknown condition, see trustedEmptyProof) is a resend. A record the signer holds is accepted for a POST and waits for
+// a status read; anything else waits. A timeout or an unreadable proof never reaches here as empty: it is a failed read, handled by the caller.
 export function settlementProbeStatus(proof: ClPaymentProof, post: boolean): StatusRead {
 	if (proof.lastFailure !== undefined) return { category: 'wait', lastFailure: true }
 	if (proof.status === 'UNKNOWN_UNTRUSTED') return { category: 'signer_at_once' }
-	if (trustedNoPaymentRecord(proof)) return { category: 'resend' }
+	if (trustedEmptyProof(proof)) return { category: 'resend' }
 	if (post && (proof.status === 'PENDING' || proof.status === 'HELD' || proof.status === 'SETTLED')) return { category: 'accepted' }
 	return { category: 'wait' }
 }
@@ -125,12 +98,12 @@ export function probePostResult(reply: OfferReply): ProbeResult {
 	}
 }
 
-// The article 31 facts of one resend, or null when they cannot be read. A failure to read them is not proven.
-async function resendEvidenceOf<B>(io: SignerProbeIo<B>, ticket: ProbeTicket, fault: Fault, ans: StatusRead): Promise<ResendEvidence | null> {
+// Whether the resend is proven. Only the boolean true counts: a throw, a missing hook or any other value is not proven.
+async function resendProvenOf<B>(io: SignerProbeIo<B>, ticket: ProbeTicket, fault: Fault, ans: StatusRead): Promise<boolean> {
 	try {
-		return (await io.resendEvidence?.(ticket, fault, ans)) ?? null
+		return (await io.resendProven?.(ticket, fault, ans)) === true
 	} catch {
-		return null
+		return false
 	}
 }
 
@@ -147,11 +120,11 @@ export function createSignerProbes<B>(io: SignerProbeIo<B>): SignerProbes {
 				return fault.mode === 'lineProofProbe' ? probeLineStep(read) : probeIntakeStep(read)
 			}
 			const ans = await io.status(ticket, fault, signal)
-			// A resend is acted on only when every article 31 fact is proven. Otherwise it waits: the fault and the standby stay, and the next
-			// probe reads again. A payment ticket that is proven may POST the original body (the probe step is 'continue'); a status ticket
-			// that is proven is cleared, and its same-key resend stays with the withdraw engine.
+			// A resend is acted on only when it is proven. Otherwise it waits: the fault and the standby stay, and the next probe reads again.
+			// A payment ticket that is proven may POST the original body (the probe step is 'continue'); a status ticket that is proven is
+			// cleared, and its same-key resend stays with the withdraw engine.
 			if (ans.category === 'resend' && ans.lastFailure !== true) {
-				const proven = resendPermitted(await resendEvidenceOf(io, ticket, fault, ans))
+				const proven = await resendProvenOf(io, ticket, fault, ans)
 				if (!proven) return 'wait'
 				if (!isPostFault(fault)) return 'trusted_ready'
 			}

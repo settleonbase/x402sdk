@@ -6,26 +6,6 @@ import { AbiCoder, FunctionFragment, Interface, getAddress, id, keccak256, toUtf
 import { ErrorCode, SignerError } from './errors'
 import type { VerifiedClRequest } from './clPaymentIngress'
 
-/** One unsealed attempt of a parent key: the nonce it was signed under, its signing time, and the generation it was signed in. */
-export type ClSealAttempt = { nonce: string; signedAt: number; generation: string }
-export type ClAttemptSealInput = {
-	client: string
-	paymentKey: string
-	fingerprint: string
-	generation: string
-	/** The generation the signer holds now (null when the scope is stopped or unavailable). */
-	signerGeneration: string | null
-	/** True when a cl-admission intent for this key is pending, read under the scope lock. A read error throws before this is set. */
-	intentPending: boolean
-	/** True when the signer journal holds any record of this key, or the journal is not trusted. Either one means unknown. */
-	signerHistory: boolean
-	/** KB-121: true only when the trusted journal and the ledger together prove this exact key fully paid. Absent means not proven. */
-	signerSettled?: boolean
-	/** The event rows the signer recomputed from the original payment content. The caller never supplies these. */
-	rows: readonly Row[]
-	attempts: readonly ClSealAttempt[]
-}
-export type ClAttemptSealReply = { outcome: 'accepted' | 'sealed' | 'unknown'; instanceId: string; maxNonceRowid: number | null; crossKeyClear: boolean }
 
 const settle = new Interface(['function settleNodeRewards(uint256[] guardianIds,uint256[] amounts,bytes32[] eventKeys)'])
 const selector = settle.getFunction('settleNodeRewards')!.selector
@@ -498,25 +478,6 @@ type ConflictStore = {state:'pristine'|'ready'|'untrusted';rows:ConflictRecord[]
 function conflictDigest(rows: readonly ConflictRecord[]): string {
 	return createHash('sha256').update(JSON.stringify(rows.map((row) => CONFLICT_COLUMNS.map((column) => row[column])))).digest('hex')
 }
-// S1-R (CL 总PM-02, isolated signer only). The seal transaction never scans cl_request_rows in full. The cross-key check runs outside
-// any transaction in rowid segments, one scan at a time; the seal re-checks only the rows added after the scan's high-water mark.
-// No index is added, no table changes, and no check is relaxed. Precondition: cl_request_rows never loses a row and event_key never changes
-// (a static test locks both), and the process never runs VACUUM.
-export const S1R_LIMITS = { maxClients: 16, segmentRows: 2000, tailMaxRows: 5000, ttlMs: 60_000 } as const
-type CrossKeyScan = {
-	binding: string
-	generation: string
-	keys: ReadonlySet<string>
-	/** KB-121: set only for a settled-key check. Rows of this exact client and key are then not a hit. Null keeps every row a hit. */
-	own: { client: string; paymentKey: string } | null
-	high: number
-	cursor: number
-	status: 'running' | 'clean' | 'hit' | 'error'
-	completedAt: number
-}
-function crossKeyBinding(instanceId: string, generation: string, paymentKey: string, fingerprint: string, keys: readonly string[]): string {
-	return createHash('sha256').update(JSON.stringify([instanceId, generation, paymentKey, fingerprint, [...keys].sort()])).digest('hex')
-}
 
 const CL_INSTANCE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
@@ -846,12 +807,6 @@ export class ClAdmission {
 	private readonly conflictPairsAfterCommit = new Map<string,string[]>()
 	private conflictStoreEverCommitted = false
 	private writeDepth = 0
-	/** S1-R: finished cross-key results by binding, at most maxClients. Memory only. A fresh unexpired result is never displaced by another key;
-	 *  a successful seal releases its own result; a generation change voids every result of the old generation. */
-	private readonly crossKeys = new Map<string, CrossKeyScan>()
-	/** The one scan running now. Another binding asking meanwhile answers unknown and registers nothing. */
-	private crossKeyRunning: CrossKeyScan | null = null
-	private scanTimer: ReturnType<typeof setImmediate> | null = null
 	private closed = false
 	private migrationWrite = false
 	private readonly importMode: boolean
@@ -952,10 +907,6 @@ export class ClAdmission {
 
 	close(): void {
 		this.closed = true
-		this.crossKeys.clear()
-		this.crossKeyRunning = null
-		if (this.scanTimer !== null) clearImmediate(this.scanTimer)
-		this.scanTimer = null
 		this.db.close()
 	}
 
@@ -1779,223 +1730,6 @@ export class ClAdmission {
 			if (marker === 'open') this.db.prepare('UPDATE preflights SET closed=1 WHERE client=? AND payment_key=? AND fingerprint=?')
 				.run(reservation.client, reservation.paymentKey, reservation.fingerprint)
 			return true
-		})
-	}
-
-	/** S1-R: one bounded segment of the cross-key scan, run outside any transaction. True while rows up to the high-water mark remain. */
-	pumpCrossKeyScan(): boolean {
-		const scan = this.crossKeyRunning
-		if (this.closed || scan === null || scan.status !== 'running') return false
-		try {
-			const rows = this.db.prepare('SELECT rowid AS r,event_key AS k FROM cl_request_rows WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?')
-				.all(scan.cursor, scan.high, S1R_LIMITS.segmentRows) as { r: number; k: unknown }[]
-			for (const row of rows) {
-				if (typeof row.k === 'string' && scan.keys.has(row.k) && !this.ownCrossKeyRow(scan, row.r)) return this.finishCrossKeyScan(scan, 'hit')
-				scan.cursor = row.r
-			}
-			if (rows.length < S1R_LIMITS.segmentRows || scan.cursor >= scan.high) return this.finishCrossKeyScan(scan, 'clean')
-			return true
-		} catch {
-			return this.finishCrossKeyScan(scan, 'error')
-		}
-	}
-
-	/** KB-121: whether one matching row belongs to the settled key being checked. Always false for the seal and baseline scans. */
-	private ownCrossKeyRow(scan: CrossKeyScan, rowid: number): boolean {
-		if (scan.own === null) return false
-		const row = this.db.prepare('SELECT client,payment_key FROM cl_request_rows WHERE rowid=?').get(rowid) as { client: unknown; payment_key: unknown } | undefined
-		return row !== undefined && row.client === scan.own.client && row.payment_key === scan.own.paymentKey
-	}
-
-	private finishCrossKeyScan(scan: CrossKeyScan, status: 'clean' | 'hit' | 'error'): false {
-		scan.status = status
-		scan.completedAt = Date.now()
-		if (this.crossKeyRunning === scan) this.crossKeyRunning = null
-		return false
-	}
-
-	/** Event-loop driver: one segment per turn, so the main thread serves other work between segments. */
-	private scheduleCrossKeyScan(): void {
-		if (this.scanTimer !== null || this.closed) return
-		this.scanTimer = setImmediate(() => {
-			this.scanTimer = null
-			if (this.pumpCrossKeyScan()) this.scheduleCrossKeyScan()
-		})
-	}
-
-	/** Runs the scan to its end in one call. Production uses the event loop. */
-	drainCrossKeyScan(): void {
-		while (this.pumpCrossKeyScan()) { /* one segment per pass */ }
-	}
-
-	/** S1-R: the other client names, found by skipping on the primary key of requests and preflights. Null over the limit. */
-	private otherClientsOf(client: string): string[] | null {
-		// The client itself counts toward the cap: its own name plus at most maxClients - 1 others.
-		const names = new Set<string>([client])
-		for (const table of ['requests', 'preflights']) {
-			const next = this.db.prepare(`SELECT client FROM ${table} WHERE client>? ORDER BY client LIMIT 1`)
-			let cursor = ''
-			for (;;) {
-				const row = next.get(cursor) as { client: unknown } | undefined
-				if (row === undefined) break
-				if (typeof row.client !== 'string') return null
-				cursor = row.client
-				names.add(cursor)
-				if (names.size > S1R_LIMITS.maxClients) return null
-			}
-		}
-		names.delete(client)
-		return [...names]
-	}
-
-	/**
-	 * S1-R, inside the seal transaction. Returns the binding when the finished scan of this exact binding is fresh, clean, and its tail (rows after
-	 * its high-water mark, at most S1R_LIMITS.tailMaxRows) holds none of the event keys; the caller releases that binding after its seal commits.
-	 * Otherwise null. A request with no usable result registers a scan and gets null; the answer comes from a later request. A running, failed,
-	 * expired or overflowed result is never read as "no match". A fresh unexpired result of another key is never displaced: when the table is
-	 * full, or another scan is running, the request answers null and registers nothing.
-	 * KB-121: with settled = true, rows of this exact client and key are not a hit. That result has its own binding and never serves a seal.
-	 */
-	private crossKeyClear(instanceId: string, input: ClAttemptSealInput, keys: readonly string[], settled = false): string | null {
-		const base = crossKeyBinding(instanceId, input.generation, input.paymentKey, input.fingerprint, keys)
-		const binding = settled ? 'settled:' + base : base
-		if (this.crossKeyRunning !== null && this.crossKeyRunning.generation !== input.generation) this.finishCrossKeyScan(this.crossKeyRunning, 'error')
-		const now = Date.now()
-		for (const [id, scan] of this.crossKeys) {
-			if (scan.generation !== input.generation) this.crossKeys.delete(id)
-			else if (scan.status !== 'running' && now - scan.completedAt > S1R_LIMITS.ttlMs) this.crossKeys.delete(id)
-		}
-		const current = this.crossKeys.get(binding)
-		if (current !== undefined) {
-			if (current.status !== 'clean') return null
-			const top = (this.db.prepare('SELECT max(rowid) AS m FROM cl_request_rows').get() as { m: number | null }).m ?? 0
-			if (top < current.high) { this.crossKeys.delete(binding); return null }
-			// At most tailMaxRows + 1 rowid seeks; the count is taken in memory, so no subquery plans as a SCAN.
-			const tail = (this.db.prepare('SELECT rowid AS r FROM cl_request_rows WHERE rowid>? ORDER BY rowid LIMIT ?')
-				.all(current.high, S1R_LIMITS.tailMaxRows + 1) as unknown[]).length
-			if (tail > S1R_LIMITS.tailMaxRows) { this.crossKeys.delete(binding); return null }
-			if (tail === 0) return binding
-			const marks = keys.map(() => '?').join(',')
-			if (settled) {
-				const rows = this.db.prepare(`SELECT client,payment_key FROM cl_request_rows WHERE rowid>? AND event_key IN (${marks})`)
-					.all(current.high, ...keys) as { client: unknown; payment_key: unknown }[]
-				return rows.every((row) => row.client === input.client && row.payment_key === input.paymentKey) ? binding : null
-			}
-			return this.db.prepare(`SELECT 1 FROM cl_request_rows WHERE rowid>? AND event_key IN (${marks}) LIMIT 1`).get(current.high, ...keys) === undefined ? binding : null
-		}
-		if (this.crossKeyRunning !== null) return null
-		if (this.crossKeys.size >= S1R_LIMITS.maxClients) return null
-		const high = (this.db.prepare('SELECT max(rowid) AS m FROM cl_request_rows').get() as { m: number | null }).m ?? 0
-		const own = settled ? { client: input.client, paymentKey: input.paymentKey } : null
-		const scan: CrossKeyScan = { binding, generation: input.generation, keys: new Set(keys), own, high, cursor: 0, status: 'running', completedAt: 0 }
-		this.crossKeys.set(binding, scan)
-		this.crossKeyRunning = scan
-		this.scheduleCrossKeyScan()
-		return null
-	}
-
-	/**
-	 * Attempt seal (signer_sealClAttempt). All ledger checks and the nonce writes run in one BEGIN IMMEDIATE transaction.
-	 * The caller checks the cl-admission intent while it holds the scope lock, so no admission can begin between that check and this call.
-	 * Any doubt answers 'unknown' and writes nothing. request_nonces has no delete or update statement, so a sealed nonce stays used.
-	 * This method never touches preflights writes; closeGasCap and startPreflight are unchanged.
-	 */
-	sealAttempt(input: ClAttemptSealInput): ClAttemptSealReply {
-		return this.write(() => {
-			const identity = this.db.prepare('SELECT instance_id,provisioning_state FROM identity').get() as
-				{ instance_id: unknown; provisioning_state: unknown } | undefined
-			const maxRow = (): number | null =>
-				(this.db.prepare('SELECT max(rowid) AS m FROM request_nonces').get() as { m: number | null }).m
-			const instanceId = typeof identity?.instance_id === 'string' ? identity.instance_id : ''
-			// crossKeyClear is true only when this call ran the S1-R scan and it came back clean (sealed, or the baseline read).
-			const reply = (outcome: ClAttemptSealReply['outcome'], crossKeyClear = false): ClAttemptSealReply => ({ outcome, instanceId, maxNonceRowid: maxRow(), crossKeyClear })
-			const unknown = () => reply('unknown')
-			// Only a ready-new ledger is provably free of legacy history. ready-bound, pending-import and ready-imported stay unknown.
-			if (!identity || !CL_INSTANCE_ID.test(instanceId) || identity.provisioning_state !== 'ready-new') return unknown()
-			if (input.signerGeneration === null || input.generation !== input.signerGeneration) return unknown()
-			if (input.intentPending) return unknown()
-			if (input.signerHistory && input.signerSettled !== true) return unknown()
-			// Another client holding this payment key is never this client's history to seal over. S1-R: the client names come from a skip on the
-			// primary key of requests and preflights; then one primary-key lookup per client and table. No payment_key-only scan remains.
-			const others = this.otherClientsOf(input.client)
-			if (others === null) return unknown()
-			for (const other of others) {
-				for (const table of ['requests', 'jobs', 'children', 'preflights']) {
-					if (this.db.prepare(`SELECT 1 FROM ${table} WHERE client=? AND payment_key=? LIMIT 1`).get(other, input.paymentKey) !== undefined) return unknown()
-				}
-			}
-			const requested = this.db.prepare('SELECT fingerprint FROM requests WHERE client=? AND payment_key=?')
-				.get(input.client, input.paymentKey) as { fingerprint: string } | undefined
-			if (requested && requested.fingerprint !== input.fingerprint) return unknown()
-			if (input.signerHistory) {
-				// KB-121: a key with journal history answers accepted or unknown here and never reaches the seal or the baseline release below.
-				if (!requested || input.rows.length === 0) return unknown()
-				const settledKeys = input.rows.map((row) => row.eventKey)
-				if (new Set(settledKeys).size !== settledKeys.length || settledKeys.some((key) => !/^0x[0-9a-f]{64}$/.test(key))) return unknown()
-				const settledMarks = settledKeys.map(() => '?').join(',')
-				const owners = this.db.prepare(`SELECT client,payment_key FROM events WHERE event_key IN (${settledMarks})`)
-					.all(...settledKeys) as { client: unknown; payment_key: unknown }[]
-				if (owners.some((row) => row.client !== input.client || row.payment_key !== input.paymentKey)) return unknown()
-				// The ledger rows of this key are exactly the recomputed rows, each recorded PAID. A missing, extra, malformed or unpaid row is a doubt.
-				const expected = new Map(input.rows.map((row) => [row.eventKey, row]))
-				const stored = this.db.prepare('SELECT event_key,block_number,amount,result FROM cl_request_rows WHERE client=? AND payment_key=?')
-					.all(input.client, input.paymentKey) as { event_key: unknown; block_number: unknown; amount: unknown; result: unknown }[]
-				if (stored.length !== expected.size) return unknown()
-				for (const row of stored) {
-					const want = expected.get(String(row.event_key))
-					if (want === undefined || row.block_number !== want.blockNumber || row.amount !== want.amount.toString() || row.result !== 'PAID') return unknown()
-				}
-				// A held or skipped record of any of these events contradicts a full payment.
-				for (const table of ['migrated_holds', 'skipped_events']) {
-					if (this.db.prepare(`SELECT 1 FROM ${table} WHERE event_key IN (${settledMarks}) LIMIT 1`).get(...settledKeys) !== undefined) return unknown()
-				}
-				const settledClear = this.crossKeyClear(instanceId, input, settledKeys, true)
-				if (settledClear === null) return unknown()
-				this.crossKeys.delete(settledClear)
-				return reply('accepted')
-			}
-			if (requested) return reply('accepted')
-			for (const table of ['jobs', 'children', 'preflights']) {
-				if (this.db.prepare(`SELECT 1 FROM ${table} WHERE client=? AND payment_key=? LIMIT 1`).get(input.client, input.paymentKey) !== undefined) return unknown()
-			}
-			// No acceptance record for this key. Any row of these event keys, whoever owns it, makes the seal unknown. Every query in this
-			// transaction is a primary-key lookup or a bounded rowid tail: the events table by event_key, cl_request_rows by (client, payment_key)
-			// here, and the cross-key part through the S1-R scan (crossKeyClear, below). No full-table scan remains.
-			if (this.db.prepare('SELECT 1 FROM cl_request_rows WHERE client=? AND payment_key=? LIMIT 1').get(input.client, input.paymentKey) !== undefined) return unknown()
-			if (input.rows.length === 0) return unknown()
-			for (const row of input.rows) if (!/^0x[0-9a-f]{64}$/.test(row.eventKey)) return unknown()
-			const keys = input.rows.map((row) => row.eventKey)
-			const keyMarks = keys.map(() => '?').join(',')
-			if (this.db.prepare(`SELECT 1 FROM events WHERE event_key IN (${keyMarks}) LIMIT 1`).get(...keys) !== undefined) return unknown()
-			// A source block listed as blocked is never sealed over.
-			const blocks = [...new Set(input.rows.map((row) => row.blockNumber))]
-			const blockMarks = blocks.map(() => '?').join(',')
-			if (this.db.prepare(`SELECT 1 FROM blocked_sources WHERE block_number IN (${blockMarks}) LIMIT 1`).get(...blocks) !== undefined) return unknown()
-			// The empty attempt list is the baseline read. After every other check it runs the S1-R cross-key scan, and answers unknown with the
-			// instance, the rowid and crossKeyClear. It writes nothing. A clear result is released at once, so the scan is not held for 60 seconds.
-			if (input.attempts.length === 0) {
-				const baseline = this.crossKeyClear(instanceId, input, keys)
-				if (baseline === null) return reply('unknown', false)
-				this.crossKeys.delete(baseline)
-				return reply('unknown', true)
-			}
-			const seen = new Set<string>()
-			for (const attempt of input.attempts) {
-				if (attempt.generation !== input.generation || !/^[0-9a-f]{48}$/.test(attempt.nonce) || seen.has(attempt.nonce) ||
-					!Number.isSafeInteger(attempt.signedAt) || attempt.signedAt < 0) return unknown()
-				seen.add(attempt.nonce)
-				if (this.db.prepare('SELECT 1 FROM request_nonces WHERE nonce=? LIMIT 1').get(attempt.nonce) !== undefined) return unknown()
-			}
-			const cleared = this.crossKeyClear(instanceId, input, keys)
-			if (cleared === null) return unknown()
-			const insert = this.db.prepare('INSERT INTO request_nonces (nonce,signed_at) VALUES (?,?)')
-			for (const attempt of input.attempts) {
-				// A duplicate or missing row here would be a broken invariant. Throwing rolls the whole seal back.
-				if (insert.run(attempt.nonce, attempt.signedAt).changes !== 1) throw new SignerError(ErrorCode.UPSTREAM, 'CL attempt seal did not persist every nonce')
-			}
-			// The seal is written: its cross-key result is released at once, so the next seal of this binding scans again.
-			this.crossKeys.delete(cleared)
-			return reply('sealed', true)
 		})
 	}
 

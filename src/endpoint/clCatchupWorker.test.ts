@@ -96,7 +96,6 @@ function stubHost(): LineSendHost {
 		permitSettlement: async () => unused(),
 		permitWithdraw: async () => unused(),
 		leave: () => false,
-		settled: async () => undefined,
 		fact: async () => undefined,
 		readiness: async () => undefined,
 		offerDone: async () => undefined,

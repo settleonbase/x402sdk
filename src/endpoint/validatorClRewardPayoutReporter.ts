@@ -61,7 +61,6 @@ import {
 	encodeGuardedSettlement,
 	isGuardedSettlement,
 	readClPaymentProof,
-	sendClJobPayment,
 	signerFaultCategory,
 	type SignerReplyCategory,
 	SETTLE_ENTRY_MAX,
@@ -84,20 +83,6 @@ import {
 	type ClJobPayment,
 } from './vdrPayoutSigner'
 import { postClJobProbe, settlementProbeSend } from './vdrPayoutSigner'
-import {
-	CL_PROCESS_RUN,
-	ClSettleHold,
-	clAttemptSealEnabled,
-	setClAttemptSealEnabled,
-	permitClSettlement,
-	probeSealAndCertify,
-	recordSettleAttemptAtLeave,
-	recordSettleResultSafe,
-	sealClAttempt,
-	settleLogPath,
-	trustedEmptyUnknown,
-	type SettleGateDeps,
-} from './vdrPayoutSigner'
 import {
 	type DualCursorState,
 	type PendingEntryJson,
@@ -3971,25 +3956,9 @@ function rebuildClJobPayment(config: VdrSignerConfig, intent: SettleIntent): ClJ
 
 async function postAutonomousPayment(config: VdrSignerConfig, payment: ClJobPayment, onLeave?: () => void, context?: FlushRunContext): Promise<void> {
 	if (!realTransportAllowed()) throw new SyntheticSignerDispatchBlocked('CLAIM_DISPATCH_ONLY_FROM_RELEASED_RESIDENT')
-	// Fail closed: with the attempt switch on, a settlement must pass the gate and record its attempt, and this path does neither.
-	if (clAttemptSealEnabled()) throw new SignerStandbyRefused()
-	const target: Target = { lane: 'settlement', key: payment.idempotencyKey }
-	const beforePost = (): void => {
-		if (context && !canApplyLeaseCompletion(false, context.isCurrent() && !context.signal?.aborted)) throw new Error('CL_WORKER_GENERATION_STALE')
-		onLeave?.()
-	}
-	try {
-		await sendClJobPayment(config, payment, signerFaultPauseNow, beforePost, context?.signal)
-	} catch (error) {
-		// A standby refusal is no signer answer: nothing left, so nothing is reported. The caller takes it as not handed.
-		if (error instanceof SignerStandbyRefused) throw error
-		if (context && (!context.isCurrent() || context.signal?.aborted)) throw error
-		// The signer's answer is reported before the caller's own handling runs: report, then the original error goes on.
-		await reportSignerFact(offerReplyEvent(target, settlementReplyOf(error)))
-		throw error
-	}
-	if (context && (!context.isCurrent() || context.signal?.aborted)) return
-	await reportSignerFact(offerReplyEvent(target, { category: 'accepted', code: null, reason: undefined }))
+	// D010 3.5: this legacy send path is refused unconditionally. The attempt switch no longer exists, so nothing reopens it.
+	// The former body after this throw was unreachable; it is removed rather than left as dead code.
+	throw new SignerStandbyRefused()
 }
 
 let settlementReturnRun = 0
@@ -5414,55 +5383,38 @@ function signerProbeIo(): SignerProbeIo<SignerProbeBody> {
 		readiness: () => readClLaneReadiness(readVdrSignerConfig()?.socketPath),
 		original: (ticket) => probeBodyOf(ticket),
 		rebuild: (ticket) => probeBodyOf(ticket),
-			// The probe's article 31 facts come from the sealed log. The seal is asked here within the probe's window; nothing is sent here.
-			resendEvidence: async (ticket) => {
-				if (ticket.lane !== 'settlement' || ticket.key === null || !clAttemptSealEnabled()) return null
-				const config = resolveSignerConfig()
-				if (!config) return null
-				const body = probeBodyOf(ticket)
-				if (body.lane !== 'settlement' || body.payment.idempotencyKey !== ticket.key) return null
-				const outcome = await probeSealAndCertify({
-					...settleGateDepsFor(config, body.payment),
-					rowsUnpaid: async () => trustedNoRecord(await readClPaymentProof(config.socketPath, clJobIdentity(body.payment), paymentEventKeys(body.payment))),
-					sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
-					alert: (code) => logger(Colors.red(`[cl-settle] alert probe ${code}`)),
-				})
-				return outcome.outcome === 'proven' ? outcome.evidence : null
+			// Whether a same-key resend is proven (the lines mode only). The status read has already classed the proof as a trusted empty record
+			// (resend, no last failure). The body is the one the first send handed over, read from the book; a body the book no longer holds is not
+			// proven, so the standby stays. A withdraw resend re-marks its key as not admitted: the POST's own check consumes that mark.
+			resendProven: (ticket, _fault, read) => {
+				if (!clBlockLinesMode || ticket.key === null || read.category !== 'resend' || read.lastFailure === true) return false
+				try {
+					const body = probeBodyOf(ticket)
+					if (body.lane === 'withdraw') withdrawMemo.notAdmitted.add(body.record.key)
+					return true
+				} catch {
+					return false
+				}
 			},
 		postBody: async (body, signal) => {
+			// Every probe POST leaves only through the transport gate, with no stop holding. A signer fault standby is allowed: the probe runs in it.
+			// The same check runs again before a -32002 second attempt, so a stop that lands between two attempts sends nothing more.
+			const probeGate = (): void => {
+				clLinesTransportGate()
+				if (clLinesPausedBy() === 'stop') throw new SignerStandbyRefused()
+			}
 			if (body.lane === 'settlement') {
 				const config = resolveSignerConfig()
 				if (!config) throw new Error('SIGNER_PROBE_NO_SOURCE')
-				// A probe POST goes through the same gate as a send, and its attempt is recorded at leave, the same as a send's.
-				const first = await permitClSettlement(settleGateDepsFor(config, body.payment))
-				// An acceptance the gate has proved: nothing is posted.
-				if ('accepted' in first) return { category: 'accepted', code: null, reason: undefined }
-				const file = settleLogPath(resolveStateFile())
-				const key = body.payment.idempotencyKey
-				let attemptNo = first.attemptNo
-				let nonce: string | undefined
-				const reply = await postClJobProbe(settlementProbeSend(config, signerFaultPauseNow), body.payment, (ctx) => {
-					if (!clAttemptSealEnabled()) return
-					// A settlement leave with the switch on must carry its request context: without it nothing is recorded, so nothing leaves.
-					if (ctx === undefined) throw new SignerStandbyRefused()
-					if (!recordSettleAttemptAtLeave(file, key, attemptNo, ctx, Date.now)) throw new SignerStandbyRefused()
-					nonce = ctx.nonce
-				}, signal, async () => {
-					// The first offer was refused with -32002 before acceptance: recorded as an explicit refusal, then the next attempt is authorized.
-					if (nonce !== undefined && !recordSettleResultSafe(file, key, nonce, 'refused', Date.now)) logger(Colors.red('[cl-settle] alert result_write_failed'))
-					nonce = undefined
-					const next = await permitClSettlement(settleGateDepsFor(config, body.payment))
-					if ('accepted' in next) throw new ClSettleHold(['already_accepted'], false)
-					attemptNo = next.attemptNo
-				})
-				if (nonce !== undefined && !recordSettleResultSafe(file, key, nonce, reply.category === 'accepted' ? 'accepted' : 'unknown', Date.now)) logger(Colors.red('[cl-settle] alert result_write_failed'))
-				return reply
+				probeGate()
+				return postClJobProbe(settlementProbeSend(config, signerFaultPauseNow), body.payment, () => probeGate(), signal)
 			}
 			const config = readVdrSignerConfig()
 			if (!config?.guardedPayment) throw new Error('SIGNER_PROBE_NO_SOURCE')
+			probeGate()
 			assertWithdrawSendable(body.record, config.keyArray)
 			if (body.keyArray !== config.keyArray || !withdrawMemo.notAdmitted.delete(body.record.key)) throw new Error('WITHDRAW_PROBE_NOT_AUTHORIZED')
-			const reply = await postClWithdrawProbe(withdrawProbeSend(config.guardedPayment, signerFaultPauseNow), body.keyArray, body.vdr, body.record, signal)
+			const reply = await postClWithdrawProbe(withdrawProbeSend(config.guardedPayment, signerFaultPauseNow), body.keyArray, body.vdr, body.record, () => probeGate(), signal)
 			// A probe POST that meets the isolation refusal isolates the key in this process, the same as an offer does.
 			if (isIsolatedRefusal(reply.code, reply.reason)) {
 				clLinesWithdrawIsolated.add(body.record.key)
@@ -6170,47 +6122,6 @@ function clLinesPlan(blockNumber: number, block: RpcBlock, signal: AbortSignal):
 	)
 }
 
-/** The settlement grant of each key, set by the gate and used by its one leave. The nonce of each attempt that left, until its result is written. */
-const clSettleGrants = new Map<string, number>()
-const clSettleNonces = new Map<string, string>()
-
-/** The event keys of a payment, lower-cased, in source-row order: the rows the signer's proof must list. */
-function paymentEventKeys(payment: ClJobPayment): string[] {
-	return payment.clSourceRows.map((row) => withdrawalEventKeyFor(row.blockNumber, row.withdrawalIndex).toLowerCase())
-}
-
-/** A trusted no-record answer: the signer lists no row and no failure or refusal for this payment. Only then may the probe prove a resend. */
-function trustedNoRecord(proof: ClPaymentProof): boolean {
-	return trustedEmptyUnknown(proof)
-}
-
-/** The gate's inputs for one settlement: the attempt log beside the state file, the switch, the live generation and the seal over the Unix channel. */
-function settleGateDepsFor(config: VdrSignerConfig | null, payment: ClJobPayment): SettleGateDeps {
-	const guarded = config?.guardedPayment
-	if (!config || !guarded) throw new Error('CL_LINES_SIGNER_NOT_CONFIGURED')
-	return {
-		file: settleLogPath(resolveStateFile()),
-		switchOn: clAttemptSealEnabled(),
-		run: CL_PROCESS_RUN,
-		payment,
-		now: () => Date.now(),
-		generation: () => readClPaymentGeneration(guarded),
-		seal: (params) => sealClAttempt(config.socketPath, params),
-		eventKeys: paymentEventKeys(payment),
-		proof: () => readClPaymentProof(config.socketPath, clJobIdentity(payment), paymentEventKeys(payment)),
-		baselineProof: () => readClPaymentProof(config.socketPath, clJobIdentity(payment), paymentEventKeys(payment)),
-		sleep: (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
-		stopped: () => reporterStopping || pendingStopRequests > 0,
-		alert: (code) => logger(Colors.red(`[cl-settle] alert ${code}`)),
-	}
-}
-
-/** An alert hold is logged with its fixed reason codes only: never a key, a payload, a nonce or a raw error. */
-function logSettleHold(error: unknown): void {
-	if (error instanceof ClSettleHold && error.alert) logger(Colors.red(`[cl-settle] alert hold reasons=${error.reasons.join(',')}`))
-}
-
-/** The send port of the lines: settlement by sendClJobPayment, withdraw by the signer's status and offer. The sender does the rest. */
 /** The main thread's implementation of the send capabilities. The follow line sends through it directly; the catch-up line's permits, facts and leave answers use the same checks. */
 function mainLineHost(): LineSendHost {
 	return {
@@ -6219,18 +6130,9 @@ function mainLineHost(): LineSendHost {
 		permitSettlement: async (payment) => {
 			clLinesTransportGate()
 			if (clLinesPausedBy() !== null) throw new SyntheticSignerDispatchBlocked('CLAIM_LINES_PAUSED')
+			// The book keeps the first body handed over (remember keeps the first entry). A resend reads that body and nothing else.
 			clLinesSettlementBook.remember(payment.idempotencyKey, payment)
-			// The gate is the first thing a settlement send meets, for both lines and after a restart. A hold never sends.
-			try {
-				const base = settleGateDepsFor(readVdrSignerConfig(), payment)
-				const grant = await permitClSettlement({ ...base, stopped: () => base.stopped?.() === true || clLinesPausedBy() !== null })
-				if ('accepted' in grant) return 'accepted'
-				clSettleGrants.set(payment.idempotencyKey, grant.attemptNo)
-				return 'send'
-			} catch (error) {
-				logSettleHold(error)
-				throw error
-			}
+			return 'send'
 		},
 		permitWithdraw: async (key, rows) => {
 			clLinesTransportGate()
@@ -6241,33 +6143,14 @@ function mainLineHost(): LineSendHost {
 			clLinesWithdrawBook.remember(key, record)
 			return record
 		},
-		leave: (target, ctx) => {
+		leave: () => {
 			try {
 				clLinesTransportGate()
 				if (clLinesPausedBy() !== null) return false
 			} catch {
 				return false
 			}
-			// A withdraw leaves as before. A settlement with no context is refused while the switch is on; with the switch off it leaves as before (no record).
-			const attemptNo = target.lane === 'settlement' ? clSettleGrants.get(target.key) : undefined
-			if (target.lane === 'settlement') clSettleGrants.delete(target.key)
-			if (target.lane === 'settlement' && clAttemptSealEnabled() && ctx === undefined) return false
-			if (target.lane !== 'settlement' || ctx === undefined || !clAttemptSealEnabled()) return true
-			if (attemptNo === undefined) return false
-			try {
-				const recorded = recordSettleAttemptAtLeave(settleLogPath(resolveStateFile()), target.key, attemptNo, ctx, Date.now)
-				if (recorded) clSettleNonces.set(target.key, ctx.nonce)
-				return recorded
-			} catch {
-				return false
-			}
-		},
-		settled: async (target, result) => {
-			if (target.lane !== 'settlement' || !clAttemptSealEnabled()) return
-			const nonce = clSettleNonces.get(target.key)
-			clSettleNonces.delete(target.key)
-			if (nonce === undefined) return
-			if (!recordSettleResultSafe(settleLogPath(resolveStateFile()), target.key, nonce, result, Date.now)) logger(Colors.red('[cl-settle] alert result_write_failed'))
+			return true
 		},
 		fact: (events) => reportSignerFact(...events),
 		readiness: async (lane, read) => {
@@ -6330,9 +6213,11 @@ function startClLightState(ledger: DualCursorState, floor: number, filePath: str
 	const load = (async (): Promise<ClLightState> => {
 		const loaded = await store.load()
 		if (loaded !== null) return loaded
+		// Only a configured fresh start may seed from the legacy ledger. A missing state file on any other start refuses (STOP stays).
+		if (stateLoadSource !== 'fresh_start_b') throw new Error('CL_LIGHT_STATE_MISSING: state file absent and the start is not a fresh start')
 		const seeded = lightStateFromV3Ledger(ledger, minBlock, new Date().toISOString())
 		await store.write(seeded)
-		logger(Colors.yellow(`[cl-lines] light state seeded from the ledger B=${seeded.catchupPaidThrough.block} ranges=${seeded.followPaidRanges.length}`))
+		logger(Colors.yellow(`[cl-lines] light state seeded from the ledger B=${seeded.catchupPointer} F=${seeded.followPointer}`))
 		return seeded
 	})()
 	load.catch(() => undefined)
@@ -6375,10 +6260,6 @@ function startClBlockLines(): void {
 				maxCatchupBlocks: catchupMaxBlocks,
 				finalizedHead: () => clLinesFinalizedHead(),
 				isolation: CL_ISOLATION_FENCE,
-				blockHashAt: async (blockNumber) => {
-					const b = await clLinesReadBlock(blockNumber)
-					return typeof b?.hash === 'string' ? b.hash : null
-				},
 				readBlock: (blockNumber) => clLinesReadBlock(blockNumber),
 				plan: (blockNumber, block, signal) => clLinesPlan(blockNumber, block as RpcBlock, signal),
 				send: async (batch, signal) => toBatchSend(batch, signal),
@@ -6414,11 +6295,7 @@ export function startValidatorClRewardPayoutReporter(opts?: { followMaxBlocks?: 
 	// Checked before anything else: no writer lease, no signer fault wiring and no state file is touched on a refused start.
 	clFollowMaxBlocksOpt = checkLineLimitOption('followMaxBlocks', opts?.followMaxBlocks)
 	clCatchupMaxBlocksOpt = checkLineLimitOption('catchupMaxBlocks', opts?.catchupMaxBlocks)
-	// The attempt switch is read narrowly from the options: a boolean when present, absent means off. Any other value is refused before anything is touched.
-	const attemptRaw: unknown = (opts as { clAttemptSeal?: unknown } | undefined)?.clAttemptSeal
-	if (attemptRaw !== undefined && typeof attemptRaw !== 'boolean') throw new Error('CL_ATTEMPT_SEAL_NOT_BOOLEAN')
 	if (payoutStarted) return
-	setClAttemptSealEnabled(attemptRaw === true)
 	if (reporterStopping || reporterStopPromise) throw new Error('STATE_WRITER_STOP_DRAIN_IN_PROGRESS')
 	if (residentStateWriterLease) throw new Error('STATE_WRITER_LEASE_RETAINED; manual review required before restart')
 	// The signer fault standby is wired before the payout is checked: a disabled payout runs no scan, and a later enabled one has its source.

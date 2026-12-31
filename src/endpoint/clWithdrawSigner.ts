@@ -272,12 +272,12 @@ export function withdrawProbeSend(payment: ClPaymentHttps, standby: () => boolea
  * One probe POST of a withdraw admission, classed by the shared table. Nothing is thrown: the answer, or a transport failure, is the result.
  * A probe never reports to the lane; the standby driver takes the class as its probe result.
  */
-export async function postClWithdrawProbe(send: ClOfferSend, keyArray: string, vdr: string, record: WithdrawIntentRecord, signal?: AbortSignal): Promise<OfferReply> {
+export async function postClWithdrawProbe(send: ClOfferSend, keyArray: string, vdr: string, record: WithdrawIntentRecord, onLeave?: () => void, signal?: AbortSignal): Promise<OfferReply> {
 	let offer: ClOfferReply
 	let request: ReturnType<typeof prepareWithdrawOffer>
 	try {
 		request = prepareWithdrawOffer(record, keyArray, vdr)
-		offer = await postClOffer(send, 'withdraw', request.key, request.body, undefined, signal)
+		offer = await postClOffer(send, 'withdraw', request.key, request.body, onLeave, signal)
 	} catch (error) {
 		return { category: signerFaultCategory(error), code: null, reason: undefined }
 	}

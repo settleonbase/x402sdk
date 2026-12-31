@@ -2,34 +2,65 @@
  * Block line loop for the unified CL catch-up and follow lines.
  *
  * Pure control flow. Every side effect is passed in by the caller. Up to `maxInFlight` blocks are in flight at once
- * (default 1, which is the single-block behaviour). A block is in flight from the moment it is taken until its advance
- * is durable. Each block runs its own read, build, send and retry cycle, and a failure in one block never moves another.
- * Advances run one at a time in ascending block order: a block that is ready waits in memory while a lower block is still
- * in flight, and keeps its slot meanwhile. A block is advanced only after the signer has accepted every batch of that block.
- * Only the signer's accepted answer counts as acceptance. The module has no timers of its own, reads no environment, and
- * touches no file system or network.
+ * (default 1, which is the single-block behaviour). A block is in flight from the moment it is taken until it is advanced
+ * or given up. Each block runs its own read, build, send and retry cycle, and a failure in one block never moves another.
+ * A block advances as soon as all of its batches are accepted. Blocks may advance out of order; the caller's pointer takes the
+ * maximum, so no block waits on a lower one.
+ *
+ * Only the signer's accepted answer counts as acceptance. A batch gets at most `maxOffers` counted attempts; after that the block
+ * is given up (the caller's `exhausted` hook records it, with the batches that were never offered). These do not count against
+ * the budget: a pause (the verdict 'paused', or any failure seen while a pause is on) and a deferred verdict (a global condition
+ * such as readiness, funding or an unavailable signer read; the batch waits sendRetryMs and is offered again). A pause never
+ * drops the block: its frozen batches stay as they are and are sent after the pause. The module has no timers of its own,
+ * reads no environment, and touches no file system or network.
  */
 
 export type BlockLinePause = 'stop' | 'signer_fault_standby' | null
 
+/**
+ * The send verdict for one offer. 'accepted': the signer accepted it. 'not_accepted': a counted failure with nothing accepted.
+ * 'unknown': the signer accepted the offer (or its status is not settled) but the answer did not arrive in time: the result is
+ * not known. Counted. 'paused': nothing was sent because of a pause. Not counted. 'deferred': nothing was sent because a global
+ * condition is not met (readiness, funding, or an unavailable signer read). Not counted; retried after sendRetryMs.
+ */
+export type BlockSendVerdict = 'accepted' | 'not_accepted' | 'paused' | 'unknown' | 'deferred'
+
+/** Thrown by batchesOf to give up a block before anything is sent (for example a source row owned by another key). */
+export class BlockAbandon extends Error {
+	constructor(readonly reason: string) {
+		super(`CL_BLOCK_ABANDON: ${reason}`)
+		this.name = 'BlockAbandon'
+	}
+}
+
 export type BlockLineDeps<TBlock, TBatch> = {
 	line: 'catchup' | 'follow'
 	/**
-	 * Next block number that may be taken. `inFlight` holds the blocks already taken and not yet advanced; the result
-	 * must not be one of them. null means nothing can be taken right now (follow: no new finalized block).
+	 * Next block number that may be taken. `inFlight` holds the blocks already taken and not yet finished; the result must not
+	 * be one of them. null means nothing can be taken right now (follow: no new finalized block).
 	 */
 	nextBlock: (inFlight: ReadonlySet<number>) => number | null
-	/** Returns true when the catch-up line has merged into the follow line; the loop then returns normally. */
+	/** Returns true when the catch-up line has taken every block it may take; the loop then returns once its blocks are finished. */
 	finished?: () => boolean
 	paused: () => BlockLinePause
 	/** Reads one block. null means it cannot be read right now. A throw means the read failed. */
 	readBlock: (blockNumber: number, signal: AbortSignal) => Promise<TBlock | null>
-	/** All batches of the block, in fixed order. An empty array means the block has nothing to pay. */
+	/**
+	 * All batches of the block, in fixed order. An empty array means the block has nothing to pay. May throw BlockAbandon to give
+	 * the block up before anything is sent.
+	 */
 	batchesOf: (blockNumber: number, block: TBlock, signal: AbortSignal) => Promise<readonly TBatch[]>
-	/** Sends one batch. Only an accepted answer from the signer returns 'accepted'; anything else is 'not_accepted'. */
-	sendBatch: (batch: TBatch, signal: AbortSignal) => Promise<'accepted' | 'not_accepted'>
+	/** Sends one batch. Only an accepted answer from the signer returns 'accepted'. */
+	sendBatch: (batch: TBatch, signal: AbortSignal) => Promise<BlockSendVerdict>
 	/** Advances the line and waits until the new position is durable. A throw means the block did not advance. */
 	advance: (blockNumber: number, block: TBlock) => Promise<void>
+	/** Called once a block is finished: advanced, or given up. The caller drops the block from its own in-flight set here. */
+	release?: (blockNumber: number, outcome: 'advanced' | 'abandoned') => void
+	/**
+	 * Called when a batch used up its counted offers. The block is then given up. `remaining` are the batches after it, which were
+	 * never offered; the caller records them as not sent.
+	 */
+	exhausted?: (blockNumber: number, batch: TBatch, info: { attempts: number; remaining: readonly TBatch[] }) => void
 	sleep: (ms: number, signal: AbortSignal) => Promise<void>
 	log: (line: string) => void
 	now?: () => number
@@ -45,6 +76,8 @@ export type BlockLineOptions = {
 	throughputLogMs?: number
 	/** Blocks in flight at once, a positive integer. 1 keeps the single-block behaviour. */
 	maxInFlight?: number
+	/** Counted offers per batch before the block is given up, a positive integer. */
+	maxOffers?: number
 }
 
 export const BLOCK_LINE_DEFAULTS: Required<BlockLineOptions> = {
@@ -56,6 +89,7 @@ export const BLOCK_LINE_DEFAULTS: Required<BlockLineOptions> = {
 	pausePollMs: 1_000,
 	throughputLogMs: 60_000,
 	maxInFlight: 1,
+	maxOffers: 5,
 }
 
 /**
@@ -66,6 +100,8 @@ export type BlockLineCounters = {
 	blocks: number
 	blocksWithBatches: number
 	batchesAccepted: number
+	abandoned: number
+	exhausted: number
 	readMs: number
 	buildMs: number
 	sendMs: number
@@ -87,6 +123,11 @@ type Work<TBlock, TBatch> = {
 	next: number
 }
 
+type SendEnd<TBatch> =
+	| { kind: 'all' }
+	| { kind: 'aborted' }
+	| { kind: 'exhausted'; batch: TBatch; attempts: number; remaining: readonly TBatch[] }
+
 export async function runBlockLine<TBlock, TBatch>(
 	deps: BlockLineDeps<TBlock, TBatch>,
 	signal: AbortSignal,
@@ -96,11 +137,16 @@ export async function runBlockLine<TBlock, TBatch>(
 	if (!Number.isInteger(o.maxInFlight) || o.maxInFlight < 1) {
 		throw new Error('clBlockLoop: maxInFlight must be a positive integer')
 	}
+	if (!Number.isInteger(o.maxOffers) || o.maxOffers < 1) {
+		throw new Error('clBlockLoop: maxOffers must be a positive integer')
+	}
 	const now = deps.now ?? (() => Date.now())
 	const counters: BlockLineCounters = {
 		blocks: 0,
 		blocksWithBatches: 0,
 		batchesAccepted: 0,
+		abandoned: 0,
+		exhausted: 0,
 		readMs: 0,
 		buildMs: 0,
 		sendMs: 0,
@@ -124,7 +170,7 @@ export async function runBlockLine<TBlock, TBatch>(
 		}
 	}
 
-	/** Parked waiters, woken by any state change: a task finishing, an advance, or an abort. */
+	/** Parked waiters, woken by any state change: a task finishing or an abort. */
 	const waiters = new Set<() => void>()
 	const notify = (): void => {
 		const woken = [...waiters]
@@ -148,13 +194,8 @@ export async function runBlockLine<TBlock, TBatch>(
 		})
 	}
 
-	/** Blocks taken and not yet advanced. Lowest first is the only one that may advance. */
+	/** Blocks taken and not yet finished. */
 	const inFlight = new Set<number>()
-	const lowestInFlight = (): number => {
-		let low = Number.POSITIVE_INFINITY
-		for (const b of inFlight) if (b < low) low = b
-		return low
-	}
 
 	let fatal: { error: unknown } | null = null
 	/** Tasks still running. Each one removes itself when it ends, whether it succeeded or failed. */
@@ -181,16 +222,17 @@ export async function runBlockLine<TBlock, TBatch>(
 	}
 
 	/**
-	 * Sends the batches of one block in order from the first one not accepted. Returns 'dropped' when a pause outlasts the
-	 * retry wait: the batch cache is then discarded and the block is read again after the pause.
+	 * Sends the batches of one block in order from the first one not accepted. Pauses and deferred verdicts are not counted. A
+	 * failure seen while a pause is on is not counted either. A batch that uses up maxOffers gives the block up.
 	 */
-	const sendBlock = async (current: Work<TBlock, TBatch>): Promise<'all' | 'dropped'> => {
+	const sendBlock = async (current: Work<TBlock, TBatch>): Promise<SendEnd<TBatch>> => {
+		let attempts = 0
 		while (current.next < current.batches.length) {
 			await holdForPause()
-			if (live.aborted) return 'dropped'
-			const batch = current.batches[current.next]
+			if (live.aborted) return { kind: 'aborted' }
+			const batch = current.batches[current.next] as TBatch
 			const ts = now()
-			let verdict: 'accepted' | 'not_accepted' = 'not_accepted'
+			let verdict: BlockSendVerdict = 'not_accepted'
 			try {
 				verdict = await deps.sendBatch(batch, live)
 			} catch (e) {
@@ -200,25 +242,54 @@ export async function runBlockLine<TBlock, TBatch>(
 				verdict = 'not_accepted'
 			}
 			counters.sendMs += now() - ts
-			if (live.aborted) return 'dropped'
+			if (live.aborted) return { kind: 'aborted' }
 			if (verdict === 'accepted') {
 				current.next += 1
 				counters.batchesAccepted += 1
+				attempts = 0
 				continue
 			}
+			if (verdict === 'paused') {
+				await sleep(o.pausePollMs)
+				continue
+			}
+			if (verdict === 'deferred') {
+				await sleep(o.sendRetryMs)
+				if (live.aborted) return { kind: 'aborted' }
+				continue
+			}
+			// A failure returned while a pause is on is not counted.
+			if (deps.paused() !== null) {
+				await sleep(o.pausePollMs)
+				continue
+			}
+			attempts += 1
+			if (attempts >= o.maxOffers) {
+				return {
+					kind: 'exhausted',
+					batch,
+					attempts,
+					remaining: current.batches.slice(current.next + 1),
+				}
+			}
 			await sleep(o.sendRetryMs)
-			if (live.aborted) return 'dropped'
-			if (deps.paused() !== null) return 'dropped'
+			if (live.aborted) return { kind: 'aborted' }
 		}
-		return 'all'
+		return { kind: 'all' }
 	}
 
-	/** One block from read to advance. Failures retry this block only. */
+	/** One block from read to advance. Read and build failures retry this block only. */
 	const runBlock = async (blockNumber: number): Promise<void> => {
 		let errorDelay = o.errorMinMs
 		const backoff = async (): Promise<void> => {
 			await sleep(errorDelay)
 			errorDelay = Math.min(errorDelay * 2, o.errorMaxMs)
+		}
+		const finish = (outcome: 'advanced' | 'abandoned'): void => {
+			inFlight.delete(blockNumber)
+			deps.release?.(blockNumber, outcome)
+			maybeLog()
+			notify()
 		}
 		let work: Work<TBlock, TBatch> | null = null
 
@@ -257,6 +328,12 @@ export async function runBlockLine<TBlock, TBatch>(
 				try {
 					batches = await deps.batchesOf(blockNumber, block, live)
 				} catch (e) {
+					if (e instanceof BlockAbandon) {
+						counters.abandoned += 1
+						deps.log(`[clBlockLoop] line=${deps.line} stage=abandon block=${blockNumber} reason=${e.reason}`)
+						finish('abandoned')
+						return
+					}
 					buildFailed = true
 					buildError = e
 				}
@@ -271,18 +348,15 @@ export async function runBlockLine<TBlock, TBatch>(
 			}
 
 			const sent = await sendBlock(work)
-			if (live.aborted) return
-			if (sent === 'dropped') {
-				work = null
-				continue
+			if (sent.kind === 'aborted') return
+			if (sent.kind === 'exhausted') {
+				counters.exhausted += 1
+				counters.abandoned += 1
+				deps.exhausted?.(blockNumber, sent.batch, { attempts: sent.attempts, remaining: sent.remaining })
+				deps.log(`[clBlockLoop] line=${deps.line} stage=exhausted block=${blockNumber} attempts=${sent.attempts}`)
+				finish('abandoned')
+				return
 			}
-
-			// Ready: wait in memory until every lower block has advanced. The slot stays taken meanwhile.
-			while (lowestInFlight() !== blockNumber) {
-				if (live.aborted) return
-				await waitEvent(null)
-			}
-			if (live.aborted) return
 
 			let advanced = false
 			let firstTry = true
@@ -307,9 +381,7 @@ export async function runBlockLine<TBlock, TBatch>(
 			counters.blocks += 1
 			if (work.batches.length > 0) counters.blocksWithBatches += 1
 			counters.lastBlock = blockNumber
-			inFlight.delete(blockNumber)
-			maybeLog()
-			notify()
+			finish('advanced')
 			return
 		}
 	}

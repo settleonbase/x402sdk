@@ -76,7 +76,6 @@ type FromThread =
 	| { t: 'readiness'; id: string; lane: 'withdraw' | 'settlement'; read: ClLaneReadinessRead }
 	| { t: 'offerDone'; id: string; done: OfferDone }
 	| { t: 'leave'; id: string; sab: SharedArrayBuffer; target: LineTarget; ctx?: ClPostContext }
-	| { t: 'settled'; id: string; target: LineTarget; result: 'accepted' | 'refused' | 'unknown' }
 
 /** The messages the thread asks the main thread with; the id is added when they are sent. */
 type AskedByThread = Exclude<FromThread, { t: 'ready' | 'log' | 'done' | 'leave' }> extends infer M ? M extends { id: string } ? Omit<M, 'id'> : never : never
@@ -141,13 +140,10 @@ function runCatchupThread(port: MessagePort, data: CatchupWorkerData): void {
 	const host: LineSendHost = {
 		paused: () => paused,
 		standby: () => paused === 'signer_fault_standby',
-		permitSettlement: async (payment) => (await ask({ t: 'permit', payload: { lane: 'settlement', payment } })) as 'send' | 'accepted',
+		permitSettlement: async (payment) => (await ask({ t: 'permit', payload: { lane: 'settlement', payment } })) as 'send',
 		permitWithdraw: async (key, rows) =>
 			(await ask({ t: 'permit', payload: { lane: 'withdraw', key, rows } })) as WithdrawIntentRecord,
 		leave: leaveSync,
-		settled: async (target, result) => {
-			await ask({ t: 'settled', target, result })
-		},
 		fact: async (events) => {
 			await ask({ t: 'fact', events })
 		},
@@ -349,9 +345,6 @@ export function createCatchupLine(opts: CatchupLineOptions): CatchupLine {
 				return
 			case 'offerDone':
 				respond(w, msg.id, () => opts.host.offerDone(msg.done))
-				return
-			case 'settled':
-				respond(w, msg.id, () => opts.host.settled(msg.target, msg.result))
 				return
 			case 'leave':
 				answerLeave(msg)
