@@ -17,9 +17,9 @@ import path from 'node:path'
 import { ethers } from 'ethers'
 import { createCatchupLine, type CatchupLine } from './clCatchupWorker'
 import { createLineSendDeps, planLineBlock, type LineSendHost, type OfferDone, type LineTarget } from './clBlockPorts'
-import { createBlockSender } from './clBlockSend'
+import { createBlockSender, CL_WITHDRAW_ISOLATED_ERROR } from './clBlockSend'
 import { createOfferBook } from './clBlockWiring'
-import { createBlockLines, type BlockLines } from './clBlockLines'
+import { createBlockLines, CL_ISOLATION_FENCE, type BlockLines } from './clBlockLines'
 import { createLightStateStore, type ClLightState, type LightStateStore } from './clLightState'
 import { HttpBeaconPubkeySource } from './guardianChainVerify'
 import { defaultProjectPubkeysFile, loadProjectPubkeys, GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT } from './clProjectPubkeys'
@@ -120,6 +120,8 @@ type Ctl = {
 	gets: number
 	posts: number
 	postBodies: string[]
+	/** Withdraw keys the fake signer refuses with its fixed isolation refusal (-32003, reason isolated). */
+	isolatedKeys: Set<string>
 	getHold: boolean
 	heldGets: ServerResponse[]
 	conflictFirstPost: boolean
@@ -132,7 +134,7 @@ type Ctl = {
 }
 
 function newCtl(): Ctl {
-	return { gets: 0, posts: 0, postBodies: [], getHold: false, heldGets: [], conflictFirstPost: false, proofStatus: 'UNKNOWN' }
+	return { gets: 0, posts: 0, postBodies: [], isolatedKeys: new Set<string>(), getHold: false, heldGets: [], conflictFirstPost: false, proofStatus: 'UNKNOWN' }
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -168,6 +170,10 @@ async function startTlsFake(ctl: Ctl): Promise<{ url: string; close: () => Promi
 		}
 		const key = request.params.idempotencyKey ?? request.params.paymentKey ?? ''
 		if (request.params.admissionVersion === 'cl-withdraw-v1') {
+			if (ctl.isolatedKeys.has(key)) {
+				res.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32003, message: 'CL withdraw is on the isolation list', data: { reason: 'isolated' } } }))
+				return
+			}
 			const rows = knownWithdraws.get(key)
 			if (!rows) throw new Error(`fake signer has no withdraw for ${key}`)
 			const fingerprint = withdrawRequest({ key, rows }, SIGNER_KEY_ARRAY, VDR).fingerprint
@@ -234,6 +240,7 @@ async function startSocketFake(socketPath: string): Promise<() => Promise<void>>
 async function startRpcFake(): Promise<RpcFake> {
 	const holdBlocks = { on: false, from: 0, held: 0 }
 	const blocks = new Map<number, Record<string, unknown>>()
+	const reads: number[] = []
 	const server = http.createServer(async (req, res) => {
 		const request = JSON.parse(await readBody(req)) as { id: number; method: string; params?: unknown[] }
 		const reply = (result: unknown): void => { res.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result })) }
@@ -241,6 +248,7 @@ async function startRpcFake(): Promise<RpcFake> {
 		if (request.method === 'eth_getBlockByNumber') {
 			const raw = String(request.params?.[0])
 			const n = /^0x[0-9a-fA-F]+$/.test(raw) ? Number(BigInt(raw)) : -1
+			reads.push(n)
 			if (holdBlocks.on && n >= holdBlocks.from) { holdBlocks.held++; return }
 			reply(blocks.get(n) ?? { number: '0x' + n.toString(16), hash: '0x' + '00'.repeat(32), timestamp: '0x1', withdrawals: [] })
 			return
@@ -265,7 +273,7 @@ async function startRpcFake(): Promise<RpcFake> {
 	})
 	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
 	const port = (server.address() as { port: number }).port
-	return { url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((resolve) => server.close(() => resolve())), holdBlocks, blocks }
+	return { url: `http://127.0.0.1:${port}`, close: () => new Promise<void>((resolve) => server.close(() => resolve())), holdBlocks, blocks, reads }
 }
 
 type RpcFake = {
@@ -273,6 +281,8 @@ type RpcFake = {
 	close: () => Promise<void>
 	holdBlocks: { on: boolean; from: number; held: number }
 	blocks: Map<number, Record<string, unknown>>
+	/** Every block number the thread asked for with eth_getBlockByNumber, in order. */
+	reads: number[]
 }
 
 type Rig = {
@@ -351,7 +361,7 @@ function withdrawBatch(key: string, blockNumber = 101): BlockBatch {
  * The main side of the line: the judgments of the reporter's send host, with the real offer book. The leave answer is set by the test:
  * a function that returns the answer for the call, so a test can make the answer late, refused, or never given.
  */
-function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer: () => boolean; facts: unknown[]; done: OfferDone[]; settled: { target: LineTarget; result: string }[] }) {
+function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer: () => boolean; facts: unknown[]; done: OfferDone[]; settled: { target: LineTarget; result: string }[]; isolated?: Set<string> }) {
 	const book = createOfferBook<unknown>(64)
 	const host: LineSendHost = {
 		paused: () => state.paused,
@@ -361,6 +371,8 @@ function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer
 			return 'send'
 		},
 		permitWithdraw: async (key, rows) => {
+			// The reporter's rule: a key already answered isolated is refused here, before any POST.
+			if (state.isolated?.has(key)) throw new Error(CL_WITHDRAW_ISOLATED_ERROR)
 			const record: WithdrawIntentRecord = { key, rows: [...rows], status: 'OPEN', unknownRun: 0, reverts: 0, revertHash: null }
 			book.remember(key, record)
 			return record
@@ -371,6 +383,7 @@ function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer
 		readiness: async () => undefined,
 		offerDone: async (done) => {
 			state.done.push(done)
+			if (done.lane === 'withdraw' && done.outcome === 'isolated') state.isolated?.add(done.key)
 			if (done.lane === 'settlement' && done.accepted) book.forget(done.key)
 			if (done.lane === 'withdraw' && done.outcome === 'accepted') book.forget(done.key)
 		},
@@ -380,14 +393,14 @@ function mainHost(state: { paused: string | null; stopping: boolean; leaveAnswer
 	return { host, book }
 }
 
-function lineFor(state: Parameters<typeof mainHost>[0], execArgv: string[] = []): { line: CatchupLine; logs: string[] } {
+function lineFor(state: Parameters<typeof mainHost>[0], execArgv: string[] = [], canRead: (n: number) => boolean = () => true): { line: CatchupLine; logs: string[] } {
 	const logs: string[] = []
 	const { host } = mainHost(state)
 	const line = createCatchupLine({
 		data: { kind: 'cl-catchup', vdr: VDR, pool: POOL, project: PROJ, excludedKeys: [] },
 		host,
 		paused: () => state.paused,
-		canRead: () => true,
+		canRead,
 		log: (l) => { logs.push(l) },
 		execArgv: ['--require', rigPreload, ...execArgv],
 	})
@@ -395,7 +408,7 @@ function lineFor(state: Parameters<typeof mainHost>[0], execArgv: string[] = [])
 }
 
 function newState(): Parameters<typeof mainHost>[0] {
-	return { paused: null, stopping: false, leaveAnswer: () => true, facts: [], done: [], settled: [] }
+	return { paused: null, stopping: false, leaveAnswer: () => true, facts: [], done: [], settled: [], isolated: new Set<string>() }
 }
 
 /** A pending send ends either with its outcome or, when the thread stops or ends, with a rejection. Both mean not accepted here. */
@@ -585,6 +598,164 @@ test('a thread that ends unexpectedly logs an ALERT and rejects its send; the sa
 		assert.equal(rig.tls.posts, 1, 'the SENT withdraw needs no POST')
 	} finally {
 		await made.line.stop()
+		await closeRig(rig)
+	}
+})
+
+// ---------- D010 R5 on the real thread: the isolation fence, and an isolated withdraw across the thread boundary ----------
+const FENCE_FIRST = CL_ISOLATION_FENCE.firstBlocked
+const FENCED_BLOCKS = [FENCE_FIRST, FENCE_FIRST + 1, FENCE_FIRST + 2, FENCE_FIRST + 3, 2811208]
+
+function blockHex(n: number, withdrawals: Record<string, string>[] = []): Record<string, unknown> {
+	return { number: '0x' + n.toString(16), hash: '0x' + n.toString(16).padStart(2, '0').repeat(32), timestamp: '0x1', withdrawals }
+}
+
+test('D010 R5 (real thread) the fence: the block under 2145388 is read, planned and sent; 2145388 to 2145391 and 2811208 are refused by the thread with no RPC read and no POST', async () => {
+	const projectKeys = loadProjectPubkeys(projectPubkeysFile(), GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
+	const beacon: Record<string, string> = { '1': BOUND_KEY, '2': projectKeys[0], '3': OUTSIDE_KEY }
+	const rig = await startRig({ CATCHUP_TEST_BEACON_MAP: JSON.stringify(beacon) })
+	const restoreBeacon = patchBeaconInProcess(beacon)
+	const state = newState()
+	const { line } = lineFor(state, [], (n) => n < FENCE_FIRST)
+	const signal = new AbortController().signal
+	const inside = FENCE_FIRST - 1
+	const withdrawals = [
+		{ index: '0x0', validatorIndex: '0x1', address: VDR, amount: '0x3e8' },
+		{ index: '0x1', validatorIndex: '0x2', address: VDR, amount: '0x7d0' },
+		{ index: '0x2', validatorIndex: '0x3', address: VDR, amount: '0x7d0' },
+	]
+	rig.rpc.blocks.set(inside, blockHex(inside, withdrawals))
+	// the fenced blocks have data: a read that the fence did not stop would succeed
+	for (const n of FENCED_BLOCKS) rig.rpc.blocks.set(n, blockHex(n, withdrawals))
+	try {
+		line.start()
+		const read = await within(line.readBlock(inside, signal), 5000, 'read under the fence')
+		assert.ok(read, 'the block under the fence is read on the thread')
+		const batches = await within(line.plan(inside, read), 5000, 'plan under the fence') as unknown as AnyBatch[]
+		assert.ok(batches.length >= 2, `a settlement and a withdraw were planned: ${batches.map((b) => b.lane).join(',')}`)
+		const outcomes: string[] = []
+		for (const batch of batches) {
+			if (batch.lane === 'settlement') knownPayments.set(batch.payment!.idempotencyKey, batch.payment!)
+			else knownWithdraws.set(batch.key!, batch.rows!)
+			outcomes.push(await within(line.send(batch as never, signal), 6000, `send ${batch.lane}`))
+		}
+		assert.deepEqual(outcomes, batches.map(() => 'accepted'), 'the block under the fence is sent and accepted')
+		const postsBefore = rig.tls.posts
+		const readsBefore = rig.rpc.reads.length
+		for (const n of FENCED_BLOCKS) {
+			assert.equal(await within(line.readBlock(n, signal), 5000, `fenced read ${n}`), null, `block ${n} is refused by the fence`)
+		}
+		assert.deepEqual(rig.rpc.reads.slice(readsBefore).filter((n) => FENCED_BLOCKS.includes(n)), [], 'no fenced block is requested from the RPC')
+		assert.equal(rig.tls.posts, postsBefore, 'no POST for a fenced block')
+	} finally {
+		await line.stop()
+		restoreBeacon()
+		await closeRig(rig)
+	}
+})
+
+test('D010 R5 (real thread) an isolated withdraw: the signer refusal crosses to the main thread as isolated and the key is POSTed once; the rebuilt thread refuses the same key on the main side with no POST', async () => {
+	// the thread ends 2 s after it starts; the first send finishes well before that, the rebuilt thread is started with no end time
+	const rig = await startRig({ CATCHUP_TEST_EXIT_AFTER_MS: '2000' })
+	const state = newState()
+	const { line, logs } = lineFor(state)
+	const signal = new AbortController().signal
+	const key = 'withdraw-isolated-real'
+	rig.tls.isolatedKeys.add(key)
+	try {
+		// the thread's send answers the public BlockSendOutcome: an isolated refusal is not_accepted to the caller; the isolated outcome travels to the main side
+		const first = await within(line.send(withdrawBatch(key), signal), 6000, 'isolated withdraw')
+		assert.equal(first, 'not_accepted', 'the signer refusal is not accepted, and the caller is not told it is isolated')
+		assert.equal(rig.tls.posts, 1, 'the isolated key is POSTed once')
+		assert.ok(state.done.some((d) => d.lane === 'withdraw' && d.key === key && d.outcome === 'isolated'), 'the main side records the isolated outcome')
+		await new Promise((resolve) => setTimeout(resolve, 2300))
+		assert.equal(line.alive(), false, 'the thread has ended')
+		process.env.CATCHUP_TEST_EXIT_AFTER_MS = ''
+		const logsBeforeRebuild = logs.length
+		const second = await within(line.send(withdrawBatch(key), signal), 6000, 'isolated withdraw after rebuild')
+		assert.equal(second, 'not_accepted', 'the rebuilt thread does not accept the same key')
+		assert.equal(line.alive(), true, 'the same line rebuilt its thread')
+		assert.equal(rig.tls.posts, 1, 'the isolated key is not POSTed again after the rebuild')
+		// the rebuilt send's own log lines: exactly one isolated outcome (the main side's exact match), and no error outcome
+		const added = logs.slice(logsBeforeRebuild)
+		const isolatedLines = added.filter((l) => l.includes('lane=withdraw outcome=isolated'))
+		assert.equal(isolatedLines.length, 1, 'exactly one isolated outcome is logged for the rebuilt send: ' + JSON.stringify(added))
+		assert.equal(added.filter((l) => l.includes('outcome=error')).length, 0, 'no error outcome for the rebuilt send')
+		assert.equal(logs.some((l) => l.includes(key)), false, 'the full key never appears in any log line')
+	} finally {
+		await line.stop()
+		await closeRig(rig)
+	}
+})
+
+// ---------- D010 R5 two lanes through createBlockLines: the catch-up lane's readBlock, plan and send run on the real thread ----------
+
+test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145387, sends it and stops at the fence; 2145388 to 2145391 are never read, planned or POSTed; the follow lane walks 2811208 on without a gap', async () => {
+	const projectKeys = loadProjectPubkeys(projectPubkeysFile(), GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
+	const beacon: Record<string, string> = { '1': BOUND_KEY, '2': projectKeys[0], '3': OUTSIDE_KEY }
+	const rig = await startRig({ CATCHUP_TEST_BEACON_MAP: JSON.stringify(beacon) })
+	const restoreBeacon = patchBeaconInProcess(beacon)
+	const state = newState()
+	const { line } = lineFor(state, [], (n) => n < FENCE_FIRST)
+	const signal = new AbortController().signal
+	const dir = mkdtempSync(path.join(tmpdir(), 'cl-two-lanes-'))
+	const store = createLightStateStore({ path: path.join(dir, 'state.light.json'), minBlock: 0 })
+	const withdrawals = [
+		{ index: '0x0', validatorIndex: '0x1', address: VDR, amount: '0x3e8' },
+		{ index: '0x1', validatorIndex: '0x2', address: VDR, amount: '0x7d0' },
+		{ index: '0x2', validatorIndex: '0x3', address: VDR, amount: '0x7d0' },
+	]
+	const fencedBlocks = [FENCE_FIRST, FENCE_FIRST + 1, FENCE_FIRST + 2, FENCE_FIRST + 3]
+	rig.rpc.blocks.set(FENCE_FIRST - 1, blockHex(FENCE_FIRST - 1, withdrawals))
+	for (const n of fencedBlocks) rig.rpc.blocks.set(n, blockHex(n, withdrawals))
+	const hashAt = (n: number): string => '0x' + n.toString(16).padStart(2, '0').repeat(32)
+	const followReads: number[] = []
+	const catchupPlanned: AnyBatch[] = []
+	const lines = createBlockLines<unknown>({
+		store,
+		initial: { version: 1, catchupPaidThrough: { block: 2145386 }, followPaidRanges: [{ from: 2811100, to: 2811207 }], startBoundary: null, updatedAt: new Date(0).toISOString() },
+		finalizedHead: async () => ({ block: 2811212, hash: hashAt(4) }),
+		isolation: CL_ISOLATION_FENCE,
+		blockHashAt: async (n: number) => hashAt(n % 256),
+		readBlock: async (n: number) => { followReads.push(n); return { number: n } },
+		plan: async () => [],
+		send: async () => 'accepted',
+		pausedBy: () => null,
+		sleep: async () => { await new Promise((resolve) => setTimeout(resolve, 1)) },
+		log: () => {},
+		catchupPorts: {
+			readBlock: (n: number, s: AbortSignal) => line.readBlock(n, s),
+			plan: async (n: number, block: unknown) => {
+				const batches = await line.plan(n, block as never) as unknown as AnyBatch[]
+				for (const b of batches) {
+					if (b.lane === 'settlement') knownPayments.set(b.payment!.idempotencyKey, b.payment!)
+					else knownWithdraws.set(b.key!, b.rows!)
+					catchupPlanned.push(b)
+				}
+				return batches as never
+			},
+			send: (b: unknown, s: AbortSignal) => line.send(b as never, s),
+		} as never,
+	} as never)
+	try {
+		line.start()
+		lines.start()
+		await waitFor(() => lines.view().state.catchupPaidThrough.block === FENCE_FIRST - 1 && followReads.length >= 3, 10000, 'the catch-up lane reaches the fence and the follow lane walks on')
+		await lines.stop()
+		assert.equal(lines.view().state.catchupPaidThrough.block, FENCE_FIRST - 1, 'the catch-up watermark stops at 2145387')
+		assert.ok(rig.rpc.reads.includes(FENCE_FIRST - 1), '2145387 is read on the thread')
+		assert.deepEqual(rig.rpc.reads.filter((n) => fencedBlocks.includes(n)), [], 'no RPC read for 2145388 to 2145391')
+		assert.ok(catchupPlanned.length >= 2, `2145387 was planned on the thread: ${catchupPlanned.map((b) => b.lane).join(',')}`)
+		assert.equal(rig.tls.posts, catchupPlanned.length, 'the POST count is the batches of 2145387 only: no fenced block is POSTed')
+		assert.deepEqual(followReads.slice(0, 3), [2811208, 2811209, 2811210], 'the follow lane walks 2811208, 2811209, 2811210 in order, with no gap')
+		assert.ok(followReads.every((n) => n >= 2811208), 'the follow lane never reads below 2811208: ' + followReads.join(','))
+		const top = Math.max(...lines.view().state.followPaidRanges.map((r) => r.to))
+		assert.ok(top >= 2811210, 'the follow range advanced to at least 2811210: ' + top)
+	} finally {
+		await lines.stop()
+		await line.stop()
+		restoreBeacon()
+		rmSync(dir, { recursive: true, force: true })
 		await closeRig(rig)
 	}
 })
@@ -785,6 +956,22 @@ test('a catch-up call leaves no abort listener on the caller signal, after compl
 		await line.stop()
 		await closeRig(rig)
 	}
+})
+
+// ---------- wiring guard on the reporter: the isolation wiring, by source text ----------
+
+test('the reporter source keeps the isolation wiring: the catch-up canRead stops below the fence, createBlockLines gets the fence, and an isolated key is refused on the main side', () => {
+	const candidates = [
+		path.join(__dirname, 'validatorClRewardPayoutReporter.ts'),
+		path.join(__dirname, '..', '..', '..', 'src', 'endpoint', 'validatorClRewardPayoutReporter.ts'),
+	]
+	const found = candidates.find((p) => existsSync(p))
+	assert.ok(found, 'the reporter source is found')
+	const source = readFileSync(found, 'utf8')
+	assert.ok(source.includes('blockNumber < CL_ISOLATION_FENCE.firstBlocked'), 'the catch-up canRead is below the fence')
+	assert.ok(/createBlockLines(<[^>]*>)?\(\{[\s\S]*?isolation: CL_ISOLATION_FENCE,/.test(source), 'createBlockLines receives isolation: CL_ISOLATION_FENCE')
+	assert.ok(source.includes('if (clLinesWithdrawIsolated.has(key)) throw new Error(CL_WITHDRAW_ISOLATED_ERROR)'), 'permitWithdraw refuses a recorded isolated key')
+	assert.ok(source.includes('clLinesWithdrawIsolated.add(key)'), 'an isolated offer outcome is recorded on the main side')
 })
 
 // ---------- wiring guard on the reporter ----------

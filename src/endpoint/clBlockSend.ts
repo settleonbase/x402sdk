@@ -9,6 +9,7 @@
  */
 import type { ClJobPayment } from './vdrPayoutSigner'
 import type { WithdrawBatchRow } from './clWithdrawBatch'
+import { createHash } from 'node:crypto'
 
 export type SendableBatch =
 	| { lane: 'settlement'; payment: ClJobPayment }
@@ -17,6 +18,17 @@ export type SendableBatch =
 export type WithdrawSignerStatus = 'QUEUED' | 'SIGNING' | 'SENT' | 'MINED' | 'REVERTED' | 'STUCK' | 'UNKNOWN' | 'UNAVAILABLE'
 
 export type BlockSendOutcome = 'accepted' | 'not_accepted'
+
+/** The signer's answer to one offer. 'isolated' is the D010 POLICY_DENIED refusal with reason exactly isolated, on the withdraw lane only. */
+export type OfferAnswer = 'accepted' | 'not_accepted' | 'isolated'
+
+/** The message of the error a main thread throws for an isolated withdraw key (permitWithdraw). The port maps it to 'isolated' with no POST. */
+export const CL_WITHDRAW_ISOLATED_ERROR = 'CL_WITHDRAW_ISOLATED'
+
+/** First 12 hex of SHA-256 of the lowercase key: the only form of the key that may be logged. */
+export function keyDigest(key: string): string {
+	return createHash('sha256').update(key.toLowerCase(), 'utf8').digest('hex').slice(0, 12)
+}
 
 export type BlockSendDeps = {
 	/** Non-null means nothing may be sent now. */
@@ -30,7 +42,7 @@ export type BlockSendDeps = {
 	/** True when the contract balance covers the total. */
 	withdrawFunded: (totalWei: bigint, signal: AbortSignal) => Promise<boolean>
 	/** Offers the batch. 'accepted' only for the signer's accepted answer. */
-	offerWithdraw: (batch: { key: string; rows: readonly WithdrawBatchRow[] }, signal: AbortSignal) => Promise<'accepted' | 'not_accepted'>
+	offerWithdraw: (batch: { key: string; rows: readonly WithdrawBatchRow[] }, signal: AbortSignal) => Promise<OfferAnswer>
 	sleep: (ms: number, signal: AbortSignal) => Promise<void>
 	log: (line: string) => void
 }
@@ -103,7 +115,11 @@ export function createBlockSender(
 		}
 	}
 
+	/** Keys the signer refused as isolated in this process. Never offered again here; the alert is written once per key. */
+	const isolatedKeys = new Set<string>()
+
 	const offerWithdraw = async (key: string, rows: readonly WithdrawBatchRow[], signal: AbortSignal): Promise<BlockSendOutcome> => {
+		if (isolatedKeys.has(key)) return 'not_accepted'
 		try {
 			if (!(await deps.withdrawReady(signal))) return 'not_accepted'
 			const total = rows.reduce((sum, row) => sum + row.amountWei, 0n)
@@ -112,6 +128,11 @@ export function createBlockSender(
 				return 'not_accepted'
 			}
 			const answer = await deps.offerWithdraw({ key, rows }, signal)
+			if (answer === 'isolated') {
+				isolatedKeys.add(key)
+				deps.log(`[cl-send] lane=withdraw outcome=isolated key=${keyDigest(key)} block=${(rows[0] as { block?: number } | undefined)?.block ?? 'none'}`)
+				return 'not_accepted'
+			}
 			if (answer !== 'accepted') return 'not_accepted'
 		} catch (e) {
 			deps.log(`[cl-send] lane=withdraw outcome=error msg=${errorText(e)}`)

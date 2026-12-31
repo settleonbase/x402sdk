@@ -44,9 +44,19 @@ function parentOf(target: Target): ParentRef | null {
 	return target.key === null ? null : { lane: target.lane, key: target.key }
 }
 
+/**
+ * The signer's fixed isolation refusal: exactly -32003 with reason 'isolated'. Pure; it is the only answer the isolation fence gives.
+ * A withdraw answer of this kind stands no lane by (its key is isolated); every other lane and every other answer is unchanged.
+ */
+export function isIsolatedRefusal(code: number | null | undefined, reason: unknown): boolean {
+	return code === -32003 && reason === 'isolated'
+}
+
 /** The event of one admission answer. A counted answer is send_failed for a transport or a listed transport code, else cannot_pay. */
 export function offerReplyEvent(target: Target, reply: OfferReply): SignerEvent | null {
 	const text = describe(reply.category, reply.code, reply.reason)
+	// An isolated withdraw key is not a global standby: its block stays in place on the line (the line never passes it), and no lane stands by.
+	if (target.lane === 'withdraw' && isIsolatedRefusal(reply.code, reply.reason)) return null
 	switch (reply.category) {
 		case 'accepted':
 			return target.key === null ? null : { type: 'accepted', target: { lane: target.lane, key: target.key } }
