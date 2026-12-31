@@ -542,7 +542,7 @@ test('D010 S6 (structure): the isolation check sits only on the withdraw intake,
 
 // ---- Same-directory rebuild and cancelled records (fixed constants; the injection set is memory-only and is not carried across a rebuild). ----
 
-test('D010 S2 (same directory rebuild): a service rebuilt on the same persistent directory still refuses source block 2145390 as isolated, also when the stop ledger is unreadable; nothing is queued, read as a nonce, signed or broadcast', async (t) => {
+test('D010 S2 (same directory rebuild): a service rebuilt on the same persistent directory still refuses source block 2145390 as isolated; a damaged stop ledger file does not change that refusal, because it is refused before the ledger is read; a real read-failure path is not covered; nothing is queued, read as a nonce, signed or broadcast', async (t) => {
 	const first = await fixture(t)
 	openStopForTest(first.internals)
 	const request = requestFor([{ blockNumber: 2145390, withdrawalIndex: 1, to: POOL, amountWei: 1n }])
@@ -579,30 +579,56 @@ test('D010 S2 (same directory rebuild): a service rebuilt on the same persistent
 	}
 })
 
-test('D010 S3c: a same-key cancelled record is not changed and not retried when the key is isolated: refused as isolated before the dedupe, no nonce, signature or broadcast; a non-listed cancelled key is not refused as isolated', async (t) => {
+test('D010 S3c: a same-key cancelled record for an isolated key is refused as isolated and left unchanged, with two distinct records; no nonce, signature or broadcast; the non-listed control key is probed and its exact outcome recorded', async (t) => {
 	const { svc, internals, raws, signatures } = await fixture(t)
 	openStopForTest(internals)
 	const txm = internals.txm as unknown as { save(rec: unknown): void; get(q: unknown): unknown }
 	const isolated = requestFor([{ blockNumber: 2145390, withdrawalIndex: 1, to: POOL, amountWei: 1n }])
 	const control = requestFor([{ blockNumber: 999, withdrawalIndex: 1, to: POOL, amountWei: 1n }])
-	const cancelledFor = (key: string) => ({
-		id: `${CHAIN}:0x0000000000000000000000000000000000000001:0`, client: CLIENT, array: ARRAY, chainId: CHAIN,
-		from: '0x0000000000000000000000000000000000000001', to: CONTRACT, data: '0x', value: '0', nonce: 0, gasLimit: '200000', type: 2,
-		maxFeePerGas: '4', maxPriorityFeePerGas: '1', hash: '0x' + '11'.repeat(32), hashes: ['0x' + '11'.repeat(32)], raw: '0x02',
+	const cancelledFor = (key: string, n: number) => ({
+		id: `${CHAIN}:0x00000000000000000000000000000000000000${n.toString(16).padStart(2, '0')}:${n}`, client: CLIENT, array: ARRAY, chainId: CHAIN,
+		from: `0x00000000000000000000000000000000000000${n.toString(16).padStart(2, '0')}`, to: CONTRACT, data: '0x', value: '0', nonce: n, gasLimit: '200000', type: 2,
+		maxFeePerGas: '4', maxPriorityFeePerGas: '1', hash: '0x' + (n === 1 ? '11' : '22').repeat(32), hashes: ['0x' + (n === 1 ? '11' : '22').repeat(32)], raw: '0x02',
 		idempotencyKey: key, status: 'cancelled', resends: 0, createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString(),
 		lastSentAt: 0, clHandoffComplete: true,
 	})
-	txm.save(cancelledFor(isolated.idempotencyKey))
-	txm.save(cancelledFor(control.idempotencyKey))
-	const before = JSON.stringify(txm.get({ idempotencyKey: isolated.idempotencyKey, client: CLIENT }))
+	const isoRec = cancelledFor(isolated.idempotencyKey, 1)
+	const ctlRec = cancelledFor(control.idempotencyKey, 2)
+	txm.save(isoRec)
+	txm.save(ctlRec)
+	const isoKey = { idempotencyKey: isolated.idempotencyKey, client: CLIENT }
+	const ctlKey = { idempotencyKey: control.idempotencyKey, client: CLIENT }
+	const gotIso = txm.get(isoKey) as Record<string, unknown> | undefined
+	const gotCtl = txm.get(ctlKey) as Record<string, unknown> | undefined
+	assert.notEqual(gotIso, gotCtl, 'the two keys return two distinct records')
+	for (const [got, want] of [[gotIso, isoRec], [gotCtl, ctlRec]] as const) {
+		assert.equal(got?.idempotencyKey, want.idempotencyKey)
+		assert.equal(got?.id, want.id)
+		assert.equal(got?.nonce, want.nonce)
+		assert.equal(got?.hash, want.hash)
+		assert.equal(got?.status, 'cancelled')
+	}
+	const isoBefore = JSON.stringify(gotIso)
+	const ctlBefore = JSON.stringify(gotCtl)
 	nonceReads = 0
 	await assert.rejects(svc.acceptClPayment(CLIENT, isolated as never, AUTH, WORK), FIXED_BLOCK_REFUSED)
 	await sleep(300)
-	assert.equal(JSON.stringify(txm.get({ idempotencyKey: isolated.idempotencyKey, client: CLIENT })), before, 'the cancelled record is unchanged')
+	assert.equal(JSON.stringify(txm.get(isoKey)), isoBefore, 'the isolated cancelled record is unchanged')
+	assert.equal(JSON.stringify(txm.get(ctlKey)), ctlBefore, 'the control cancelled record is unchanged by the isolated request')
 	assert.equal(nonceReads, 0, 'no nonce is read or allocated')
 	assert.equal(signatures.count, 0, 'no signature')
 	assert.equal(raws.length, 0, 'no broadcast')
-	const controlOutcome = await svc.acceptClPayment(CLIENT, control as never, AUTH, WORK).then(() => 'accepted', (e: unknown) => isolatedReason(e)?.reason ?? 'other refusal')
-	assert.notEqual(controlOutcome, 'isolated', 'the non-listed cancelled key is not refused as isolated')
-	process.stdout.write(` control outcome: ${controlOutcome}\n`)
+	const probe = await svc.acceptClPayment(CLIENT, control as never, AUTH, WORK).then(
+		() => ({ accepted: true, name: 'none', code: null as unknown, reason: null as unknown, message: null as string | null, nonceReads: -1 }),
+		(e: unknown) => {
+			const se = e as { name?: string; code?: unknown; data?: { reason?: unknown } }
+			return { accepted: false, name: se?.name ?? 'none', code: se?.code ?? null, reason: se?.data?.reason ?? null, message: (e as Error)?.message ?? null, nonceReads }
+		},
+	)
+	process.stdout.write(` control outcome: ${JSON.stringify(probe)}\n`)
+	assert.equal(probe.accepted, false, 'the control is not accepted')
+	assert.equal(probe.code, -32011, 'the control fails with UPSTREAM (-32011), the original terminal-history rule')
+	assert.equal(probe.message, 'CL withdraw terminal history has no retained retry proof', 'the control is refused by the original rule, not by isolation')
+	assert.equal(probe.reason, null, 'the control carries no isolated reason')
+	assert.equal(probe.nonceReads, 0, 'the control reads no nonce')
 })
