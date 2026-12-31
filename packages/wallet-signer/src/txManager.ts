@@ -8,7 +8,8 @@ import type { Alerter } from './alerts'
 import type { AuditLog } from './audit'
 import { bigintReplacer } from './audit'
 import type { ChainConfig } from './config'
-import { ErrorCode, SignerError } from './errors'
+import { ErrorCode, SignerError, denied } from './errors'
+import { isIsolatedPaymentKey } from './clWithdrawAdmission'
 import type { Keyring } from './keyring'
 import { errorMessage } from './redact'
 import { appendDurableJournalLine } from './txJournal'
@@ -1745,6 +1746,10 @@ export class TxManager {
 	}
 
 	private async sendWithin(req: SendRequest, work?: ScopeWork): Promise<SendResult> {
+		// D010: an isolated key never reaches nonce allocation, signing, a new record or a broadcast, whatever the caller did before.
+		if (isIsolatedPaymentKey(req.idempotencyKey ?? '')) {
+			throw denied('CL withdraw is on the isolation list', { reason: 'isolated' })
+		}
 		if (req.ticketRef !== undefined && !req.idempotencyKey) {
 			throw new SignerError(ErrorCode.INVALID_PARAMS, 'ticketRef requires an idempotency key')
 		}

@@ -49,7 +49,7 @@ import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { ClReplenisher } from './clReplenisher'
 import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
 import { WalletCluster, type ClusterGas, type ClusterLease } from './walletCluster'
-import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, isTransientWithdrawFault, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
+import { CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, classifyClWithdrawFailure, clWithdrawRequeues, clWithdrawStopIdentity, isIsolatedBatch, isTransientWithdrawFault, parseClWithdrawRequest, withdrawDenied } from './clWithdrawAdmission'
 import { CL_PAYMENT_LINE, ClLineGate } from './clLineGate'
 
 const CL_CHILD_ROLE_VIEW = new Interface([
@@ -1138,6 +1138,10 @@ export class SignerService {
 		const chainId = p.chainId === undefined ? CL_CHAIN_ID : Number(p.chainId)
 		const identity = parseClWithdrawRequest(p, pool.config.contract, chainId)
 		if (!pool.matches(client, identity.array, chainId, identity.to)) throw denied('CL withdraw does not match the configured route', { reason: 'route' })
+		// D010: the fixed isolation lists refuse the whole batch before the duplicate check, the queue and any lease.
+		if (isIsolatedBatch(identity.rows, identity.key)) {
+			throw denied('CL withdraw is on the isolation list', { reason: 'isolated' })
+		}
 		if (!this.clPolicyShape().batch) throw denied('CL withdraw requires the canonical batch policy rule', { reason: 'policy' })
 		const decision = this.withdrawPolicy(() => this.policy.checkCall({ client, array: identity.array, chainId, to: identity.to, data: identity.data, value: 0n },
 			{ denied: this.denied, registry: this.registrySet() }))
