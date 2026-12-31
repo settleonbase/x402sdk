@@ -690,7 +690,7 @@ test('D010 R5 (real thread) an isolated withdraw: the signer refusal crosses to 
 
 // ---------- D010 R5 two lanes through createBlockLines: the catch-up lane's readBlock, plan and send run on the real thread ----------
 
-test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145387, sends it and stops at the fence; 2145388 to 2145391 are never read, planned or POSTed; the follow lane walks 2811208 on without a gap', async () => {
+test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145387, sends it and stops at the fence; 2145388 to 2145391 are never read, planned or POSTed; the follow lane pays 2811208 to 2811210 in order, each once, while the catch-up send is still pending', async () => {
 	const projectKeys = loadProjectPubkeys(projectPubkeysFile(), GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
 	const beacon: Record<string, string> = { '1': BOUND_KEY, '2': projectKeys[0], '3': OUTSIDE_KEY }
 	const rig = await startRig({ CATCHUP_TEST_BEACON_MAP: JSON.stringify(beacon) })
@@ -710,6 +710,14 @@ test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145
 	for (const n of fencedBlocks) rig.rpc.blocks.set(n, blockHex(n, withdrawals))
 	const hashAt = (n: number): string => '0x' + n.toString(16).padStart(2, '0').repeat(32)
 	const followReads: number[] = []
+	const followSent: string[] = []
+	const catchupReads: number[] = []
+	const FOLLOW_BLOCKS = [2811208, 2811209, 2811210]
+	const followKey = (n: number): string => 'vdr-withdraw:0x' + n.toString(16).padStart(64, '0')
+	let releaseCatchup!: () => void
+	const catchupGate = new Promise<void>((resolve) => { releaseCatchup = resolve })
+	let catchupHeld = false
+	let followWhileHeld: string[] = []
 	const catchupPlanned: AnyBatch[] = []
 	const lines = createBlockLines<unknown>({
 		store,
@@ -718,13 +726,13 @@ test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145
 		isolation: CL_ISOLATION_FENCE,
 		blockHashAt: async (n: number) => hashAt(n % 256),
 		readBlock: async (n: number) => { followReads.push(n); return { number: n } },
-		plan: async () => [],
-		send: async () => 'accepted',
+		plan: async (n: number) => (FOLLOW_BLOCKS.includes(n) ? [withdrawBatch(followKey(n), n)] : []),
+		send: async (b: BlockBatch) => { if (b.lane === 'withdraw') followSent.push(b.key); return 'accepted' },
 		pausedBy: () => null,
 		sleep: async () => { await new Promise((resolve) => setTimeout(resolve, 1)) },
 		log: () => {},
 		catchupPorts: {
-			readBlock: (n: number, s: AbortSignal) => line.readBlock(n, s),
+			readBlock: (n: number, s: AbortSignal) => { catchupReads.push(n); return line.readBlock(n, s) },
 			plan: async (n: number, block: unknown) => {
 				const batches = await line.plan(n, block as never) as unknown as AnyBatch[]
 				for (const b of batches) {
@@ -734,14 +742,28 @@ test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145
 				}
 				return batches as never
 			},
-			send: (b: unknown, s: AbortSignal) => line.send(b as never, s),
+			send: async (b: unknown, s: AbortSignal) => {
+				catchupHeld = true
+				await catchupGate
+				return line.send(b as never, s)
+			},
 		} as never,
 	} as never)
 	try {
 		line.start()
 		lines.start()
-		await waitFor(() => lines.view().state.catchupPaidThrough.block === FENCE_FIRST - 1 && followReads.length >= 3, 10000, 'the catch-up lane reaches the fence and the follow lane walks on')
+		await waitFor(() => catchupHeld && followSent.length >= 1, 10000, 'the follow lane pays 2811208 while the catch-up send is held')
+		followWhileHeld = followSent.slice()
+		assert.ok(lines.view().state.catchupPaidThrough.block < FENCE_FIRST - 1, 'the catch-up send is still pending when the follow lane has paid')
+		releaseCatchup()
+		await waitFor(() => lines.view().state.catchupPaidThrough.block === FENCE_FIRST - 1 && followSent.length >= FOLLOW_BLOCKS.length, 10000, 'the catch-up lane reaches the fence and the follow lane pays all three blocks')
 		await lines.stop()
+		assert.ok(followWhileHeld.length >= 1, 'the follow lane paid at least one block while the catch-up send was pending')
+		assert.deepEqual(followSent, FOLLOW_BLOCKS.map(followKey), 'the follow keys are sent once each, in block order')
+		assert.deepEqual(catchupReads.filter((n) => n >= FENCE_FIRST), [], 'the catch-up readBlock is never called at 2145388 or above')
+		assert.ok(catchupReads.includes(FENCE_FIRST - 1), 'the catch-up readBlock was called for 2145387')
+		const followRange = lines.view().state.followPaidRanges.find((r) => r.from === 2811100)
+		assert.ok(followRange && followRange.to >= 2811210, 'the follow watermark advanced past 2811210 on the same range')
 		assert.equal(lines.view().state.catchupPaidThrough.block, FENCE_FIRST - 1, 'the catch-up watermark stops at 2145387')
 		assert.ok(rig.rpc.reads.includes(FENCE_FIRST - 1), '2145387 is read on the thread')
 		assert.deepEqual(rig.rpc.reads.filter((n) => fencedBlocks.includes(n)), [], 'no RPC read for 2145388 to 2145391')
@@ -961,13 +983,7 @@ test('a catch-up call leaves no abort listener on the caller signal, after compl
 // ---------- wiring guard on the reporter: the isolation wiring, by source text ----------
 
 test('the reporter source keeps the isolation wiring: the catch-up canRead stops below the fence, createBlockLines gets the fence, and an isolated key is refused on the main side', () => {
-	const candidates = [
-		path.join(__dirname, 'validatorClRewardPayoutReporter.ts'),
-		path.join(__dirname, '..', '..', '..', 'src', 'endpoint', 'validatorClRewardPayoutReporter.ts'),
-	]
-	const found = candidates.find((p) => existsSync(p))
-	assert.ok(found, 'the reporter source is found')
-	const source = readFileSync(found, 'utf8')
+	const source = readFileSync(path.join(__dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
 	assert.ok(source.includes('blockNumber < CL_ISOLATION_FENCE.firstBlocked'), 'the catch-up canRead is below the fence')
 	assert.ok(/createBlockLines(<[^>]*>)?\(\{[\s\S]*?isolation: CL_ISOLATION_FENCE,/.test(source), 'createBlockLines receives isolation: CL_ISOLATION_FENCE')
 	assert.ok(source.includes('if (clLinesWithdrawIsolated.has(key)) throw new Error(CL_WITHDRAW_ISOLATED_ERROR)'), 'permitWithdraw refuses a recorded isolated key')

@@ -4,7 +4,8 @@
  * block reads and the judgements are synthetic stubs. No file, chain or network access.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { createBlockLines, CL_ISOLATION_FENCE, type BlockLines, type BlockLinesDeps } from './clBlockLines.js'
@@ -464,4 +465,92 @@ test('R2b (C3) a restart with a receiving address that changed makes a new key: 
 	const newKeys = await withdrawOf('0x' + '55'.repeat(20))
 	assert.ok(oldKeys.length === 1 && newKeys.length === 1)
 	assert.notEqual(oldKeys[0], newKeys[0], 'a changed receiving address changes the key, which is recorded, not hidden')
+})
+
+// ---------- C3 restart, in one process: two new instances of the lines and the sender, the second started from the first run's state file on disk ----------
+
+test('C3 (stub; new instances in one process, not a whole-process restart) CL restart at 2145387: the fixed-refused key is offered once per run with the same key, the watermark stays at 2145386, nothing at 2145388 and above is read or offered, and the follow line resumes at the first run\'s paid end + 1', async () => {
+	const dir = mkdtempSync(path.join(tmpdir(), 'cl-restart-'))
+	const statePath = path.join(dir, 'state.light.json')
+	const blocks = new Map<number, BlockBatchInput>()
+	blocks.set(2145387, blockOf(2145387, [wd(1)]))
+	for (const n of [2145388, 2145389, 2145390, 2145391, 2811208, 2811209, 2811210, 2811211, 2811212]) blocks.set(n, blockOf(n, [wd(1)]))
+	const senderFor = () => {
+		const offers: { key: string; block: number }[] = []
+		const statuses = new Map<string, WithdrawSignerStatus>()
+		const sendDeps: BlockSendDeps = {
+			paused: () => null,
+			sendSettlement: async () => {
+				throw new Error('no settlement in this case')
+			},
+			withdrawStatus: async (key) => statuses.get(key) ?? 'UNKNOWN',
+			withdrawReady: async () => true,
+			withdrawFunded: async () => true,
+			// The stub signer refuses the fixed key of 2145387 as isolated; every other withdrawal is accepted.
+			offerWithdraw: async (batch) => {
+				const block = batch.rows[0].block
+				offers.push({ key: batch.key, block })
+				if (block === 2145387) return 'isolated'
+				statuses.set(batch.key, 'SENT')
+				return 'accepted'
+			},
+			sleep: async () => {
+				await ONE_MS()
+			},
+			log: () => {},
+		}
+		return { offers, send: createBlockSender(sendDeps) }
+	}
+	const runOnce = (head: { block: number; hash: string }, initial: ClLightState) => {
+		const sender = senderFor()
+		const built = buildLines({
+			store: createLightStateStore({ path: statePath, minBlock: 0 }),
+			initial,
+			head: () => head,
+			blocks,
+			send: sender.send,
+			over: fenceOver(),
+		})
+		return { ...built, sender }
+	}
+	const first = runOnce({ block: 2811210, hash: hashOf(3) }, initialState(2145386, [{ from: 2811100, to: 2811207 }]))
+	try {
+		first.lines.start()
+		try {
+			await until(() => paidTop(first.lines.view().state) >= 2811210 && first.sender.offers.some((o) => o.block === 2145387), 'run one reaches 2811210 and offers 2145387')
+		} catch (e) {
+			throw new Error(`${String(e)}; state ${JSON.stringify(first.lines.view().state)}; offers ${JSON.stringify(first.sender.offers)}; reads ${first.reads.slice(0, 30).join(',')}; logs ${first.logs.slice(-8).join(' | ')}`)
+		}
+		await first.lines.stop()
+		const disk1 = parseLightState(JSON.parse(readFileSync(statePath, 'utf8')) as unknown, 0)
+		const second = runOnce({ block: 2811212, hash: hashOf(3) }, disk1)
+		try {
+			second.lines.start()
+			await until(() => paidTop(second.lines.view().state) >= 2811212 && second.sender.offers.some((o) => o.block === 2145387), 'run two offers 2145387 and reaches 2811212')
+			await second.lines.stop()
+
+			const off1 = first.sender.offers.filter((o) => o.block === 2145387)
+			const off2 = second.sender.offers.filter((o) => o.block === 2145387)
+			assert.equal(off1.length, 1, 'run one POSTs the fixed-refused key once')
+			assert.equal(off2.length, 1, 'run two POSTs it once, in its own process')
+			assert.equal(off2[0].key, off1[0].key, 'the same key in both runs')
+			assert.equal(disk1.catchupPaidThrough.block, 2145386, 'the watermark on disk after run one is 2145386')
+			assert.equal(second.lines.view().state.catchupPaidThrough.block, 2145386, 'the watermark after run two is still 2145386')
+			for (const [label, run] of [['run one', first], ['run two', second]] as const) {
+				assert.deepEqual(run.reads.filter((n) => n >= 2145388 && n < 2811208), [], `${label}: no read at 2145388 to 2811207`)
+				assert.deepEqual(run.sender.offers.filter((o) => o.block >= 2145388 && o.block < 2811208), [], `${label}: no offer at 2145388 to 2811207`)
+			}
+			const t1 = paidTop(disk1)
+			assert.ok(t1 >= 2811210, `run one paid through 2811210, got ${t1}`)
+			const follow2 = second.reads.filter((n) => n >= 2811208)
+			assert.equal(follow2[0], t1 + 1, 'run two resumes the follow line at the first run\'s paid end + 1')
+			assert.deepEqual(follow2, Array.from({ length: follow2.length }, (_, i) => t1 + 1 + i), 'run two follow reads are contiguous, no gap')
+			assert.deepEqual(second.sender.offers.filter((o) => o.block >= 2811208 && o.block <= t1), [], 'no follow block at or below the paid end is offered again')
+		} finally {
+			await second.lines.stop()
+		}
+	} finally {
+		await first.lines.stop()
+		rmSync(dir, { recursive: true, force: true })
+	}
 })
