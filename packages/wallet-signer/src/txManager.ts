@@ -1001,6 +1001,23 @@ export class TxManager {
 		return false
 	}
 
+	/**
+	 * KB-121: the mined hashes of this key when every journal record of it, under any client, is this client's own mined payment with this
+	 * fingerprint and a complete handoff. Null when the journal is untrusted, no record exists, or any record differs.
+	 */
+	clSettledRecordHashes(client: string, key: string, fingerprint: string): ReadonlySet<string> | null {
+		if (!this.clJournalTrusted) return null
+		const hashes = new Set<string>()
+		for (const record of this.records.values()) {
+			const owner = record.clReservation
+			if (record.idempotencyKey !== key && owner?.paymentKey !== key) continue
+			if (record.client !== client || owner === undefined || owner.client !== client || owner.paymentKey !== key || owner.fingerprint !== fingerprint) return null
+			if (record.status !== 'mined' || record.clHandoffComplete === false) return null
+			hashes.add(record.hash.toLowerCase())
+		}
+		return hashes.size > 0 ? hashes : null
+	}
+
 	/** A child retries while it is queued. A pre-child parent retries only under the one authorization bound to this exact terminal hash. */
 	private clRetryAuthorized(reservation: ClReservation, hash: string): boolean {
 		if (reservation.childId !== undefined) return Boolean(this.clAdmission?.isQueued(reservation))
