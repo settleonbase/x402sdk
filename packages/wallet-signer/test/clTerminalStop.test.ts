@@ -140,7 +140,7 @@ test('PM-01 item 2: a reverted record of an earlier attempt with a STOP marker a
 	const { svc } = await service(t)
 	svc.setClListenersReady(true)
 	const txm = (svc as unknown as { txm: { clWithdrawRecord: (client: string, key: string) => unknown } }).txm
-	txm.clWithdrawRecord = () => ({ trusted: true, record: { status: 'reverted', clReservation: { fingerprint: FINGERPRINT } } })
+	txm.clWithdrawRecord = () => ({ trusted: true, record: { status: 'reverted', client: CLIENT, idempotencyKey: PAYMENT_KEY, clPaymentFingerprint: FINGERPRINT } })
 	;(svc as unknown as { noteClFinalized(seen: string, marker: 'refused' | 'stop'): void }).noteClFinalized(CLIENT + '\n' + PAYMENT_KEY, 'stop')
 	assert.deepEqual(await svc.waitClTerminal(CLIENT, PAYMENT_KEY, FINGERPRINT, VERSION), PENDING_STOP)
 })

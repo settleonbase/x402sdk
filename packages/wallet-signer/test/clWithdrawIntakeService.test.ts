@@ -372,7 +372,7 @@ test('C.6: a same-key request whose record is mined, sent or stuck is answered a
 	for (const [i, status] of (['mined', 'sent', 'stuck'] as const).entries()) {
 		const request = requestFor([rowAt(10 + i)])
 		const fingerprint = clWithdrawFingerprint(ARRAY, CONTRACT, request.data)
-		records.set(request.idempotencyKey, { status, hash: '0x' + String(i + 1).repeat(64), clReservation: { client: CLIENT, paymentKey: request.idempotencyKey, fingerprint } })
+		records.set(request.idempotencyKey, { status, hash: '0x' + String(i + 1).repeat(64), client: CLIENT, idempotencyKey: request.idempotencyKey, clPaymentFingerprint: fingerprint })
 		const reply = await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
 		assert.deepEqual(reply, { admissionVersion: CL_WITHDRAW_VERSION, paymentKey: request.idempotencyKey, requestFingerprint: fingerprint, status: 'ACCEPTED' }, status)
 		assert.equal(internals.clWithdrawQueued.size, 0, `${status}: the key was queued again`)

@@ -1230,7 +1230,7 @@ export class SignerService {
 			throw new SignerError(ErrorCode.UPSTREAM, 'CL withdraw terminal history has no retained retry proof')
 		}
 		// C.6: a same key with the same fingerprint whose record is mined, sent or stuck is not queued again; its waiter answers.
-		if (priorRecord && priorRecord.clReservation?.fingerprint === identity.fingerprint &&
+		if (priorRecord && priorRecord.client === client && priorRecord.idempotencyKey === identity.key && !priorRecord.clReservation && priorRecord.clPaymentFingerprint === identity.fingerprint &&
 			(priorRecord.status === 'mined' || priorRecord.status === 'sent' || priorRecord.status === 'stuck')) return answer
 		const request: SendRequest = {
 			client, array: identity.array, chainId, to: identity.to, data: identity.data, value: 0n, gasLimit: ceiling, maxGas: ceiling, candidates: [],
@@ -1789,7 +1789,7 @@ export class SignerService {
 		const observed = this.txm.clWithdrawRecord(client, paymentKey)
 		if (!observed.trusted) return { kind: 'open' }
 		const record = observed.record
-		const sameRequest = record?.clReservation?.fingerprint === fingerprint
+		const sameRequest = record !== undefined && record.client === client && record.idempotencyKey === paymentKey && !record.clReservation && record.clPaymentFingerprint === fingerprint
 		if (record && sameRequest && record.status === 'mined') return { kind: 'final', status: 'SETTLED', reason: null }
 		// A queued item, whatever its state, is not terminal: its own run decides.
 		if (this.clWithdrawQueued.has(key)) return { kind: 'open' }

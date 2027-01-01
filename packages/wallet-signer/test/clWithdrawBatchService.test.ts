@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createSocketServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Interface, keccak256, Transaction } from 'ethers'
 import { initializeClAdmission } from '../src/clAdmission'
-import { clWithdrawKey, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
+import { clWithdrawFingerprint, clWithdrawKey, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
 import { CL_SCOPE, type ScopeWork } from '../src/clScopeStop'
 import type { GuardedClIngress, VerifiedClRequest } from '../src/clPaymentIngress'
 import { loadConfig } from '../src/config'
@@ -633,6 +633,114 @@ test('CL MINED handoff follows verified inclusion without finalized polling', as
 	assert.equal(after.status, 'MINED', 'a post-mined receipt disappearance does not reverse the terminal payment record')
 	assert.equal(after.blockNumber, RECEIPT_BLOCK)
 	assert.equal(tx.records.get(record.id)?.status, 'mined', 'a terminal mined record is not polled again after a possible reorg')
+})
+
+test('KB-555: a withdraw record written by the real transaction manager answers its own key', async (t) => {
+	const { svc, internals, chain, raws, signatures, request, dir } = await parkedBatch(t)
+	const key = request.idempotencyKey
+	const fingerprint = clWithdrawFingerprint(ARRAY, CONTRACT, request.data)
+	const tx = svc.txm as unknown as Internals['txm']
+	const txmRecord = svc.txm as unknown as { clWithdrawRecord(client: string, key: string): { trusted: boolean; record?: Record<string, unknown> } }
+	const probe = internals as unknown as {
+		clWithdrawQueued: Map<string, unknown>
+		clTerminalDecision(client: string, paymentKey: string, fingerprint: string, version: string): unknown
+		clTerminalWaiters: { pending: number }
+	}
+	const answered = async () => (await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)) as { status: string }
+	const decide = () => probe.clTerminalDecision(CLIENT, key, fingerprint, CL_WITHDRAW_VERSION)
+
+	// a. the real writer: no clReservation, the fingerprint sits in clPaymentFingerprint, in memory and in txjournal.jsonl.
+	// The parked batch is signed and not broadcast (see the broadcast-time STOP test above), so its live status is 'signed'.
+	const live = txmRecord.clWithdrawRecord(CLIENT, key).record!
+	assert.equal(live.clReservation, undefined)
+	assert.equal(live.clPaymentFingerprint, fingerprint)
+	assert.equal(live.status, 'signed')
+	const journal = readFileSync(join(dir, 'txjournal.jsonl'), 'utf8').split('\n').filter((line) => line.trim() !== '')
+		.map((line) => JSON.parse(line) as Record<string, unknown>)
+	const rows = journal.filter((row) => row.client === CLIENT && row.idempotencyKey === key)
+	const durable = rows[rows.length - 1]
+	assert.ok(durable, 'the real record is durable under its key')
+	assert.equal(durable.clReservation, undefined)
+	assert.equal(durable.clPaymentFingerprint, fingerprint)
+
+	openStopForTest(internals)
+	// The shared fixture's ingress has no setListening, and its config keeps the 90 s wait. Both are set for this test only.
+	const own = svc as unknown as { guardedClIngress: { setListening(on: boolean): void }; config: { clTerminalWaitMs?: number } }
+	own.guardedClIngress.setListening = () => {}
+	own.config.clTerminalWaitMs = 8000
+	svc.setClListenersReady(true)
+	const rec = tx.records.get(String(live.id))!
+
+	// b. same key, same fingerprint, sent or stuck: ACCEPTED, not queued, no second signature, terminal decision open.
+	for (const status of ['sent', 'stuck']) {
+		rec.status = status
+		assert.equal((await answered()).status, 'ACCEPTED', `${status}: the same key answers ACCEPTED`)
+		assert.equal(probe.clWithdrawQueued.size, 0, `${status}: not queued`)
+		assert.equal(internals.clWithdrawPending, 0, `${status}: no pending slot`)
+		assert.equal(signatures.count, 1, `${status}: no second signature`)
+		assert.deepEqual(decide(), { kind: 'open' }, `${status}: not terminal yet`)
+	}
+	rec.status = 'sent'
+
+	// c. a sent withdraw holds a terminal waiter; the original raw goes out again, the receipt lands and the waiter settles.
+	const wait = svc.waitClTerminal(CLIENT, key, fingerprint, CL_WITHDRAW_VERSION)
+	assert.equal(probe.clTerminalWaiters.pending, 1, 'one terminal waiter is held')
+	const started = Date.now()
+	rec.lastSentAt = 0
+	await tx.tick()
+	await sleep(100)
+	assert.equal(raws.length, 1, 'the original raw is out again')
+	assert.equal(signatures.count, 1)
+	await sleep(300)
+	chain.receipts.set(String(rec.hash).toLowerCase(), {
+		transactionHash: rec.hash, transactionIndex: '0x0', blockHash: chain.blockHash, blockNumber: '0x' + RECEIPT_BLOCK.toString(16),
+		from: live.from, to: CONTRACT, cumulativeGasUsed: '0x5208', gasUsed: '0x5208', contractAddress: null, logs: [],
+		logsBloom: '0x' + '00'.repeat(256), status: '0x1', type: '0x2', effectiveGasPrice: '0x3b9aca00',
+	})
+	await sleep(300)
+	await tx.tick()
+	await sleep(100)
+	const settled = await wait
+	assert.deepEqual(settled, { admissionVersion: CL_WITHDRAW_VERSION, paymentKey: key, requestFingerprint: fingerprint, status: 'SETTLED', reason: null })
+	assert.ok(Date.now() - started < 10000, 'the waiter settles within 10 s of inclusion')
+
+	// d. mined: a new waiter answers at once, and the same key still answers ACCEPTED without queueing or re-signing.
+	const rawsBefore = raws.length
+	const t0 = Date.now()
+	assert.deepEqual(await svc.waitClTerminal(CLIENT, key, fingerprint, CL_WITHDRAW_VERSION), settled)
+	assert.ok(Date.now() - t0 < 1000, 'a mined record answers at once')
+	assert.equal(tx.records.get(rec.id)?.status, 'mined')
+	assert.equal((await answered()).status, 'ACCEPTED')
+	assert.equal(probe.clWithdrawQueued.size, 0, 'mined: not queued')
+	assert.equal(signatures.count, 1, 'mined: no second signature')
+	assert.equal(raws.length, rawsBefore, 'mined: no broadcast')
+
+	// e. counterexamples: each changes one field of the real mined record, or the trust flag, and must stay open.
+	const original = txmRecord.clWithdrawRecord
+	const mined = txmRecord.clWithdrawRecord(CLIENT, key).record!
+	const serve = (trusted: boolean, record: Record<string, unknown>) => { txmRecord.clWithdrawRecord = () => ({ trusted, record }) }
+	try {
+		serve(true, { ...mined })
+		assert.deepEqual(decide(), { kind: 'final', status: 'SETTLED', reason: null }, 'control: the untouched real record is final')
+		const cases: Array<[string, (r: Record<string, unknown>) => void]> = [
+			['fingerprint differs', (r) => { r.clPaymentFingerprint = '0x' + '99'.repeat(32) }],
+			['fingerprint missing', (r) => { delete r.clPaymentFingerprint }],
+			['client differs', (r) => { r.client = 'other-client' }],
+			['idempotencyKey differs', (r) => { r.idempotencyKey = '0x' + '98'.repeat(32) }],
+			['a bare clReservation marker is present', (r) => { r.clReservation = {} }],
+		]
+		for (const [label, mutate] of cases) {
+			const copy: Record<string, unknown> = { ...mined }
+			mutate(copy)
+			serve(true, copy)
+			assert.deepEqual(decide(), { kind: 'open' }, label)
+		}
+		serve(false, { ...mined })
+		assert.deepEqual(decide(), { kind: 'open' }, 'an untrusted journal is open')
+	} finally {
+		txmRecord.clWithdrawRecord = original
+	}
+	assert.deepEqual(decide(), { kind: 'final', status: 'SETTLED', reason: null }, 'the real method is restored')
 })
 
 /**
