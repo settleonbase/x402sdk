@@ -13,16 +13,19 @@ import { ethers } from 'ethers'
 import { withdrawRequest } from './clWithdrawBatch'
 import type { WithdrawIntentRecord } from './clWithdrawIntents'
 import type { WithdrawOfferOutcome, WithdrawRefusalReason, WithdrawSignerStatus, WithdrawStatusAnswer, WithdrawStatusRefusal } from './clWithdrawEngine'
-import { sendAuthenticatedClPayment, type ClPaymentHttps } from './clPaymentHttps'
+import { ClScopeStoppedError, sendAuthenticatedClPayment, type ClPaymentHttps } from './clPaymentHttps'
 import {
 	callClJobRpc,
 	ClSignerReplyError,
 	classifySignerError,
+	parseClTerminalResult,
 	postClOffer,
+	probeReplyOfTerminal,
 	signerFaultCategory,
 	statusErrorClass,
 	type ClOfferReply,
 	type ClOfferSend,
+	type ClTerminalReply,
 	type SignerReplyCategory,
 } from './vdrPayoutSigner'
 import { gatedSignerIo, SignerStandbyRefused } from './clSignerStandbyRuntime'
@@ -51,7 +54,8 @@ const STATUS_ALLOWED = [...STATUS_REQUIRED, 'hash', 'blockHash', 'from', 'nonce'
 /**
  * The class of one admission reply. A reply that is not a correlated answer has no code: its class is counted, and its reason is in message.
  */
-export type OfferReplyClass = { category: SignerReplyCategory; code: number | null; message: string; reason: unknown }
+/** `terminal` is set only for a five-field answer (addendum 2208 D.1): SETTLED, FAILED or PENDING, with its reason. */
+export type OfferReplyClass = { category: SignerReplyCategory; code: number | null; message: string; reason: unknown; terminal?: ClTerminalReply; stopped?: true; written?: true }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return !!value && typeof value === 'object' && !Array.isArray(value)
@@ -117,15 +121,21 @@ export function classifyClWithdrawReply(raw: string, id: string, key: string, re
 		return classifySignerError(code, message, error.data, retried)
 	}
 	const result = reply.result
-	if (!isRecord(result) || Object.keys(result).sort().join() !== 'admissionVersion,paymentKey,requestFingerprint,status') {
-		return notCorrelated('invalid_result')
-	}
-	if (result.admissionVersion !== CL_WITHDRAW_ADMISSION_VERSION || result.paymentKey !== key || result.status !== 'ACCEPTED' ||
-		typeof result.requestFingerprint !== 'string' || !HASH32.test(result.requestFingerprint) ||
+	if (!isRecord(result)) return notCorrelated('invalid_result')
+	if (result.paymentKey !== key || typeof expectedFingerprint !== 'string' || !HASH32.test(expectedFingerprint) ||
 		result.requestFingerprint !== expectedFingerprint) {
 		return notCorrelated('acceptance_mismatch')
 	}
-	return { category: 'accepted', code: null, message: '', reason: undefined }
+	let terminal: ClTerminalReply
+	try {
+		terminal = parseClTerminalResult(result, CL_WITHDRAW_ADMISSION_VERSION, { paymentKey: key, requestFingerprint: expectedFingerprint })
+	} catch {
+		// The old four-field ACCEPTED and any other shape are not an answer to this request: counted, never a success.
+		return notCorrelated('invalid_result')
+	}
+	// SETTLED is the only success. FAILED and PENDING keep their reason in `terminal`; the port maps them, and the engine sees them as unknown.
+	if (terminal.status === 'SETTLED') return { category: 'accepted', code: null, message: '', reason: undefined, terminal }
+	return { category: 'counted', code: null, message: terminal.reason, reason: terminal.reason, terminal }
 }
 
 /** Classifies one admission reply as the withdraw engine's outcome. See classifyClWithdrawReply for the class. */
@@ -233,8 +243,15 @@ export async function offerClWithdrawVia(
 		// A standby refusal is no signer answer: nothing left, so nothing is observed or counted. It reaches the caller as it is.
 		if (e instanceof SignerStandbyRefused) throw e
 		// A transport failure is a counted answer with no code. The observer is awaited before the outcome is returned.
+		// A stopped scope (generation null) is flagged: the port defers it and it is not counted (addendum 2208 ruling 3).
 		const message = (e as Error).message
-		await observe?.({ category: 'counted', code: null, message, reason: undefined })
+		// A failure after the TLS handshake (written) is flagged: the port returns unknown on both lanes (PM-02 item 2).
+		const written = (e as { clTls?: { written?: boolean } } | null)?.clTls?.written === true
+		await observe?.({
+			category: 'counted', code: null, message, reason: undefined,
+			...(e instanceof ClScopeStoppedError ? { stopped: true as const } : {}),
+			...(written ? { written: true as const } : {}),
+		})
 		return { kind: 'unknown', reason: 'transport: ' + message }
 	}
 	const cls = classifyClWithdrawReply(offer.raw, offer.id, request.key, offer.retried, request.fingerprint)
@@ -283,6 +300,11 @@ export async function postClWithdrawProbe(send: ClOfferSend, keyArray: string, v
 	}
 	if (signal?.aborted) return { category: 'counted', code: null, reason: undefined }
 	const cls = classifyClWithdrawReply(offer.raw, offer.id, request.key, offer.retried, request.fingerprint)
+	// Addendum 2208 item 3: a five-field answer maps through the one probe table shared with the settlement probe.
+	if (cls.terminal) {
+		const mapped = probeReplyOfTerminal(cls.terminal)
+		return { category: mapped.category, code: null, reason: mapped.reason }
+	}
 	return { category: cls.category, code: cls.code, reason: cls.reason }
 }
 

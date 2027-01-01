@@ -188,14 +188,14 @@ class SignerFake {
 function realSender(fake: SignerFake) {
 	const deps: BlockSendDeps = {
 		paused: () => null,
-		sendSettlement: (payment) => fake.settle(payment),
-		withdrawStatus: (key) => fake.status(key),
+		// A settlement resolves to SETTLED when the fake signer accepted it; a lost reply throws, as the real sender sees it.
+		sendSettlement: async (payment) => {
+			await fake.settle(payment)
+			return { kind: 'settled' }
+		},
 		withdrawReady: async () => true,
 		withdrawFunded: async () => true,
-		offerWithdraw: async (batch) => fake.offer(batch as unknown as { key: string }),
-		sleep: async () => {
-			await ONE_MS()
-		},
+		offerWithdraw: async (batch) => (await fake.offer(batch as unknown as { key: string })) === 'accepted' ? { kind: 'settled' } : { kind: 'refused', reason: 'synthetic' },
 		log: () => {},
 	}
 	return createBlockSender(deps)
@@ -358,7 +358,7 @@ test('V6 settlement, late request: the first request is delayed past the retry; 
 	assert.equal(fake.paidCount(key), 1, 'the late request changed nothing')
 })
 
-test('V6 withdraw, lost answer: the offer is received and paid, the answer is lost, the next call sees SENT and offers nothing more: one payment', async () => {
+test('V6 withdraw, lost answer: the offer is received and paid, the answer is lost, the same key is offered again and the signer pays nothing more: received twice, paid once', async () => {
 	const fsx = makeFs()
 	const store = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
 	const fake = new SignerFake()
@@ -380,14 +380,14 @@ test('V6 withdraw, lost answer: the offer is received and paid, the answer is lo
 	await until(() => lines.view().state.followPointer === 2811208, 'F reaches 2811208')
 	await lines.stop()
 	const key = keys[0]!
-	assert.equal(fake.received.filter((k) => k === key).length, 1, 'the signer received the key exactly once')
+	assert.equal(fake.received.filter((k) => k === key).length, 2, 'the signer received the key twice: the lost answer, then the same key again')
 	assert.equal(fake.paidCount(key), 1, 'paid once')
 })
 
 // ---------------------------------------------------------------------------------------------------------------------
-// V7 duplicate key: a batch whose key was accepted is offered again through the real sender (the status read answers SENT):
-// no second offer and no second payment. Cross-business row overlap is covered by the O1/O2 tests in clBlockLines.test.ts.
-test('V7 duplicate key: the same accepted batch sent again makes no second offer and no second payment', async () => {
+// V7 duplicate key: a batch whose key was accepted is offered again through the real sender with the same key. The signer
+// receives it again and pays nothing more. Cross-business row overlap is covered by the O1/O2 tests in clBlockLines.test.ts.
+test('V7 duplicate key: the same accepted batch sent again is received again and paid once', async () => {
 	const fake = new SignerFake()
 	const sender = realSender(fake)
 	const plan = await planBlockBatches(blockOf(2811208, [wd(1, VDR)]), planDeps())
@@ -395,8 +395,8 @@ test('V7 duplicate key: the same accepted batch sent again makes no second offer
 	const key = keyOf(batch)
 	const ac = new AbortController()
 	assert.equal(await sender(batch, ac.signal), 'accepted', 'first send accepted')
-	assert.equal(await sender(batch, ac.signal), 'accepted', 'second send reports the key as already sent')
-	assert.equal(fake.received.filter((k) => k === key).length, 1, 'the signer received the key once')
+	assert.equal(await sender(batch, ac.signal), 'accepted', 'second send with the same key is accepted')
+	assert.equal(fake.received.filter((k) => k === key).length, 2, 'the signer received the key twice')
 	assert.equal(fake.paidCount(key), 1, 'paid once')
 })
 

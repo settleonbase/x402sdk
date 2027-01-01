@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Interface, Transaction, keccak256 } from 'ethers'
 import { initializeClAdmission } from '../src/clAdmission'
-import { clWithdrawKey, clWithdrawStopIdentity, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
+import { clWithdrawFingerprint, clWithdrawKey, clWithdrawStopIdentity, CL_WITHDRAW_PENDING_MAX, CL_WITHDRAW_REFUSAL_MAX, CL_WITHDRAW_VERSION, type ClWithdrawRow } from '../src/clWithdrawAdmission'
 import type { GuardedClIngress, VerifiedClRequest } from '../src/clPaymentIngress'
 import { loadConfig } from '../src/config'
 import { ErrorCode, SignerError } from '../src/errors'
@@ -357,6 +357,35 @@ test('a duplicate of a queued key is answered ACCEPTED and is not queued or hand
 	await waitUntil(() => sends.length >= 1, 5000)
 	await sleep(300)
 	assert.equal(sends.length, 1, 'one hand-off for the key')
+})
+
+// Addendum 2208 C.6: CL offers the same key again after a restart; the signer answers from its record and pays nothing twice.
+test('C.6: a same-key request whose record is mined, sent or stuck is answered and is not queued, handed over or signed again', async (t) => {
+	const { svc, internals, members, signatures } = await fixture(t, { wallets: false })
+	openStopForTest(internals)
+	const sends = recordSends(internals)
+	const signedBefore = signatures.count
+	const txm = internals.txm as unknown as { clWithdrawRecord(client: string, key: string): { trusted: boolean; record?: unknown } }
+	const original = txm.clWithdrawRecord.bind(txm)
+	const records = new Map<string, unknown>()
+	txm.clWithdrawRecord = (client, key) => (records.has(key) ? { trusted: true, record: records.get(key) } : original(client, key))
+	for (const [i, status] of (['mined', 'sent', 'stuck'] as const).entries()) {
+		const request = requestFor([rowAt(10 + i)])
+		const fingerprint = clWithdrawFingerprint(ARRAY, CONTRACT, request.data)
+		records.set(request.idempotencyKey, { status, hash: '0x' + String(i + 1).repeat(64), clReservation: { client: CLIENT, paymentKey: request.idempotencyKey, fingerprint } })
+		const reply = await svc.acceptClPayment(CLIENT, request as never, AUTH, WORK)
+		assert.deepEqual(reply, { admissionVersion: CL_WITHDRAW_VERSION, paymentKey: request.idempotencyKey, requestFingerprint: fingerprint, status: 'ACCEPTED' }, status)
+		assert.equal(internals.clWithdrawQueued.size, 0, `${status}: the key was queued again`)
+		assert.equal(internals.clWithdrawPending, 0, `${status}: the key counts as waiting`)
+	}
+	// Control: a key with no record is queued, so the checks above are not passing because intake is closed.
+	await svc.acceptClPayment(CLIENT, requestFor([rowAt(20)]) as never, AUTH, WORK)
+	assert.equal(internals.clWithdrawPending, 1)
+	for (const member of members) internals.clCluster!.addWallet(member)
+	await waitUntil(() => sends.length >= 1, 5000)
+	await sleep(300)
+	assert.equal(sends.length, 1, 'only the control key is handed over')
+	assert.equal(signatures.count, signedBefore, 'nothing was signed')
 })
 
 test('a price wait returns the request to the head and it counts as waiting again until it is handed over', async (t) => {

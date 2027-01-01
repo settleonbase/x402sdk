@@ -382,6 +382,34 @@ export function isCommittedAdmissionAck(committed: { admissionVersion?: unknown;
 		typeof committed.requestFingerprint === 'string' && /^0x[0-9a-f]{64}$/.test(committed.requestFingerprint)
 }
 
+/** The committed ACK, as returned out of the lock (C.1). It carries the key the terminal wait needs, and the request id. */
+type CommittedAdmissionMarker = { committedAdmission: true; admissionVersion: string; paymentKey: string; requestFingerprint: string; id: string | number | null }
+
+function isCommittedAdmissionMarker(value: unknown): value is CommittedAdmissionMarker {
+	return typeof value === 'object' && value !== null && (value as { committedAdmission?: unknown }).committedAdmission === true
+}
+
+/**
+ * Waits for the terminal answer of a committed admission (C.1, C.2). A close of the HTTP response ends only this waiter, with no write.
+ * Any other end is answered PENDING with its reason, as the wait decides.
+ */
+async function answerCommittedAdmission(svc: SignerService, client: string, ack: CommittedAdmissionMarker, res: ServerResponse): Promise<void> {
+	const abort = new AbortController()
+	const gone = () => { if (!res.writableFinished) abort.abort() }
+	res.once('close', gone)
+	let reply: Awaited<ReturnType<SignerService['waitClTerminal']>>
+	try {
+		reply = await svc.waitClTerminal(client, ack.paymentKey, ack.requestFingerprint, ack.admissionVersion, abort.signal)
+	} catch {
+		// The admission is already committed (PM-02 item 4): an internal fault is never a JSON-RPC refusal. It is PENDING/timeout.
+		reply = { admissionVersion: ack.admissionVersion, paymentKey: ack.paymentKey, requestFingerprint: ack.requestFingerprint, status: 'PENDING', reason: 'timeout' }
+	} finally {
+		res.off('close', gone)
+	}
+	if (abort.signal.aborted) return
+	await sendCommittedAdmissionReceipt(res, { jsonrpc: '2.0', id: ack.id, result: reply })
+}
+
 function sendCommittedAdmissionReceipt(res: ServerResponse, delivery: unknown): Promise<void> {
 	return new Promise<void>((resolve) => {
 		const terminal = () => {
@@ -442,7 +470,7 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 				authenticatedIngress = ingress.verify(client, id.fingerprint, 'POST', req.url, body, req.headersDistinct)
 				if (!authenticatedIngress || (generation !== null && authenticatedIngress.generation !== generation)) throw new SignerError(ErrorCode.UNAUTHORIZED, 'CL payment request signature, freshness or generation refused')
 			}
-			const respond = async (work?: ScopeWork) => {
+			const respond = async (work?: ScopeWork): Promise<void | CommittedAdmissionMarker> => {
 				let result: unknown
 				if (authenticatedIngress) {
 					const params = parsed.params as Record<string, unknown>
@@ -454,7 +482,8 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 					// Admission committed and its durable effect completed. Keep the activity lock
 					// through delivery, without treating an undelivered queue-only ACK as a signature.
 					if (isCommittedAdmissionAck(committed, params)) {
-						return sendCommittedAdmissionReceipt(res, { jsonrpc: '2.0', id: parsed.id, result: committed })
+						// C.1: the lock is released before the answer is awaited; the terminal answer is sent after withClRpcDelivery returns.
+						return { committedAdmission: true, admissionVersion: committed.admissionVersion, paymentKey: committed.paymentKey, requestFingerprint: committed.requestFingerprint, id: parsed.id ?? null }
 					}
 					result = committed
 				} else {
@@ -472,10 +501,10 @@ async function handle(svc: SignerService, id: Identity, req: IncomingMessage, re
 					send(res, 200, delivery)
 				}), () => parsed.method === 'signer_sendTransaction')
 			}
-			if (['signer_sendTransaction', 'eth_signTransaction', 'eth_signTypedData_v4', 'personal_sign'].includes(String(parsed.method))) {
-				return await svc.withClRpcDelivery(client, String(parsed.method), parsed.params, generation, respond)
-			}
-			return await respond()
+			const guarded = ['signer_sendTransaction', 'eth_signTransaction', 'eth_signTypedData_v4', 'personal_sign'].includes(String(parsed.method))
+			const outcome = guarded ? await svc.withClRpcDelivery(client, String(parsed.method), parsed.params, generation, respond) : await respond()
+			if (isCommittedAdmissionMarker(outcome)) return await answerCommittedAdmission(svc, client, outcome, res)
+			return outcome
 		} catch (e) {
 			if (res.headersSent || res.destroyed) return
 			return send(res, 200, rpcError(parsed.id ?? null, e))

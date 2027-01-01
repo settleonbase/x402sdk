@@ -144,28 +144,28 @@ function makeSigner(failSettle: (attempt: number) => boolean = () => false, onFa
 		accepted: [] as ClJobPayment[],
 		withdrawStatuses: new Map<string, WithdrawSignerStatus>(),
 		offers: [] as string[],
+		/** Keys this synthetic signer paid. A key it already holds as SENT is answered from its record and not paid again. */
+		payments: [] as string[],
 	}
-	const sendSettlement = async (payment: ClJobPayment): Promise<void> => {
+	const sendSettlement = async (payment: ClJobPayment): Promise<{ kind: 'settled' }> => {
 		sig.attempts.push(payment)
 		if (failSettle(sig.attempts.length)) {
 			onFail?.(sig.attempts.length)
 			throw new Error('synthetic signer refusal')
 		}
 		sig.accepted.push(payment)
+		return { kind: 'settled' }
 	}
 	const sendDeps: BlockSendDeps = {
 		paused: () => null,
 		sendSettlement,
-		withdrawStatus: async (key) => sig.withdrawStatuses.get(key) ?? 'UNKNOWN',
 		withdrawReady: async () => true,
 		withdrawFunded: async () => true,
 		offerWithdraw: async (batch) => {
 			sig.offers.push(batch.key)
+			if (sig.withdrawStatuses.get(batch.key) !== 'SENT') sig.payments.push(batch.key)
 			sig.withdrawStatuses.set(batch.key, 'SENT')
-			return 'accepted'
-		},
-		sleep: async () => {
-			await ONE_MS()
+			return { kind: 'settled' }
 		},
 		log: () => {},
 	}
@@ -400,7 +400,7 @@ test('R1c (C4) version 1 samples [2811127-2811207] and [2811220-2811240] convert
 	assert.ok(!logs.some((l) => l.includes('REFUSED')), 'no refusal')
 })
 
-test('R2 (C3) restart after a SENT withdrawal at 2811208: the same key is looked up and found paid, nothing is signed again, and the follow line is past 2811208', async () => {
+test('R2 (C3) restart after a SENT withdrawal at 2811208: the same key is offered once and answered from the signer record, nothing is paid again, and the follow line is past 2811208', async () => {
 	const blocks = new Map<number, BlockBatchInput>([[2811208, blockOf(2811208, [wd(1), wd(3)])]])
 	const head = () => ({ block: 2811208, hash: hashOf(3) })
 	// The restart starts again from the same initial pointers (catch-up 2145386, follow 2811207, not advanced): the same key must be found paid, not re-signed.
@@ -444,8 +444,9 @@ test('R2 (C3) restart after a SENT withdrawal at 2811208: the same key is looked
 	second.lines.start()
 	await settleSteps(300)
 	await second.lines.stop()
-	assert.equal(run2.sig.offers.length, 0, 'no re-sign of the SENT withdrawal after restart')
-	assert.ok(lookups.some((k) => offers1.includes(k)), 'the same key was looked up before any offer')
+	assert.deepEqual(run2.sig.offers, offers1, 'the restart offers the same key exactly once')
+	assert.ok(lookups.some((k) => offers1.includes(k)), 'the signer record of the same key was read')
+	assert.deepEqual(run2.sig.payments, [], 'the SENT withdrawal is not paid again after restart')
 	assert.ok(second.lines.view().state.followPointer >= 2811208, 'the follow line is past 2811208 after restart')
 })
 
@@ -475,19 +476,15 @@ test('C3 (stub; new instances in one process, not a whole-process restart) CL re
 			sendSettlement: async () => {
 				throw new Error('no settlement in this case')
 			},
-			withdrawStatus: async (key) => statuses.get(key) ?? 'UNKNOWN',
 			withdrawReady: async () => true,
 			withdrawFunded: async () => true,
 			// The stub signer refuses the fixed key of 2145387 as isolated; every other withdrawal is accepted.
 			offerWithdraw: async (batch) => {
 				const block = batch.rows[0]!.block
 				offers.push({ key: batch.key, block })
-				if (block === 2145387) return 'isolated'
+				if (block === 2145387) return { kind: 'isolated' }
 				statuses.set(batch.key, 'SENT')
-				return 'accepted'
-			},
-			sleep: async () => {
-				await ONE_MS()
+				return { kind: 'settled' }
 			},
 			log: () => {},
 		}
@@ -567,7 +564,6 @@ test('C6 (stub) an isolated withdrawal on the follow line (block 2811209) is off
 		sendSettlement: async () => {
 			throw new Error('no settlement in this case')
 		},
-		withdrawStatus: async (key) => statuses.get(key) ?? 'UNKNOWN',
 		withdrawReady: async () => true,
 		withdrawFunded: async () => true,
 		// The stub signer refuses block 2811209's withdrawal as isolated; every other withdrawal is accepted and reported SENT.
@@ -575,13 +571,10 @@ test('C6 (stub) an isolated withdrawal on the follow line (block 2811209) is off
 			const block = batch.rows[0]!.block
 			offers.set(block, (offers.get(block) ?? 0) + 1)
 			keyByBlock.set(block, batch.key)
-			if (block === ISOLATED) return 'isolated'
+			if (block === ISOLATED) return { kind: 'isolated' }
 			statuses.set(batch.key, 'SENT')
 			sentBlocks.push(block)
-			return 'accepted'
-		},
-		sleep: async () => {
-			await ONE_MS()
+			return { kind: 'settled' }
 		},
 		log: () => {},
 	}

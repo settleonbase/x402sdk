@@ -18,7 +18,7 @@ import { settlementRecoveryPlan } from './clSettlementRecover'
 import type { WithdrawIntentRecord } from './clWithdrawIntents'
 import { statusReadEvents } from './clSignerReplyMap'
 import { classifyLaneReadiness, parseClLaneReadiness, readClLaneReadiness, CL_READINESS_METHOD, type ClLaneReadinessRead } from './clLaneReadiness'
-import { sendAuthenticatedClPaymentVia, type ClPaymentExchange, type ClPaymentHttps } from './clPaymentHttps'
+import { ClScopeStoppedError, sendAuthenticatedClPaymentVia, type ClPaymentExchange, type ClPaymentHttps } from './clPaymentHttps'
 import type { WithdrawOfferOutcome, WithdrawSignerStatus, WithdrawStatusAnswer, WithdrawStatusRefusal } from './clWithdrawEngine'
 import {
 	classifyClWithdrawOffer,
@@ -29,6 +29,7 @@ import {
 	offerClWithdraw,
 	offerClWithdrawVia,
 	parseClWithdrawStatus,
+	postClWithdrawProbe,
 	statusClWithdraw,
 } from './clWithdrawSigner'
 import {
@@ -43,6 +44,7 @@ import {
 	parseClJobAcceptance,
 	parseClJobObservation,
 	parseClPaymentProof,
+	postClJobProbe,
 	readClPaymentProof,
 	readClJobPayment,
 	requireGuardedSettlement,
@@ -81,7 +83,7 @@ test('the offer observer is awaited with the class of each answer and of a trans
 	}
 	const accepted = (body: Buffer) => JSON.stringify({
 		jsonrpc: '2.0', id: idOf(body),
-		result: { admissionVersion: 'cl-withdraw-v1', paymentKey: RECORD.key, requestFingerprint: expectedFingerprint, status: 'ACCEPTED' },
+		result: { admissionVersion: 'cl-withdraw-v1', paymentKey: RECORD.key, requestFingerprint: expectedFingerprint, status: 'SETTLED', reason: null },
 	})
 	assert.deepEqual(await offerClWithdrawVia(async (body) => accepted(body), 'test-key-array', VDR, RECORD, undefined, observe), { kind: 'accepted' })
 	const locked = (body: Buffer) => JSON.stringify({ jsonrpc: '2.0', id: idOf(body), error: { code: -32001, message: 'locked' } })
@@ -101,14 +103,14 @@ after(() => {
 
 const reply = (body: Record<string, unknown>, id = ID): string => JSON.stringify({ jsonrpc: '2.0', id, ...body })
 const bodyOf = (body: Buffer) => JSON.parse(body.toString('utf8')) as { id: string; params: { idempotencyKey: string } }
-const withdrawAccepted = (id: string): string => reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: KEY, requestFingerprint: expectedFingerprint, status: 'ACCEPTED' } }, id)
+const withdrawAccepted = (id: string): string => reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: KEY, requestFingerprint: expectedFingerprint, status: 'SETTLED', reason: null } }, id)
 
 const SETTLE_PAYMENT: ClJobPayment = buildClJobPayment({
 	keyArray: 'test-key-array', to: VDR, guardianIds: [1n], amounts: [1n], eventKeys: [hashOf(7)],
 	clSourceRows: [{ blockNumber: 2_200_000, withdrawalIndex: 3, beneficiary: POOL }],
 })
 const SETTLE_IDENTITY = clJobIdentity(SETTLE_PAYMENT)
-const settleAccepted = (id: string): string => reply({ result: { admissionVersion: 'cl-job-v1', paymentKey: SETTLE_IDENTITY.paymentKey, requestFingerprint: SETTLE_IDENTITY.requestFingerprint, status: 'ACCEPTED' } }, id)
+const settleAccepted = (id: string): string => reply({ result: { admissionVersion: 'cl-job-v1', paymentKey: SETTLE_IDENTITY.paymentKey, requestFingerprint: SETTLE_IDENTITY.requestFingerprint, status: 'SETTLED', reason: null } }, id)
 const settleProof = (extra: Record<string, unknown> = {}, id = ID): string => reply({ result: {
 	admissionVersion: 'cl-job-v1', paymentKey: SETTLE_IDENTITY.paymentKey, requestFingerprint: SETTLE_IDENTITY.requestFingerprint,
 	settlementSelector: GUARDED_SETTLE_SELECTOR, status: 'UNKNOWN', rows: [], failures: [], cancelledFailures: [], gasLimitRefusals: [], ...extra,
@@ -205,8 +207,8 @@ test('admission body: exactly the fields the signer accepts, the business key, a
 	assert.deepEqual(amounts.map((a: bigint) => a.toString()), ROWS.map((r) => r.amountWei.toString()))
 })
 
-test('a reply ACCEPTED requires the expected fingerprint of this request', () => {
-	const ok = reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: KEY, requestFingerprint: expectedFingerprint, status: 'ACCEPTED' } })
+test('a reply SETTLED requires the expected fingerprint of this request', () => {
+	const ok = reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: KEY, requestFingerprint: expectedFingerprint, status: 'SETTLED', reason: null } })
 	assert.deepEqual(classifyClWithdrawOffer(ok, ID, KEY, false, expectedFingerprint), { kind: 'accepted' })
 	assert.equal(classifyClWithdrawOffer(ok, ID, KEY, false, hashOf(9)).kind, 'unknown')
 	assert.equal(classifyClWithdrawOffer(ok, ID, KEY).kind, 'unknown')
@@ -235,7 +237,7 @@ test('a reply that is not a correlated answer, or contradicts itself, or names a
 	assert.equal(classifyClWithdrawOffer('not json', ID, KEY).kind, 'unknown')
 	assert.equal(classifyClWithdrawOffer(reply({ error: { code: -32012, message: 'x' } }, 'other'), ID, KEY).kind, 'unknown', 'uncorrelated id')
 	assert.equal(classifyClWithdrawOffer(reply({ result: { admissionVersion: 'cl-withdraw-v1' }, error: { code: -32012, message: 'x' } }), ID, KEY).kind, 'unknown')
-	const other = reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: 'vdr-withdraw:0x' + 'aa'.repeat(32), requestFingerprint: hashOf(9), status: 'ACCEPTED' } })
+	const other = reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: 'vdr-withdraw:0x' + 'aa'.repeat(32), requestFingerprint: hashOf(9), status: 'SETTLED', reason: null } })
 	assert.equal(classifyClWithdrawOffer(other, ID, KEY).kind, 'unknown', 'acceptance names another key')
 	const notAccepted = reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: KEY, requestFingerprint: hashOf(9), status: 'QUEUED' } })
 	assert.equal(classifyClWithdrawOffer(notAccepted, ID, KEY).kind, 'unknown')
@@ -830,7 +832,7 @@ test('generation conflict is retried once', async () => {
 	const offer = (route: ReturnType<typeof scriptedRoute>) =>
 		offerClWithdrawVia((body, beforePost) => sendAuthenticatedClPaymentVia(route.exchange, payment, body, beforePost), 'test-key-array', VDR, RECORD)
 
-	// One conflict, then ACCEPTED: the whole send runs again, reading a new generation and signing under it.
+	// One conflict, then SETTLED: the whole send runs again, reading a new generation and signing under it.
 	const once = scriptedRoute([JSON.stringify({ generation: GEN_A }), JSON.stringify({ generation: GEN_B })], [generationConflict, (body) => withdrawAccepted(bodyOf(body).id)])
 	assert.deepEqual(await offer(once), { kind: 'accepted' })
 	assert.equal(once.gets(), 2, 'the generation is read again for the retry')
@@ -891,13 +893,13 @@ test('offer is marked sent before it leaves', async () => {
 		const parsed = bodyOf(body)
 		beforePost()
 		atPost.push(offerMarkedLeaving('withdraw', withdrawRecord.key))
-		return reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: withdrawRecord.key, requestFingerprint: expectedFingerprint, status: 'ACCEPTED' } }, parsed.id)
+		return reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: withdrawRecord.key, requestFingerprint: expectedFingerprint, status: 'SETTLED', reason: null } }, parsed.id)
 	}
 	const settleSend = async (body: Buffer, beforePost: () => void): Promise<string> => {
 		const parsed = bodyOf(body)
 		beforePost()
 		atPost.push(offerMarkedLeaving('settlement', settlePayment.idempotencyKey))
-		return reply({ result: { admissionVersion: 'cl-job-v1', paymentKey: settleIdentity.paymentKey, requestFingerprint: settleIdentity.requestFingerprint, status: 'ACCEPTED' } }, parsed.id)
+		return reply({ result: { admissionVersion: 'cl-job-v1', paymentKey: settleIdentity.paymentKey, requestFingerprint: settleIdentity.requestFingerprint, status: 'SETTLED', reason: null } }, parsed.id)
 	}
 	assert.deepEqual(await offerClWithdrawVia(withdrawSend, 'test-key-array', VDR, withdrawRecord), { kind: 'accepted' })
 	await sendClJobPaymentVia(settleSend, settlePayment)
@@ -917,7 +919,7 @@ test('the offer is marked after its generation is read and before its POST, on t
 	const payment = routeKeys()
 	const record: WithdrawIntentRecord = { ...RECORD, key: 'route-mark-sent-key' }
 	const seen: Array<{ method: 'GET' | 'POST'; marked: boolean }> = []
-	const route = scriptedRoute([JSON.stringify({ generation: GEN_A })], [(body) => reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: record.key, requestFingerprint: expectedFingerprint, status: 'ACCEPTED' } }, bodyOf(body).id)])
+	const route = scriptedRoute([JSON.stringify({ generation: GEN_A })], [(body) => reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: record.key, requestFingerprint: expectedFingerprint, status: 'SETTLED', reason: null } }, bodyOf(body).id)])
 	const recording: ClPaymentExchange = (method, key, body, headers) => {
 		seen.push({ method, marked: offerMarkedLeaving('withdraw', record.key) })
 		return route.exchange(method, key, body, headers)
@@ -1295,4 +1297,64 @@ test('settlement POST timeout stays observing across proof rounds including UNKN
 	} finally {
 		proofServer.close()
 	}
+})
+
+test('addendum 2208 ruling 3: a GET answer with generation null is a stopped scope (ClScopeStoppedError), sends nothing, and is observed as stopped; other malformed GET answers stay plain errors', async () => {
+	const stopped = scriptedRoute(['{"generation":null}'], [])
+	await assert.rejects(sendAuthenticatedClPaymentVia(stopped.exchange, routeKeys(), OFFER_BODY), (e: unknown) => e instanceof ClScopeStoppedError)
+	assert.equal(stopped.posts().length, 0)
+	const extra = scriptedRoute(['{"generation":null,"note":"x"}'], [])
+	await assert.rejects(sendAuthenticatedClPaymentVia(extra.exchange, routeKeys(), OFFER_BODY), (e: unknown) => !(e instanceof ClScopeStoppedError))
+	const seen: unknown[] = []
+	assert.deepEqual(
+		await offerClWithdrawVia(async () => { throw new ClScopeStoppedError() }, 'test-key-array', VDR, RECORD, undefined, (cls) => { seen.push(cls) }),
+		{ kind: 'unknown', reason: 'transport: CL payment scope is stopped (generation null)' },
+	)
+	assert.deepEqual(seen, [{ category: 'counted', code: null, message: 'CL payment scope is stopped (generation null)', reason: undefined, stopped: true }])
+})
+
+test('addendum 2208 ruling 3: a POLICY_DENIED with the structured reason stop is observed with its code and reason, so the port can defer it', async () => {
+	const seen: Array<{ code: number | null; reason: unknown }> = []
+	const stop = (body: Buffer) => JSON.stringify({ jsonrpc: '2.0', id: bodyOf(body).id, error: { code: -32003, message: 'stopped', data: { reason: 'stop' } } })
+	assert.deepEqual(
+		await offerClWithdrawVia(async (body) => stop(body), 'test-key-array', VDR, RECORD, undefined, (cls) => { seen.push({ code: cls.code, reason: cls.reason }) }),
+		{ kind: 'waiting' },
+	)
+	assert.deepEqual(seen, [{ code: -32003, reason: 'stop' }])
+})
+
+/** PM-02 item 3: the one probe table. Each case is a five-field answer and the category both probes must give for it. */
+const PROBE_CASES: Array<{ name: string; status: 'SETTLED' | 'FAILED' | 'PENDING'; reason: string | null; category: 'accepted' | 'wait' }> = [
+	{ name: 'SETTLED', status: 'SETTLED', reason: null, category: 'accepted' },
+	{ name: 'FAILED held', status: 'FAILED', reason: 'held', category: 'accepted' },
+	{ name: 'PENDING timeout', status: 'PENDING', reason: 'timeout', category: 'accepted' },
+	{ name: 'PENDING busy', status: 'PENDING', reason: 'busy', category: 'wait' },
+]
+
+test('PM-02 item 3: the withdraw probe maps five-field answers through the shared table (SETTLED, FAILED, PENDING/timeout accept; other PENDING waits)', async () => {
+	for (const probe of PROBE_CASES) {
+		const send = async (body: Buffer) => reply({ result: { admissionVersion: 'cl-withdraw-v1', paymentKey: KEY, requestFingerprint: expectedFingerprint, status: probe.status, reason: probe.reason } }, bodyOf(body).id)
+		const out = await postClWithdrawProbe(send, 'test-key-array', VDR, RECORD)
+		assert.equal(out.category, probe.category, probe.name)
+	}
+})
+
+test('PM-02 item 3: the settlement probe maps five-field answers through the same table', async () => {
+	for (const probe of PROBE_CASES) {
+		const send = async (body: Buffer) => reply({ result: { admissionVersion: 'cl-job-v1', paymentKey: SETTLE_IDENTITY.paymentKey, requestFingerprint: SETTLE_IDENTITY.requestFingerprint, status: probe.status, reason: probe.reason } }, bodyOf(body).id)
+		const out = await postClJobProbe(send, SETTLE_PAYMENT)
+		assert.equal(out.category, probe.category, probe.name)
+	}
+})
+
+test('PM-02 item 2: a withdraw transport failure after the TLS handshake is observed written; a failure before it is not', async () => {
+	const seen: Array<{ category: string; written?: true }> = []
+	const observe = (cls: { category: string; written?: true }) => { seen.push({ category: cls.category, ...(cls.written ? { written: cls.written } : {}) }) }
+	const after = Object.assign(new Error('socket reset after handshake'), { clTls: { written: true } })
+	const written = await offerClWithdrawVia(async () => { throw after }, 'test-key-array', VDR, RECORD, undefined, observe)
+	assert.equal(written.kind, 'unknown')
+	const before = Object.assign(new Error('refused before handshake'), { clTls: { written: false } })
+	const notWritten = await offerClWithdrawVia(async () => { throw before }, 'test-key-array', VDR, RECORD, undefined, observe)
+	assert.equal(notWritten.kind, 'unknown')
+	assert.deepEqual(seen, [{ category: 'counted', written: true }, { category: 'counted' }])
 })

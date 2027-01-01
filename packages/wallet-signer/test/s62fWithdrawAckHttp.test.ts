@@ -90,6 +90,8 @@ test('S62-F: a cl-withdraw-v1 committed ACK over HTTP leaves no rpc-delivery int
 		async acceptClPayment() {
 			return nonExact ? { ...acceptedAnswer, raw: 'opaque fixture' } : { ...acceptedAnswer }
 		},
+		// The committed ACK is answered with its terminal receipt (addendum 2208 C.1): SETTLED here.
+		async waitClTerminal() { return { admissionVersion: CL_WITHDRAW_VERSION, paymentKey: withdrawKey, requestFingerprint: fingerprint, status: 'SETTLED', reason: null } },
 	} as unknown as SignerService
 	const servers = startRpcServers(svc, {
 		clPaymentTls: { ...cl, port }, unix: [{ client: 'vdr-payout', path: socketPath, mode: 0o600 }],
@@ -118,9 +120,9 @@ test('S62-F: a cl-withdraw-v1 committed ACK over HTTP leaves no rpc-delivery int
 	t.after(() => { ServerResponse.prototype.end = end })
 	const params = { admissionVersion: CL_WITHDRAW_VERSION, idempotencyKey: withdrawKey }
 
-	// Positive: the exact ACCEPTED answer is delivered; no rpc-delivery intent is created or left behind.
+	// Positive: the committed ACK is delivered as its SETTLED receipt; no rpc-delivery intent is created or left behind.
 	const ok = await post('signer_sendTransaction', params)
-	assert.equal(ok.result?.status, 'ACCEPTED')
+	assert.equal(ok.result?.status, 'SETTLED')
 	await new Promise<void>(resolve => setImmediate(resolve))
 	assert.deepEqual([...retained].filter(key => key.startsWith('rpc-delivery:')), [], 'no rpc-delivery intent for a committed cl-withdraw-v1 ACK')
 

@@ -20,19 +20,41 @@ import { planBlockBatches, type BlockBatch, type BlockRow, type RowJudgement } f
 import { readVdrSignerConfig } from './vdrPayoutSigner'
 import { CL_WITHDRAW_CHAIN_ID } from './clWithdrawBatch'
 import type { ClPayLane } from './clPayClassify'
-import { sendClJobPayment, type ClJobPayment } from './vdrPayoutSigner'
-import type { ClPostContext } from './clPaymentHttps'
-import { offerClWithdraw, readClWithdrawProof } from './clWithdrawSigner'
+import { ClSignerReplyError, sendClJobPayment, type ClJobPayment, type ClTerminalReply } from './vdrPayoutSigner'
+import { ClScopeStoppedError, type ClPostContext } from './clPaymentHttps'
+import { offerClWithdraw } from './clWithdrawSigner'
 import { isIsolatedRefusal, offerReplyEvent, settlementReplyOf } from './clSignerReplyMap'
-import { withdrawProofEvents, proofToStatus } from './clWithdrawProofStatus'
-import { withdrawStatusForSender } from './clBlockWiring'
 import { readClLaneReadiness, laneMaySend, type ClLaneReadinessRead } from './clLaneReadiness'
 import { SignerStandbyRefused } from './clSignerStandbyRuntime'
 import type { SignerEvent } from './clSignerStandbyDriver'
 import type { WithdrawBatchRow } from './clWithdrawBatch'
 import type { WithdrawIntentRecord } from './clWithdrawIntents'
-import type { BlockSendDeps, OfferAnswer } from './clBlockSend'
+import type { BlockSendDeps, WithdrawOfferReply } from './clBlockSend'
 import { CL_WITHDRAW_ISOLATED_ERROR } from './clBlockSend'
+
+/** True once the TLS handshake of a failed request completed (clTls.written, addendum 2208 ruling 1). */
+function transportWritten(error: unknown): boolean {
+	return (error as { clTls?: { written?: boolean } } | null)?.clTls?.written === true
+}
+
+/** The signer's POLICY_DENIED code (-32003). */
+const SIGNER_POLICY_DENIED_CODE = -32003
+
+/**
+ * A STOP refusal of the signer, or the stopped-scope GET (addendum 2208 ruling 3): the send is deferred and not counted on either lane.
+ * Only the structured reason `stop` counts here; an unstructured POLICY_DENIED is a refusal as before.
+ */
+function isStopRefusal(error: unknown): boolean {
+	if (error instanceof ClScopeStoppedError) return true
+	return error instanceof ClSignerReplyError && error.code === SIGNER_POLICY_DENIED_CODE && error.reason === 'stop'
+}
+
+/** The five-field terminal answer as the sender's offer reply (addendum 2208 D.2): one mapping for both lanes. */
+function terminalReply(terminal: ClTerminalReply): WithdrawOfferReply {
+	if (terminal.status === 'SETTLED') return { kind: 'settled' }
+	if (terminal.status === 'FAILED') return { kind: 'failed', reason: terminal.reason }
+	return { kind: 'pending', reason: terminal.reason }
+}
 
 /** The message of a thrown value, as the worker hands it over (a worker error is its text). */
 function errorMessageOf(e: unknown): string {
@@ -611,16 +633,17 @@ export function leaveRefused(): never {
 }
 
 /** The send ports of one line, with the same order of checks as the reporter's sender before the catch-up thread was added. */
-export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sleep'], log: BlockSendDeps['log']): BlockSendDeps {
+export function createLineSendDeps(host: LineSendHost, log: BlockSendDeps['log']): BlockSendDeps {
 	return {
 		paused: () => host.paused(),
-		sendSettlement: async (payment, signal) => {
+		sendSettlement: async (payment, signal): Promise<WithdrawOfferReply> => {
 			const config = readVdrSignerConfig()
 			if (!config) throw new Error('CL_LINES_SIGNER_NOT_CONFIGURED')
 			const target: LineTarget = { lane: 'settlement', key: payment.idempotencyKey }
 			await host.permitSettlement(payment)
+			let terminal: ClTerminalReply
 			try {
-				await sendClJobPayment(config, payment, host.standby, (ctx) => {
+				terminal = await sendClJobPayment(config, payment, host.standby, (ctx) => {
 					if (!host.leave(target, ctx)) leaveRefused()
 				}, signal, async () => {
 					// The first offer was refused with -32002 before acceptance: the next attempt is authorized again.
@@ -630,15 +653,16 @@ export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sle
 				// A standby refusal is no signer answer: nothing is reported, and the sender takes it as not accepted.
 				if (error instanceof SignerStandbyRefused) throw error
 				await host.fact([offerReplyEvent(target, settlementReplyOf(error))])
+				if (isStopRefusal(error)) return { kind: 'deferred' }
+				// The request may have left this process (the handshake completed): unknown, the same rule as the withdraw lane.
+				if (transportWritten(error)) return { kind: 'unknown', reason: 'transport: ' + errorMessageOf(error) }
 				throw error
 			}
+			// D.2 and D.3: only SETTLED forgets the ledger and counts as accepted. FAILED and PENDING raise no standby failure event.
+			if (terminal.status !== 'SETTLED') return terminalReply(terminal)
 			await host.offerDone({ lane: 'settlement', key: target.key, accepted: true })
 			await host.fact([offerReplyEvent(target, { category: 'accepted', code: null, reason: undefined })])
-		},
-		withdrawStatus: async (key) => {
-			const read = await readClWithdrawProof(readVdrSignerConfig()?.socketPath, key)
-			await host.fact(withdrawProofEvents({ lane: 'withdraw', key }, read))
-			return withdrawStatusForSender(proofToStatus(read))
+			return { kind: 'settled' }
 		},
 		withdrawReady: async () => {
 			const read = await readClLaneReadiness(readVdrSignerConfig()?.socketPath)
@@ -646,19 +670,20 @@ export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sle
 			return laneMaySend(read, host.standby())
 		},
 		withdrawFunded: async (totalWei) => (await host.rpc().getBalance(host.vdr())) >= totalWei,
-		offerWithdraw: async ({ key, rows }, signal): Promise<OfferAnswer> => {
+		offerWithdraw: async ({ key, rows }, signal): Promise<WithdrawOfferReply> => {
 			const config = readVdrSignerConfig()
-			if (!config) return 'not_accepted'
+			if (!config) return { kind: 'refused', reason: 'signer not configured' }
 			let record: WithdrawIntentRecord
 			try {
 				record = await host.permitWithdraw(key, rows)
 			} catch (e) {
 				// An isolated key is refused in the main thread before any POST: no request leaves, nothing is recorded.
-				if (errorMessageOf(e) === CL_WITHDRAW_ISOLATED_ERROR) return 'isolated'
+				if (errorMessageOf(e) === CL_WITHDRAW_ISOLATED_ERROR) return { kind: 'isolated' }
 				throw e
 			}
 			const target: LineTarget = { lane: 'withdraw', key }
 			let isolated = false
+			const observed: { terminal?: ClTerminalReply; stopped?: boolean; written?: string } = {}
 			const outcome = await offerClWithdraw(
 				config.guardedPayment,
 				config.keyArray,
@@ -670,6 +695,11 @@ export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sle
 				},
 				(cls) => {
 					if (isIsolatedRefusal(cls.code, cls.reason)) isolated = true
+					if (cls.terminal) observed.terminal = cls.terminal
+					if (cls.stopped || (cls.code === SIGNER_POLICY_DENIED_CODE && cls.reason === 'stop')) observed.stopped = true
+					if (cls.written) observed.written = cls.message
+					// D.3: FAILED and PENDING raise no standby failure event; SETTLED and error classes keep theirs.
+					if (cls.terminal && cls.terminal.status !== 'SETTLED') return undefined
 					return host.fact([offerReplyEvent(target, cls)])
 				},
 				signal
@@ -677,12 +707,29 @@ export function createLineSendDeps(host: LineSendHost, sleep: BlockSendDeps['sle
 			// The dispositions follow the engine (clWithdrawEngine.ts offerRecord and returnRecord), without its sidecar.
 			if (isolated) {
 				await host.offerDone({ lane: 'withdraw', key, outcome: 'isolated' })
-				return 'isolated'
+				return { kind: 'isolated' }
 			}
 			await host.offerDone({ lane: 'withdraw', key, outcome: outcome.kind })
-			return outcome.kind === 'accepted' ? 'accepted' : 'not_accepted'
+			// The five-field answer decides; only SETTLED forgets the record (offerDone 'accepted'). FAILED and PENDING keep it as unknown.
+			if (observed.terminal) return terminalReply(observed.terminal)
+			// A STOP refusal or a stopped scope: deferred, and not counted by the block loop (addendum 2208 ruling 3).
+			if (observed.stopped) return { kind: 'deferred' }
+			// The request may have left this process (the handshake completed): unknown, the same rule as the settlement lane.
+			if (observed.written !== undefined) return { kind: 'unknown', reason: 'transport: ' + observed.written }
+			switch (outcome.kind) {
+				case 'accepted':
+					return { kind: 'refused', reason: 'accepted without a five-field terminal answer' }
+				case 'waiting':
+					return { kind: 'refused', reason: 'error class: waiting' }
+				case 'refused':
+				case 'returned':
+				case 'rejected':
+				case 'gas':
+					return { kind: 'refused', reason: outcome.message }
+				case 'unknown':
+					return { kind: 'refused', reason: outcome.reason }
+			}
 		},
-		sleep,
 		log,
 	}
 }

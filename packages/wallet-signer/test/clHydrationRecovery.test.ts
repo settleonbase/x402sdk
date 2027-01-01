@@ -41,8 +41,10 @@ test('transient cold-start role read recovers through the 60-second hydration an
 	await waitUntil(() => h.svc.clRpcAdmissionGeneration() !== null, 5_000)
 	assert.equal((h.svc.clReadinessStatus() as { withdrawReady: boolean }).withdrawReady, true)
 	const body = JSON.stringify({ jsonrpc: '2.0', id: 'real-cl-hydration-test', method: 'signer_sendTransaction', params: realSettlementRequest() })
-	const headers = signedHeaders(h, body)
-	const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+	const selector = guarded.getFunction('settleNodeRewardsGuarded')!.selector.toLowerCase()
+	const settlementCount = () => h.rpc.transactions.filter(({ to, data }) => to === REAL_CL_CONTRACT.toLowerCase() && data.slice(0, 10).toLowerCase() === selector).length
+	const post = () => new Promise<{ status: number; body: string }>((resolve, reject) => {
+		const headers = signedHeaders(h, body)
 		const req = httpsRequest({ host: '127.0.0.1', port: h.port, servername: 'localhost', method: 'POST', path: CL_PAYMENT_PATH,
 			ca: h.tls.ca, cert: h.tls.clientCert, key: h.tls.clientKey, rejectUnauthorized: true, agent: false,
 			headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), ...headers } }, (res) => {
@@ -52,12 +54,21 @@ test('transient cold-start role read recovers through the 60-second hydration an
 		})
 		req.once('error', reject); req.end(body)
 	})
-	assert.equal(response.status, 200)
-	assert.match(response.body, /"status":"ACCEPTED"/)
+	// PM-02 ruling a: the reply is held until the settlement has its terminal answer, so it has not returned while the estimate is held.
+	const first = post()
 	await Promise.race([h.rpc.settlementEstimateStarted, wait(12_000).then(() => { throw new Error('recovered cluster did not dispatch a settlement') })])
+	assert.equal(await Promise.race([first.then(() => 'returned'), wait(300).then(() => 'held')]), 'held', 'the reply waits for the settlement terminal answer')
 	h.rpc.releaseSettlementEstimate()
-	const selector = guarded.getFunction('settleNodeRewardsGuarded')!.selector.toLowerCase()
-	await waitUntil(() => h.rpc.transactions.some(({ to, data }) => to === REAL_CL_CONTRACT.toLowerCase() && data.slice(0, 10).toLowerCase() === selector), 20_000)
+	const response = await first
+	assert.equal(response.status, 200)
+	assert.match(response.body, /"status":"SETTLED"/, 'the reply is the terminal SETTLED answer')
+	assert.match(response.body, /"reason":null/)
+	await waitUntil(() => settlementCount() > 0, 20_000)
+	// The same params again: the same key, the same SETTLED answer, and no second settlement transaction.
+	const again = await post()
+	assert.equal(again.status, 200)
+	assert.match(again.body, /"status":"SETTLED"/, 'a resend of the same key is still SETTLED')
+	assert.equal(settlementCount(), 1, 'the settlement transaction count on-chain remains 1')
 	assert.ok(h.rpc.roleReadFailureCount() > 0)
 	assert.equal(h.svc.accounts(REAL_CL_CLIENT, REAL_CL_ARRAY, REAL_CL_CHAIN).length, 2)
 })

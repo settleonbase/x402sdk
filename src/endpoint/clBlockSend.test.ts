@@ -1,397 +1,241 @@
 /**
- * Unit tests for the single-batch sender (clBlockSend.ts). Every dependency is an injected fake with synthetic values.
- * Sleeps return at once and no test waits on a real timer. A fake whose scripted statuses run out aborts the run and
- * reports UNAVAILABLE, so a wait loop cannot run forever; the test then fails on its own assertion.
+ * Single-batch sender (clBlockSend.ts) under addendum 2208: the five-field offer reply decides every verdict, and the sender
+ * never reads the signer's status (no read before an offer, after a timeout, or after a delivery).
  */
 import assert from 'node:assert/strict'
+import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import test from 'node:test'
-import type { ClJobPayment } from './vdrPayoutSigner'
-import type { WithdrawBatchRow } from './clWithdrawBatch'
-import {
-	BLOCK_SEND_DEFAULTS,
-	createBlockSender,
-	type BlockSendDeps,
-	type SendableBatch,
-	type WithdrawSignerStatus,
-} from './clBlockSend.js'
+import { createBlockSender, CL_WITHDRAW_POST_TIMEOUT_MS, guardSendAcrossStop, SIGNER_WITHDRAW_WAIT_MS, type BlockSendDeps, type WithdrawOfferReply } from './clBlockSend.js'
+import type { WithdrawBatchRow } from './clWithdrawBatch.js'
 
-type Step = Error | WithdrawSignerStatus
-type Calls = {
-	paused: number
-	sendSettlement: number
-	withdrawStatus: number
-	withdrawReady: number
-	withdrawFunded: number
-	offerWithdraw: number
-	sleep: number
-}
+const KEY = 'vdr-withdraw:0xabc-synthetic'
+const ROWS = [{ block: 2145390, withdrawalIndex: 1, to: '0x' + '11'.repeat(20), amountWei: 1n }] as unknown as readonly WithdrawBatchRow[]
+const WD = { lane: 'withdraw' as const, key: KEY, rows: ROWS }
+const PAYMENT = { synthetic: true, idempotencyKey: 'synthetic-settlement-key' } as never
+
 type Over = {
-	paused: () => string | null
-	sendSettlement: (payment: ClJobPayment, signal: AbortSignal) => Promise<void>
-	statuses: Step[]
-	ready: boolean
-	readyThrows: boolean
-	funded: boolean
-	offer: 'accepted' | 'not_accepted' | Error
-	onSleep: (n: number, ac: AbortController) => void
+	reply?: WithdrawOfferReply | (() => WithdrawOfferReply)
+	ready?: boolean
+	readyThrows?: boolean
+	funded?: boolean
+	paused?: string | null
+	settlementThrows?: 'before' | 'after' | null
+	offerThrows?: Error
+	settlementReply?: WithdrawOfferReply
 }
 
-const KEY = 'vdr-withdraw:0x' + 'ab'.repeat(32)
-const ROWS: WithdrawBatchRow[] = [
-	{ block: 100, idx: 0, to: '0x' + '11'.repeat(20), amountWei: 1_000_000_000_000_000_000n },
-	{ block: 100, idx: 1, to: '0x' + '12'.repeat(20), amountWei: 2_500_000_000_000_000_000n },
-]
-const WD: SendableBatch = { lane: 'withdraw', key: KEY, rows: ROWS }
-const WITHDRAW_DEPS: (keyof Calls)[] = ['withdrawStatus', 'withdrawReady', 'withdrawFunded', 'offerWithdraw', 'sleep']
-const ALL_DEPS: (keyof Calls)[] = ['sendSettlement', ...WITHDRAW_DEPS]
+const signal = (): AbortSignal => new AbortController().signal
 
-function payment(tag: string): ClJobPayment {
-	return {
-		keyArray: 'synthetic-key-array',
-		chainId: 224422,
-		to: '0x' + '22'.repeat(20),
-		data: '0x' + tag,
-		value: '0',
-		idempotencyKey: 'vdr-settle:' + tag,
-		clSourceRows: [],
-	} as unknown as ClJobPayment
-}
-
-function harness(over: Partial<Over> = {}, pollMs?: number) {
-	const ac = new AbortController()
-	const order: string[] = []
+function harness(over: Over = {}) {
+	const offers: Array<{ key: string; rows: readonly WithdrawBatchRow[] }> = []
+	const settlements: unknown[] = []
 	const logs: string[] = []
-	const offers: { key: string; rows: readonly WithdrawBatchRow[] }[] = []
-	const settlements: ClJobPayment[] = []
-	const totals: bigint[] = []
-	const sleeps: number[] = []
-	const calls: Calls = { paused: 0, sendSettlement: 0, withdrawStatus: 0, withdrawReady: 0, withdrawFunded: 0, offerWithdraw: 0, sleep: 0 }
-	const queue: Step[] = [...(over.statuses ?? [])]
-	let exhausted = false
+	const calls = { paused: 0, ready: 0, funded: 0, offer: 0, settlement: 0 }
 	let inFlight = 0
 	let maxInFlight = 0
-
-	const tracked =
-		<A extends unknown[], R>(fn: (...args: A) => Promise<R>) =>
-		async (...args: A): Promise<R> => {
-			inFlight += 1
-			maxInFlight = Math.max(maxInFlight, inFlight)
-			try {
-				return await fn(...args)
-			} finally {
-				inFlight -= 1
-			}
+	const tracked = async <T,>(fn: () => Promise<T>): Promise<T> => {
+		inFlight += 1
+		maxInFlight = Math.max(maxInFlight, inFlight)
+		try {
+			await new Promise((resolve) => setImmediate(resolve))
+			return await fn()
+		} finally {
+			inFlight -= 1
 		}
-
+	}
 	const deps: BlockSendDeps = {
 		paused: () => {
 			calls.paused += 1
-			order.push('paused')
-			return over.paused ? over.paused() : null
+			return over.paused ?? null
 		},
-		sendSettlement: tracked(async (p: ClJobPayment, s: AbortSignal) => {
-			calls.sendSettlement += 1
-			order.push('settle')
-			settlements.push(p)
-			if (over.sendSettlement) await over.sendSettlement(p, s)
+		sendSettlement: (payment) => tracked(async () => {
+			calls.settlement += 1
+			settlements.push(payment)
+			if (over.settlementThrows === 'before') throw new Error('signer said no. '.repeat(20))
+			if (over.settlementThrows === 'after') throw Object.assign(new Error('socket reset'), { clTls: { method: 'POST', phase: 'response', code: 'ECONNRESET', written: true } })
+			return over.settlementReply ?? { kind: 'settled' }
 		}),
-		withdrawStatus: tracked(async (_key: string, _s: AbortSignal): Promise<WithdrawSignerStatus> => {
-			calls.withdrawStatus += 1
-			const next = queue.shift()
-			if (next === undefined) {
-				exhausted = true
-				ac.abort()
-				return 'UNAVAILABLE'
-			}
-			if (next instanceof Error) {
-				order.push('status:throw')
-				throw next
-			}
-			order.push('status:' + next)
-			return next
-		}),
-		withdrawReady: tracked(async (_s: AbortSignal) => {
-			calls.withdrawReady += 1
-			order.push('ready')
-			if (over.readyThrows) throw new Error('ready down')
+		withdrawReady: () => tracked(async () => {
+			calls.ready += 1
+			if (over.readyThrows) throw new Error('ready read failed')
 			return over.ready ?? true
 		}),
-		withdrawFunded: tracked(async (total: bigint, _s: AbortSignal) => {
-			calls.withdrawFunded += 1
-			order.push('funded')
-			totals.push(total)
+		withdrawFunded: () => tracked(async () => {
+			calls.funded += 1
 			return over.funded ?? true
 		}),
-		offerWithdraw: tracked(async (batch: { key: string; rows: readonly WithdrawBatchRow[] }, _s: AbortSignal) => {
-			calls.offerWithdraw += 1
-			order.push('offer')
+		offerWithdraw: (batch) => tracked(async () => {
+			calls.offer += 1
 			offers.push(batch)
-			const answer = over.offer ?? 'accepted'
-			if (answer instanceof Error) throw answer
-			return answer
+			if (over.offerThrows) throw over.offerThrows
+			const r = over.reply
+			return typeof r === 'function' ? r() : (r ?? { kind: 'settled' })
 		}),
-		sleep: tracked(async (ms: number, _s: AbortSignal) => {
-			calls.sleep += 1
-			order.push('sleep:' + ms)
-			sleeps.push(ms)
-			over.onSleep?.(calls.sleep, ac)
-			await Promise.resolve()
-		}),
-		log: (line: string) => {
-			logs.push(line)
-		},
+		log: (line) => logs.push(line),
 	}
-
-	const sender = createBlockSender(deps, pollMs === undefined ? {} : { withdrawPollMs: pollMs })
-	return {
-		ac,
-		deps,
-		sender,
-		calls,
-		order,
-		logs,
-		offers,
-		settlements,
-		totals,
-		sleeps,
-		exhausted: () => exhausted,
-		maxInFlight: () => maxInFlight,
-	}
+	return { send: createBlockSender(deps), offers, settlements, logs, calls, maxInFlight: () => maxInFlight }
 }
 
-test('paused: paused (not counted); aborted: not_accepted; no dependency other than paused is called', async () => {
-	const paused = harness({ paused: () => 'stop' })
-	assert.equal(await paused.sender({ lane: 'settlement', payment: payment('01') }, paused.ac.signal), 'paused')
-	assert.equal(await paused.sender(WD, paused.ac.signal), 'paused')
-	assert.equal(paused.calls.paused, 2)
-	for (const name of ALL_DEPS) assert.equal(paused.calls[name], 0, 'paused case: ' + name)
-	assert.equal(paused.logs.length, 0)
-
-	const aborted = harness({})
-	aborted.ac.abort()
-	assert.equal(await aborted.sender({ lane: 'settlement', payment: payment('02') }, aborted.ac.signal), 'not_accepted')
-	assert.equal(await aborted.sender(WD, aborted.ac.signal), 'not_accepted')
-	assert.equal(aborted.calls.paused, 0)
-	for (const name of ALL_DEPS) assert.equal(aborted.calls[name], 0, 'aborted case: ' + name)
-	assert.equal(aborted.logs.length, 0)
+test('paused: returns paused, nothing is called, and nothing is counted; aborted: not_accepted, nothing is called', async () => {
+	const h = harness({ paused: 'standby' })
+	assert.equal(await h.send(WD, signal()), 'paused')
+	assert.equal(h.calls.ready + h.calls.offer, 0)
+	assert.equal(h.logs.length, 0)
+	const aborted = harness()
+	const ac = new AbortController()
+	ac.abort()
+	assert.equal(await aborted.send(WD, ac.signal), 'not_accepted')
+	assert.equal(aborted.calls.offer, 0)
 })
 
-test('settlement: accepted on signer acceptance, the same payment object is passed, no withdraw dependency is called', async () => {
-	const h = harness({})
-	const p = payment('03')
-	assert.equal(await h.sender({ lane: 'settlement', payment: p }, h.ac.signal), 'accepted')
+test('settlement accepted on the signer reply: the same payment object is passed, no withdraw dependency is called', async () => {
+	const h = harness()
+	assert.equal(await h.send({ lane: 'settlement', payment: PAYMENT }, signal()), 'accepted')
 	assert.equal(h.settlements.length, 1)
-	assert.equal(h.settlements[0], p)
-	for (const name of WITHDRAW_DEPS) assert.equal(h.calls[name], 0, name)
+	assert.equal(h.settlements[0], PAYMENT)
+	assert.equal(h.calls.ready + h.calls.offer, 0)
+})
+
+test('settlement FAILED: not_accepted, counted, no withdraw dependency; PENDING timeout: unknown; PENDING stop: deferred, not counted (D.2)', async () => {
+	const failed = harness({ settlementReply: { kind: 'failed', reason: 'held' } })
+	assert.equal(await failed.send({ lane: 'settlement', payment: PAYMENT }, signal()), 'not_accepted')
+	assert.ok(failed.logs[0]!.includes('lane=settlement') && failed.logs[0]!.includes('outcome=failed'))
+	assert.equal(failed.calls.ready + failed.calls.offer, 0)
+	const timeout = harness({ settlementReply: { kind: 'pending', reason: 'timeout' } })
+	assert.equal(await timeout.send({ lane: 'settlement', payment: PAYMENT }, signal()), 'unknown')
+	const stop = harness({ settlementReply: { kind: 'pending', reason: 'stop' } })
+	assert.equal(await stop.send({ lane: 'settlement', payment: PAYMENT }, signal()), 'deferred')
+	assert.equal(stop.logs.length, 0)
+})
+
+test('settlement throw before any byte left: not_accepted; after bytes left: unknown; the message is cut to 120 characters', async () => {
+	const before = harness({ settlementThrows: 'before' })
+	assert.equal(await before.send({ lane: 'settlement', payment: PAYMENT }, signal()), 'not_accepted')
+	assert.equal(before.logs.length, 1)
+	// The 120-character cut applies to the message text after 'msg=', not to the log prefix.
+	assert.equal(before.logs[0]!.split('msg=')[1], 'signer said no. '.repeat(20).slice(0, 120))
+	const after = harness({ settlementThrows: 'after' })
+	assert.equal(await after.send({ lane: 'settlement', payment: PAYMENT }, signal()), 'unknown')
+	assert.ok(after.logs[0]!.includes('outcome=unknown'))
+})
+
+test('withdraw SETTLED: accepted at once, one offer, no log line', async () => {
+	const h = harness({ reply: { kind: 'settled' } })
+	assert.equal(await h.send(WD, signal()), 'accepted')
+	assert.equal(h.offers.length, 1)
+	assert.equal(h.offers[0]!.key, KEY)
 	assert.equal(h.logs.length, 0)
 })
 
-test('settlement throw: not_accepted, one log line with the message cut to 120 characters, no withdraw dependency', async () => {
-	const long = harness({
-		sendSettlement: async () => {
-			throw new Error('x'.repeat(200))
-		},
-	})
-	assert.equal(await long.sender({ lane: 'settlement', payment: payment('04') }, long.ac.signal), 'not_accepted')
-	assert.deepEqual(long.logs, ['[cl-send] lane=settlement outcome=error msg=' + 'x'.repeat(120)])
-	for (const name of WITHDRAW_DEPS) assert.equal(long.calls[name], 0, name)
-
-	const short = harness({
-		sendSettlement: async () => {
-			throw new Error('boom')
-		},
-	})
-	assert.equal(await short.sender({ lane: 'settlement', payment: payment('05') }, short.ac.signal), 'not_accepted')
-	assert.deepEqual(short.logs, ['[cl-send] lane=settlement outcome=error msg=boom'])
-})
-
-test('withdraw status SENT or MINED: accepted at once, no offer, no ready or funded read, no wait', async () => {
-	for (const status of ['SENT', 'MINED'] as const) {
-		const h = harness({ statuses: [status] })
-		assert.equal(await h.sender(WD, h.ac.signal), 'accepted', status)
-		assert.equal(h.calls.offerWithdraw, 0, status)
-		assert.equal(h.calls.withdrawReady, 0, status)
-		assert.equal(h.calls.withdrawFunded, 0, status)
-		assert.equal(h.calls.sleep, 0, status)
-		assert.equal(h.logs.length, 0, status)
+test('withdraw FAILED with reason held, skipped, reverted, cancelled or refused: not_accepted, counted, one log line each, the key is digested', async () => {
+	for (const reason of ['held', 'skipped', 'reverted', 'cancelled', 'refused']) {
+		const h = harness({ reply: { kind: 'failed', reason } })
+		assert.equal(await h.send(WD, signal()), 'not_accepted', reason)
+		assert.equal(h.logs.length, 1, reason)
+		assert.ok(h.logs[0]!.includes(`outcome=failed`), reason)
+		assert.ok(!h.logs[0]!.includes(KEY), reason)
+		assert.equal(h.calls.offer, 1, reason)
 	}
 })
 
-test('withdraw UNKNOWN: ready, funded and offer once each, then waits QUEUED, SIGNING, SENT; sleeps use withdrawPollMs', async () => {
-	const h = harness({ statuses: ['UNKNOWN', 'QUEUED', 'SIGNING', 'SENT'] }, 1234)
-	assert.equal(await h.sender(WD, h.ac.signal), 'accepted')
-	assert.deepEqual(h.order, [
-		'paused',
-		'status:UNKNOWN',
-		'ready',
-		'funded',
-		'offer',
-		'paused',
-		'sleep:1234',
-		'status:QUEUED',
-		'paused',
-		'sleep:1234',
-		'status:SIGNING',
-		'paused',
-		'sleep:1234',
-		'status:SENT',
-	])
-	assert.equal(h.calls.withdrawStatus, 4)
-	assert.equal(h.calls.withdrawReady, 1)
-	assert.equal(h.calls.withdrawFunded, 1)
-	assert.equal(h.calls.offerWithdraw, 1)
-	assert.deepEqual(h.sleeps, [1234, 1234, 1234])
-	assert.equal(h.exhausted(), false)
+test('offerWithdraw throws before any byte left: not_accepted, one offer, and the log carries the message', async () => {
+	const h = harness({ offerThrows: new Error('offer down') })
+	assert.equal(await h.send(WD, signal()), 'not_accepted')
+	assert.equal(h.calls.offer, 1)
+	assert.deepEqual(h.logs, [`[cl-send] lane=withdraw outcome=error key=${h.logs[0]!.split('key=')[1]!.split(' ')[0]} msg=offer down`])
 })
 
-test('offer answered UNKNOWN: not_accepted; the next call offers again with the same key and the same rows object', async () => {
-	const h = harness({ statuses: ['UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'SENT'] })
-	assert.equal(await h.sender(WD, h.ac.signal), 'not_accepted')
-	assert.equal(h.offers.length, 1)
-	assert.equal(await h.sender(WD, h.ac.signal), 'accepted')
+test('withdraw refused, including the old-format ACCEPTED: not_accepted, counted, one offer', async () => {
+	const h = harness({ reply: { kind: 'refused', reason: 'old-format ACCEPTED is not a success' } })
+	assert.equal(await h.send(WD, signal()), 'not_accepted')
+	assert.equal(h.logs.length, 1)
+	assert.ok(h.logs[0]!.includes('outcome=refused'))
+	assert.equal(h.calls.offer, 1)
+})
+
+test('withdraw PENDING with reason timeout or busy: unknown, counted, one offer, and no second call in the same attempt', async () => {
+	for (const reason of ['timeout', 'busy'] as const) {
+		const h = harness({ reply: { kind: 'pending', reason } })
+		assert.equal(await h.send(WD, signal()), 'unknown', reason)
+		assert.equal(h.calls.offer, 1, reason)
+		assert.equal(h.calls.ready, 1, 'readiness is read once, before the offer')
+		assert.equal(h.calls.funded, 1, 'funding is read once, before the offer')
+		assert.ok(h.logs[0]!.includes(`reason=${reason}`), reason)
+	}
+})
+
+test('withdraw PENDING with reason stop, locked, shutdown or listener: deferred, not counted, one offer, no log line', async () => {
+	for (const reason of ['stop', 'locked', 'shutdown', 'listener'] as const) {
+		const h = harness({ reply: { kind: 'pending', reason } })
+		assert.equal(await h.send(WD, signal()), 'deferred', reason)
+		assert.equal(h.calls.offer, 1, reason)
+		assert.equal(h.logs.length, 0, reason)
+	}
+})
+
+test('withdraw deferred reply: deferred, not counted', async () => {
+	const h = harness({ reply: { kind: 'deferred' } })
+	assert.equal(await h.send(WD, signal()), 'deferred')
+	assert.equal(h.logs.length, 0)
+})
+
+test('readiness not met: deferred, nothing is offered, and funding is not read', async () => {
+	const h = harness({ ready: false })
+	assert.equal(await h.send(WD, signal()), 'deferred')
+	assert.equal(h.calls.offer, 0)
+	assert.equal(h.calls.funded, 0)
+})
+
+test('balance not covered: deferred, nothing is offered, one shortfall line', async () => {
+	const h = harness({ funded: false })
+	assert.equal(await h.send(WD, signal()), 'deferred')
+	assert.equal(h.calls.offer, 0)
+	assert.equal(h.logs.length, 1)
+	assert.ok(h.logs[0]!.includes('outcome=shortfall'))
+})
+
+test('readiness read throws before any byte left: not_accepted, nothing is offered', async () => {
+	const h = harness({ readyThrows: true })
+	assert.equal(await h.send(WD, signal()), 'not_accepted')
+	assert.equal(h.calls.offer, 0)
+	assert.ok(h.logs[0]!.includes('outcome=error'))
+})
+
+test('isolated: not_accepted; the same key is never offered again in this process, and the alert is written once', async () => {
+	const h = harness({ reply: { kind: 'isolated' } })
+	assert.equal(await h.send(WD, signal()), 'not_accepted')
+	assert.equal(await h.send(WD, signal()), 'not_accepted')
+	assert.equal(await h.send(WD, signal()), 'not_accepted')
+	assert.equal(h.calls.offer, 1, 'the isolated key was offered again')
+	assert.equal(h.logs.filter((l) => l.includes('outcome=isolated')).length, 1, 'one alert line for the key')
+	for (const line of h.logs) assert.ok(!line.includes(KEY), 'the log carries only a key digest')
+})
+
+test('after a refusal the next call offers again with the same key and the same rows object', async () => {
+	let n = 0
+	const h = harness({ reply: () => (n++ === 0 ? { kind: 'refused', reason: 'synthetic' } : { kind: 'settled' }) })
+	assert.equal(await h.send(WD, signal()), 'not_accepted')
+	assert.equal(await h.send(WD, signal()), 'accepted')
 	assert.equal(h.offers.length, 2)
-	assert.equal(h.offers[0]!.key, KEY)
-	assert.equal(h.offers[1]!.key, h.offers[0]!.key)
-	assert.equal(h.offers[0]!.rows, ROWS)
-	assert.equal(h.offers[1]!.rows, h.offers[0]!.rows)
-	assert.equal(h.calls.withdrawStatus, 4)
-	assert.equal(h.exhausted(), false)
-})
-
-test('withdraw accepted, never SENT or MINED, default budget: exactly 15 polls after the first read, then unknown; no second offer in the attempt', async () => {
-	assert.equal(BLOCK_SEND_DEFAULTS.withdrawMaxPolls, 15)
-	const h = harness({ statuses: ['UNKNOWN', ...Array.from({ length: 15 }, () => 'QUEUED' as const)] })
-	assert.equal(await h.sender(WD, h.ac.signal), 'unknown')
-	assert.equal(h.calls.withdrawStatus, 16, 'one read before the offer, then exactly 15 polls')
-	assert.equal(h.calls.sleep, 15, 'one sleep before each poll')
-	assert.equal(h.calls.offerWithdraw, 1, 'offered once in this attempt')
-	assert.equal(h.calls.withdrawReady, 1)
-	assert.equal(h.calls.withdrawFunded, 1)
-	assert.deepEqual(h.sleeps, Array.from({ length: 15 }, () => BLOCK_SEND_DEFAULTS.withdrawPollMs))
-	assert.equal(h.exhausted(), false, 'the scripted statuses were all consumed')
-})
-
-test('not ready or short of funds: deferred (not counted), nothing sent; refused offer or a failing dependency: not_accepted, nothing sent past the failing step', async () => {
-	const notReady = harness({ statuses: ['UNKNOWN'], ready: false })
-	assert.equal(await notReady.sender(WD, notReady.ac.signal), 'deferred')
-	assert.equal(notReady.calls.withdrawFunded, 0)
-	assert.equal(notReady.calls.offerWithdraw, 0)
-	assert.equal(notReady.calls.sleep, 0)
-	assert.equal(notReady.logs.length, 0)
-
-	const short = harness({ statuses: ['UNKNOWN'], funded: false })
-	assert.equal(await short.sender(WD, short.ac.signal), 'deferred')
-	assert.deepEqual(short.totals, [3_500_000_000_000_000_000n])
-	assert.equal(short.calls.offerWithdraw, 0)
-	assert.equal(short.calls.sleep, 0)
-	assert.deepEqual(short.logs, ['[cl-send] lane=withdraw outcome=shortfall key=f50aff07c489'])
-
-	const readyThrows = harness({ statuses: ['UNKNOWN'], readyThrows: true })
-	assert.equal(await readyThrows.sender(WD, readyThrows.ac.signal), 'not_accepted')
-	assert.equal(readyThrows.calls.withdrawFunded, 0)
-	assert.equal(readyThrows.calls.offerWithdraw, 0)
-	assert.deepEqual(readyThrows.logs, ['[cl-send] lane=withdraw outcome=error msg=ready down'])
-
-	const refused = harness({ statuses: ['UNKNOWN'], offer: 'not_accepted' })
-	assert.equal(await refused.sender(WD, refused.ac.signal), 'not_accepted')
-	assert.equal(refused.calls.offerWithdraw, 1)
-	assert.equal(refused.calls.sleep, 0)
-	assert.equal(refused.calls.withdrawStatus, 1)
-	assert.equal(refused.logs.length, 0)
-
-	const offerThrows = harness({ statuses: ['UNKNOWN'], offer: new Error('offer down') })
-	assert.equal(await offerThrows.sender(WD, offerThrows.ac.signal), 'not_accepted')
-	assert.equal(offerThrows.calls.sleep, 0)
-	assert.equal(offerThrows.calls.withdrawStatus, 1)
-	assert.deepEqual(offerThrows.logs, ['[cl-send] lane=withdraw outcome=error msg=offer down'])
-})
-
-test('QUEUED, SIGNING or STUCK on the first read: no send, waits, accepted on SENT', async () => {
-	for (const first of ['QUEUED', 'SIGNING', 'STUCK'] as const) {
-		const h = harness({ statuses: [first, 'SENT'] }, 500)
-		assert.equal(await h.sender(WD, h.ac.signal), 'accepted', first)
-		assert.equal(h.calls.offerWithdraw, 0, first)
-		assert.equal(h.calls.withdrawReady, 0, first)
-		assert.equal(h.calls.withdrawFunded, 0, first)
-		assert.deepEqual(h.sleeps, [500], first)
-		assert.equal(h.calls.withdrawStatus, 2, first)
-	}
-})
-
-test('REVERTED on the first read or while waiting: not_accepted, no send, one log line', async () => {
-	const first = harness({ statuses: ['REVERTED'] })
-	assert.equal(await first.sender(WD, first.ac.signal), 'not_accepted')
-	assert.deepEqual(first.logs, ['[cl-send] lane=withdraw outcome=reverted key=f50aff07c489'])
-	assert.equal(first.calls.offerWithdraw, 0)
-	assert.equal(first.calls.withdrawReady, 0)
-	assert.equal(first.calls.sleep, 0)
-
-	const waiting = harness({ statuses: ['QUEUED', 'REVERTED'] })
-	assert.equal(await waiting.sender(WD, waiting.ac.signal), 'not_accepted')
-	assert.deepEqual(waiting.logs, ['[cl-send] lane=withdraw outcome=reverted key=f50aff07c489'])
-	assert.equal(waiting.calls.offerWithdraw, 0)
-	assert.equal(waiting.calls.sleep, 1)
-	assert.equal(waiting.calls.withdrawStatus, 2)
-})
-
-test('pause set during the wait: paused; abort during a sleep: not_accepted', async () => {
-	let pauseCalls = 0
-	const paused = harness({
-		statuses: ['QUEUED', 'QUEUED'],
-		paused: () => {
-			pauseCalls += 1
-			return pauseCalls >= 3 ? 'stop' : null
-		},
-	})
-	assert.equal(await paused.sender(WD, paused.ac.signal), 'paused')
-	assert.equal(paused.calls.offerWithdraw, 0)
-	assert.equal(paused.calls.sleep, 1)
-	assert.equal(paused.calls.withdrawStatus, 2)
-
-	const aborted = harness({ statuses: ['QUEUED', 'SENT'], onSleep: (_n, ac) => ac.abort() })
-	assert.equal(await aborted.sender(WD, aborted.ac.signal), 'not_accepted')
-	assert.equal(aborted.calls.offerWithdraw, 0)
-	assert.equal(aborted.calls.sleep, 1)
-	assert.equal(aborted.calls.withdrawStatus, 1)
-})
-
-test('UNAVAILABLE while waiting, or a throwing status read (mapped to UNAVAILABLE): deferred, not counted, nothing offered; UNAVAILABLE on the first read: deferred', async () => {
-	const waiting = harness({ statuses: ['QUEUED', 'UNAVAILABLE', new Error('status rpc down'), 'SENT'] }, 700)
-	assert.equal(await waiting.sender(WD, waiting.ac.signal), 'deferred')
-	assert.equal(waiting.calls.withdrawStatus, 2)
-	assert.deepEqual(waiting.sleeps, [700])
-	assert.equal(waiting.calls.offerWithdraw, 0)
-
-	const first = harness({ statuses: ['UNAVAILABLE'] })
-	assert.equal(await first.sender(WD, first.ac.signal), 'deferred')
-	assert.equal(first.calls.withdrawReady, 0)
-	assert.equal(first.calls.offerWithdraw, 0)
-	assert.equal(first.calls.sleep, 0)
+	assert.equal(h.offers[0]!.key, h.offers[1]!.key)
+	assert.equal(h.offers[0]!.rows, h.offers[1]!.rows)
 })
 
 test('at most one dependency call is in flight at any time', async () => {
-	const withdraw = harness({ statuses: ['UNKNOWN', 'QUEUED', 'SENT'] }, 10)
-	assert.equal(await withdraw.sender(WD, withdraw.ac.signal), 'accepted')
+	const withdraw = harness({ reply: { kind: 'pending', reason: 'timeout' } })
+	assert.equal(await withdraw.send(WD, signal()), 'unknown')
 	assert.equal(withdraw.maxInFlight(), 1)
 
 	const settlement = harness({})
-	assert.equal(await settlement.sender({ lane: 'settlement', payment: payment('06') }, settlement.ac.signal), 'accepted')
+	assert.equal(await settlement.send({ lane: 'settlement', payment: PAYMENT }, signal()), 'accepted')
 	assert.equal(settlement.maxInFlight(), 1)
 })
 
-test('withdrawPollMs outside a positive safe integer throws CL_BLOCK_SEND_OPTION when the sender is built', () => {
-	const h = harness({})
-	for (const bad of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
-		assert.throws(
-			() => createBlockSender(h.deps, { withdrawPollMs: bad }),
-			(e: unknown) => e instanceof Error && e.message === 'CL_BLOCK_SEND_OPTION',
-			String(bad)
-		)
-	}
-	assert.doesNotThrow(() => createBlockSender(h.deps, { withdrawPollMs: 1 }))
-	assert.equal(BLOCK_SEND_DEFAULTS.withdrawPollMs, 2_000)
+test('time limits: the signer waits 90 s and the CL POST waits 120 s, so the signer answers first', () => {
+	assert.equal(SIGNER_WITHDRAW_WAIT_MS, 90_000)
+	assert.equal(CL_WITHDRAW_POST_TIMEOUT_MS, 120_000)
+	assert.ok(CL_WITHDRAW_POST_TIMEOUT_MS > SIGNER_WITHDRAW_WAIT_MS)
 })
 
 test('source: no synchronous file call, no timer, no environment read, and no import of the reporter', () => {
@@ -399,4 +243,35 @@ test('source: no synchronous file call, no timer, no environment read, and no im
 	for (const banned of ['Sync(', 'setTimeout', 'setInterval', 'process.env', 'readFile', 'writeFile', 'validatorClRewardPayoutReporter']) {
 		assert.equal(src.includes(banned), false, banned)
 	}
+})
+
+test('source: no status read and no polling state in the sender (addendum 2208 D.1)', () => {
+	const src = readFileSync(path.join(__dirname, 'clBlockSend.ts'), 'utf8')
+	for (const banned of ['withdrawStatus', 'statusOf', 'afterTimeout', 'withdrawPollMs']) {
+		assert.equal(src.includes(banned), false, banned)
+	}
+})
+
+test('guardSendAcrossStop (addendum 2208 item 2): a moved mark defers a not_accepted, unknown or thrown send; accepted, paused and deferred stand; an unmoved mark keeps the verdict; an aborted send keeps its verdict', async () => {
+	const signal = new AbortController().signal
+	const cases: Array<[verdict: 'accepted' | 'not_accepted' | 'paused' | 'unknown' | 'deferred', moved: boolean, want: string]> = [
+		['not_accepted', true, 'deferred'], ['unknown', true, 'deferred'],
+		['accepted', true, 'accepted'], ['paused', true, 'paused'], ['deferred', true, 'deferred'],
+		['not_accepted', false, 'not_accepted'], ['unknown', false, 'unknown'],
+	]
+	for (const [verdict, moved, want] of cases) {
+		let marks = 'a'
+		const send = guardSendAcrossStop(async () => { if (moved) marks = 'b'; return verdict }, () => marks)
+		assert.equal(await send(undefined as never, signal), want, `${verdict} moved=${moved}`)
+	}
+	let thrown = 'a'
+	const thrower = guardSendAcrossStop(async () => { thrown = 'b'; throw new Error('socket closed') }, () => thrown)
+	assert.equal(await thrower(undefined as never, signal), 'deferred')
+	let unmovedThrow = 'a'
+	const plainThrow = guardSendAcrossStop(async () => { throw new Error('boom') }, () => unmovedThrow)
+	await assert.rejects(plainThrow(undefined as never, signal), /boom/)
+	const ctl = new AbortController()
+	let aborted = 'a'
+	const aborting = guardSendAcrossStop(async () => { aborted = 'b'; ctl.abort(); return 'not_accepted' }, () => aborted)
+	assert.equal(await aborting(undefined as never, ctl.signal), 'not_accepted')
 })

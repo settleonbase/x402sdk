@@ -168,13 +168,9 @@ test('the reporter imports no status method from the signer client', () => {
 	assert.doesNotMatch(REPORTER, /\bstatusClWithdraw\b/)
 })
 
-test('the withdraw status of the sender reads the proof, reports its events and maps the status', () => {
-	// Moved: the send ports live in clBlockPorts.ts.
-	const body = bodyIn(PORTS, '		withdrawStatus: async (key) =>')
-	assert.match(body, /readClWithdrawProof\(/)
-	assert.match(body, /withdrawProofEvents\(/)
-	assert.match(body, /proofToStatus\(/)
-	assert.match(body, /withdrawStatusForSender\(/)
+test('the send ports have no withdraw status read: the sender counts a timeout and never reads the signer status (addendum 2208 D.1)', () => {
+	assert.doesNotMatch(PORTS, /withdrawStatus\s*:/)
+	assert.doesNotMatch(PORTS, /readClWithdrawProof\(/)
 })
 
 test('the failure probe of a settlement or a withdraw ticket reads its original from the offer book in the new mode', () => {

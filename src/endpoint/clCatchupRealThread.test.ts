@@ -182,7 +182,7 @@ async function startTlsFake(ctl: Ctl): Promise<{ url: string; close: () => Promi
 			res.end(JSON.stringify({
 				jsonrpc: '2.0',
 				id: request.id,
-				result: { admissionVersion: 'cl-withdraw-v1', paymentKey: key, requestFingerprint: fingerprint, status: 'ACCEPTED' },
+				result: { admissionVersion: 'cl-withdraw-v1', paymentKey: key, requestFingerprint: fingerprint, status: 'SETTLED', reason: null },
 			}))
 			return
 		}
@@ -192,7 +192,7 @@ async function startTlsFake(ctl: Ctl): Promise<{ url: string; close: () => Promi
 		res.end(JSON.stringify({
 			jsonrpc: '2.0',
 			id: request.id,
-			result: { admissionVersion: CL_JOB_VERSION, paymentKey: key, requestFingerprint: identity.requestFingerprint, status: 'ACCEPTED' },
+			result: { admissionVersion: CL_JOB_VERSION, paymentKey: key, requestFingerprint: identity.requestFingerprint, status: 'SETTLED', reason: null },
 		}))
 	})
 	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
@@ -619,7 +619,7 @@ test('a thread stuck in its leave wait ends within 1.5 s on STOP, and no thread 
 
 // ---------- the thread forcibly ended with a send pending; trading goes on; a SENT item is completed without a POST ----------
 
-test('a thread that ends unexpectedly logs an ALERT and rejects its send; the same line rebuilds the thread and sends the same key once; a SENT withdraw needs no POST', async () => {
+test('a thread that ends unexpectedly logs an ALERT and rejects its send; the same line rebuilds the thread and sends the same key once; a SENT withdraw is POSTed once with its own key and answered by the signer', async () => {
 	const rig = await startRig({ CATCHUP_TEST_EXIT_AFTER_MS: '300' })
 	const state = newState()
 	const made = lineFor(state)
@@ -639,10 +639,12 @@ test('a thread that ends unexpectedly logs an ALERT and rejects its send; the sa
 		assert.equal(await within(made.line.send(settlementBatch('settle-exit'), signal), 6000, 'send on the same line'), 'accepted')
 		assert.equal(made.line.alive(), true, 'the thread was rebuilt by the same line')
 		assert.equal(rig.tls.posts, 1, 'the rebuilt thread POSTs the key once')
-		// a withdraw the signer already sent is completed from its proof, with no POST
+		// a withdraw the signer already sent is POSTed once with the same key; the signer answers from its record (addendum 2208)
 		proofByKey.set('withdraw-sent', 'SENT')
 		assert.equal(await within(made.line.send(withdrawBatch('withdraw-sent'), signal), 6000, 'SENT withdraw'), 'accepted')
-		assert.equal(rig.tls.posts, 1, 'the SENT withdraw needs no POST')
+		assert.equal(rig.tls.posts, 2, 'the SENT withdraw is POSTed exactly once')
+		const resent = JSON.parse(rig.tls.postBodies.at(-1)!) as { params: { idempotencyKey?: string; paymentKey?: string } }
+		assert.equal(resent.params.idempotencyKey ?? resent.params.paymentKey, 'withdraw-sent', 'the POST carries the original key')
 	} finally {
 		await made.line.stop()
 		await closeRig(rig)
@@ -879,7 +881,7 @@ test('the follow lane on the main thread sends no POST when STOP lands during it
 	try {
 		const state = newState()
 		const { host } = mainHost(state)
-		const sender = createBlockSender(createLineSendDeps(host, async () => undefined, () => undefined))
+		const sender = createBlockSender(createLineSendDeps(host, () => undefined))
 		rig.tls.getHold = true
 		const ac = new AbortController()
 		const pending = sender(settlementBatch('settle-follow') as never, ac.signal)
@@ -1046,7 +1048,7 @@ test('the reporter wires the catch-up port to the catch-up thread send, not to t
 	const body = source.slice(start, end)
 	const ports = body.slice(body.indexOf('catchupPorts: {'))
 	const block = ports.slice(0, ports.indexOf('},') + 2)
-	assert.ok(block.includes('send: (batch, signal) => catchup.send(batch, signal)'), 'the catch-up send is the thread send')
+	assert.ok(block.includes('send: guardSendAcrossStop<Parameters<typeof catchup.send>[0]>((batch, signal) => catchup.send(batch, signal), sendGuardMarks)'), 'the catch-up send is the thread send under the STOP guard')
 	assert.ok(!block.includes('toBatchSend'), 'the catch-up ports do not use the main-thread sender')
 })
 

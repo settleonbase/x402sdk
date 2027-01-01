@@ -5,7 +5,9 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createBlockSender, type BlockSendDeps, type OfferAnswer, type WithdrawSignerStatus } from './clBlockSend.js'
+import { createBlockSender, type BlockSendDeps, type WithdrawOfferReply } from './clBlockSend.js'
+
+type OfferAnswer = 'accepted' | 'not_accepted' | 'isolated'
 import type { WithdrawBatchRow } from './clWithdrawBatch.js'
 import { classifyClWithdrawReply, classifyWithdrawStatusAnswer } from './clWithdrawSigner.js'
 import { isIsolatedRefusal, offerReplyEvent } from './clSignerReplyMap.js'
@@ -16,36 +18,27 @@ const ROWS = [{ block: 2145390, withdrawalIndex: 1, to: '0x' + '11'.repeat(20), 
 
 function harness(answer: () => OfferAnswer) {
 	const offers: string[] = []
-	const statuses: string[] = []
 	const logs: string[] = []
-	let sleeps = 0
 	const deps: BlockSendDeps = {
 		paused: () => null,
-		sendSettlement: async () => {},
-		withdrawStatus: async (key) => {
-			statuses.push(key)
-			return 'UNKNOWN' as WithdrawSignerStatus
-		},
+		sendSettlement: async () => ({ kind: 'settled' }),
 		withdrawReady: async () => true,
 		withdrawFunded: async () => true,
 		offerWithdraw: async (batch) => {
 			offers.push(batch.key)
-			return answer() as OfferAnswer
-		},
-		sleep: async () => {
-			sleeps += 1
+			const a = answer() as OfferAnswer
+			const reply: WithdrawOfferReply = a === 'accepted' ? { kind: 'settled' } : a === 'isolated' ? { kind: 'isolated' } : { kind: 'refused', reason: 'synthetic' }
+			return reply
 		},
 		log: (l) => logs.push(l),
 	}
-	return { send: createBlockSender(deps), offers, statuses, logs, sleeps: () => sleeps }
+	return { send: createBlockSender(deps), offers, logs }
 }
 
-test('C1 an isolated refusal on the withdraw lane: one POST, no standby, outcome not accepted, one status read before the POST and none after', async () => {
+test('C1 an isolated refusal on the withdraw lane: one POST, no standby, outcome not accepted, no status read', async () => {
 	const h = harness(() => 'isolated')
 	const out = await h.send({ lane: 'withdraw', key: KEY, rows: ROWS }, new AbortController().signal)
 	assert.equal(h.offers.length, 1, 'one POST')
-	assert.equal(h.sleeps(), 0, 'no standby sleep')
-	assert.equal(h.statuses.length, 1, 'exactly one status read before the POST (the duplicate guard)')
 	assert.equal(out, 'not_accepted', 'the block is not advanced; not counted as a failure either')
 })
 
@@ -56,7 +49,6 @@ test('C1 the same key in the same process is not POSTED again, and the alert is 
 	await h.send({ lane: 'withdraw', key: KEY, rows: ROWS }, signal)
 	await h.send({ lane: 'withdraw', key: KEY, rows: ROWS }, signal)
 	assert.equal(h.offers.length, 1, 'never a second POST for the same key')
-	assert.equal(h.statuses.length, 3, 'the status read before each attempt is kept')
 	assert.equal(h.logs.filter((l) => l.includes('outcome=isolated')).length, 1, 'one alert line for the key')
 	for (const line of h.logs) assert.ok(!line.includes(KEY), 'the log carries only a key digest, never the full key')
 })

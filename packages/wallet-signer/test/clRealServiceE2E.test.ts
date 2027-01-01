@@ -114,10 +114,8 @@ test('real SignerService cold-starts at two, replenishes to ten, recovers paired
 	assert.equal(accounts().length, 10, 'the rejected old attempt does not trigger further wallet derivation')
 
 	const dispatchBody = paymentBody()
+	// PM-02 ruling a: the request is held for its terminal answer; it is not answered ACCEPTED.
 	const dispatch = sendTls(h, dispatchBody)
-	const accepted = await dispatch.response
-	assert.equal(accepted.status, 200)
-	assert.match(accepted.body, /"status":"ACCEPTED"/, 'the real TLS request commits to the admission ledger')
 	await Promise.race([h.rpc.settlementEstimateStarted, wait(10_000).then(() => { throw new Error('real dispatch did not reach the held mock RPC estimate') })])
 	const settlementSelector = guarded.getFunction('settleNodeRewardsGuarded')!.selector.toLowerCase()
 	const txCountBeforeClose = h.rpc.transactions.filter(({ to, data }) => to === REAL_CL_CONTRACT.toLowerCase() && data.slice(0, 10).toLowerCase() === settlementSelector).length
@@ -126,6 +124,11 @@ test('real SignerService cold-starts at two, replenishes to ten, recovers paired
 	await wait(150)
 	assert.equal(h.rpc.transactions.filter(({ to, data }) => to === REAL_CL_CONTRACT.toLowerCase() && data.slice(0, 10).toLowerCase() === settlementSelector).length,
 		txCountBeforeClose, 'queued settlement work is not broadcast while paired ingress is down')
+	// The held request is answered at once with PENDING/listener when the listener closes: the original request receives 200.
+	const accepted = await dispatch.response
+	assert.equal(accepted.status, 200)
+	assert.match(accepted.body, /"status":"PENDING"/, 'the held request is answered PENDING when the listener closes')
+	assert.match(accepted.body, /"reason":"listener"/)
 	await recoverPair(h, initialEpoch)
 	const replenishStatus = () => (h.svc as unknown as { clReplenisher?: { status(): { readyLocked: boolean } } }).clReplenisher?.status()
 	await waitUntil(() => {
@@ -138,6 +141,8 @@ test('real SignerService cold-starts at two, replenishes to ten, recovers paired
 	assert.equal(replenishStatus()?.readyLocked, true, 'the completed replenisher records the recovered ready state')
 	h.rpc.releaseSettlementEstimate()
 	await waitUntil(() => h.rpc.transactions.some(({ to, data }) => to === REAL_CL_CONTRACT.toLowerCase() && data.slice(0, 10).toLowerCase() === settlementSelector))
+	assert.equal(h.rpc.transactions.filter(({ to, data }) => to === REAL_CL_CONTRACT.toLowerCase() && data.slice(0, 10).toLowerCase() === settlementSelector).length, 1,
+		'exactly one settlement transaction')
 	assert.equal(accounts().length, 10, 'dispatch resumes after listeners reopen without deriving an eleventh wallet')
 	assert.equal(h.svc.clListenersReady(), true)
 })

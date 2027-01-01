@@ -502,6 +502,7 @@ export function initializeClAdmission(dataDir: string, config: ClAdmissionInitCo
 			CREATE TABLE events (event_key TEXT PRIMARY KEY, block_number INTEGER NOT NULL, amount TEXT NOT NULL,
 				client TEXT NOT NULL, payment_key TEXT NOT NULL, FOREIGN KEY(client,payment_key) REFERENCES requests(client,payment_key));
 			CREATE INDEX events_block ON events(block_number);
+			CREATE INDEX events_client_payment ON events(client, payment_key);
 			CREATE TABLE jobs (client TEXT NOT NULL, payment_key TEXT NOT NULL, payload TEXT NOT NULL,
 				PRIMARY KEY(client,payment_key), FOREIGN KEY(client,payment_key) REFERENCES requests(client,payment_key));
 			CREATE TABLE children (client TEXT NOT NULL, payment_key TEXT NOT NULL, child_id TEXT NOT NULL, indexes TEXT NOT NULL,
@@ -701,6 +702,29 @@ function ensureRequestStateIndex(db: DatabaseSync): void {
 	} catch (error) { try { db.exec('ROLLBACK') } catch { /* The transaction may already be closed. */ } throw error }
 }
 
+/** Non-unique index on events(client, payment_key): the per-request lookups (request event keys, owned rows). Additive: no row or table change. */
+const EVENTS_CLIENT_PAYMENT_INDEX = 'events_client_payment'
+const CREATE_EVENTS_CLIENT_PAYMENT_INDEX = `CREATE INDEX ${EVENTS_CLIENT_PAYMENT_INDEX} ON events(client, payment_key)`
+function ensureEventsClientPaymentIndex(db: DatabaseSync): void {
+	const present = (): boolean => {
+		const rows = db.prepare("SELECT tbl_name FROM sqlite_master WHERE type='index' AND name=?").all(EVENTS_CLIENT_PAYMENT_INDEX) as { tbl_name: string }[]
+		if (rows.length === 0) return false
+		const columns = (db.prepare(`PRAGMA index_info(${EVENTS_CLIENT_PAYMENT_INDEX})`).all() as { name: string }[]).map((row) => row.name)
+		const entry = (db.prepare('PRAGMA index_list(events)').all() as { name: string; unique: number; partial: number }[])
+			.find((row) => row.name === EVENTS_CLIENT_PAYMENT_INDEX)
+		if (rows[0]!.tbl_name !== 'events' || columns.join(',') !== 'client,payment_key' || !entry || entry.unique !== 0 || entry.partial !== 0) {
+			throw new Error('CL admission events_client_payment index does not match the supported definition')
+		}
+		return true
+	}
+	if (present()) return
+	db.exec('BEGIN IMMEDIATE')
+	try {
+		if (!present()) db.exec(CREATE_EVENTS_CLIENT_PAYMENT_INDEX)
+		db.exec('COMMIT')
+	} catch (error) { try { db.exec('ROLLBACK') } catch { /* The transaction may already be closed. */ } throw error }
+}
+
 function ensureClRequestRows(db: DatabaseSync, importMode: boolean): void {
 	const validate = (): { rows: boolean; marker: boolean } => {
 		const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((row) => row.name))
@@ -810,6 +834,13 @@ export class ClAdmission {
 	private closed = false
 	private migrationWrite = false
 	private readonly importMode: boolean
+	/** Memory-only wake for a parent key whose child became held (addendum 2208 C.5). Set by the signer; called with no I/O. */
+	private childHeldSink: ((client: string, paymentKey: string) => void) | undefined
+
+	setChildHeldSink(sink: (client: string, paymentKey: string) => void): void {
+		this.childHeldSink = sink
+	}
+
 	constructor(dataDir: string, private readonly config: ClAdmissionConfig, mode: ClAdmissionOpenMode = 'runtime') {
 		this.importMode = mode === 'import'
 		const file = location(config.dbDir ?? dataDir)
@@ -870,6 +901,7 @@ export class ClAdmission {
 				const integrity = this.db.prepare('PRAGMA integrity_check').get() as { integrity_check?: string } | undefined
 				if (integrity?.integrity_check !== 'ok') throw new Error('CL admission ledger integrity check failed')
 				ensureRequestStateIndex(this.db)
+				ensureEventsClientPaymentIndex(this.db)
 				const hasRefusalTable = migrationTables.has('cl_gas_limit_refusals')
 				const hasActivationMarker = migrationTables.has('cl_gas_limit_refusal_schema')
 				if (hasActivationMarker && !hasRefusalTable) throw new Error('CL gas-limit refusal evidence table is missing after S6 activation')
@@ -1324,6 +1356,7 @@ export class ClAdmission {
 				const changed = this.db.prepare("UPDATE children SET state='held',wallet=NULL,nonce=NULL,hash=NULL WHERE client=? AND payment_key=? AND child_id=? AND state='queued'")
 					.run(reservation.client,reservation.paymentKey,reservation.childId)
 				if (changed.changes !== 1) throw new SignerError(ErrorCode.UPSTREAM, 'CL gas-limit child changed during durable closure')
+				this.childHeldSink?.(reservation.client,reservation.paymentKey)
 				return true
 			}
 			if (normalized.length !== 0) throw new SignerError(ErrorCode.UPSTREAM, 'CL withdrawal gas-limit refusal must bind the entire request')
@@ -1575,6 +1608,7 @@ export class ClAdmission {
 	private updateChild(reservation: ClReservation, state: ClChildRow['state'], hash?: string): void {
 		this.db.prepare('UPDATE children SET state=?,hash=COALESCE(?,hash) WHERE client=? AND payment_key=? AND child_id=?')
 			.run(state,hash ?? null,reservation.client,reservation.paymentKey,reservation.childId!)
+		if (state === 'held') this.childHeldSink?.(reservation.client,reservation.paymentKey)
 	}
 
 	/** Legacy rows that pair a paid and a skipped row for one key, or a local UNPROVEN row, bypass the S3 parent answer and go to S4's classification. */

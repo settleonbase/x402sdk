@@ -137,6 +137,8 @@ test('only a committed admission ACK can lose delivery without a retained RPC fa
 			})
 		},
 		async signTransaction() { return { ...resultShape } },
+		// The committed ACK is answered with its terminal receipt (addendum 2208 C.1). The fixture's terminal is SETTLED.
+		async waitClTerminal() { return { admissionVersion: CL_JOB_VERSION, paymentKey, requestFingerprint: fingerprint, status: 'SETTLED', reason: null } },
 	} as unknown as SignerService
 	const servers = startRpcServers(svc, {
 		clPaymentTls: { ...cl, port }, unix: [{ client: 'vdr-payout', path: socketPath, mode: 0o600 }],
@@ -169,7 +171,7 @@ test('only a committed admission ACK can lose delivery without a retained RPC fa
 	let pendingResponse: ServerResponse | undefined
 	const interceptAck = (hold: boolean) => {
 		ServerResponse.prototype.end = function (this: ServerResponse, ...args: Parameters<ServerResponse['end']>) {
-			if (typeof args[0] === 'string' && JSON.parse(args[0]).result?.status === 'ACCEPTED') {
+			if (typeof args[0] === 'string' && ['ACCEPTED', 'SETTLED'].includes(JSON.parse(args[0]).result?.status)) {
 				if (hold) pendingResponse = this
 				else this.destroy()
 				return this
@@ -190,7 +192,8 @@ test('only a committed admission ACK can lose delivery without a retained RPC fa
 		await new Promise(resolve => setTimeout(resolve, 10))
 	}
 	assert.ok(pendingResponse)
-	assert.equal(active, 1)
+	// Addendum 2208 C.1: the scope work has ended before the terminal reply is written, so a waiting reply holds no STOP or activity lock.
+	assert.equal(active, 0)
 	assert.equal(retained.size, 0)
 	const responseClosed = once(pendingResponse, 'close')
 	pendingResponse.destroy()
@@ -199,7 +202,7 @@ test('only a committed admission ACK can lose delivery without a retained RPC fa
 	assert.equal(active, 0)
 	assert.equal(retained.size, 0)
 	ServerResponse.prototype.end = end
-	assert.equal((await post('tls', 'signer_sendTransaction', params)).result?.status, 'ACCEPTED')
+	assert.equal((await post('tls', 'signer_sendTransaction', params)).result?.status, 'SETTLED')
 
 	outcome = 'commit-unknown'
 	const unconfirmed = await post('tls', 'signer_sendTransaction', params)

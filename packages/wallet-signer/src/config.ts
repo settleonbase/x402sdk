@@ -137,6 +137,8 @@ export type Config = {
 	clScopeStop?: boolean
 	/** Enables the cl-withdraw-v1 batch intake. Off by default; needs clScopeStop and clSignerPool. */
 	clWithdrawBatch?: boolean
+	/** How long one CL admission reply waits for its terminal answer (addendum 2208 C.8). Default 90000; 1000 to 110000; below the CL POST budget of 120000. */
+	clTerminalWaitMs?: number
 	alerts: { webhookUrl?: string; host?: string }
 	/** Fresh vaults use this scrypt N. 2^18 in production. */
 	scryptN: number
@@ -147,7 +149,7 @@ export type Config = {
 /** Top-level keys this loader consumes. Any other key is refused at load time. */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
 	'dataDir', 'logDir', 'requireMountPoint', 'requireMountSource', 'storeDir', 'requireStoreMountSource', 'adminSocket', 'adminSocketMode', 'policyFile',
-	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'clWithdrawBatch', 'alerts', 'scryptN', 'keyWaitMs', 'auditDir', 'requireAuditMountSource',
+	'deniedAddressesFile', 'compromisedFile', 'rpc', 'chains', 'gasKeeper', 'pmGrantAdmin', 'clSignerPool', 'registryAllocation', 'clAdmission', 'claimStopObservation', 'pmLabInitialGas', 'pmOneShot', 'pmRewardLibCreate', 'pmVdrImplementationCreate', 'pmVdrProxyUpgrade', 'clScopeStop', 'clWithdrawBatch', 'clTerminalWaitMs', 'alerts', 'scryptN', 'keyWaitMs', 'auditDir', 'requireAuditMountSource',
 ])
 
 export function loadConfig(path: string): Config {
@@ -161,6 +163,9 @@ export function loadConfig(path: string): Config {
 	if (raw.pmRewardLibCreate !== undefined && typeof raw.pmRewardLibCreate !== 'boolean') throw new Error('config: pmRewardLibCreate must be boolean')
 	if (raw.clScopeStop !== undefined && typeof raw.clScopeStop !== 'boolean') throw new Error('config: clScopeStop must be boolean')
 	if (raw.clWithdrawBatch !== undefined && typeof raw.clWithdrawBatch !== 'boolean') throw new Error('config: clWithdrawBatch must be boolean')
+	if (raw.clTerminalWaitMs !== undefined && (!Number.isSafeInteger(raw.clTerminalWaitMs) || (raw.clTerminalWaitMs as number) < 1000 || (raw.clTerminalWaitMs as number) > 110000)) {
+		throw new Error('config: clTerminalWaitMs must be an integer from 1000 to 110000')
+	}
 	if (raw.auditDir !== undefined && typeof raw.auditDir !== 'string') throw new Error('config: auditDir must be a string')
 	if (raw.requireAuditMountSource !== undefined && (typeof raw.requireAuditMountSource !== 'string' || raw.auditDir === undefined)) {
 		throw new Error('config: requireAuditMountSource must be a string and needs auditDir (fail closed)')

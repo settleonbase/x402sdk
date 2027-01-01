@@ -2,6 +2,7 @@ import { createServer, type Socket } from 'node:net'
 import { unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { challengeReporter, type ClaimStopWriterIdentity } from '../src/claimStopObservation'
+import { startClaimPeerCheck, stopClaimPeerCheck, waitClaimPeerCheckReady } from '../src/claimPeerCheck'
 
 export type ChallengePeerMode = 'good' | 'silent' | 'wrong' | 'refused'
 const writer: ClaimStopWriterIdentity = {
@@ -25,11 +26,14 @@ export async function runChallengePeer(mode: ChallengePeerMode): Promise<void> {
 			socket.end(JSON.stringify(reply) + '\n')
 		})
 	})
+	startClaimPeerCheck()
 	try {
+		await waitClaimPeerCheckReady()
 		await new Promise<void>((resolve, reject) => server.listen(path, resolve).once('error', reject))
 		if (mode === 'refused') await new Promise<void>((resolve) => server.close(() => resolve()))
 		await challengeReporter(path, writer, process.getgid?.() ?? 0)
 	} finally {
+		stopClaimPeerCheck()
 		server.close()
 		try { unlinkSync(path) } catch {}
 	}

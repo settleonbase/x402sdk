@@ -45,6 +45,7 @@ import { TypedDataReplayLog, resolveTypedDataNonce } from './typedDataReplay'
 import { openVault, readVaultFile } from './vault'
 
 import { assertClaimStopActive, openClaimStopObservation, setClaimStopFaultSink, type ClaimStopObservationLease } from './claimStopObservation'
+import { setClaimPeerCheckSink, startClaimPeerCheck, stopClaimPeerCheck } from './claimPeerCheck'
 import { ClSignerPool, parseNewAdminArgs } from './clSignerPool'
 import { ClReplenisher } from './clReplenisher'
 import { ClGasStandbyGate, clGasRequestIdOf } from './clGasStandby'
@@ -73,6 +74,7 @@ function isStructuredStopObservationFailure(error: unknown): boolean {
 }
 import { CL_CHAIN_ID, CL_GUARDED_SELECTOR, CL_JOB_VERSION, ClAdmission, ClAdmissionNoCommit, clBatchPriceCapOk, clChildCalldata, clJobFingerprint, clJobSourceRows, clBatchMaxItems, clParentFailureReason, clGasLimitRefusal, CL_WITHDRAW_MAX_GAS_PRICE_GWEI, CL_WITHDRAW_MAX_ITEMS, clRouteShape, isClSettlement, isClWithdrawBatchCall, isGuardedClSettlement, isUnifiedClTarget, type ClJobCall, type ClJobChild, type ClReservation } from './clAdmission'
 import { ClCompletionWaiters } from './clCompletionWaiters'
+import { ClOfferWaiters } from './clOfferWaiters'
 
 export type ServiceState = 'locked' | 'unlocked' | 'registry_mismatch'
 
@@ -158,6 +160,10 @@ export class SignerService {
 	private pmAddress?: string
 	/** Cluster wallets waiting for their in-flight transactions to end. Woken by txManager events, not by a timer. */
 	private readonly clCompletion = new ClCompletionWaiters((wallet) => this.txm.inflightCount(CL_CHAIN_ID, wallet))
+	/** Terminal-answer waiters of the CL admission replies (addendum 2208 C.2). Capped at 64; the wait is bounded by clTerminalWaitMs. */
+	private readonly clTerminalWaiters = new ClOfferWaiters(64)
+	/** Finalized runs without a record (PM-02 item 6): 'stop' answers PENDING/stop at once, 'refused' answers FAILED/refused. Bounded by CL_WITHDRAW_REFUSAL_MAX. */
+	private readonly clFinalizedWithdraws = new Map<string, 'refused' | 'stop'>()
 	/** Last failure per withdraw key before a transaction record exists, shown as `refusal` on UNKNOWN. Bounded by CL_WITHDRAW_REFUSAL_MAX. */
 	private readonly clWithdrawRefusals = new Map<string, { code: number; reason: string }>()
 	private readonly clWithdrawLastFailures = new Map<string, { reason: string; at: number }>()
@@ -177,6 +183,11 @@ export class SignerService {
 		this.audit = new AuditLog(this.p.audit)
 		// STOP observation faults reach the audit log from startup. A failed audit write never relaxes a refusal.
 		setClaimStopFaultSink((event) => { this.audit.write({ ...event }) })
+		// Helper exits and protocol violations reach the audit log and the alerter with fixed codes only (addendum 2208 B.5).
+		setClaimPeerCheckSink((event) => {
+			this.audit.write({ event: 'claim.challenge.helper', cause: event })
+			this.alerter.send('warn', 'claim-challenge-helper', event)
+		})
 		this.policy = Policy.load(config.policyFile)
 		this.loadDenied()
 		if (existsSync(this.p.clientState)) {
@@ -203,6 +214,7 @@ export class SignerService {
 			catch (error) { this.audit.write({ event: 'cl.admission.unavailable', reason: (error as Error).message }) }
 		}
 		this.txm.setClAdmission(this.clAdmission, (request) => this.openClStop(request), config.clScopeStop === true)
+		this.clAdmission?.setChildHeldSink((client, paymentKey) => this.wakeClTerminal(client, paymentKey))
 		// Gate reopened: the cluster re-evaluates its FIFO at once (protocol 49: reopening resumes the queue).
 		this.txm.setClLineGate(this.clLineGate, () => this.clCluster?.wake())
 		this.txm.setClDailyBudgetResolver((record) => {
@@ -342,7 +354,7 @@ export class SignerService {
 		this.txm.setBalanceObserver((chainId, from, balanceWei) => this.observeSigningBalance(chainId, from, balanceWei))
 		// A PM grant mined on chain admits its wallet at once, as an unlock would. Memory-only listener: no timer, no chain read here.
 		// Both events are memory-only: a terminal save, or a pre-signature release, may end a cluster wallet's in-flight transactions.
-		this.txm.onTerminal((rec) => { this.onPmGrantTerminal(rec); this.clCompletion.notify() })
+		this.txm.onTerminal((rec) => { this.onPmGrantTerminal(rec); this.clCompletion.notify(); this.wakeClTerminalRecord(rec) })
 		this.txm.onInflightRelease(() => this.clCompletion.notify())
 		this.txm.setPostSignHook(async (_client, address, internal) => {
 			// A cluster member is not read after its signature: its balance was recorded at the signing read.
@@ -361,6 +373,8 @@ export class SignerService {
 			this.clWorker = setInterval(() => this.dispatchClJobs(), 500)
 			this.clWorker.unref()
 		}
+		// The resident peer-check helper starts here, before unlock, so no request path ever spawns one (addendum 2157).
+		if (this.config.claimStopObservation) startClaimPeerCheck()
 		this.alerter.send('warn', 'locked', 'wallet-signer started LOCKED; run wsctl unlock')
 	}
 
@@ -372,6 +386,7 @@ export class SignerService {
 		if (this.clWorker) clearInterval(this.clWorker)
 		this.clWorker = undefined
 		this.gasKeeper.stop()
+		stopClaimPeerCheck()
 		this.lock('shutdown')
 	}
 
@@ -464,6 +479,8 @@ export class SignerService {
 		this.hd = null
 		if (this.state === 'unlocked') this.state = 'locked'
 		this.clLineGate.invalidateInFlight(Date.now())
+		// Addendum 2208 C.7: every waiter ends at once; the caller re-reads and answers PENDING with this reason, or a terminal answer if one exists.
+		this.clTerminalWaiters.stopAll(reason === 'shutdown' ? 'shutdown' : 'locked')
 		this.audit.write({ event: 'lock', reason })
 	}
 
@@ -1212,6 +1229,9 @@ export class SignerService {
 			// Missing current terminal evidence is unknown, not a claim that request contents conflict.
 			throw new SignerError(ErrorCode.UPSTREAM, 'CL withdraw terminal history has no retained retry proof')
 		}
+		// C.6: a same key with the same fingerprint whose record is mined, sent or stuck is not queued again; its waiter answers.
+		if (priorRecord && priorRecord.clReservation?.fingerprint === identity.fingerprint &&
+			(priorRecord.status === 'mined' || priorRecord.status === 'sent' || priorRecord.status === 'stuck')) return answer
 		const request: SendRequest = {
 			client, array: identity.array, chainId, to: identity.to, data: identity.data, value: 0n, gasLimit: ceiling, maxGas: ceiling, candidates: [],
 			uncappedSimulation: true, clWithdrawBatchCount: identity.rows.length, clRequestFingerprint: identity.fingerprint,
@@ -1223,6 +1243,8 @@ export class SignerService {
 		const entry: { fingerprint: string; phase: 'queued' | 'signing'; client: string; paymentKey: string } = { fingerprint: identity.fingerprint, phase: 'queued', client, paymentKey: identity.key }
 		this.clWithdrawQueued.set(seen, entry)
 		this.clWithdrawRefusals.delete(seen)
+		// A new queue item clears the finalized marker: the key is live again (reads never clear it).
+		this.clFinalizedWithdraws.delete(seen)
 		this.clWithdrawPending++
 		let waiting = true
 		let reuseAlerted = false
@@ -1417,6 +1439,7 @@ export class SignerService {
 				throw error
 			}
 			if (this.clWithdrawQueued.get(seen) === entry) this.clWithdrawQueued.delete(seen)
+			this.wakeClTerminal(client, identity.key)
 		}, acceptsWallet, undefined, () => this.txm.clWithdrawGasRefusalState(client,identity.key,identity.fingerprint),
 			this.clRunGas(clGasRequestIdOf({ client, paymentKey: identity.key }), this.txm.clWithdrawRecord(client, identity.key).record)).catch((error: unknown) => {
 			if (waiting) { waiting = false; this.clWithdrawPending-- }
@@ -1445,6 +1468,9 @@ export class SignerService {
 			const reportRefusal = !transient && (reportStopRefusal || (failureKind === undefined && data?.reason !== 'gas_limit_exceeded' && data?.reason !== 'stop' &&
 				confirmation?.stage !== 'durability-unknown' && confirmation?.stage !== 'stop-wait'))
 			if (reportRefusal) this.noteWithdrawRefusal(client, identity.key, error)
+			// C.4: the run is finalized; its waiters may answer now. C.5: this wake runs after the refusal is recorded.
+			this.noteClFinalized(seen, failureKind === 'STOP' ? 'stop' : 'refused')
+			this.wakeClTerminal(client, identity.key)
 			this.audit.write({ event: 'cl.withdraw.refused', paymentKey: identity.key, reason: message } as never)
 		})
 		// An accepted withdrawal is an event: when unlocked, resolve unknown admin facts once so FIFO predicates distinguish false from unknown.
@@ -1703,6 +1729,19 @@ export class SignerService {
 		}
 	}
 
+	/** The settlement projection of one parent request, with no trusted-time gate (addendum 2208 C.3). Shared by getClPayment and the terminal wait. */
+	private clPaymentProjection(client: string, paymentKey: string, fingerprint: string) {
+		const reservation = { client, paymentKey, fingerprint }
+		const result = this.clAdmission!.jobStatus(reservation)
+		const visible = this.txm.clTerminalHandoffPending(client, paymentKey)
+		const trusted = this.txm.clJournalTrustedNow()
+		const projected = this.clPaymentStatusAfterJournal(reservation, result, trusted)
+		return {
+			visible, trusted, status: projected.status, rows: projected.rows,
+			unknownRows: result.rows.map((row) => ({ eventKey: row.eventKey, status: 'UNKNOWN' as const })),
+		}
+	}
+
 	getClPayment(client: string, p: { paymentKey: unknown; requestFingerprint: unknown }, trustedUnix: boolean) {
 		if (!trustedUnix || this.config.clSignerPool?.client !== client || !this.clAdmission) throw denied('unified CL observation is unavailable')
 		this.authorizeClient(client)
@@ -1711,14 +1750,114 @@ export class SignerService {
 			typeof p.requestFingerprint !== 'string' || !/^0x[0-9a-f]{64}$/.test(p.requestFingerprint)) {
 			throw new SignerError(ErrorCode.INVALID_PARAMS,'invalid CL parent request identity')
 		}
-		const reservation = { client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint }
-		const result = this.clAdmission.jobStatus({ client, paymentKey: p.paymentKey, fingerprint: p.requestFingerprint })
-		const visible = this.txm.clTerminalHandoffPending(client, p.paymentKey)
-		const projectedResult = this.clPaymentStatusAfterJournal(reservation,result,this.txm.clJournalTrustedNow())
+		const projection = this.clPaymentProjection(client, p.paymentKey, p.requestFingerprint)
 		return {
 			admissionVersion: CL_JOB_VERSION, paymentKey: p.paymentKey, requestFingerprint: p.requestFingerprint,
-			...(visible ? { status: 'UNKNOWN', rows: result.rows.map((row) => ({ eventKey: row.eventKey, status: 'UNKNOWN' })) } : projectedResult),
+			...(projection.visible ? { status: 'UNKNOWN', rows: projection.unknownRows } : { status: projection.status, rows: projection.rows }),
 			...(this.hasGuardedClPolicy() ? { settlementSelector: CL_GUARDED_SELECTOR } : {}),
+		}
+	}
+
+	/** Wakes the waiters of a record that reached a terminal status. A record without a key has no waiter. */
+	private wakeClTerminalRecord(rec: TxRecord): void {
+		const key = rec.clReservation?.paymentKey ?? rec.idempotencyKey
+		if (key !== undefined) this.wakeClTerminal(rec.client, key)
+	}
+
+	/** Wakes the waiters of one parent key (client, paymentKey). Memory only; no I/O. */
+	private wakeClTerminal(client: string, paymentKey: string): void {
+		this.clTerminalWaiters.wake(client + '\n' + paymentKey)
+	}
+
+	/**
+	 * One read of the terminal answer of a key (addendum 2208 C.3, C.4). 'final' is SETTLED, or FAILED with its reason. 'open' is not terminal.
+	 * It reads memory and the journal only; it never reads the chain.
+	 */
+	private clTerminalDecision(client: string, paymentKey: string, fingerprint: string, version: string): { kind: 'open' } | { kind: 'pending'; reason: 'stop' } | { kind: 'final'; status: 'SETTLED' | 'FAILED'; reason: string | null } {
+		if (version === CL_JOB_VERSION) {
+			const projection = this.clPaymentProjection(client, paymentKey, fingerprint)
+			if (!projection.trusted || projection.visible) return { kind: 'open' }
+			if (projection.status === 'SETTLED') return { kind: 'final', status: 'SETTLED', reason: null }
+			if (projection.status === 'HELD') {
+				if (projection.rows.some((row) => row.status === 'HELD')) return { kind: 'final', status: 'FAILED', reason: 'held' }
+				if (projection.rows.length > 0 && projection.rows.every((row) => row.status === 'PAID' || row.status === 'SKIPPED') &&
+					projection.rows.some((row) => row.status === 'SKIPPED')) return { kind: 'final', status: 'FAILED', reason: 'skipped' }
+			}
+			return { kind: 'open' }
+		}
+		const key = client + '\n' + paymentKey
+		const observed = this.txm.clWithdrawRecord(client, paymentKey)
+		if (!observed.trusted) return { kind: 'open' }
+		const record = observed.record
+		const sameRequest = record?.clReservation?.fingerprint === fingerprint
+		if (record && sameRequest && record.status === 'mined') return { kind: 'final', status: 'SETTLED', reason: null }
+		// A queued item, whatever its state, is not terminal: its own run decides.
+		if (this.clWithdrawQueued.has(key)) return { kind: 'open' }
+		// A record that is not reverted or cancelled (sent, stuck, mined for another request, ...) is not terminal: its own run decides.
+		const terminalRecord = record?.status === 'reverted' || record?.status === 'cancelled'
+		if (record && !terminalRecord) return { kind: 'open' }
+		// A finalized STOP run answers at once, also over a reverted or cancelled record of an earlier attempt (PM-01 item 2).
+		const finalized = this.clFinalizedWithdraws.get(key)
+		if (finalized === 'stop') return { kind: 'pending', reason: 'stop' }
+		// A terminal record of the same request is FAILED; a terminal record of another request is not this request's answer.
+		if (record && sameRequest) return { kind: 'final', status: 'FAILED', reason: record.status === 'reverted' ? 'reverted' : 'cancelled' }
+		if (record) return { kind: 'open' }
+		const gas = this.txm.clWithdrawGasRefusalState(client, paymentKey, fingerprint)
+		if (gas === 'closed' || this.clWithdrawRefusals.has(key)) return { kind: 'final', status: 'FAILED', reason: 'refused' }
+		if (gas === 'unknown') return { kind: 'open' }
+		// No queue item, no record and no refusal: a run the .catch finalized as refused is answered at once as refused. Reads do not clear it.
+		if (finalized === 'refused') return { kind: 'final', status: 'FAILED', reason: 'refused' }
+		return { kind: 'open' }
+	}
+
+	/** A decision read that faults is open: the wait goes on and the next read decides (PM-02 item 4). */
+	private clTerminalDecisionSafe(client: string, paymentKey: string, fingerprint: string, version: string): { kind: 'open' } | { kind: 'pending'; reason: 'stop' } | { kind: 'final'; status: 'SETTLED' | 'FAILED'; reason: string | null } {
+		try { return this.clTerminalDecision(client, paymentKey, fingerprint, version) } catch { return { kind: 'open' } }
+	}
+
+	/** Records a finalized run without a record, bounded by CL_WITHDRAW_REFUSAL_MAX (the oldest key goes first). */
+	private noteClFinalized(seen: string, marker: 'refused' | 'stop'): void {
+		this.clFinalizedWithdraws.delete(seen)
+		this.clFinalizedWithdraws.set(seen, marker)
+		while (this.clFinalizedWithdraws.size > CL_WITHDRAW_REFUSAL_MAX) this.clFinalizedWithdraws.delete(this.clFinalizedWithdraws.keys().next().value!)
+	}
+
+	/** The current state that ends a terminal wait at once: locked, listener closed, or the CL stop (no admission generation). Null when none holds. */
+	private clWaitBlockReason(): 'locked' | 'listener' | 'stop' | null {
+		if (this.state !== 'unlocked') return 'locked'
+		if (!this.clListenersOpened) return 'listener'
+		if (this.clRpcAdmissionGeneration() === null) return 'stop'
+		return null
+	}
+
+	/**
+	 * Holds one admission reply until its key has a terminal answer, or the bounded wait ends with PENDING (addendum 2208 C.2). The deadline is
+	 * computed once. Each round registers first, then reads, so an event between the read and the wait is not lost. No timer polls the state.
+	 */
+	async waitClTerminal(client: string, paymentKey: string, fingerprint: string, version: string, signal?: AbortSignal): Promise<{ admissionVersion: string; paymentKey: string; requestFingerprint: string; status: 'SETTLED' | 'FAILED' | 'PENDING'; reason: string | null }> {
+		const deadline = Date.now() + (this.config.clTerminalWaitMs ?? 90_000)
+		const key = client + '\n' + paymentKey
+		const reply = (status: 'SETTLED' | 'FAILED' | 'PENDING', reason: string | null) => ({ admissionVersion: version, paymentKey, requestFingerprint: fingerprint, status, reason })
+		for (;;) {
+			const registration = this.clTerminalWaiters.register(key, deadline - Date.now(), signal)
+			let end: Awaited<typeof registration.done> | undefined
+			try {
+				const decision = this.clTerminalDecisionSafe(client, paymentKey, fingerprint, version)
+				if (decision.kind === 'final') return reply(decision.status, decision.reason)
+				if (decision.kind === 'pending') return reply('PENDING', decision.reason)
+				// A waiter registered after a lock, listener close or CL stop must not wait for an event that will not come (PM-02 ruling, C.7).
+				const blocked = this.clWaitBlockReason()
+				if (blocked) return reply('PENDING', blocked)
+				end = await registration.done
+			} finally {
+				registration.release()
+			}
+			if (end === 'wake') continue
+			// Any other end is read once more. A terminal answer wins over the reason the wait ended.
+			const last = this.clTerminalDecisionSafe(client, paymentKey, fingerprint, version)
+			if (last.kind === 'final') return reply(last.status, last.reason)
+			if (last.kind === 'pending') return reply('PENDING', last.reason)
+			return reply('PENDING', end === 'full' ? 'busy' : end)
 		}
 	}
 
@@ -1937,6 +2076,7 @@ export class SignerService {
 		const lostReady = this.clListenersOpened && !ready
 		const changed = this.clListenersOpened !== ready
 		if (changed) this.clListenerGeneration++
+		if (changed && !ready) this.clTerminalWaiters.stopAll('listener')
 		this.clListenersOpened = ready
 		this.guardedClIngress?.setListening(ready)
 		if (ready && changed) this.audit.write({ event: 'cl.listeners.opened' })
@@ -2638,7 +2778,17 @@ export class SignerService {
 	requestClScopeStop() {
 		// STOP switch: in-flight line rechecks from before it are discarded (protocol 49 lifecycle reset).
 		this.clLineGate.invalidateInFlight(Date.now())
-		return this.requireClScopeStop().request(() => this.txm.clScopeCoverage())
+		// Addendum 2208 C.7 (PM-02 ruling): every waiter ends now, and again when the request settles, for any waiter registered in between.
+		this.clTerminalWaiters.stopAll('stop')
+		const pending = (() => {
+			try {
+				return this.requireClScopeStop().request(() => this.txm.clScopeCoverage())
+			} catch (error) {
+				this.clTerminalWaiters.stopAll('stop')
+				throw error
+			}
+		})()
+		return pending.finally(() => this.clTerminalWaiters.stopAll('stop'))
 	}
 	releaseClScopeStop(generation: string) {
 		this.clLineGate.invalidateInFlight(Date.now())

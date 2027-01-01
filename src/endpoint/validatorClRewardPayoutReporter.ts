@@ -184,7 +184,8 @@ import { blockCapAdmittedIndexes, CL_BLOCK_CAP_REASON, type BlockCapRow } from '
 import { gasStandbyOf, laneMaySend, readClLaneReadiness, type ClLaneReadinessRead } from './clLaneReadiness'
 import { regroupSettlementDrafts } from './clRegroupWiring'
 import { createSignerStandbyRuntime, SignerStandbyRefused, type SignerStandbyRuntime } from './clSignerStandbyRuntime'
-import { clTlsFaultLine, readClPaymentGeneration, setClPaymentTlsSink } from './clPaymentHttps'
+import { assertClTimeouts, clTlsFaultLine, readClPaymentGeneration, setClPaymentTlsSink, CL_GET_TOTAL_MS, CL_POST_TOTAL_MS } from './clPaymentHttps'
+import { SIGNER_WITHDRAW_WAIT_MS } from './clBlockSend'
 import { createSignerProbes, isPostFault, settlementProbeStatus, type SignerProbeIo } from './clSignerProbe'
 import {
 	createProofTooLargeGate,
@@ -257,7 +258,7 @@ import { createBlockLines, CL_CATCHUP_MAX_BLOCKS, CL_FOLLOW_MAX_BLOCKS, CL_ISOLA
 import { planBlockBatches, type BlockBatch, type BlockRow, type RowJudgement } from './clBlockBatches'
 import { createLineSendDeps, type LineSendHost } from './clBlockPorts'
 import { createCatchupLine, type CatchupBlock, type CatchupLine } from './clCatchupWorker'
-import { CL_WITHDRAW_ISOLATED_ERROR, createBlockSender } from './clBlockSend'
+import { CL_WITHDRAW_ISOLATED_ERROR, createBlockSender, guardSendAcrossStop } from './clBlockSend'
 import { createLightStateStore, lightStateFromV3Ledger, type ClLightState, type LightStateStore } from './clLightState'
 import { createOfferBook, excludedFromLedger, withdrawStatusForSender, type OfferBook } from './clBlockWiring'
 import { withdrawalEventKeyFor } from './clRewardBill'
@@ -1595,6 +1596,8 @@ const CLAIM_STOP_FENCE_BYTES = Buffer.from('CONET_CLAIM_STOP_FENCE_V1\n', 'utf8'
  */
 let residentStopReleased = false
 let pendingStopRequests = 0
+/** Addendum 2208 item 2: counts every STOP hold (process-local, never persisted). Only increments. */
+let stopHoldCount = 0
 let stopControlServer: StopControlServer | null = null
 let residentClaimStopProjection: ClaimStopProjectionPaths | null = null
 let claimStopFenceOwned = false
@@ -5294,6 +5297,11 @@ export function registerSignerFaultStandbySource(source: (() => boolean) | null)
 	signerFaultStandbySource = source
 }
 
+/** The marks a send is checked against: the STOP hold count and the standby epoch (addendum 2208 item 2). */
+function sendGuardMarks(): string {
+	return `${stopHoldCount}:${signerStandbyDriver ? signerStandbyDriver.current().epoch : 'none'}`
+}
+
 function signerFaultPauseNow(): boolean {
 	return signerFaultStandbySource !== null && signerFaultStandbySource() === true
 }
@@ -5447,7 +5455,7 @@ function wireSignerFaultStandby(): void {
 		post: probes.post,
 		permitted: () => peekLatestState().signerControl?.stop !== true,
 		alert: (code, detail) => logger(Colors.red(signerStandbyAlertLine(code, detail))),
-		probeTimeoutMs: 60_000,
+		probeTimeoutMs: SIGNER_PROBE_TIMEOUT_MS,
 	}
 	const runtime = createSignerStandbyRuntime(deps, {
 		setIntervalFn: (fn, ms) => {
@@ -5774,6 +5782,7 @@ function stopControlSummary(state: DualCursorState): Record<string, unknown> {
 // This guard covers the wait for the serial ops queue. The fence is
 // idempotent when owned by this resident. Only the commit confirms STOP.
 function holdStop(): () => void {
+	stopHoldCount++
 	pendingStopRequests++
 	residentStopReleased = false
 	try {
@@ -6199,7 +6208,7 @@ function mainLineHost(): LineSendHost {
 
 /** The sender of the follow line on the main thread. */
 function clLinesSendBatch(): ReturnType<typeof createBlockSender> {
-	return createBlockSender(createLineSendDeps(mainLineHost(), clLinesSleep, (line) => logger(line)))
+	return createBlockSender(createLineSendDeps(mainLineHost(), (line) => logger(line)))
 }
 
 /**
@@ -6239,7 +6248,8 @@ function startClBlockLines(): void {
 	clLinesExcluded = excludedFromLedger(peekLatestState())
 	logger(Colors.cyan(`[cl-lines] old paid marks loaded n=${explicitHoldSets(peekLatestState()).all.size}`))
 	const sender = clLinesSendBatch()
-	const toBatchSend = (batch: BlockBatch, signal: AbortSignal) => sender(batch.lane === 'settlement' ? { lane: 'settlement', payment: batch.payment } : { lane: 'withdraw', key: batch.key, rows: batch.rows }, signal)
+	// Addendum 2208 item 2: a send that overlaps a STOP hold or a standby epoch change is deferred, never counted (guardSendAcrossStop).
+	const toBatchSend = guardSendAcrossStop((batch: BlockBatch, signal: AbortSignal) => sender(batch.lane === 'settlement' ? { lane: 'settlement', payment: batch.payment } : { lane: 'withdraw', key: batch.key, rows: batch.rows }, signal), sendGuardMarks)
 	load.then(
 		(initial) => {
 			if (reporterStopping) return
@@ -6269,7 +6279,7 @@ function startClBlockLines(): void {
 				catchupPorts: {
 					readBlock: (blockNumber, signal) => catchup.readBlock(blockNumber, signal),
 					plan: (blockNumber, block) => catchup.plan(blockNumber, block as CatchupBlock),
-					send: (batch, signal) => catchup.send(batch, signal),
+					send: guardSendAcrossStop<Parameters<typeof catchup.send>[0]>((batch, signal) => catchup.send(batch, signal), sendGuardMarks),
 				},
 			})
 			clBlockLinesRef = lines
@@ -6282,11 +6292,17 @@ function startClBlockLines(): void {
 	)
 }
 
-/** Checks one optional per-line limit from the start options: a safe integer from 1 to 32, or the start is refused. */
+/** Signer probe budget (addendum 2208 item 1, test value). It must exceed the CL GET and POST budgets, so a probe never gives up before the signer answers. */
+const SIGNER_PROBE_TIMEOUT_MS = 130_000
+if (SIGNER_PROBE_TIMEOUT_MS <= CL_GET_TOTAL_MS + CL_POST_TOTAL_MS) throw new Error('signer probe budget must exceed the CL GET and POST budgets')
+// Start-up check (addendum 2208 item 4): the CL POST budget must exceed the signer's withdraw wait.
+assertClTimeouts(SIGNER_WITHDRAW_WAIT_MS)
+
+/** The per-line block limit is hard-capped at 6 (clBlockLines CL_LINE_IN_FLIGHT_MAX), the same ceiling as the resident entry. */
 function checkLineLimitOption(name: 'followMaxBlocks' | 'catchupMaxBlocks', value: unknown): number | undefined {
 	if (value === undefined) return undefined
-	if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > 32) {
-		throw new Error(`CL_LINES_START_OPTION: ${name} must be an integer from 1 to 32`)
+	if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > 6) {
+		throw new Error(`CL_LINES_START_OPTION: ${name} must be an integer from 1 to 6`)
 	}
 	return value as number
 }

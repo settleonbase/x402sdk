@@ -1,5 +1,5 @@
 /**
- * The reporter's start options for the per-line limits. A given value must be a safe integer from 1 to 32; anything else
+ * The reporter's start options for the per-line limits. A given value must be a safe integer from 1 to 6; anything else
  * refuses the start before the writer lease, the signer fault wiring and the state file are touched. The first statement of
  * the start function does the check, so a refused start returns before any of them.
  */
@@ -17,17 +17,17 @@ function startBody(source: string): string {
 	return source.slice(head, end)
 }
 
-test('P1 a non-integer, zero, negative, above 32, NaN, Infinity or a string is refused at start, for each line', () => {
-	const bad: unknown[] = [0, -1, 1.5, 33, Number.NaN, Number.POSITIVE_INFINITY, '2']
+test('P1 a non-integer, zero, negative, above 6, NaN, Infinity or a string is refused at start, for each line', () => {
+	const bad: unknown[] = [0, -1, 1.5, 7, Number.NaN, Number.POSITIVE_INFINITY, '2']
 	for (const v of bad) {
 		assert.throws(
 			() => reporter.startValidatorClRewardPayoutReporter({ followMaxBlocks: v as number }),
-			/CL_LINES_START_OPTION: followMaxBlocks must be an integer from 1 to 32/,
+			/CL_LINES_START_OPTION: followMaxBlocks must be an integer from 1 to 6/,
 			`followMaxBlocks ${String(v)}`
 		)
 		assert.throws(
 			() => reporter.startValidatorClRewardPayoutReporter({ catchupMaxBlocks: v as number }),
-			/CL_LINES_START_OPTION: catchupMaxBlocks must be an integer from 1 to 32/,
+			/CL_LINES_START_OPTION: catchupMaxBlocks must be an integer from 1 to 6/,
 			`catchupMaxBlocks ${String(v)}`
 		)
 	}
@@ -64,12 +64,12 @@ test('P4 real run: a refused limit leaves a new empty directory untouched; a val
 		process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STATE_FILE = path.join(dir, 'payout-state.json')
 		process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_STOP_PROJECTION = path.join(dir, 'stop.json')
 		process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT_DEPLOY_BLOCK = '1'
-		for (const bad of [{ followMaxBlocks: 0 }, { catchupMaxBlocks: 33 }, { followMaxBlocks: 2, catchupMaxBlocks: 1.5 }]) {
+		for (const bad of [{ followMaxBlocks: 0 }, { catchupMaxBlocks: 7 }, { followMaxBlocks: 2, catchupMaxBlocks: 1.5 }]) {
 			assert.throws(() => reporter.startValidatorClRewardPayoutReporter(bad), /CL_LINES_START_OPTION/, JSON.stringify(bad))
 			assert.deepEqual(readdirSync(dir), [], 'refused start must leave the directory empty: ' + JSON.stringify(bad))
 		}
 		process.env.CONET_VALIDATOR_CL_REWARD_PAYOUT = '0'
-		assert.doesNotThrow(() => reporter.startValidatorClRewardPayoutReporter({ followMaxBlocks: 1, catchupMaxBlocks: 32 }))
+		assert.doesNotThrow(() => reporter.startValidatorClRewardPayoutReporter({ followMaxBlocks: 1, catchupMaxBlocks: 6 }))
 	} finally {
 		for (const k of keys) {
 			if (before[k] === undefined) delete process.env[k]

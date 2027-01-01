@@ -430,13 +430,42 @@ export async function postClOffer(send: ClOfferSend, lane: SignerLane, key: stri
 	return { raw: second, id: retryId, retried: true }
 }
 
-export function parseClJobAcceptance(raw: string, id: string, identity: ClJobIdentity, retried = false): void {
+/**
+ * The five-field terminal answer of one admission (addendum 2208 D.1): SETTLED, FAILED with a reason, or PENDING with a reason.
+ * Both lanes (settlement and withdraw) read the reply with parseClTerminalResult; nothing else is a success.
+ */
+export type ClTerminalReply =
+	| { status: 'SETTLED'; reason: null }
+	| { status: 'FAILED'; reason: 'held' | 'skipped' | 'reverted' | 'cancelled' | 'refused' }
+	| { status: 'PENDING'; reason: 'timeout' | 'busy' | 'stop' | 'locked' | 'shutdown' | 'listener' }
+
+const CL_TERMINAL_FAILED_REASONS: readonly string[] = ['held', 'skipped', 'reverted', 'cancelled', 'refused']
+const CL_TERMINAL_PENDING_REASONS: readonly string[] = ['timeout', 'busy', 'stop', 'locked', 'shutdown', 'listener']
+
+/**
+ * Validates the five fields (admissionVersion, paymentKey, requestFingerprint, status, reason) and the legal status and reason pairs.
+ * The old four-field ACCEPTED, and any other shape, is not a terminal answer: it throws, and the caller counts it.
+ */
+export function parseClTerminalResult(result: Record<string, unknown>, version: string, identity: ClJobIdentity): ClTerminalReply {
+	if (!hasFields(result, 'admissionVersion,paymentKey,reason,requestFingerprint,status')) throw new Error('invalid CL terminal reply')
+	if (result.admissionVersion !== version || result.paymentKey !== identity.paymentKey || result.requestFingerprint !== identity.requestFingerprint) {
+		throw new Error('CL job identity mismatch')
+	}
+	const { status, reason } = result
+	if (status === 'SETTLED' && reason === null) return { status: 'SETTLED', reason: null }
+	if (status === 'FAILED' && typeof reason === 'string' && CL_TERMINAL_FAILED_REASONS.includes(reason)) {
+		return { status: 'FAILED', reason: reason as 'held' | 'skipped' | 'reverted' | 'cancelled' | 'refused' }
+	}
+	if (status === 'PENDING' && typeof reason === 'string' && CL_TERMINAL_PENDING_REASONS.includes(reason)) {
+		return { status: 'PENDING', reason: reason as 'timeout' | 'busy' | 'stop' | 'locked' | 'shutdown' | 'listener' }
+	}
+	throw new Error('invalid CL terminal reply')
+}
+
+export function parseClJobAcceptance(raw: string, id: string, identity: ClJobIdentity, retried = false): ClTerminalReply {
 	const refused = correlatedErrorBody(raw, id)
 	if (refused) throw new ClSignerReplyError(classifySignerError(refused.code, refused.message, refused.data, retried))
-	const result = clJobResult(raw, id, identity)
-	if (!hasFields(result, 'admissionVersion,paymentKey,requestFingerprint,status') || result.status !== 'ACCEPTED') {
-		throw new Error('invalid CL job acceptance')
-	}
+	return parseClTerminalResult(clJobResult(raw, id, identity), CL_JOB_VERSION, identity)
 }
 
 export function parseClJobObservation(raw: string, id: string, identity: ClJobIdentity, expectedKeys: readonly string[]): ClJobObservation {
@@ -643,12 +672,12 @@ export function trustedEmptyUnknown(proof: ClPaymentProof): boolean {
  * The gated offer of a settlement: a send that the standby gate refuses is never written, and a fault of the gate is never a not-sent.
  * This path posts when it is permitted. The read-only probe is settlementProbeSend; nothing here probes.
  */
-export async function sendClJobPayment(config: VdrSignerConfig, payment: ClJobPayment, standby: () => boolean, onLeave?: (ctx?: ClPostContext) => void, signal?: AbortSignal, beforeRetry?: () => Promise<void>): Promise<void> {
+export async function sendClJobPayment(config: VdrSignerConfig, payment: ClJobPayment, standby: () => boolean, onLeave?: (ctx?: ClPostContext) => void, signal?: AbortSignal, beforeRetry?: () => Promise<void>): Promise<ClTerminalReply> {
 	const guarded = config.guardedPayment
 	if (!guarded || !isGuardedSettlement(payment.data)) throw new Error('authenticated guarded CL payment is unavailable')
 	// Every non-probe offer leaves through the gate: in a signer fault standby it is refused before the request is written.
 	const io = gatedSignerIo((body, beforePost, requestSignal) => sendAuthenticatedClPayment(guarded, body, beforePost, requestSignal), standby)
-	await sendClJobPaymentVia(io.send, payment, onLeave, signal, beforeRetry)
+	return sendClJobPaymentVia(io.send, payment, onLeave, signal, beforeRetry)
 }
 
 /**
@@ -664,6 +693,15 @@ export function settlementProbeSend(config: VdrSignerConfig, standby: () => bool
  * One probe POST of a settlement offer, classed by the shared table. Nothing is thrown: the answer, or a transport failure, is the result.
  * A probe never reports to the lanes; the standby driver takes the class as its probe result.
  */
+/**
+ * Addendum 2208 item 3 (PM-02 ruling): the one probe mapping for both lanes. SETTLED, FAILED and PENDING/timeout prove the signer accepts
+ * the route; any other PENDING reason waits.
+ */
+export function probeReplyOfTerminal(terminal: ClTerminalReply): { category: 'accepted' | 'wait'; reason: string | undefined } {
+	if (terminal.status === 'PENDING' && terminal.reason !== 'timeout') return { category: 'wait', reason: terminal.reason }
+	return { category: 'accepted', reason: undefined }
+}
+
 export async function postClJobProbe(send: ClOfferSend, payment: ClJobPayment, onLeave?: (ctx?: ClPostContext) => void, signal?: AbortSignal): Promise<OfferReply> {
 	if (!isGuardedSettlement(payment.data)) throw new Error('authenticated guarded CL payment is unavailable')
 	const identity = clJobIdentity(payment)
@@ -675,8 +713,9 @@ export async function postClJobProbe(send: ClOfferSend, payment: ClJobPayment, o
 		return { category: signerFaultCategory(error), code: null, reason: undefined }
 	}
 	try {
-		parseClJobAcceptance(offer.raw, offer.id, identity, offer.retried)
-		return { category: 'accepted', code: null, reason: undefined }
+		// D.4 and addendum 2208 item 4: SETTLED, FAILED and PENDING/timeout prove the signer accepts the route; other PENDING reasons wait.
+		const mapped = probeReplyOfTerminal(parseClJobAcceptance(offer.raw, offer.id, identity, offer.retried))
+		return { category: mapped.category, code: null, reason: mapped.reason }
 	} catch (error) {
 		if (error instanceof ClSignerReplyError) return { category: error.category, code: error.code, reason: error.reason }
 		return { category: signerFaultCategory(error), code: null, reason: undefined }
@@ -692,11 +731,11 @@ function clJobBody(payment: ClJobPayment, id: string): Buffer {
  * Sends one settlement offer over the given send function. The public sendClJobPayment passes the real CL payment route.
  * `onLeave` runs once the request is about to leave, on each attempt; the caller keeps the first call only.
  */
-export async function sendClJobPaymentVia(send: ClOfferSend, payment: ClJobPayment, onLeave?: (ctx?: ClPostContext) => void, signal?: AbortSignal, beforeRetry?: () => Promise<void>): Promise<void> {
+export async function sendClJobPaymentVia(send: ClOfferSend, payment: ClJobPayment, onLeave?: (ctx?: ClPostContext) => void, signal?: AbortSignal, beforeRetry?: () => Promise<void>): Promise<ClTerminalReply> {
 	if (!isGuardedSettlement(payment.data)) throw new Error('authenticated guarded CL payment is unavailable')
 	const identity = clJobIdentity(payment)
 	const offer = await postClOffer(send, 'settlement', payment.idempotencyKey, (id) => clJobBody(payment, id), onLeave, signal, beforeRetry)
-	parseClJobAcceptance(offer.raw, offer.id, identity, offer.retried)
+	return parseClJobAcceptance(offer.raw, offer.id, identity, offer.retried)
 }
 
 export function readClJobPayment(socketPath: string, identity: ClJobIdentity, expectedKeys: readonly string[]): Promise<ClJobObservation> {

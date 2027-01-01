@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, type BigIntStats, type Stats } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { claimPeerCheckAsk, PEER_CHECK_BUSY, PEER_CHECK_EXITED, PEER_CHECK_NOT_READY, PEER_CHECK_PROTOCOL } from './claimPeerCheck'
 import { dirname, resolve } from 'node:path'
 import { denied, SignerError, ErrorCode } from './errors'
 
@@ -49,6 +49,10 @@ const FAULT_TOKENS: ReadonlyMap<string, string> = new Map([
 	['challenge child exited', 'challenge.child_exit'],
 	['challenge child signaled', 'challenge.child_signal'],
 	['challenge child spawn failed', 'challenge.spawn'],
+	[PEER_CHECK_NOT_READY, 'challenge.helper_unready'],
+	[PEER_CHECK_EXITED, 'challenge.helper_exit'],
+	[PEER_CHECK_BUSY, 'challenge.busy'],
+	[PEER_CHECK_PROTOCOL, 'challenge.protocol'],
 	['challenge response oversized', 'challenge.oversized'],
 	['challenge peer authentication failed', 'challenge.auth'],
 	['challenge response invalid', 'challenge.response'],
@@ -438,64 +442,16 @@ function assertChallengeSocket(socketPath: string, expectedUid: number, expected
 	return { dev: socket.dev, ino: socket.ino }
 }
 
-const SO_PEERCRED_CHALLENGE_PY = `import json,socket,struct,sys
-cfg=json.loads(sys.stdin.read(4096))
-s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
-s.settimeout(0.75)
-s.connect(sys.argv[1])
-if hasattr(socket,'SO_PEERCRED'):
- peer=struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize('3i')))
-else:
- import ctypes
- uid=ctypes.c_uint(); gid=ctypes.c_uint()
- libc=ctypes.CDLL(None,use_errno=True)
- if libc.getpeereid(s.fileno(),ctypes.byref(uid),ctypes.byref(gid))!=0: raise SystemExit(20)
- pid=struct.unpack('i',s.getsockopt(getattr(socket,'SOL_LOCAL',0),0x002,struct.calcsize('i')))[0]
- peer=(pid,uid.value,gid.value)
-if peer[0] != cfg['pid'] or peer[1] != cfg['uid'] or peer[2] < 0: raise SystemExit(21)
-s.sendall((json.dumps({'v':1,'nonce':cfg['nonce']},separators=(',',':'))+'\\n').encode())
-b=b''
-while b'\\n' not in b and len(b)<=2048:
- c=s.recv(512)
- if not c: break
- b+=c
-if len(b)>2048 or b'\\n' not in b: raise SystemExit(22)
-r=json.loads(b.split(b'\\n',1)[0])
-if r.get('v')!=1 or r.get('nonce')!=cfg['nonce'] or r.get('pid')!=cfg['pid'] or r.get('uid')!=cfg['uid'] or r.get('bootId')!=cfg['bootId'] or r.get('startTicks')!=cfg['startTicks'] or r.get('generation')!=cfg['generation'] or r.get('lockDev')!=cfg['lockDev'] or r.get('lockIno')!=cfg['lockIno'] or r.get('witnessDev')!=cfg['witnessDev'] or r.get('witnessIno')!=cfg['witnessIno'] or r.get('live') is not True: raise SystemExit(23)
-print(json.dumps({'peerPid':peer[0],'peerUid':peer[1],'peerGid':peer[2],'reply':r},separators=(',',':')))
-`
-
 export async function challengeReporter(socketPath: string, writer: ClaimStopWriterIdentity, expectedGid: number): Promise<void> {
+	// One fresh nonce and one fresh connection per check. Nothing is cached and no result is shared between callers.
 	const nonce = randomBytes(24).toString('hex')
-	const cfg = { ...writer, nonce }
-	const response = await new Promise<Record<string, unknown>>((resolvePromise, reject) => {
-		const child = spawn('/usr/bin/python3', ['-I', '-S', '-c', SO_PEERCRED_CHALLENGE_PY, socketPath], {
-			stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin', LC_ALL: 'C', PYTHONIOENCODING: 'utf-8' },
-		})
-		const chunks: Buffer[] = []
-		let total = 0
-		const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new ChallengeFault('challenge timeout')) }, 1500)
-		child.on('error', () => { clearTimeout(timer); reject(new ChallengeFault('challenge child spawn failed')) })
-		child.stdin.on('error', () => undefined)
-		child.stdout.on('data', chunk => {
-			const bytes = Buffer.from(chunk); total += bytes.length
-			if (total > 4096) { child.kill('SIGKILL'); clearTimeout(timer); reject(new Error('challenge response oversized')); return }
-			chunks.push(bytes)
-		})
-		child.on('close', (code, signal) => {
-			clearTimeout(timer)
-			if (code === null) { reject(new ChallengeFault('challenge child signaled', undefined, signal ?? undefined)); return }
-			if (code === 21) { reject(new ChallengeFault('challenge peer credentials mismatch', code)); return }
-			if (code !== 0) { reject(new ChallengeFault('challenge child exited', code)); return }
-			try { resolvePromise(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { reject(new Error('challenge response invalid')) }
-		})
-		child.stdin.end(JSON.stringify(cfg))
-	})
-	const reply = response.reply as Record<string, unknown> | undefined
-	if (response.peerPid !== writer.pid || response.peerUid !== writer.uid || typeof response.peerGid !== 'number' || response.peerGid < 0 || !reply ||
+	const answer = await claimPeerCheckAsk({ socketPath, nonce, cfg: { ...writer } })
+	const reply = answer.reply
+	if (answer.peerPid !== writer.pid || answer.peerUid !== writer.uid || typeof answer.peerGid !== 'number' || answer.peerGid < 0 ||
 		reply.v !== 1 || reply.nonce !== nonce || reply.pid !== writer.pid || reply.uid !== writer.uid ||
 		reply.bootId !== writer.bootId || reply.startTicks !== writer.startTicks || reply.generation !== writer.generation ||
 		reply.lockDev !== writer.lockDev || reply.lockIno !== writer.lockIno || reply.witnessDev !== writer.witnessDev ||
 		reply.witnessIno !== writer.witnessIno) throw new Error('reporter challenge identity mismatch')
 	if (reply.live !== true) throw new ChallengeFault('challenge live is false')
+	void expectedGid
 }

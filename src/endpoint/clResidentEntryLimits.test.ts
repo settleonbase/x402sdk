@@ -62,16 +62,16 @@ test('R1 no limit arguments: the reporter starts with follow 4 and catch-up 6', 
 
 test('R2 both limits in the separate spelling: --flag N', () => {
 	const { run } = setup()
-	const r = run(['--follow-max-blocks', '2', '--catchup-max-blocks', '32'])
+	const r = run(['--follow-max-blocks', '2', '--catchup-max-blocks', '6'])
 	assert.equal(r.status, 0, r.stderr)
-	assert.deepEqual(r.started, { followMaxBlocks: 2, catchupMaxBlocks: 32 })
+	assert.deepEqual(r.started, { followMaxBlocks: 2, catchupMaxBlocks: 6 })
 })
 
 test('R3 both limits in the joined spelling: --flag=N', () => {
 	const { run } = setup()
-	const r = run(['--follow-max-blocks=1', '--catchup-max-blocks=9'])
+	const r = run(['--follow-max-blocks=1', '--catchup-max-blocks=5'])
 	assert.equal(r.status, 0, r.stderr)
-	assert.deepEqual(r.started, { followMaxBlocks: 1, catchupMaxBlocks: 9 })
+	assert.deepEqual(r.started, { followMaxBlocks: 1, catchupMaxBlocks: 5 })
 })
 
 test('R4 one limit alone: the other keeps its default', () => {
@@ -79,9 +79,9 @@ test('R4 one limit alone: the other keeps its default', () => {
 	const a = run(['--catchup-max-blocks=3'])
 	assert.equal(a.status, 0, a.stderr)
 	assert.deepEqual(a.started, { followMaxBlocks: 4, catchupMaxBlocks: 3 })
-	const b = run(['--follow-max-blocks', '7'])
+	const b = run(['--follow-max-blocks', '5'])
 	assert.equal(b.status, 0, b.stderr)
-	assert.deepEqual(b.started, { followMaxBlocks: 7, catchupMaxBlocks: 6 })
+	assert.deepEqual(b.started, { followMaxBlocks: 5, catchupMaxBlocks: 6 })
 })
 
 test('R5 refusals exit with code 2 before the reporter starts: unknown, repeated (both spellings), missing value, invalid value, out of range', () => {

@@ -45,7 +45,7 @@ function parseLineLimits(argv) {
 		}
 		if (!/^[1-9]\d*$/.test(raw)) fail(`${flag} must be a positive integer, got '${raw}'`);
 		const n = Number(raw);
-		if (n < 1 || n > 32) fail(`${flag} must be from 1 to 32, got ${n}`);
+		if (n < 1 || n > 6) fail(`${flag} must be from 1 to 6, got ${n}`);
 		out[key] = n;
 	}
 	return out;

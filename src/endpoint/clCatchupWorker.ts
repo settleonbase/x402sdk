@@ -23,7 +23,6 @@ import type { ClJobPayment } from './vdrPayoutSigner'
 import {
 	bootstrapClaimRpcEndpoints,
 	claimRpcFallbacksConfigured,
-	clLinesSleep,
 	createClaimRpcProvider,
 	createLineSendDeps,
 	fetchBlockWithWithdrawals,
@@ -159,7 +158,7 @@ function runCatchupThread(port: MessagePort, data: CatchupWorkerData): void {
 		},
 		vdr: () => data.vdr,
 	}
-	const sender = createBlockSender(createLineSendDeps(host, clLinesSleep, log))
+	const sender = createBlockSender(createLineSendDeps(host, log))
 
 	const readAndPlan = async (n: number, signal: AbortSignal): Promise<CatchupBlock | null> => {
 		if (!bootstrapped) {
