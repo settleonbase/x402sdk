@@ -1,28 +1,30 @@
 /**
- * Light state for the unified CL catch-up and follow lines, version 2.
+ * Light state for the unified CL catch-up and follow lines, version 3.
  *
- * Persists only: two pointers (one per line), the in-flight marker and the signer STOP control block. A pointer is the
- * highest block that line has accepted; it only moves forward. The pointers do not mean that every block below them is paid:
- * a block that was given up is never recorded as paid, and a later accepted block still moves the pointer past it.
+ * Persists only: the catch-up pointer B, the block ranges the follow line has paid, the in-flight marker and the signer STOP
+ * control block. B is the highest block the catch-up line has accepted; it only moves forward. followPaidRanges is a list of
+ * closed ranges [C, D], ascending and not overlapping: one per run of the follow line, from that run's chain head A to the highest
+ * block it has accepted. The catch-up line skips them, and a range is dropped once B has reached D. Neither value proves that
+ * every block is paid: a block that was given up is never recorded as paid, and a later accepted block still moves past it.
  *
  * The in-flight marker freezes, for every block a line has taken and not yet finished, the batches it will send: each batch's
- * business key and its source rows. A marker entry is removed only once its line's pointer has passed its block and the block
- * is no longer in flight.
+ * business key and its source rows.
  *
  * Writes are asynchronous and atomic: write a temporary file, fsync it, rename it over the target, then fsync the directory.
  * At most one write is in flight. Writes that arrive meanwhile are coalesced into the newest snapshot. Uses node:fs/promises only.
  *
- * Version 1 files (catchupPaidThrough, followPaidRanges, startBoundary) are still read: they convert to version 2 with an empty
- * in-flight marker. A version 1 start boundary is validated as before and then discarded.
+ * Version 1 and version 2 files are not converted (KB-604 plan B): they load as the first-start state, and only their signer
+ * control block is kept.
  */
 import * as nodeFsp from 'node:fs/promises'
 import * as path from 'node:path'
 import type { FileHandle } from 'node:fs/promises'
-import { parseIntervals, type ClIntervalState } from './clIntervalModel.js'
 
-export const CL_LIGHT_STATE_VERSION = 2 as const
+export const CL_LIGHT_STATE_VERSION = 3 as const
+/** B of a first start (KB-604): the catch-up line scans from this block, itself included. */
+export const CL_CATCHUP_FIRST_BLOCK = 2145387
 
-/** The two lines. catchup walks from the catch-up pointer toward the fence; follow walks from the follow pointer onward. */
+/** The two lines. catchup walks from B up to the block below A; follow walks from A, the chain head at this start, onward. */
 export type ClLine = 'catchup' | 'follow'
 
 /**
@@ -31,24 +33,24 @@ export type ClLine = 'catchup' | 'follow'
  */
 export type ClMarkedBatch = { lane: 'settlement' | 'withdraw'; key: string; rows: string[] }
 export type ClMarkedBlock = { line: ClLine; block: number; batches: ClMarkedBatch[] }
+/** One closed block range [from, to] paid by the follow line. */
+export type ClPaidRange = [number, number]
 
 export type ClLightState = {
-	version: 2
-	/** Catch-up pointer: the highest block the catch-up line has accepted. */
+	version: 3
+	/** B: the highest block the catch-up line has accepted. */
 	catchupPointer: number
-	/** Follow pointer: the highest block the follow line has accepted. Not ordered against catchupPointer: the two lines are independent (PM-01 item 2). */
-	followPointer: number
-	/** Blocks taken and not yet finished, plus blocks given up whose pointer has not passed them yet. */
+	/** Closed ranges paid by the follow line, ascending by start, not overlapping. */
+	followPaidRanges: ClPaidRange[]
+	/** Blocks taken and not yet finished, plus blocks given up that are not yet pruned. */
 	inFlight: ClMarkedBlock[]
 	/** STOP and other control state. Carried as-is; this module does not interpret it. */
 	signerControl?: Record<string, unknown>
 	updatedAt: string
 }
 
-const V2_REQUIRED = ['version', 'catchupPointer', 'followPointer', 'inFlight', 'updatedAt'] as const
-const V1_REQUIRED = ['version', 'catchupPaidThrough', 'followPaidRanges', 'startBoundary', 'updatedAt'] as const
+const V3_REQUIRED = ['version', 'catchupPointer', 'followPaidRanges', 'inFlight', 'updatedAt'] as const
 const OPTIONAL_KEYS = ['signerControl'] as const
-const BLOCK_HASH_RE = /^0x[0-9a-fA-F]{64}$/
 const LINES: readonly ClLine[] = ['catchup', 'follow']
 const LANES = ['settlement', 'withdraw'] as const
 
@@ -103,15 +105,73 @@ function parseMarkedBlock(raw: unknown, minBlock: number): ClMarkedBlock {
 	return { line: raw.line as ClLine, block: raw.block, batches: (raw.batches as unknown[]).map(parseMarkedBatch) }
 }
 
-/** Parses either version. Version 1 converts to version 2 (the marker starts empty). The result is always version 2. */
+/** The state of a first start: B = CL_CATCHUP_FIRST_BLOCK, nothing paid, nothing in flight. Only the signer control is carried. */
+export function firstStartLightState(signerControl: unknown, updatedAt: string): ClLightState {
+	const state: ClLightState = {
+		version: CL_LIGHT_STATE_VERSION,
+		catchupPointer: CL_CATCHUP_FIRST_BLOCK,
+		followPaidRanges: [],
+		inFlight: [],
+		updatedAt,
+	}
+	if (signerControl !== undefined) {
+		if (!isPlainObject(signerControl)) throw invalid('signerControl is not an object')
+		state.signerControl = signerControl
+	}
+	return state
+}
+
+/** Drops the ranges B has reached (D <= B). A range with D > B is never dropped. */
+export function dropPassedRanges(ranges: readonly ClPaidRange[], catchupPointer: number): ClPaidRange[] {
+	return ranges.filter(([, to]) => to > catchupPointer)
+}
+
+/**
+ * Adds [from, to] to the paid ranges. Only overlapping ranges are merged; adjacent ones stay apart, so each run keeps its own
+ * range. Ranges B has reached are dropped.
+ */
+export function mergePaidRange(ranges: readonly ClPaidRange[], from: number, to: number, catchupPointer: number): ClPaidRange[] {
+	let low = from
+	let high = to
+	const out: ClPaidRange[] = []
+	for (const [c, d] of ranges) {
+		if (d < from || c > to) {
+			out.push([c, d])
+		} else {
+			low = Math.min(low, c)
+			high = Math.max(high, d)
+		}
+	}
+	out.push([low, high])
+	out.sort((a, b) => a[0] - b[0])
+	return dropPassedRanges(out, catchupPointer)
+}
+
+function parsePaidRanges(raw: unknown): ClPaidRange[] {
+	if (!Array.isArray(raw)) throw invalid('followPaidRanges is not an array')
+	let prevEnd = -1
+	return (raw as unknown[]).map((item): ClPaidRange => {
+		if (!Array.isArray(item) || item.length !== 2 || !isBlockNumber(item[0]) || !isBlockNumber(item[1]) || item[0] > item[1]) {
+			throw invalid('followPaidRanges entry is malformed')
+		}
+		if (item[0] <= prevEnd) throw invalid('followPaidRanges are out of order or overlapping')
+		prevEnd = item[1]
+		return [item[0], item[1]]
+	})
+}
+
+/** Parses a file. Version 3 is checked strictly. Version 1 and 2 give the first-start state with their signer control. */
 export function parseLightState(raw: unknown, minBlock: number): ClLightState {
 	if (!isPlainObject(raw)) throw invalid('not an object')
-	if (raw.version === 1) return parseV1(raw, minBlock)
-	if (raw.version !== CL_LIGHT_STATE_VERSION) throw invalid('version is not 1 or 2')
-	checkKeys(raw, V2_REQUIRED)
+	if (raw.version === 1 || raw.version === 2) {
+		if (typeof raw.updatedAt !== 'string') throw invalid('updatedAt is not a string')
+		return firstStartLightState(raw.signerControl, raw.updatedAt)
+	}
+	if (raw.version !== CL_LIGHT_STATE_VERSION) throw invalid('version is not 1, 2 or 3')
+	checkKeys(raw, V3_REQUIRED)
 	if (typeof raw.updatedAt !== 'string') throw invalid('updatedAt is not a string')
 	if (!isPointer(raw.catchupPointer, minBlock)) throw invalid('catchupPointer is malformed or below the floor')
-	if (!isPointer(raw.followPointer, minBlock)) throw invalid('followPointer is malformed or below the floor')
+	const followPaidRanges = parsePaidRanges(raw.followPaidRanges)
 	if (!Array.isArray(raw.inFlight)) throw invalid('inFlight is not an array')
 	const inFlight = (raw.inFlight as unknown[]).map((item) => parseMarkedBlock(item, minBlock))
 	const seen = new Set<string>()
@@ -123,59 +183,8 @@ export function parseLightState(raw: unknown, minBlock: number): ClLightState {
 	const state: ClLightState = {
 		version: CL_LIGHT_STATE_VERSION,
 		catchupPointer: raw.catchupPointer,
-		followPointer: raw.followPointer,
+		followPaidRanges,
 		inFlight,
-		updatedAt: raw.updatedAt,
-	}
-	if ('signerControl' in raw) {
-		if (!isPlainObject(raw.signerControl)) throw invalid('signerControl is not an object')
-		state.signerControl = raw.signerControl
-	}
-	return state
-}
-
-/** Version 1 read: validated as before, then converted. F = max(B, highest paid follow end). The start boundary is discarded. */
-function parseV1(raw: Record<string, unknown>, minBlock: number): ClLightState {
-	checkKeys(raw, V1_REQUIRED)
-	if (typeof raw.updatedAt !== 'string') throw invalid('updatedAt is not a string')
-	const paid = raw.catchupPaidThrough
-	if (!isPlainObject(paid) || !isBlockNumber(paid.block)) throw invalid('catchupPaidThrough is malformed')
-	if (paid.block < minBlock) throw invalid('catchupPaidThrough is below the floor')
-	const rangesRaw = raw.followPaidRanges
-	if (!Array.isArray(rangesRaw)) throw invalid('followPaidRanges is not an array')
-	let prevEnd: number | null = null
-	for (const item of rangesRaw as unknown[]) {
-		if (!isPlainObject(item) || !isBlockNumber(item.from) || !isBlockNumber(item.to) || item.from > item.to) {
-			throw invalid('follow range is malformed')
-		}
-		if (item.from <= paid.block) throw invalid('follow range is not after B')
-		if (prevEnd !== null && item.from <= prevEnd) throw invalid('follow ranges are out of order or overlapping')
-		prevEnd = item.to
-	}
-	let intervals: ClIntervalState
-	try {
-		intervals = parseIntervals({ catchupPaidThrough: paid, followPaidRanges: rangesRaw }, minBlock)
-	} catch (e) {
-		throw invalid(`intervals not canonical: ${(e as Error).message}`)
-	}
-	const sbRaw = raw.startBoundary
-	if (sbRaw !== null) {
-		if (
-			!isPlainObject(sbRaw) ||
-			!isBlockNumber(sbRaw.block) ||
-			typeof sbRaw.hash !== 'string' ||
-			!BLOCK_HASH_RE.test(sbRaw.hash) ||
-			Object.keys(sbRaw).some((k) => k !== 'block' && k !== 'hash')
-		) {
-			throw invalid('startBoundary is malformed')
-		}
-	}
-	const maxEnd = intervals.ranges.reduce((m, r) => Math.max(m, r.to), -1)
-	const state: ClLightState = {
-		version: CL_LIGHT_STATE_VERSION,
-		catchupPointer: intervals.paidThrough.block,
-		followPointer: Math.max(intervals.paidThrough.block, maxEnd),
-		inFlight: [],
 		updatedAt: raw.updatedAt,
 	}
 	if ('signerControl' in raw) {
@@ -190,7 +199,7 @@ export function serializeLightState(state: ClLightState): string {
 	const out: Record<string, unknown> = {
 		version: state.version,
 		catchupPointer: state.catchupPointer,
-		followPointer: state.followPointer,
+		followPaidRanges: state.followPaidRanges.map(([from, to]) => [from, to]),
 		inFlight: state.inFlight.map((b) => ({
 			line: b.line,
 			block: b.block,
@@ -202,36 +211,14 @@ export function serializeLightState(state: ClLightState): string {
 	return `${JSON.stringify(out, null, 2)}\n`
 }
 
-/**
- * Builds the light state from a v3 ledger. Only B, the paid ranges and the signer control block are taken. F is the larger of B
- * and the highest paid follow end, the same start rule the legacy ledger used. The in-flight marker starts empty.
- */
-export function lightStateFromV3Ledger(raw: unknown, minBlock: number, nowIso: string): ClLightState {
-	if (!isPlainObject(raw) || raw.version !== 3) throw new Error('CL_LIGHT_STATE_IMPORT_NOT_V3')
-	let intervals: ClIntervalState
-	try {
-		intervals = parseIntervals({ catchupPaidThrough: raw.catchupPaidThrough, followPaidRanges: raw.followPaidRanges }, minBlock)
-	} catch (e) {
-		throw invalid(`legacy intervals: ${(e as Error).message}`)
-	}
-	const maxEnd = intervals.ranges.reduce((m, r) => Math.max(m, r.to), -1)
-	const state: ClLightState = {
-		version: CL_LIGHT_STATE_VERSION,
-		catchupPointer: intervals.paidThrough.block,
-		followPointer: Math.max(intervals.paidThrough.block, maxEnd),
-		inFlight: [],
-		updatedAt: nowIso,
-	}
-	if (raw.signerControl !== undefined) {
-		if (!isPlainObject(raw.signerControl)) throw invalid('legacy signerControl is not an object')
-		state.signerControl = raw.signerControl
-	}
-	return state
-}
-
-/** True when neither pointer moves backward from prev to next. */
+/** True when B does not move backward and every range of prev is either reached by next's B or inside one of next's ranges. */
 export function lightStateCovers(next: ClLightState, prev: ClLightState): boolean {
-	return next.catchupPointer >= prev.catchupPointer && next.followPointer >= prev.followPointer
+	return (
+		next.catchupPointer >= prev.catchupPointer &&
+		prev.followPaidRanges.every(
+			([from, to]) => to <= next.catchupPointer || next.followPaidRanges.some(([c, d]) => c <= from && to <= d)
+		)
+	)
 }
 
 export type LightStateFs = Pick<typeof import('node:fs/promises'), 'open' | 'rename' | 'readFile'>

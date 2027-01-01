@@ -11,7 +11,7 @@ import { fork, type ChildProcess } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createBlockLines, CL_ISOLATION_FENCE, type BlockLines, type BlockLinesDeps } from './clBlockLines.js'
+import { createBlockLines, type BlockLines, type BlockLinesDeps } from './clBlockLines.js'
 import { createLightStateStore, type ClLightState, type ClMarkedBlock, type LightStateFs } from './clLightState.js'
 import { planBlockBatches, type BlockBatch, type BlockBatchDeps, type BlockBatchInput, type BlockRow, type BlockWithdrawalInput, type RowJudgement } from './clBlockBatches.js'
 import { createBlockSender, type BlockSendDeps, type WithdrawSignerStatus } from './clBlockSend.js'
@@ -34,14 +34,22 @@ const CHAIN = 224422
 const MILLI = '1000000'
 const STARTED_AT = '2026-12-18T00:00:00.000Z'
 const LIGHT_PATH = '/virtual/cl/state.light.json'
-const FLOOR = CL_ISOLATION_FENCE.startFloor
+/** A of the runs that start the follow line on its own; everything below it from 2145387 is a paid range there. */
+const FLOOR = 2_811_208
 
 function hashOf(n: number): string {
 	return '0x' + n.toString(16).padStart(2, '0').repeat(32)
 }
 
-function initialState(catchupPointer: number, followPointer: number = catchupPointer, inFlight: ClMarkedBlock[] = []): ClLightState {
-	return { version: 2, catchupPointer, followPointer, inFlight, updatedAt: STARTED_AT }
+/** B, and the range [B, paidTo] when paidTo is above it: the catch-up line jumps that range. */
+function initialState(catchupPointer: number, paidTo: number = catchupPointer, inFlight: ClMarkedBlock[] = []): ClLightState {
+	const followPaidRanges: [number, number][] = paidTo > catchupPointer ? [[catchupPointer, paidTo]] : []
+	return { version: 3, catchupPointer, followPaidRanges, inFlight, updatedAt: STARTED_AT }
+}
+
+/** The end of the newest paid range, B when there is none. */
+function followEnd(state: ClLightState): number {
+	return state.followPaidRanges.at(-1)?.[1] ?? state.catchupPointer
 }
 
 /** Even index: settlement for that guardian. Odd index: pool withdrawal. */
@@ -216,8 +224,8 @@ function buildLines(opts: {
 	pausedBy?: () => BlockLinePause
 	logs?: string[]
 	over?: Partial<BlockLinesDeps<BlockBatchInput>>
-	/** True: the production isolation fence (CL_ISOLATION_FENCE) is passed to the lines. */
-	fence?: boolean
+	/** A for this run; the finalized head's block when not given. */
+	A?: number
 }): { lines: BlockLines; reads: number[]; logs: string[] } {
 	const reads: number[] = []
 	const logs = opts.logs ?? []
@@ -225,6 +233,7 @@ function buildLines(opts: {
 	const deps: BlockLinesDeps<BlockBatchInput> = {
 		store: opts.store,
 		initial: opts.initial,
+		currentHead: async () => opts.A ?? opts.head()?.block ?? null,
 		finalizedHead: async () => opts.head(),
 		readBlock: async (n) => {
 			reads.push(n)
@@ -235,7 +244,6 @@ function buildLines(opts: {
 		pausedBy: opts.pausedBy ?? (() => null),
 		sleep: fastSleep,
 		log: (line) => logs.push(line),
-		...(opts.fence ? { isolation: CL_ISOLATION_FENCE } : {}),
 		...opts.over,
 	}
 	return { lines: createBlockLines(deps), reads, logs }
@@ -262,11 +270,12 @@ test('V3 out of order: 2811210 is written the moment it is accepted; 2811208 and
 	}
 	const blocks = new Map<number, BlockBatchInput>()
 	for (const n of [2811208, 2811209, 2811210, 2811211, 2811212]) blocks.set(n, blockOf(n, [wd(2 * (n - 2811200) + 1)]))
-	const { lines, reads } = buildLines({ fence: true, 
+	const { lines, reads } = buildLines({ A: FLOOR, 
 		store,
 		initial: initialState(2145387, 2811207),
 		head: () => ({ block: 2811210, hash: hashOf(2811210) }),
 		blocks,
+		over: { maxFollowBlocks: 4 },
 		send: async (batch, signal) => {
 			offered.push(batch.blockNumber)
 			const gate = heldGate.get(batch.blockNumber)
@@ -276,11 +285,11 @@ test('V3 out of order: 2811210 is written the moment it is accepted; 2811208 and
 	})
 	lines.start()
 	// The head is 2811210, so 2811210 is the highest accepted block. 2811208 and 2811209 are still held when the pointer is checked.
-	await until(() => lines.view().state.followPointer === 2811210, 'F reaches 2811210 while 2811208 and 2811209 are held')
+	await until(() => followEnd(lines.view().state) === 2811210, 'E reaches 2811210 while 2811208 and 2811209 are held')
 	const beforeRelease = committedStates(fsx.committed)
 	const lastBeforeRelease = beforeRelease[beforeRelease.length - 1]
 	assert.ok(lastBeforeRelease, 'a state was committed before the release')
-	assert.equal(lastBeforeRelease!.followPointer, 2811210, 'the committed file pointer is 2811210 while 2811208 and 2811209 are held')
+	assert.equal(followEnd(lastBeforeRelease!), 2811210, 'the committed file pointer is 2811210 while 2811208 and 2811209 are held')
 	// Release the held blocks: no backward write, and no second offer of 2811208 or 2811209.
 	heldRelease.get(2811208)!()
 	heldRelease.get(2811209)!()
@@ -290,14 +299,14 @@ test('V3 out of order: 2811210 is written the moment it is accepted; 2811208 and
 	for (const st of states) assert.equal(st.catchupPointer, 2145387, 'the catch-up pointer stays at 2145387: no block is taken by catch-up')
 	assert.ok(reads.every((n) => n >= FLOOR), 'every block read is on the follow line (>= 2811208)')
 	for (let i = 1; i < states.length; i++) {
-		assert.ok(states[i]!.followPointer >= states[i - 1]!.followPointer, `F moved backwards at write ${i}`)
+		assert.ok(followEnd(states[i]!) >= followEnd(states[i - 1]!), `E moved backwards at write ${i}`)
 		assert.ok(states[i]!.catchupPointer >= states[i - 1]!.catchupPointer, `B moved backwards at write ${i}`)
 	}
 	const count = (n: number) => offered.filter((x) => x === n).length
 	assert.equal(count(2811208), 1, '2811208 offered once')
 	assert.equal(count(2811209), 1, '2811209 offered once')
 	assert.equal(count(2811210), 1, '2811210 offered once')
-	assert.equal(lines.view().state.followPointer, 2811210, 'F stays at 2811210 after the release: no backward move')
+	assert.equal(followEnd(lines.view().state), 2811210, 'E stays at 2811210 after the release: no backward move')
 	assert.ok(FLOOR <= 2811208)
 })
 
@@ -311,7 +320,7 @@ test('V6 settlement, lost reply: the first request is received and paid, the rep
 	const sender = realSender(fake)
 	const blocks = new Map<number, BlockBatchInput>([[2811208, blockOf(2811208, [wd(2)])]])
 	const attempts: string[] = []
-	const { lines } = buildLines({ fence: true, 
+	const { lines } = buildLines({ A: FLOOR, 
 		store,
 		initial: initialState(2145387, 2811207),
 		head: () => ({ block: 2811208, hash: hashOf(2811208) }),
@@ -323,7 +332,7 @@ test('V6 settlement, lost reply: the first request is received and paid, the rep
 		},
 	})
 	lines.start()
-	await until(() => lines.view().state.followPointer === 2811208, 'F reaches 2811208')
+	await until(() => followEnd(lines.view().state) === 2811208, 'E reaches 2811208')
 	await lines.stop()
 	assert.equal(attempts.length, 2, 'the first send and one retry')
 	assert.equal(attempts[0], attempts[1], 'the retry carries the same key')
@@ -337,7 +346,7 @@ test('V6 settlement, late request: the first request is delayed past the retry; 
 	const sender = realSender(fake)
 	const blocks = new Map<number, BlockBatchInput>([[2811208, blockOf(2811208, [wd(2)])]])
 	const attempts: string[] = []
-	const { lines } = buildLines({ fence: true, 
+	const { lines } = buildLines({ A: FLOOR, 
 		store,
 		initial: initialState(2145387, 2811207),
 		head: () => ({ block: 2811208, hash: hashOf(2811208) }),
@@ -350,7 +359,7 @@ test('V6 settlement, late request: the first request is delayed past the retry; 
 		},
 	})
 	lines.start()
-	await until(() => lines.view().state.followPointer === 2811208, 'F reaches 2811208')
+	await until(() => followEnd(lines.view().state) === 2811208, 'E reaches 2811208')
 	await lines.stop()
 	const key = attempts[0]!
 	assert.equal(fake.paidCount(key), 1, 'paid once by the retry')
@@ -365,7 +374,7 @@ test('V6 withdraw, lost answer: the offer is received and paid, the answer is lo
 	const sender = realSender(fake)
 	const blocks = new Map<number, BlockBatchInput>([[2811208, blockOf(2811208, [wd(1)])]])
 	const keys: string[] = []
-	const { lines } = buildLines({ fence: true, 
+	const { lines } = buildLines({ A: FLOOR, 
 		store,
 		initial: initialState(2145387, 2811207),
 		head: () => ({ block: 2811208, hash: hashOf(2811208) }),
@@ -377,7 +386,7 @@ test('V6 withdraw, lost answer: the offer is received and paid, the answer is lo
 		},
 	})
 	lines.start()
-	await until(() => lines.view().state.followPointer === 2811208, 'F reaches 2811208')
+	await until(() => followEnd(lines.view().state) === 2811208, 'E reaches 2811208')
 	await lines.stop()
 	const key = keys[0]!
 	assert.equal(fake.received.filter((k) => k === key).length, 2, 'the signer received the key twice: the lost answer, then the same key again')
@@ -434,11 +443,11 @@ for (const slots of [3, 4] as const) {
 		})
 		lines.start()
 		await until(() => logs.filter((l) => l.includes('OFFER_EXHAUSTED')).length >= slots, `all ${slots} unknown blocks given up`)
-		await until(() => lines.view().state.followPointer === 1000 + slots + 3, 'later blocks accepted and F reaches the highest')
+		await until(() => followEnd(lines.view().state) === 1000 + slots + 3, 'later blocks accepted and E reaches the highest')
 		await lines.stop()
 		// An unknown block never moves a pointer: no committed pointer equals an unknown block number.
 		for (const st of committedStates(fsx.committed)) {
-			for (const n of failing) assert.notEqual(st.followPointer, n, `F was moved to the unknown block ${n}`)
+			for (const n of failing) assert.notEqual(followEnd(st), n, `E was moved to the unknown block ${n}`)
 		}
 		assert.equal(logs.filter((l) => l.includes('OFFER_EXHAUSTED')).length, slots, 'one ALERT per unknown block')
 		for (const line of logs.filter((l) => l.includes('ALERT'))) {
@@ -460,7 +469,7 @@ test('V5 withdraw, changed key: a restart that re-plans an in-flight block with 
 	// Phase 1
 	const store1 = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
 	let k1Offers = 0
-	const phase1 = buildLines({ fence: true, 
+	const phase1 = buildLines({ A: FLOOR, 
 		store: store1,
 		initial: initialState(2145387, 2811207),
 		head: () => ({ block: 2811208, hash: hashOf(2811208) }),
@@ -486,7 +495,7 @@ test('V5 withdraw, changed key: a restart that re-plans an in-flight block with 
 	const k1 = sentKeys[0]!
 	const sentBefore = sentKeys.length
 	const store2 = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
-	const phase2 = buildLines({ fence: true, 
+	const phase2 = buildLines({ A: FLOOR, 
 		store: store2,
 		initial: saved!,
 		head: () => ({ block: 2811208, hash: hashOf(2811208) }),
@@ -517,7 +526,7 @@ test('V5 settlement, changed payee: a restart that re-plans an in-flight settlem
 	const logs: string[] = []
 	rewardPayee = BENEFICIARY
 	const store1 = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
-	const phase1 = buildLines({ fence: true, 
+	const phase1 = buildLines({ A: FLOOR, 
 		store: store1,
 		initial: initialState(2145387, 2811207),
 		head: () => ({ block: 2811208, hash: hashOf(2811208) }),
@@ -539,7 +548,7 @@ test('V5 settlement, changed payee: a restart that re-plans an in-flight settlem
 	const sentBefore = sentKeys.length
 	rewardPayee = '0x' + '55'.repeat(20)
 	const store2 = createLightStateStore({ path: LIGHT_PATH, minBlock: 0, fsp: fsx.fsp })
-	const phase2 = buildLines({ fence: true, 
+	const phase2 = buildLines({ A: FLOOR, 
 		store: store2,
 		initial: saved!,
 		head: () => ({ block: 2811208, hash: hashOf(2811208) }),
@@ -562,9 +571,10 @@ test('V5 settlement, changed payee: a restart that re-plans an in-flight settlem
 // ---------------------------------------------------------------------------------------------------------------------
 // V4 restart after SIGKILL. Run 1 (a forked child running the real lines on the real file system): blocks up to 2811210 are
 // accepted and persisted; 2811211 and 2811212 are marked, sent, and not acked (the parent receives and pays them, then does
-// not reply). The parent SIGKILLs the child once the state file shows F=2811210 with both blocks marked. Run 2 restarts from
-// the saved file: 2811211 and 2811212 are resent with the same keys; the parent acks them; the child finishes with nothing in
-// flight, F=2811212 and B=2811211. (The catch-up line walks B upward and takes 2811211; the follow line owns the head block 2811212.)
+// not reply). The parent SIGKILLs the child once the state file shows E=2811210 with both blocks marked. Run 2 restarts from
+// the saved file with A = the head: 2811211 and 2811212 are resent with the same keys; the parent acks them; the child finishes
+// with nothing in flight, E=2811212 and B=2811211. (The catch-up line jumps the paid ranges and takes 2811211; the follow line
+// owns the head block 2811212.)
 // The parent's ledger pays each key once and counts every receipt.
 const V4_BLOCKS = [2811208, 2811209, 2811210, 2811211, 2811212] as const
 const V4_HEAD = 2811212
@@ -585,9 +595,9 @@ async function v4Child(): Promise<void> {
 	let lines: BlockLines | null = null
 	store.write = async (state: ClLightState): Promise<void> => {
 		await realWrite(state)
-		process.send?.({ type: 'written', b: state.catchupPointer, f: state.followPointer } satisfies V4Msg)
+		process.send?.({ type: 'written', b: state.catchupPointer, f: followEnd(state) } satisfies V4Msg)
 		// Done when nothing is in flight, F is at the head, and B has reached the block below it (the follow line owns the head block).
-		if (state.inFlight.length === 0 && state.followPointer === V4_HEAD && state.catchupPointer === 2145387 && lines) {
+		if (state.inFlight.length === 0 && followEnd(state) === V4_HEAD && state.catchupPointer === 2811211 && lines) {
 			void lines.stop().then(() => process.exit(0))
 		}
 	}
@@ -601,7 +611,8 @@ async function v4Child(): Promise<void> {
 			pending.delete(m.id)
 		}
 	})
-	const built = buildLines({ fence: true, 
+	// Run one starts at 2811208; a restart reads the head again.
+	const built = buildLines({ A: loaded ? V4_HEAD : FLOOR,
 		store,
 		initial,
 		head: () => ({ block: V4_HEAD, hash: hashOf(V4_HEAD) }),
@@ -631,7 +642,7 @@ function v4Fork(dir: string, onMsg: (m: V4Msg, reply: (id: number, verdict: Bloc
 	return child
 }
 
-test('V4 restart after SIGKILL: 2811211 and 2811212 are resent with the same keys, each key paid once, F reaches 2811212', async () => {
+test('V4 restart after SIGKILL: 2811211 and 2811212 are resent with the same keys, each key paid once, E reaches 2811212', async () => {
 	const dir = mkdtempSync(join(tmpdir(), 'cl-perf-v4-'))
 	try {
 		const ledger = new Map<string, number>()
@@ -667,18 +678,18 @@ test('V4 restart after SIGKILL: 2811211 and 2811212 are resent with the same key
 		assert.equal(exit1.signal, 'SIGKILL', 'run 1 was killed with SIGKILL')
 		const saved = JSON.parse(readFileSync(join(dir, 'state.light.json'), 'utf8')) as ClLightState
 		assert.equal(saved.catchupPointer, 2145387, 'the catch-up pointer in the file is 2145387')
-		assert.equal(saved.followPointer, 2811210, 'the file shows F=2811210 (2811210 persisted)')
+		assert.equal(followEnd(saved), 2811210, 'the file shows E=2811210 (2811210 persisted)')
 		const savedBlocks = saved.inFlight.map((b) => b.block).sort((a, b) => a - b)
 		assert.deepEqual(savedBlocks, [2811211, 2811212], 'both unacked blocks are marked in the file')
 		const run1Keys = new Map(received.filter((r) => r.run === 1).map((r) => [r.block, r.key]))
 		// Run 2
 		let b2 = 0
-		let bMin2 = Number.MAX_SAFE_INTEGER
+		const bSeen2 = new Set<number>()
 		let f2 = 0
 		const child2 = v4Fork(dir, (m, reply) => {
 			if (m.type === 'written') {
 				b2 = Math.max(b2, m.b)
-				bMin2 = Math.min(bMin2, m.b)
+				bSeen2.add(m.b)
 				f2 = Math.max(f2, m.f)
 			} else {
 				received.push({ run: 2, block: m.block, key: m.key })
@@ -690,8 +701,8 @@ test('V4 restart after SIGKILL: 2811211 and 2811212 are resent with the same key
 			child2.once('exit', (code, signal) => resolve({ code, signal }))
 		)
 		assert.equal(exit2.code, 0, 'run 2 finished cleanly')
-		assert.equal(b2, 2145387, 'the catch-up pointer stays at 2145387 in run 2')
-		assert.equal(bMin2, 2145387, 'every catch-up value written in run 2 is 2145387')
+		assert.equal(b2, 2811211, 'B reaches 2811211 in run 2')
+		assert.deepEqual([...bSeen2].filter((b) => b !== 2145387 && b !== 2811211), [], 'B moved only over the paid ranges to 2811211')
 		assert.equal(f2, V4_HEAD, 'F reached 2811212')
 		const run2 = received.filter((r) => r.run === 2)
 		for (const b of [2811211, 2811212]) {

@@ -1,7 +1,7 @@
 /**
- * Unit tests for the light state module (clLightState.ts), version 2: strict parsing, round trip, the version 1 conversion,
- * the v3 ledger import, the atomic write path with fault injection, write coalescing, the no-regression rule on both
- * pointers, and a source check for sync calls. Real files live in a mkdtemp directory that each test removes.
+ * Unit tests for the light state module (clLightState.ts), version 3: strict parsing, round trip, the first-start state,
+ * the paid-range merge, the atomic write path with fault injection, write coalescing, the no-regression rule on B and on
+ * the paid ranges, and a source check for sync calls. Real files live in a mkdtemp directory that each test removes.
  */
 import assert from 'node:assert/strict'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -10,12 +10,16 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
+	CL_CATCHUP_FIRST_BLOCK,
 	createLightStateStore,
+	dropPassedRanges,
+	firstStartLightState,
 	lightStateCovers,
-	lightStateFromV3Ledger,
+	mergePaidRange,
 	parseLightState,
 	serializeLightState,
 	type ClLightState,
+	type ClPaidRange,
 	type LightStateFs,
 } from './clLightState.js'
 
@@ -25,9 +29,12 @@ const LINE_KEY = `0x${'11'.repeat(32)}`
 
 function state(over: Partial<ClLightState> = {}): ClLightState {
 	return {
-		version: 2,
+		version: 3,
 		catchupPointer: 2_009_647,
-		followPointer: 2_009_720,
+		followPaidRanges: [
+			[2_009_650, 2_009_700],
+			[2_009_710, 2_009_720],
+		],
 		inFlight: [
 			{
 				line: 'follow',
@@ -57,28 +64,46 @@ function expectInvalid(value: unknown, reasonPrefix: string): void {
 	)
 }
 
-// ---------- S1: round trip and strict parsing of version 2 ----------
+// ---------- S1: round trip and strict parsing of version 3 ----------
 
-test('S1 a version 2 state round-trips through serialize and parse, and key order is fixed', () => {
+test('S1 a version 3 state round-trips through serialize and parse, and key order is fixed', () => {
 	const s = state()
 	const text = serializeLightState(s)
 	assert.deepStrictEqual(parseLightState(JSON.parse(text), MIN), s)
-	assert.deepEqual(Object.keys(JSON.parse(text)), ['version', 'catchupPointer', 'followPointer', 'inFlight', 'signerControl', 'updatedAt'])
+	assert.deepEqual(Object.keys(JSON.parse(text)), ['version', 'catchupPointer', 'followPaidRanges', 'inFlight', 'signerControl', 'updatedAt'])
 })
 
-test('S1b strict parsing refuses: an extra field, a missing field, a duplicate in-flight block, a pointer below the floor', () => {
+test('S1b strict parsing refuses: an extra field, a missing field, a duplicate in-flight block, a pointer below the floor, bad ranges', () => {
 	const base = raw(state()) as Record<string, unknown>
 	expectInvalid({ ...base, extra: true }, 'extra')
+	expectInvalid({ ...base, followPointer: 2_009_720 }, 'followPointer')
 	const missing = { ...base }
-	delete missing.followPointer
-	expectInvalid(missing, 'followPointer')
+	delete missing.followPaidRanges
+	expectInvalid(missing, 'followPaidRanges')
 	const dup = { ...base, inFlight: [...(base.inFlight as unknown[]), ...(base.inFlight as unknown[])] }
 	expectInvalid(dup, 'duplicate in-flight block')
 	expectInvalid({ ...base, catchupPointer: MIN - 1 }, 'catchupPointer')
+	expectInvalid({ ...base, followPaidRanges: {} }, 'not an array')
+	for (const bad of [[[2]], [[2, 3, 4]], [[3, 2]], [[1.5, 2]], [[-1, 2]], [{ from: 1, to: 2 }]]) {
+		expectInvalid({ ...base, followPaidRanges: bad }, 'entry is malformed')
+	}
+	for (const bad of [
+		[
+			[10, 20],
+			[20, 30],
+		],
+		[
+			[30, 40],
+			[10, 20],
+		],
+	]) {
+		expectInvalid({ ...base, followPaidRanges: bad }, 'out of order or overlapping')
+	}
 })
 
-test('S1c a version other than 1 or 2 is refused', () => {
-	expectInvalid({ ...(raw(state()) as Record<string, unknown>), version: 3 }, 'version')
+test('S1c a version other than 1, 2 or 3, and a non-object, are refused', () => {
+	expectInvalid({ ...(raw(state()) as Record<string, unknown>), version: 4 }, 'version')
+	for (const bad of [null, [], 7, 'x']) expectInvalid(bad, 'not an object')
 })
 
 // ---------- S2: write then load ----------
@@ -100,53 +125,68 @@ test('S2 write then load returns the same state, the file equals the serializer 
 	}
 })
 
-// ---------- version 1 conversion (once, at load) ----------
+// ---------- first start (KB-604 plan B): old files and the old ledger carry only the signer control ----------
 
-test('V1 a version 1 file converts: B from catchupPaidThrough, F from the highest end of the follow ranges, inFlight empty, startBoundary discarded', () => {
+const FIRST = (signerControl?: Record<string, unknown>) => ({
+	version: 3,
+	catchupPointer: 2_145_387,
+	followPaidRanges: [],
+	inFlight: [],
+	...(signerControl === undefined ? {} : { signerControl }),
+})
+
+test('V1 a version 1 file loads as the first-start state: B = 2145387, no range, nothing in flight; its pointers and ranges are not converted', () => {
 	const v1 = {
 		version: 1,
 		catchupPaidThrough: { block: 2_009_647, hash: HASH_A },
-		followPaidRanges: [
-			{ from: 2_009_650, to: 2_009_700 },
-			{ from: 2_009_710, to: 2_009_720 },
-		],
+		followPaidRanges: [{ from: 2_009_650, to: 2_009_700 }],
 		startBoundary: { block: 2_500_000, hash: HASH_A },
 		updatedAt: '2026-12-18T20:00:00.000Z',
 	}
-	const s = parseLightState(v1, MIN)
-	assert.equal(s.version, 2)
-	assert.equal(s.catchupPointer, 2_009_647)
-	assert.equal(s.followPointer, 2_009_720)
-	assert.deepStrictEqual(s.inFlight, [])
-	assert.equal('startBoundary' in s, false, 'startBoundary is not persisted in version 2')
+	assert.equal(CL_CATCHUP_FIRST_BLOCK, 2_145_387)
+	assert.deepStrictEqual(parseLightState(v1, MIN), { ...FIRST(), updatedAt: '2026-12-18T20:00:00.000Z' })
 })
 
-test('V1b a version 1 file with no follow range still converts: F equals B', () => {
-	const s = parseLightState(
-		{ version: 1, catchupPaidThrough: { block: 2_009_647 }, followPaidRanges: [], startBoundary: { block: 2_500_000, hash: HASH_A }, updatedAt: 't' },
-		MIN
-	)
-	assert.equal(s.followPointer, s.catchupPointer)
-})
-
-// ---------- v3 ledger import ----------
-
-test('S7 v3 import builds version 2: B from the paid-through block, F from the highest range end (never below B), no in-flight, the signer control kept', () => {
-	const v3 = {
-		version: 3,
-		catchupPaidThrough: { block: 2_009_647, hash: HASH_A },
-		followPaidRanges: [{ from: 2_009_650, to: 2_009_700 }],
-		signerControl: { stop: false },
-		updatedAt: 'old',
+test('V1b a version 2 file loads as the first-start state and keeps its signer control as it is; old pointers and marks are dropped', () => {
+	const signerControl = { stop: true, note: 'control', nested: { b: 2, a: [1, 'x'] } }
+	const v2 = {
+		version: 2,
+		catchupPointer: 2_811_000,
+		followPointer: 2_811_207,
+		inFlight: [{ line: 'follow', block: 2_811_208, batches: [{ lane: 'withdraw', key: LINE_KEY, rows: [] }] }],
+		signerControl,
+		updatedAt: 't',
 	}
-	const s = lightStateFromV3Ledger(v3, MIN, '2026-12-18T21:00:00.000Z')
-	assert.equal(s.version, 2)
-	assert.equal(s.catchupPointer, 2_009_647)
-	assert.equal(s.followPointer, 2_009_700)
-	assert.deepStrictEqual(s.inFlight, [])
-	assert.deepStrictEqual(s.signerControl, { stop: false })
-	assert.equal(s.updatedAt, '2026-12-18T21:00:00.000Z')
-	assert.throws(() => lightStateFromV3Ledger({ ...v3, version: 2 }, MIN, 'x'), /CL_LIGHT_STATE_IMPORT_NOT_V3/)
+	const s = parseLightState(v2, MIN)
+	assert.deepStrictEqual(s, { ...FIRST(signerControl), updatedAt: 't' })
+	assert.equal(JSON.stringify(s.signerControl), JSON.stringify(signerControl), 'verbatim, key order included')
+	assert.throws(() => parseLightState({ ...v2, signerControl: 'stop' }, MIN), /signerControl is not an object/)
+})
+
+test('S7 the first-start state is what the old ledger seeds: only the signer control of the ledger is taken', () => {
+	const s = firstStartLightState({ stop: false }, '2026-12-18T21:00:00.000Z')
+	assert.deepStrictEqual(s, { ...FIRST({ stop: false }), updatedAt: '2026-12-18T21:00:00.000Z' })
+	assert.deepStrictEqual(firstStartLightState(undefined, 't'), { ...FIRST(), updatedAt: 't' })
+	assert.deepStrictEqual(parseLightState(raw(s), MIN), s)
+})
+
+// ---------- the paid ranges ----------
+
+test('M-merge [A,E] merges only with overlapping ranges: adjacent ranges stay apart, ranges B has reached are dropped, the others never', () => {
+	const old: ClPaidRange[] = [
+		[100, 200],
+		[300, 400],
+	]
+	assert.deepStrictEqual(mergePaidRange(old, 201, 250, 0), [[100, 200], [201, 250], [300, 400]], 'adjacent on the left is not merged')
+	assert.deepStrictEqual(mergePaidRange(old, 250, 299, 0), [[100, 200], [250, 299], [300, 400]], 'adjacent on the right is not merged')
+	assert.deepStrictEqual(mergePaidRange(old, 200, 210, 0), [[100, 210], [300, 400]], 'sharing one block merges')
+	assert.deepStrictEqual(mergePaidRange(old, 150, 160, 0), [[100, 200], [300, 400]], 'a segment inside a range keeps the larger end')
+	assert.deepStrictEqual(mergePaidRange(old, 150, 350, 0), [[100, 400]], 'one segment may join two ranges')
+	assert.deepStrictEqual(mergePaidRange(old, 500, 500, 200), [[300, 400], [500, 500]], 'D <= B is dropped')
+	assert.deepStrictEqual(mergePaidRange(old, 500, 500, 199), [[100, 200], [300, 400], [500, 500]], 'D > B is kept')
+	assert.deepStrictEqual(old, [[100, 200], [300, 400]], 'the input is not changed')
+	assert.deepStrictEqual(dropPassedRanges(old, 399), [[300, 400]])
+	assert.deepStrictEqual(dropPassedRanges(old, 400), [])
 })
 
 // ---------- S3 and S4: fault injection on the atomic write path ----------
@@ -230,10 +270,10 @@ test('S5 while one write is in flight, later writes coalesce into one newest wri
 			},
 		}
 		const store = createLightStateStore({ path: file, minBlock: MIN, fsp })
-		const s1 = state({ catchupPointer: 2_009_600, followPointer: 2_009_600, inFlight: [], updatedAt: 't1' })
-		const s2 = state({ catchupPointer: 2_009_601, followPointer: 2_009_601, inFlight: [], updatedAt: 't2' })
-		const s3 = state({ catchupPointer: 2_009_602, followPointer: 2_009_602, inFlight: [], updatedAt: 't3' })
-		const s4 = state({ catchupPointer: 2_009_603, followPointer: 2_009_603, inFlight: [], updatedAt: 't4' })
+		const s1 = state({ catchupPointer: 2_009_600, inFlight: [], updatedAt: 't1' })
+		const s2 = state({ catchupPointer: 2_009_601, inFlight: [], updatedAt: 't2' })
+		const s3 = state({ catchupPointer: 2_009_602, inFlight: [], updatedAt: 't3' })
+		const s4 = state({ catchupPointer: 2_009_603, inFlight: [], updatedAt: 't4' })
 		const p1 = store.write(s1)
 		// Wait until the first rename has been reached and is held.
 		while (renames < 1) await new Promise((r) => setImmediate(r))
@@ -249,9 +289,9 @@ test('S5 while one write is in flight, later writes coalesce into one newest wri
 	}
 })
 
-// ---------- S6: no regression on either pointer ----------
+// ---------- S6: no regression of B or of a paid range ----------
 
-test('S6 a lower catch-up pointer or a lower follow pointer is refused; a control-only change and a higher pointer are written', async () => {
+test('S6 a lower B, a lost range and a shortened range are refused; a control-only change, a longer range and a range B has reached are written', async () => {
 	const dir = tmpDir()
 	try {
 		const file = path.join(dir, 'light.json')
@@ -259,12 +299,16 @@ test('S6 a lower catch-up pointer or a lower follow pointer is refused; a contro
 		const base = state({ inFlight: [] })
 		await store.write(base)
 		await assert.rejects(store.write(state({ catchupPointer: 2_009_646, inFlight: [] })), /CL_LIGHT_STATE_REGRESSION/)
-		await assert.rejects(store.write(state({ followPointer: 2_009_719, inFlight: [] })), /CL_LIGHT_STATE_REGRESSION/)
+		await assert.rejects(store.write(state({ followPaidRanges: [[2_009_710, 2_009_720]], inFlight: [] })), /CL_LIGHT_STATE_REGRESSION/)
+		await assert.rejects(
+			store.write(state({ followPaidRanges: [[2_009_650, 2_009_700], [2_009_710, 2_009_719]], inFlight: [] })),
+			/CL_LIGHT_STATE_REGRESSION/
+		)
 		const control = state({ inFlight: [], signerControl: { stop: true }, updatedAt: 'new' })
 		await store.write(control)
 		assert.deepStrictEqual(await store.load(), control)
-		await store.write(state({ catchupPointer: 2_009_700, followPointer: 2_009_730, inFlight: [], updatedAt: 'up' }))
-		assert.equal((await store.load())?.followPointer, 2_009_730)
+		await store.write(state({ catchupPointer: 2_009_700, followPaidRanges: [[2_009_710, 2_009_730]], inFlight: [], updatedAt: 'up' }))
+		assert.deepStrictEqual((await store.load())?.followPaidRanges, [[2_009_710, 2_009_730]])
 	} finally {
 		rmSync(dir, { recursive: true, force: true })
 	}
@@ -295,17 +339,22 @@ test('S8 the module source contains no synchronous file call', () => {
 	assert.doesNotMatch(src, /\bexecSync\b/)
 })
 
-test('S8b lightStateCovers accepts an equal state and a higher pointer on each line, and refuses a lower pointer on either line', () => {
+test('S8b lightStateCovers: B never lower; every old range reached by the new B or inside one new range', () => {
 	const s = state({ inFlight: [] })
+	const covers = (over: Partial<ClLightState>) => lightStateCovers(state({ inFlight: [], ...over }), s)
 	assert.equal(lightStateCovers(s, s), true)
-	assert.equal(lightStateCovers(state({ catchupPointer: 2_009_648, inFlight: [] }), s), true)
-	assert.equal(lightStateCovers(state({ catchupPointer: 2_009_646, inFlight: [] }), s), false)
-	assert.equal(lightStateCovers(state({ followPointer: 2_009_719, inFlight: [] }), s), false)
+	assert.equal(covers({ catchupPointer: 2_009_648 }), true)
+	assert.equal(covers({ catchupPointer: 2_009_646 }), false)
+	assert.equal(covers({ followPaidRanges: [[2_009_650, 2_009_720]] }), true, 'one wider range holds both')
+	assert.equal(covers({ followPaidRanges: [[2_009_650, 2_009_700]] }), false, 'a range is lost')
+	assert.equal(covers({ followPaidRanges: [[2_009_651, 2_009_700], [2_009_710, 2_009_720]] }), false, 'a range starts later')
+	assert.equal(covers({ catchupPointer: 2_009_700, followPaidRanges: [[2_009_710, 2_009_720]] }), true, 'D <= B may go')
+	assert.equal(covers({ catchupPointer: 2_009_699, followPaidRanges: [[2_009_710, 2_009_720]] }), false, 'D > B may not')
 })
 
-// PM-01 item 2 (D010 R5): the two pointers are independent. A catch-up pointer above the follow pointer is written and reads back.
-test('S1c the pointers are not ordered: catchupPointer above followPointer round-trips through the parser, and the file is not refused', () => {
-	const s = state({ catchupPointer: 2_009_646, followPointer: 2_009_600, inFlight: [], updatedAt: 'u' })
+// A finished range below B is a legal file: the parser does not require D > B, so such a state is not refused at load.
+test('S1d B above a range round-trips through the parser, and the file is not refused', () => {
+	const s = state({ catchupPointer: 2_009_800, inFlight: [], updatedAt: 'u' })
 	assert.deepStrictEqual(parseLightState(raw(s), MIN), s)
 	assert.deepStrictEqual(parseLightState(JSON.parse(serializeLightState(s)), MIN), s)
 })

@@ -254,12 +254,12 @@ import {
 import { IGNORED_UNKNOWN_AMOUNT, IgnoredSidecar, ignoredSidecarPath, isJudgeableIgnoredRow, type IgnoredRow } from './ignoredSidecar'
 import { directChainDeps, directResolveWithBinding, judgeDirectRow, prefetchDirectResolutions, type DirectJudgement, type DirectKey } from './clDirectResolution'
 // S57 per-block lines (clBlockLines, clBlockBatches, clBlockSend, clLightState). The lines replace the three old workers.
-import { createBlockLines, CL_CATCHUP_MAX_BLOCKS, CL_FOLLOW_MAX_BLOCKS, CL_ISOLATION_FENCE, type BlockLines } from './clBlockLines'
+import { createBlockLines, resolveLineLimits, type BlockLines } from './clBlockLines'
 import { planBlockBatches, type BlockBatch, type BlockRow, type RowJudgement } from './clBlockBatches'
 import { createLineSendDeps, type LineSendHost } from './clBlockPorts'
 import { createCatchupLine, type CatchupBlock, type CatchupLine } from './clCatchupWorker'
 import { CL_WITHDRAW_ISOLATED_ERROR, createBlockSender, guardSendAcrossStop } from './clBlockSend'
-import { createLightStateStore, lightStateFromV3Ledger, type ClLightState, type LightStateStore } from './clLightState'
+import { createLightStateStore, firstStartLightState, type ClLightState, type LightStateStore } from './clLightState'
 import { createOfferBook, excludedFromLedger, withdrawStatusForSender, type OfferBook } from './clBlockWiring'
 import { withdrawalEventKeyFor } from './clRewardBill'
 import { requireClaimRpcUrlEnv, CLAIM_RPC_FALLBACK_ENV, parseClaimRpcFallbackUrls, resolveClaimRpcEndpointConfig, claimRpcSource, classifyClaimRpcFailure, bootstrapClaimRpcEndpoints, claimRpcFallbacksConfigured, resolveClaimRpcHttpTimeoutMs, judgeRowNow, loadProjectPubkeyHashes, projectPubkeyHashSet, makeReadContract, createClaimRpcProvider, requireClaimChain, fetchBlockWithWithdrawals, prefetchJudgements, clLinesSleep } from './clBlockPorts'
@@ -6056,9 +6056,6 @@ export function startupStopState(state: DualCursorState, signerControl: DualCurs
 let clBlockLinesMode = false
 /** The running lines. Set once the light state is loaded and the lines start. */
 let clBlockLinesRef: BlockLines | null = null
-/** Per-line in-flight limits given to startValidatorClRewardPayoutReporter; undefined means the line's default. */
-let clFollowMaxBlocksOpt: number | undefined
-let clCatchupMaxBlocksOpt: number | undefined
 let clCatchupLineRef: CatchupLine | null = null
 let clLightStore: LightStateStore | null = null
 let clLightLoad: Promise<ClLightState> | null = null
@@ -6067,6 +6064,8 @@ let clLinesFinalized = -1
 let clLinesChainChecked = false
 /** Keys of the legacy paid withdraw marks, read once from the ledger at start. A row in this set is paid by neither line. */
 let clLinesExcluded: (eventKey: string) => boolean = () => false
+/** The in-flight limits of this start: the defaults, or the values the start was given. */
+let clLinesLimits = resolveLineLimits(undefined, undefined)
 let clLinesProvider: ethers.JsonRpcProvider | null = null
 /** Bound of each offer book: the oldest entry goes first when a book is full. */
 const CL_LINES_BOOK_CAP = 256
@@ -6098,12 +6097,24 @@ function clLinesTransportGate(): void {
 	assertReporterStopProjectionOpen()
 }
 
-async function clLinesFinalizedHead(): Promise<{ block: number; hash: string } | null> {
+/** The lines' provider, with the chain id checked once before its first head read. */
+async function clLinesCheckedRpc(): Promise<ethers.JsonRpcProvider> {
 	const provider = clLinesRpc()
 	if (!clLinesChainChecked) {
 		await requireClaimChain(provider)
 		clLinesChainChecked = true
 	}
+	return provider
+}
+
+/** The latest block number: the lines read it once at start as A. */
+async function clLinesCurrentHead(): Promise<number | null> {
+	const block = Number(await (await clLinesCheckedRpc()).getBlockNumber())
+	return Number.isSafeInteger(block) && block >= 0 ? block : null
+}
+
+async function clLinesFinalizedHead(): Promise<{ block: number; hash: string } | null> {
+	const provider = await clLinesCheckedRpc()
 	const head = await provider.getBlock('finalized')
 	if (!head || typeof head.hash !== 'string') return null
 	const block = Number(head.number)
@@ -6221,12 +6232,15 @@ function startClLightState(ledger: DualCursorState, floor: number, filePath: str
 	clLightStore = store
 	const load = (async (): Promise<ClLightState> => {
 		const loaded = await store.load()
-		if (loaded !== null) return loaded
+		if (loaded !== null) {
+			logger(Colors.cyan(`[cl-lines] light state loaded B=${loaded.catchupPointer} ranges=${loaded.followPaidRanges.length}`))
+			return loaded
+		}
 		// Only a configured fresh start may seed from the legacy ledger. A missing state file on any other start refuses (STOP stays).
 		if (stateLoadSource !== 'fresh_start_b') throw new Error('CL_LIGHT_STATE_MISSING: state file absent and the start is not a fresh start')
-		const seeded = lightStateFromV3Ledger(ledger, minBlock, new Date().toISOString())
+		const seeded = firstStartLightState(ledger.signerControl, new Date().toISOString())
 		await store.write(seeded)
-		logger(Colors.yellow(`[cl-lines] light state seeded from the ledger B=${seeded.catchupPointer} F=${seeded.followPointer}`))
+		logger(Colors.yellow(`[cl-lines] light state seeded for a first start B=${seeded.catchupPointer} ranges=${seeded.followPaidRanges.length}`))
 		return seeded
 	})()
 	load.catch(() => undefined)
@@ -6236,9 +6250,7 @@ function startClLightState(ledger: DualCursorState, floor: number, filePath: str
 
 /** Starts the lines once the light state is loaded. Called where the old workers used to start. */
 function startClBlockLines(): void {
-	const followMaxBlocks = clFollowMaxBlocksOpt ?? CL_FOLLOW_MAX_BLOCKS
-	const catchupMaxBlocks = clCatchupMaxBlocksOpt ?? CL_CATCHUP_MAX_BLOCKS
-	logger(Colors.cyan(`[cl-lines] followMaxBlocks=${followMaxBlocks} catchupMaxBlocks=${catchupMaxBlocks}`))
+	logger(Colors.cyan(`[cl-lines] followMaxBlocks=${clLinesLimits.followMaxBlocks} catchupMaxBlocks=${clLinesLimits.catchupMaxBlocks}`))
 	const store = clLightStore
 	const load = clLightLoad
 	if (store === null || load === null) {
@@ -6258,7 +6270,7 @@ function startClBlockLines(): void {
 				data: { kind: 'cl-catchup', vdr: clLinesVdr(), pool: pinnedMiningPoolAddress, project: pinnedProjectWalletAddress, excludedKeys: [...explicitHoldSets(peekLatestState()).all] },
 				host: mainLineHost(),
 				paused: () => clLinesPausedBy(),
-				canRead: (blockNumber) => blockNumber <= clLinesFinalized && blockNumber < CL_ISOLATION_FENCE.firstBlocked,
+				canRead: (blockNumber) => blockNumber <= clLinesFinalized,
 				log: (line) => logger(line),
 			})
 			clCatchupLineRef = catchup
@@ -6266,10 +6278,10 @@ function startClBlockLines(): void {
 			const lines = createBlockLines<unknown>({
 				store,
 				initial,
-				maxFollowBlocks: followMaxBlocks,
-				maxCatchupBlocks: catchupMaxBlocks,
+				maxFollowBlocks: clLinesLimits.followMaxBlocks,
+				maxCatchupBlocks: clLinesLimits.catchupMaxBlocks,
+				currentHead: () => clLinesCurrentHead(),
 				finalizedHead: () => clLinesFinalizedHead(),
-				isolation: CL_ISOLATION_FENCE,
 				readBlock: (blockNumber) => clLinesReadBlock(blockNumber),
 				plan: (blockNumber, block, signal) => clLinesPlan(blockNumber, block as RpcBlock, signal),
 				send: async (batch, signal) => toBatchSend(batch, signal),
@@ -6298,19 +6310,9 @@ if (SIGNER_PROBE_TIMEOUT_MS <= CL_GET_TOTAL_MS + CL_POST_TOTAL_MS) throw new Err
 // Start-up check (addendum 2208 item 4): the CL POST budget must exceed the signer's withdraw wait.
 assertClTimeouts(SIGNER_WITHDRAW_WAIT_MS)
 
-/** The per-line block limit is hard-capped at 6 (clBlockLines CL_LINE_IN_FLIGHT_MAX), the same ceiling as the resident entry. */
-function checkLineLimitOption(name: 'followMaxBlocks' | 'catchupMaxBlocks', value: unknown): number | undefined {
-	if (value === undefined) return undefined
-	if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > 6) {
-		throw new Error(`CL_LINES_START_OPTION: ${name} must be an integer from 1 to 6`)
-	}
-	return value as number
-}
-
 export function startValidatorClRewardPayoutReporter(opts?: { followMaxBlocks?: number; catchupMaxBlocks?: number }): void {
 	// Checked before anything else: no writer lease, no signer fault wiring and no state file is touched on a refused start.
-	clFollowMaxBlocksOpt = checkLineLimitOption('followMaxBlocks', opts?.followMaxBlocks)
-	clCatchupMaxBlocksOpt = checkLineLimitOption('catchupMaxBlocks', opts?.catchupMaxBlocks)
+	const limits = resolveLineLimits(opts?.followMaxBlocks, opts?.catchupMaxBlocks)
 	if (payoutStarted) return
 	if (reporterStopping || reporterStopPromise) throw new Error('STATE_WRITER_STOP_DRAIN_IN_PROGRESS')
 	if (residentStateWriterLease) throw new Error('STATE_WRITER_LEASE_RETAINED; manual review required before restart')
@@ -6320,6 +6322,7 @@ export function startValidatorClRewardPayoutReporter(opts?: { followMaxBlocks?: 
 		logger(Colors.yellow('[validatorClRewardPayout] disabled (set CONET_VALIDATOR_CL_REWARD_PAYOUT=1)'))
 		return
 	}
+	clLinesLimits = limits
 	// Refuses before any write: a missing or invalid deploy floor, or an inconsistent one-shot fresh-start switch.
 	resolveDeployBlockFloor()
 	freshStartPlanFrom(process.env)

@@ -19,7 +19,7 @@ import { createCatchupLine, type CatchupLine } from './clCatchupWorker'
 import { createLineSendDeps, planLineBlock, type LineSendHost, type OfferDone, type LineTarget } from './clBlockPorts'
 import { createBlockSender, CL_WITHDRAW_ISOLATED_ERROR } from './clBlockSend'
 import { createOfferBook } from './clBlockWiring'
-import { createBlockLines, CL_ISOLATION_FENCE, type BlockLines } from './clBlockLines'
+import { createBlockLines, type BlockLines } from './clBlockLines'
 import { createLightStateStore, type ClLightState, type LightStateStore } from './clLightState'
 import { HttpBeaconPubkeySource } from './guardianChainVerify'
 import { defaultProjectPubkeysFile, loadProjectPubkeys, GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT } from './clProjectPubkeys'
@@ -131,6 +131,8 @@ type Ctl = {
 	proofStatus: string
 	afterGet?: () => void
 	onPost?: (n: number) => void
+	/** When set, a settlement POST is answered only after this resolves. */
+	serve?: (key: string) => Promise<void>
 }
 
 function newCtl(): Ctl {
@@ -188,6 +190,7 @@ async function startTlsFake(ctl: Ctl): Promise<{ url: string; close: () => Promi
 		}
 		const payment = knownPayments.get(key)
 		if (!payment) throw new Error(`fake signer has no payment for ${key}`)
+		if (ctl.serve) await ctl.serve(key)
 		const identity = clJobIdentity(payment)
 		res.end(JSON.stringify({
 			jsonrpc: '2.0',
@@ -651,15 +654,16 @@ test('a thread that ends unexpectedly logs an ALERT and rejects its send; the sa
 	}
 })
 
-// ---------- D010 R5 on the real thread: the isolation fence, and an isolated withdraw across the thread boundary ----------
-const FENCE_FIRST = CL_ISOLATION_FENCE.firstBlocked
+// ---------- on the real thread: a block the main side does not allow, and an isolated withdraw across the thread boundary ----------
+/** The first block canRead refuses in the next case (the fence value of D010 R5, kept as test data). */
+const FENCE_FIRST = 2145388
 const FENCED_BLOCKS = [FENCE_FIRST, FENCE_FIRST + 1, FENCE_FIRST + 2, FENCE_FIRST + 3, 2811208]
 
 function blockHex(n: number, withdrawals: Record<string, string>[] = []): Record<string, unknown> {
 	return { number: '0x' + n.toString(16), hash: '0x' + n.toString(16).padStart(2, '0').repeat(32), timestamp: '0x1', withdrawals }
 }
 
-test('D010 R5 (real thread) the fence: the block under 2145388 is read, planned and sent; 2145388 to 2145391 and 2811208 are refused by the thread with no RPC read and no POST', async () => {
+test('(real thread) canRead: the block under 2145388 is read, planned and sent; blocks canRead refuses get no RPC read and no POST', async () => {
 	const projectKeys = loadProjectPubkeys(projectPubkeysFile(), GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
 	const beacon: Record<string, string> = { '1': BOUND_KEY, '2': projectKeys[0], '3': OUTSIDE_KEY }
 	const rig = await startRig({ CATCHUP_TEST_BEACON_MAP: JSON.stringify(beacon) })
@@ -737,9 +741,9 @@ test('D010 R5 (real thread) an isolated withdraw: the signer refusal crosses to 
 	}
 })
 
-// ---------- D010 R5 two lanes through createBlockLines: the catch-up lane's readBlock, plan and send run on the real thread ----------
+// ---------- two lanes through createBlockLines: the catch-up lane's readBlock, plan and send run on the real thread ----------
 
-test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145387, sends it and stops at the fence; 2145388 to 2145391 are never read, planned or POSTed; the follow lane pays 2811208 to 2811210 in order, each once, while the catch-up send is still pending', async () => {
+test('(real thread, two lanes) from B = 2145386 the catch-up lane reads 2145387, sends it and jumps the paid range; 2145388 to 2145391 are never read, planned or POSTed; the follow lane pays 2811208 to 2811210 in order, each once, while the catch-up send is still pending', async () => {
 	const projectKeys = loadProjectPubkeys(projectPubkeysFile(), GUARDIAN_PROJECT_PUBKEYS_SHA256, GUARDIAN_PROJECT_PUBKEYS_COUNT)
 	const beacon: Record<string, string> = { '1': BOUND_KEY, '2': projectKeys[0], '3': OUTSIDE_KEY }
 	const rig = await startRig({ CATCHUP_TEST_BEACON_MAP: JSON.stringify(beacon) })
@@ -770,9 +774,9 @@ test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145
 	const catchupPlanned: AnyBatch[] = []
 	const lines = createBlockLines<unknown>({
 		store,
-		initial: { version: 2, catchupPointer: 2145386, followPointer: 2811207, inFlight: [], updatedAt: new Date(0).toISOString() },
+		initial: { version: 3, catchupPointer: 2145386, followPaidRanges: [[FENCE_FIRST, 2811207]], inFlight: [], updatedAt: new Date(0).toISOString() },
+		currentHead: async () => 2811208,
 		finalizedHead: async () => ({ block: 2811212, hash: hashAt(4) }),
-		isolation: CL_ISOLATION_FENCE,
 		readBlock: async (n: number) => { followReads.push(n); return { number: n } },
 		plan: async (n: number) => (FOLLOW_BLOCKS.includes(n) ? [withdrawBatch(followKey(n), n)] : []),
 		send: async (b: BlockBatch) => { if (b.lane === 'withdraw') followSent.push(b.key); return 'accepted' },
@@ -804,22 +808,22 @@ test('D010 R5 (real thread, two lanes) from 2145386 the catch-up lane reads 2145
 		followWhileHeld = followSent.slice()
 		assert.ok(lines.view().state.catchupPointer < FENCE_FIRST - 1, 'the catch-up send is still pending when the follow lane has paid')
 		releaseCatchup()
-		await waitFor(() => lines.view().state.catchupPointer === FENCE_FIRST - 1 && followSent.length >= FOLLOW_BLOCKS.length, 10000, 'the catch-up lane reaches the fence and the follow lane pays all three blocks')
+		await waitFor(() => lines.view().state.catchupPointer === FENCE_FIRST - 1 && followSent.length >= FOLLOW_BLOCKS.length, 10000, 'the catch-up lane reaches 2145387 and the follow lane pays all three blocks')
 		await lines.stop()
 		assert.ok(followWhileHeld.length >= 1, 'the follow lane paid at least one block while the catch-up send was pending')
 		assert.deepEqual(followSent, FOLLOW_BLOCKS.map(followKey), 'the follow keys are sent once each, in block order')
 		assert.deepEqual(catchupReads.filter((n) => n >= FENCE_FIRST), [], 'the catch-up readBlock is never called at 2145388 or above')
 		assert.ok(catchupReads.includes(FENCE_FIRST - 1), 'the catch-up readBlock was called for 2145387')
-		assert.ok(lines.view().state.followPointer >= 2811210, 'the follow pointer advanced past 2811210')
-		assert.equal(lines.view().state.catchupPointer, FENCE_FIRST - 1, 'the catch-up pointer stops at 2145387')
+		const followEnd = (): number => lines.view().state.followPaidRanges.at(-1)?.[1] ?? -1
+		assert.ok(followEnd() >= 2811210, 'the follow range passed 2811210')
+		assert.equal(lines.view().state.catchupPointer, FENCE_FIRST - 1, 'B stops at 2145387')
 		assert.ok(rig.rpc.reads.includes(FENCE_FIRST - 1), '2145387 is read on the thread')
 		assert.deepEqual(rig.rpc.reads.filter((n) => fencedBlocks.includes(n)), [], 'no RPC read for 2145388 to 2145391')
 		assert.ok(catchupPlanned.length >= 2, `2145387 was planned on the thread: ${catchupPlanned.map((b) => b.lane).join(',')}`)
 		assert.equal(rig.tls.posts, catchupPlanned.length, 'the POST count is the batches of 2145387 only: no fenced block is POSTed')
 		assert.deepEqual(followReads.slice(0, 3), [2811208, 2811209, 2811210], 'the follow lane walks 2811208, 2811209, 2811210 in order, with no gap')
 		assert.ok(followReads.every((n) => n >= 2811208), 'the follow lane never reads below 2811208: ' + followReads.join(','))
-		const top = lines.view().state.followPointer
-		assert.ok(top >= 2811210, 'the follow pointer advanced to at least 2811210: ' + top)
+		assert.ok(followEnd() >= 2811210, 'the follow range ends at 2811210 or later: ' + followEnd())
 	} finally {
 		await lines.stop()
 		await line.stop()
@@ -911,7 +915,8 @@ test('stopping the block lines and the catch-up thread together, with a block re
 	const hash = (n: number): string => '0x' + n.toString(16).padStart(2, '0').repeat(32)
 	const lines: BlockLines = createBlockLines<unknown>({
 		store,
-		initial: { version: 2, catchupPointer: 100, followPointer: 100, inFlight: [], updatedAt: '2026-12-19T00:00:00.000Z' },
+		initial: { version: 3, catchupPointer: 100, followPaidRanges: [], inFlight: [], updatedAt: '2026-12-19T00:00:00.000Z' },
+		currentHead: async () => 200,
 		finalizedHead: async () => ({ block: 200, hash: hash(200) }),
 		readBlock: async (n) => ({ n }),
 		plan: async (n) => [settlementBatch(`settle-follow-${n}`, n)],
@@ -1027,12 +1032,13 @@ test('a catch-up call leaves no abort listener on the caller signal, after compl
 	}
 })
 
-// ---------- wiring guard on the reporter: the isolation wiring, by source text ----------
+// ---------- wiring guard on the reporter: the lines' wiring, by source text ----------
 
-test('the reporter source keeps the isolation wiring: the catch-up canRead stops below the fence, createBlockLines gets the fence, and an isolated key is refused on the main side', () => {
+test('the reporter source: the catch-up canRead stops at the finalized head, createBlockLines gets currentHead and the limits of the start, no fence is left, and an isolated key is refused on the main side', () => {
 	const source = readFileSync(path.join(__dirname, 'validatorClRewardPayoutReporter.ts'), 'utf8')
-	assert.ok(source.includes('blockNumber < CL_ISOLATION_FENCE.firstBlocked'), 'the catch-up canRead is below the fence')
-	assert.ok(/createBlockLines(<[^>]*>)?\(\{[\s\S]*?isolation: CL_ISOLATION_FENCE,/.test(source), 'createBlockLines receives isolation: CL_ISOLATION_FENCE')
+	assert.ok(source.includes('canRead: (blockNumber) => blockNumber <= clLinesFinalized,'), 'the catch-up canRead is the finalized head')
+	assert.ok(/createBlockLines(<[^>]*>)?\(\{[\s\S]*?maxFollowBlocks: clLinesLimits\.followMaxBlocks,[\s\S]*?maxCatchupBlocks: clLinesLimits\.catchupMaxBlocks,[\s\S]*?currentHead: \(\) => clLinesCurrentHead\(\),/.test(source), 'createBlockLines receives the limits and currentHead')
+	assert.ok(!source.includes('CL_ISOLATION_FENCE'), 'no isolation fence is left')
 	assert.ok(source.includes('if (clLinesWithdrawIsolated.has(key)) throw new Error(CL_WITHDRAW_ISOLATED_ERROR)'), 'permitWithdraw refuses a recorded isolated key')
 	assert.ok(source.includes('clLinesWithdrawIsolated.add(key)'), 'an isolated offer outcome is recorded on the main side')
 })
@@ -1108,10 +1114,11 @@ test('two lanes keep two blocks in flight each (peak exactly 4); the catch-up se
 	made.line.start()
 	const hash = (n: number): string => '0x' + n.toString(16).padStart(2, '0').repeat(32)
 	const lines: BlockLines = createBlockLines<unknown>({
-		// the old window of two blocks per line, given explicitly: the default limits are now 4 for follow and 6 for catch-up
+		// a window of two blocks per line, given explicitly: the default limits are 3 for follow and 7 for catch-up
 		maxBlocksPerLine: 2,
 		store,
-		initial: { version: 2, catchupPointer: 100, followPointer: 100, inFlight: [], updatedAt: '2026-12-19T00:00:00.000Z' },
+		initial: { version: 3, catchupPointer: 100, followPaidRanges: [], inFlight: [], updatedAt: '2026-12-19T00:00:00.000Z' },
+		currentHead: async () => 120,
 		// the finalized head moves one block per read, so the follow lane always has the next block to send
 		finalizedHead: async () => { head = Math.min(head + 10, 400); return { block: head, hash: hash(head) } },
 		readBlock: async (n) => ({ n }),
@@ -1169,3 +1176,357 @@ test('a CL payment TLS fault raised inside the catch-up thread reaches the main 
 		await closeRig(rig)
 	}
 })
+
+// ---------- CL-PERF-03 item 5: 7 catch-up and 3 follow blocks against ten wallets. Runs alone, only with CL_PERF03_ITEM5=1 ----------
+// Fixture only: every number it prints is a fixture result, not production performance.
+// Work order KB-612 section 4 with the KB-614 addendum, and KB-644 (7 + 3; every criterion judged apart, asserted once at the end). Each group prints two separate conclusions from the same run, never one "pass":
+//   无饥饿: follow blocks completed are at least 95% of the control's, no two follow receipts are further apart than three service times,
+//           and E keeps moving. It does not say that the follow line keeps up with the chain head.
+//   持续出块时不拉开距离: a line fitted to (finalized head - E) over the window widens by less than one block. The window starts when
+//           catch-up holds 7 and the follow line has its first receipt, and ends at the last block produced. What drains afterwards
+//           is listed apart and judged by neither conclusion.
+// A "full" catch-up sample is counted from read to signer receipt. The write timings and the slot-held share are for reference only.
+
+const ITEM5 = process.env.CL_PERF03_ITEM5 === '1'
+/** Every duration of these cases (block interval, service time, every sleep of the lines) is the real one divided by this. */
+const SCALE = 20
+const BLOCK_MS = 6_000 / SCALE
+/** One time-series row per real second. */
+const SAMPLE_MS = 1_000 / SCALE
+/** At least 180, and a multiple of the 32-block finalized step. */
+const INPUT_BLOCKS = 192
+const WALLETS = 10
+const P5_A = 3_000_000
+const P5_BACKLOG = 3_000
+/** How long the drain after the last block is recorded, at most, in block intervals. */
+const DRAIN_BLOCKS = 20
+const P5_BLOCK_S = 6
+
+type Group = { name: string; serviceS: number; catchup: boolean; judge: boolean; control?: string; residue?: boolean; catchupWallets?: number; finalizedStep?: number }
+
+const GROUPS: Group[] = [
+	{ name: 'a1', serviceS: 10, catchup: false, judge: false },
+	{ name: 'a2', serviceS: 10, catchup: true, judge: true, control: 'a1' },
+	{ name: 'b1', serviceS: 12.2, catchup: false, judge: false },
+	{ name: 'b2', serviceS: 12.2, catchup: true, judge: true, control: 'b1' },
+	{ name: 'c', serviceS: 10, catchup: true, judge: true, control: 'a1', residue: true },
+	{ name: 'd', serviceS: 10, catchup: true, judge: false, catchupWallets: 2 },
+	{ name: 'e', serviceS: 10, catchup: true, judge: false, finalizedStep: 32 },
+]
+/** Follow blocks completed by each group; a loaded group is judged against its control. */
+const followCompleted = new Map<string, number>()
+
+/** The signer's ten wallets: a request takes its wallets first come first served and holds them for the service time. */
+function walletPool(serviceMs: number, walletsFor: (key: string) => number) {
+	let busy = 0
+	/** Requests the signer holds, queued or served, and the highest that got. */
+	let open = 0
+	let openPeak = 0
+	const queue: { need: number; run: () => void }[] = []
+	const latencies: { key: string; t: number; queuedMs: number; servedMs: number }[] = []
+	const pump = (): void => {
+		while (queue.length > 0 && busy + queue[0]!.need <= WALLETS) {
+			const job = queue.shift()!
+			busy += job.need
+			job.run()
+		}
+	}
+	const serve = (key: string): Promise<void> =>
+		new Promise((resolve) => {
+			const need = walletsFor(key)
+			const arrived = Date.now()
+			open++
+			openPeak = Math.max(openPeak, open)
+			queue.push({
+				need,
+				run: () => {
+					const started = Date.now()
+					const queuedMs = started - arrived
+					setTimeout(() => {
+						busy -= need
+						open--
+						latencies.push({ key, t: Date.now(), queuedMs, servedMs: Date.now() - started })
+						resolve()
+						pump()
+					}, serviceMs)
+				},
+			})
+			pump()
+		})
+	return { serve, latencies, busy: () => busy, queued: () => queue.length, openPeak: () => openPeak }
+}
+
+/** The main thread's TLS exchange over the loopback fake, as the thread's preload does in the thread. */
+function useLoopbackOnMain(url: string): () => void {
+	const tlsModule = require('./clPaymentHttps') as typeof import('./clPaymentHttps')
+	const original = tlsModule.sendAuthenticatedClPayment
+	const exchange = (method: 'GET' | 'POST', _key: Buffer, body?: Buffer, _authHeaders?: unknown, signal?: AbortSignal): Promise<string> => new Promise((resolve, reject) => {
+		const req = http.request(url + '/' + method.toLowerCase(), { method }, (res) => {
+			let data = ''
+			res.setEncoding('utf8')
+			res.on('data', (chunk) => { data += chunk })
+			res.on('end', () => resolve(data))
+		})
+		req.on('error', reject)
+		const onAbort = (): void => { req.destroy(new Error('CL payment request aborted')) }
+		if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true }) }
+		if (body) req.write(body)
+		req.end()
+	})
+	tlsModule.sendAuthenticatedClPayment = (config, body, beforePost, signal) => tlsModule.sendAuthenticatedClPaymentVia(exchange as never, config, body, beforePost, signal)
+	return () => { tlsModule.sendAuthenticatedClPayment = original }
+}
+
+function quantiles(values: number[]): { p50: number; p95: number; max: number } {
+	const sorted = values.slice().sort((a, b) => a - b)
+	const at = (q: number): number => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] ?? 0
+	return { p50: at(0.5), p95: at(0.95), max: sorted.at(-1) ?? 0 }
+}
+
+/** Compressed milliseconds as real seconds, one decimal. */
+const realS = (ms: number): number => Math.round((ms * SCALE) / 100) / 10
+
+/** Least squares of the follow lag over real seconds: slope, the widening over the window, and the means of its outer thirds. */
+function lagTrend(rows: readonly { s: number; lag: number }[]): { windowS: number; slopeBlocksPerMin: number; widenedBlocks: number; firstThirdMeanLag: number; lastThirdMeanLag: number } {
+	const mean = (xs: readonly number[]): number => xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length)
+	const round = (x: number): number => Math.round(x * 1000) / 1000
+	const from = rows[0]?.s ?? 0
+	const to = rows.at(-1)?.s ?? 0
+	const mx = mean(rows.map((r) => r.s))
+	const my = mean(rows.map((r) => r.lag))
+	const sxx = rows.reduce((a, r) => a + (r.s - mx) ** 2, 0)
+	const slope = sxx === 0 ? 0 : rows.reduce((a, r) => a + (r.s - mx) * (r.lag - my), 0) / sxx
+	return {
+		windowS: round(to - from),
+		slopeBlocksPerMin: round(slope * 60),
+		widenedBlocks: round(slope * (to - from)),
+		firstThirdMeanLag: round(mean(rows.filter((r) => r.s <= from + (to - from) / 3).map((r) => r.lag))),
+		lastThirdMeanLag: round(mean(rows.filter((r) => r.s >= to - (to - from) / 3).map((r) => r.lag))),
+	}
+}
+
+async function runGroup(g: Group): Promise<void> {
+	const rig = await startRig()
+	const restoreMain = useLoopbackOnMain(rig.tlsFake.url)
+	const dir = mkdtempSync(path.join(tmpdir(), 'cl-p5-'))
+	const serviceMs = (g.serviceS * 1000) / SCALE
+	const pool = walletPool(serviceMs, (key) => (key.startsWith('p5-c-') ? g.catchupWallets ?? 1 : 1))
+	rig.tls.serve = pool.serve
+	const state = newState()
+	const made = lineFor(state)
+	const followSender = createBlockSender(createLineSendDeps(mainHost(state).host, () => undefined))
+
+	const B0 = g.catchup ? P5_A - P5_BACKLOG : P5_A
+	const step = g.finalizedStep ?? 1
+	const stateFile = path.join(dir, 'state.light.json')
+	// Two earlier runs: each left a follow range above B. Their crashes left 16 catch-up marks (8 below B, which are holes; 8 above B,
+	// which are taken again under the same key) and 4 follow marks inside the second range.
+	const mark = (line: 'catchup' | 'follow', block: number, key: string) => ({ line, block, batches: [{ lane: 'settlement', key, rows: [key] }] })
+	const residueMarks = g.residue
+		? [
+				...Array.from({ length: 8 }, (_, i) => mark('catchup', B0 - 8 + i, `residue-hole-${B0 - 8 + i}`)),
+				...Array.from({ length: 8 }, (_, i) => mark('catchup', B0 + 1 + i, `p5-c-${g.name}-${B0 + 1 + i}`)),
+				...Array.from({ length: 4 }, (_, i) => mark('follow', B0 + 341 + i, `residue-follow-${B0 + 341 + i}`)),
+			]
+		: []
+	writeFileSync(
+		stateFile,
+		JSON.stringify({
+			version: 3,
+			catchupPointer: B0,
+			followPaidRanges: g.residue ? [[B0 + 100, B0 + 160], [B0 + 300, B0 + 360]] : [],
+			inFlight: residueMarks,
+			updatedAt: '2026-12-19T00:00:00.000Z',
+		})
+	)
+	const store = createLightStateStore({ path: stateFile, minBlock: 0 })
+	const initial = (await store.load())!
+
+	let t0 = Date.now()
+	/** Blocks are produced for INPUT_BLOCKS intervals; after the last one the head stands still. */
+	const latest = (): number => P5_A + Math.min(INPUT_BLOCKS, Math.floor((Date.now() - t0) / BLOCK_MS))
+	const finalized = (): number => P5_A + Math.floor((latest() - P5_A) / step) * step
+	const finalizedAt = (n: number): number => t0 + Math.ceil((n - P5_A) / step) * step * BLOCK_MS
+	const live = { catchup: new Set<number>(), follow: new Set<number>() }
+	const peak = { catchup: 0, follow: 0, total: 0 }
+	const done = { catchup: [] as { n: number; t: number; blockMs: number }[], follow: [] as { n: number; t: number; blockMs: number }[] }
+	const takenAt = { catchup: new Map<number, number>(), follow: new Map<number, number>() }
+	/** Reference only: what each state write costs, and the blocks whose slot is still held (read until the advance is written). */
+	const writes: { t: number; ms: number }[] = []
+	const slots = { catchup: new Set<number>(), follow: new Set<number>() }
+	/** Accepted blocks whose advance is in no write yet. An accepted block keeps its marker until its own advance drops it. */
+	const unwritten = { catchup: new Set<number>(), follow: new Set<number>() }
+	const timedStore: LightStateStore = {
+		...store,
+		write: async (next) => {
+			const advanced = (['catchup', 'follow'] as const).flatMap((lane) =>
+				[...unwritten[lane]].filter((n) => !next.inFlight.some((b) => b.line === lane && b.block === n)).map((n) => ({ lane, n })))
+			for (const { lane, n } of advanced) unwritten[lane].delete(n)
+			const from = performance.now()
+			await store.write(next)
+			writes.push({ t: Date.now(), ms: performance.now() - from })
+			for (const { lane, n } of advanced) slots[lane].delete(n)
+		},
+	}
+	const take = (lane: 'catchup' | 'follow', n: number): { n: number } => {
+		live[lane].add(n)
+		slots[lane].add(n)
+		if (!takenAt[lane].has(n)) takenAt[lane].set(n, Date.now())
+		peak[lane] = Math.max(peak[lane], live[lane].size)
+		peak.total = Math.max(peak.total, live.catchup.size + live.follow.size)
+		return { n }
+	}
+	/** A block is counted in flight from its read to its accepted answer. */
+	const answered = (lane: 'catchup' | 'follow', n: number, verdict: BlockSendOutcome | string): void => {
+		if (verdict !== 'accepted') return
+		live[lane].delete(n)
+		unwritten[lane].add(n)
+		const t = Date.now()
+		done[lane].push({ n, t, blockMs: t - takenAt[lane].get(n)! })
+	}
+	const lines: BlockLines = createBlockLines<unknown>({
+		store: timedStore,
+		initial,
+		currentHead: async () => P5_A,
+		finalizedHead: async () => ({ block: finalized(), hash: '0x' + '00'.repeat(32) }),
+		readBlock: async (n) => take('follow', n),
+		plan: async (n) => [settlementBatch(`p5-f-${g.name}-${n}`, n)],
+		send: async (batch, signal) => {
+			const verdict = await followSender(batch as never, signal)
+			answered('follow', batch.blockNumber, verdict)
+			return verdict as never
+		},
+		pausedBy: () => null,
+		sleep: (ms, signal) => new Promise<void>((resolve, reject) => {
+			const onAbort = (): void => { clearTimeout(timer); reject(new Error('aborted')) }
+			const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms / SCALE)
+			signal.addEventListener('abort', onAbort, { once: true })
+		}),
+		log: () => undefined,
+		catchupPorts: {
+			readBlock: async (n) => take('catchup', n),
+			plan: async (n) => [settlementBatch(`p5-c-${g.name}-${n}`, n)],
+			send: async (batch, signal) => {
+				const verdict = await made.line.send(batch, signal)
+				answered('catchup', batch.blockNumber, verdict)
+				return verdict
+			},
+		},
+	})
+	const series: { s: number; c: number; f: number; busy: number; queued: number; B: number; E: number; head: number; lag: number; followDone: number; cSlot: number; t: number }[] = []
+	let sampler: ReturnType<typeof setInterval> | undefined
+	try {
+		made.line.start()
+		await new Promise((resolve) => setTimeout(resolve, 500)) // the thread is up before the clock starts
+		t0 = Date.now()
+		const followE = (): number => done.follow.reduce((m, x) => Math.max(m, x.n), P5_A - 1)
+		sampler = setInterval(() => {
+			const head = finalized()
+			series.push({ s: realS(Date.now() - t0), c: live.catchup.size, f: live.follow.size, busy: pool.busy(), queued: pool.queued(), B: lines.view().state.catchupPointer, E: followE(), head, lag: head - followE(), followDone: done.follow.length, cSlot: slots.catchup.size, t: Date.now() })
+		}, SAMPLE_MS)
+		lines.start()
+		const lastBlockAt = t0 + INPUT_BLOCKS * BLOCK_MS
+		await new Promise((resolve) => setTimeout(resolve, lastBlockAt - Date.now() + 5))
+		// The drain: only recorded, never judged.
+		await waitFor(() => followE() >= finalized(), DRAIN_BLOCKS * BLOCK_MS, 'the follow line drains').catch(() => undefined)
+		clearInterval(sampler)
+		const drainEnd = Date.now()
+		const endState = lines.view().state
+		await within(lines.stop(), 5000, 'lines stop')
+		await within(made.line.stop(), 5000, 'thread stop')
+
+		const produced = series.filter((r) => r.t <= lastBlockAt)
+		const drain = series.filter((r) => r.t > lastBlockAt)
+		const first = produced.findIndex((r) => (!g.catchup || r.c === 7) && r.followDone > 0)
+		const window = first < 0 ? [] : produced.slice(first)
+		const share = (num: number): { num: number; den: number; share: number } => ({ num, den: window.length, share: Math.round((num / Math.max(1, window.length)) * 10_000) / 10_000 })
+		const full = share(window.filter((r) => r.c === 7).length)
+		const slotFull = share(window.filter((r) => r.cSlot === 7).length)
+		const writeMs = quantiles(writes.filter((w) => w.t <= lastBlockAt).map((w) => Math.round(w.ms * 100) / 100))
+		const from = window[0]?.t ?? lastBlockAt
+		const follow = done.follow.filter((x) => x.t <= lastBlockAt)
+		const catchup = done.catchup.filter((x) => x.t <= lastBlockAt)
+		const times = follow.filter((x) => x.t >= from).map((x) => x.t).sort((a, b) => a - b)
+		const maxGap = Math.max(0, ...times.flatMap((t, i) => (i === 0 ? [] : [t - times[i - 1]!])))
+		const secs = (values: number[]): { p50: number; p95: number; max: number } => quantiles(values.map(realS))
+		const signer = (lane: 'c' | 'f'): { walletQueueS: ReturnType<typeof secs>; signerServiceS: ReturnType<typeof secs> } => {
+			const own = pool.latencies.filter((x) => x.t <= lastBlockAt && x.key.startsWith(`p5-${lane}-`))
+			return { walletQueueS: secs(own.map((x) => x.queuedMs)), signerServiceS: secs(own.map((x) => x.servedMs)) }
+		}
+		const trend = lagTrend(window)
+		const eAtEnd = window.at(-1)?.E ?? P5_A - 1
+		const eAtMiddle = window[Math.floor(window.length / 2)]?.E ?? P5_A - 1
+		const control = g.control === undefined ? undefined : followCompleted.get(g.control)
+		const verdicts: { item: string; ok: boolean; reading: string }[] = []
+		const check = (item: string, ok: boolean, reading: string): boolean => {
+			verdicts.push({ item, ok, reading })
+			return ok
+		}
+		const peaks = `${peak.catchup}/${peak.follow}/${peak.total} signer ${pool.openPeak()}`
+		check('0 input blocks', latest() - P5_A >= INPUT_BLOCKS, `${latest() - P5_A}/${INPUT_BLOCKS}`)
+		check('0 never above 7/3/10', peak.catchup <= 7 && peak.follow <= 3 && peak.total <= 10 && pool.openPeak() <= 10, peaks)
+		let noStarvation = '只报数'
+		let noWidening = '只报数'
+		if (g.judge) {
+			check('1 peaks exactly 7/3/10, signer holds at most 10', peak.catchup === 7 && peak.follow === 3 && peak.total === 10 && pool.openPeak() <= 10, peaks)
+			check('2 catch-up holds 7 in at least 90% of the samples', full.share >= 0.9, `${full.num}/${full.den} = ${full.share}`)
+			const enough = check('3 follow completed at least 95% of the control', control !== undefined && follow.length >= 0.95 * control, `${follow.length}/${control ?? 'no control'}`)
+			const moving = check('4 receipt gap at most 3 service times, E moves in the second half', maxGap <= 3 * serviceMs && eAtEnd > eAtMiddle,
+				`widest gap ${realS(maxGap)} s of ${Math.round(3 * g.serviceS * 10) / 10} s, E ${eAtMiddle} -> ${eAtEnd}`)
+			const narrow = check('5 lag widens by less than 1 block while blocks are produced', window.length > 1 && trend.widenedBlocks < 1,
+				`widened ${trend.widenedBlocks} blocks, ${trend.slopeBlocksPerMin} blocks/min`)
+			noStarvation = enough && moving ? '满足' : '未满足'
+			noWidening = narrow ? '满足' : '未满足'
+		}
+		if (g.residue) {
+			check('6 B passes both old ranges', endState.catchupPointer > B0 + 360, `B ${B0} -> ${endState.catchupPointer}, the ranges end at ${B0 + 160} and ${B0 + 360}`)
+			const left = endState.inFlight.filter((x) => x.block <= B0 + 360).map((x) => `${x.line}:${x.block}`)
+			check('7 no residue mark is left below B or inside an old range', left.length === 0, left.length === 0 ? 'left 0' : `left ${left.join(' ')}`)
+		}
+		const summary = {
+			group: g.name,
+			note: 'fixture result only, not production performance',
+			无饥饿: noStarvation,
+			持续出块时不拉开距离: noWidening,
+			scale: SCALE,
+			blockIntervalS: P5_BLOCK_S,
+			serviceS: g.serviceS,
+			inputBlocksPerMin: 60 / P5_BLOCK_S,
+			theoreticalFollowBlocksPerMin: Math.round((3 * 60 * 100) / g.serviceS) / 100,
+			inputBlocks: latest() - P5_A,
+			finalizedAdvance: finalized() - P5_A,
+			followLag: { start: window[0]?.lag ?? 0, end: window.at(-1)?.lag ?? 0, peak: Math.max(0, ...window.map((r) => r.lag)), ...trend },
+			drain: { seconds: realS(drainEnd - lastBlockAt), lagAtLastBlock: produced.at(-1)?.lag ?? 0, lagAtEnd: drain.at(-1)?.lag ?? 0, followCompleted: done.follow.length - follow.length, catchupCompleted: done.catchup.length - catchup.length },
+			catchup: { ...signer('c'), blockLatencyS: secs(catchup.map((x) => x.blockMs)) },
+			follow: { ...signer('f'), blockLatencyS: secs(follow.map((x) => x.blockMs)), latencyFromFinalizedS: secs(follow.map((x) => x.t - finalizedAt(x.n))) },
+			peak,
+			signerRequestPeak: pool.openPeak(),
+			catchupFull: full,
+			reference: { note: '参考，不参与判定', stateWriteMsMeasuredNotScaled: { ...writeMs, writes: writes.filter((w) => w.t <= lastBlockAt).length }, catchupFullSlotHeld: { label: '参考，槽位口径', ...slotFull } },
+			completed: { catchup: catchup.length, follow: follow.length, controlFollow: control ?? null },
+			positions: { B: [B0, endState.catchupPointer], E: [P5_A, follow.reduce((m, x) => Math.max(m, x.n), P5_A)] },
+			maxFollowReceiptGapS: realS(maxGap),
+		}
+		process.stdout.write(`P5 ${JSON.stringify(summary)}\n`)
+		for (const { t, ...row } of series) process.stdout.write(`P5 ${g.name} ${JSON.stringify({ phase: t > lastBlockAt ? 'drain' : 'produce', ...row })}\n`)
+		process.stdout.write(`P5 ${g.name} 结论 无饥饿=${noStarvation} 持续出块时不拉开距离=${noWidening}\n`)
+		for (const v of verdicts) process.stdout.write(`P5 ${g.name} 判据 ${v.item}: ${v.ok ? '满足' : '未满足'} (${v.reading})\n`)
+		followCompleted.set(g.name, follow.length)
+
+		const failed = verdicts.filter((v) => !v.ok).map((v) => `${v.item} (${v.reading})`)
+		assert.ok(failed.length === 0, `P5 ${g.name} 未满足: ${failed.join('; ')}`)
+	} finally {
+		if (sampler !== undefined) clearInterval(sampler)
+		await lines.stop()
+		await made.line.stop()
+		restoreMain()
+		await closeRig(rig)
+		rmSync(dir, { recursive: true, force: true })
+	}
+}
+
+for (const g of GROUPS) {
+	test(`P5 ${g.name} (CL-PERF-03 item 5)`, { skip: ITEM5 ? false : 'item 5 runs alone: set CL_PERF03_ITEM5=1', timeout: 110_000 }, async () => {
+		await runGroup(g)
+	})
+}

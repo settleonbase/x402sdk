@@ -16,7 +16,9 @@ function fail(msg) {
 	process.exit(2);
 }
 
-// Per-line in-flight limits. Accepts --flag N and --flag=N. Defaults: follow 4, catch-up 6. Anything else exits with code 2.
+// Per-line in-flight limits: follow 3 and catch-up 7 by default; --flag N and --flag=N change them. Each must be a positive
+// integer and the two together at most 10, a flag left out counting at its default. Anything else exits with code 2.
+const TOTAL_MAX_BLOCKS = 10;
 const LIMIT_FLAGS = { '--follow-max-blocks': 'followMaxBlocks', '--catchup-max-blocks': 'catchupMaxBlocks' };
 // The CL attempt switch (--cl-attempt-seal) is removed (D010 3.5). Any form of it refuses the start, before anything is touched.
 function refuseRemovedAttemptSeal(argv) {
@@ -26,7 +28,7 @@ function refuseRemovedAttemptSeal(argv) {
 	}
 }
 function parseLineLimits(argv) {
-	const out = { followMaxBlocks: 4, catchupMaxBlocks: 6 };
+	const out = { followMaxBlocks: 3, catchupMaxBlocks: 7 };
 	const seen = new Set();
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
@@ -44,9 +46,10 @@ function parseLineLimits(argv) {
 			raw = argv[++i];
 		}
 		if (!/^[1-9]\d*$/.test(raw)) fail(`${flag} must be a positive integer, got '${raw}'`);
-		const n = Number(raw);
-		if (n < 1 || n > 6) fail(`${flag} must be from 1 to 6, got ${n}`);
-		out[key] = n;
+		out[key] = Number(raw);
+	}
+	if (out.followMaxBlocks + out.catchupMaxBlocks > TOTAL_MAX_BLOCKS) {
+		fail(`followMaxBlocks=${out.followMaxBlocks} catchupMaxBlocks=${out.catchupMaxBlocks}: the total must be at most ${TOTAL_MAX_BLOCKS}`);
 	}
 	return out;
 }

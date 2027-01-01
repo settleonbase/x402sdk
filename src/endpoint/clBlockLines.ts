@@ -1,9 +1,12 @@
 /**
- * Two-line orchestration for the unified CL block loop, on two pointers (light state version 2).
+ * Two-line orchestration for the unified CL block loop (light state version 3).
  *
- * The catch-up line walks from its pointer B toward the lower of A-1 and the isolation fence. The follow line walks from its
- * pointer F + 1 onward over finalized blocks only. Each line is one block loop (clBlockLoop.ts). Blocks are taken in ascending
- * order per line; they may be accepted out of order, and each pointer takes the maximum of the blocks it has accepted.
+ * At each start the lines read the chain head once: A. It is kept in memory only and never moves during the run. The catch-up line
+ * walks from its pointer B (that block included) up to A-1 and jumps over every paid range [C, D]: no read, no plan, no send.
+ * The follow line walks from A onward. Neither line takes a block above the finalized head. Each line is one block loop
+ * (clBlockLoop.ts), whose maxInFlight is the line's whole concurrency limit. Blocks are taken in ascending order per line; they
+ * may be accepted out of order. B takes the maximum accepted catch-up block. The follow line writes the range [A, E], E being the
+ * highest block it has accepted in this run; nothing is written for the run before its first accepted block.
  *
  * Source-row ownership: a source row is identified by its event key, withdrawalEventKeyFor(block, index), the same value for a
  * reward row and for a settlement row. Both lines and both businesses share one table of event key to business key. Before a
@@ -13,8 +16,10 @@
  * holds across restarts, and across the reward and settlement businesses.
  *
  * In-flight marker: a block's entry lists its batches with their keys and rows. A re-plan of the same block merges into the entry
- * (old batches kept, new keys appended); an empty re-plan never removes it. An entry is removed only after its line's pointer has
- * passed its block and the block is no longer in flight.
+ * (old batches kept, new keys appended); an empty re-plan never removes it. An entry is removed once its block is at or below B,
+ * and a follow entry also once its block is inside this run's [A, E]; never while the block is in flight or kept after an
+ * ownership refusal, on either line: the catch-up line takes again blocks an earlier run's follow line marked. Marks left by an
+ * earlier run take no slot from either line.
  *
  * Nothing is retried after an uncertain light-state write. A block given up is never recorded as paid, and is never taken again
  * in this run.
@@ -26,28 +31,35 @@ import { runBlockLine, BlockAbandon, type BlockLinePause, type BlockSendVerdict 
 import type { BlockBatch } from './clBlockBatches.js'
 import { keyDigest } from './clBlockSend.js'
 import { withdrawalEventKeyFor } from './clRewardBill.js'
-import type { ClLightState, ClLine, ClMarkedBatch, ClMarkedBlock, LightStateStore } from './clLightState.js'
+import { dropPassedRanges, mergePaidRange, type ClLightState, type ClLine, type ClMarkedBatch, type ClMarkedBlock, type LightStateStore } from './clLightState.js'
 
-/** Default blocks in flight on the follow line (walks from F onward). */
-export const CL_FOLLOW_MAX_BLOCKS = 4
-/** Default blocks in flight on the catch-up line (walks from B toward the fence). */
-export const CL_CATCHUP_MAX_BLOCKS = 6
-/** Hard ceiling for each line's in-flight limit (in-flight marks included). Any value outside 1..this is refused at start. */
-export const CL_LINE_IN_FLIGHT_MAX = 6
+/** Default blocks in flight on the follow line (walks from A onward). */
+export const CL_FOLLOW_MAX_BLOCKS = 3
+/** Default blocks in flight on the catch-up line (walks from B up to A-1). */
+export const CL_CATCHUP_MAX_BLOCKS = 7
+/** Most blocks in flight on the two lines together. */
+export const CL_TOTAL_MAX_BLOCKS = 10
 
 /**
- * D010 R5 isolation fence. firstBlocked is the first block the catch-up line may never read, prefetch, send or advance over.
- * startFloor is the lowest block the follow line may start from when the fence is in use. Production passes this one constant;
- * it is never read from the environment, configuration or arguments. The fence applies to the catch-up line only.
+ * The limits a start uses. A line left out takes its default. Both must be integers of at least 1 and together at most
+ * CL_TOTAL_MAX_BLOCKS; anything else throws.
  */
-export type IsolationFence = { firstBlocked: number; startFloor: number }
-/** The one production fence: 2145388 is the first block never read by the catch-up line; the follow start floor is 2811208. */
-export const CL_ISOLATION_FENCE: IsolationFence = { firstBlocked: 2145388, startFloor: 2811208 }
+export function resolveLineLimits(follow: number | undefined, catchup: number | undefined): { followMaxBlocks: number; catchupMaxBlocks: number } {
+	const followMaxBlocks = follow === undefined ? CL_FOLLOW_MAX_BLOCKS : follow
+	const catchupMaxBlocks = catchup === undefined ? CL_CATCHUP_MAX_BLOCKS : catchup
+	const whole = (v: unknown): boolean => typeof v === 'number' && Number.isInteger(v) && v >= 1
+	if (!whole(followMaxBlocks) || !whole(catchupMaxBlocks) || followMaxBlocks + catchupMaxBlocks > CL_TOTAL_MAX_BLOCKS) {
+		throw new Error(`CL_LINES_START_OPTION: followMaxBlocks=${String(followMaxBlocks)} catchupMaxBlocks=${String(catchupMaxBlocks)}: each must be an integer of at least 1 and the total at most ${CL_TOTAL_MAX_BLOCKS}`)
+	}
+	return { followMaxBlocks, catchupMaxBlocks }
+}
 
 export type BlockLinesDeps<TBlock> = {
 	store: LightStateStore
-	/** Already read from the light state file, or built from the legacy ledger. */
+	/** Already read from the light state file, or the first-start state. */
 	initial: ClLightState
+	/** The latest block number on this node. Read once at start: it is A. null means it cannot be read right now. */
+	currentHead: (signal: AbortSignal) => Promise<number | null>
 	/** The finalized head on this node. null means no finalized head can be read right now. */
 	finalizedHead: (signal: AbortSignal) => Promise<{ block: number; hash: string } | null>
 	readBlock: (blockNumber: number, signal: AbortSignal) => Promise<TBlock | null>
@@ -70,8 +82,6 @@ export type BlockLinesDeps<TBlock> = {
 	 * sends use these; the follow line keeps readBlock, plan and send above.
 	 */
 	catchupPorts?: Pick<BlockLinesDeps<TBlock>, 'readBlock' | 'plan' | 'send'>
-	/** The isolation fence for the catch-up line and the follow start rule. Undefined keeps the original rules. */
-	isolation?: IsolationFence
 }
 
 export type BlockLines = {
@@ -81,7 +91,7 @@ export type BlockLines = {
 	flush: () => Promise<void>
 	/** The light-state write result is unknown (a refused regression included). Once true it never turns false. */
 	uncertain: () => boolean
-	view: () => { state: ClLightState; catchupDone: boolean; followHalted: boolean }
+	view: () => { state: ClLightState; catchupDone: boolean }
 }
 
 export const BOUNDARY_RETRY_MIN_MS = 2_000
@@ -144,18 +154,22 @@ function sortMarkers(list: readonly ClMarkedBlock[]): ClMarkedBlock[] {
 	return list.slice().sort((a, b) => LINE_ORDER[a.line] - LINE_ORDER[b.line] || a.block - b.block)
 }
 
-function pointerOf(state: ClLightState, line: ClLine): number {
-	return line === 'catchup' ? state.catchupPointer : state.followPointer
-}
-
 /**
- * Drops marker entries whose line pointer has passed their block, except blocks still in flight and blocks kept after a row ownership
- * refusal (`kept`): their old key's result is not known, so the marker stays until the process restarts.
+ * Drops marker entries at or below B, and follow entries inside this run's [A, E] (followRun is null before the first accepted
+ * follow block). Blocks still in flight and blocks kept after a row ownership refusal (`kept`) stay, whichever line holds them:
+ * a kept block's old key's result is not known, so its marker stays until the process restarts.
  */
-function pruned(state: ClLightState, live: ReadonlySet<string>, kept: ReadonlySet<string>): ClMarkedBlock[] {
+function pruned(
+	state: ClLightState,
+	live: ReadonlySet<string>,
+	kept: ReadonlySet<string>,
+	followRun: { from: number; to: number } | null
+): ClMarkedBlock[] {
 	return state.inFlight.filter((b) => {
-		const id = `${b.line}:${b.block}`
-		return !(b.block <= pointerOf(state, b.line) && !live.has(id) && !kept.has(id))
+		const held = (set: ReadonlySet<string>): boolean => set.has(`catchup:${b.block}`) || set.has(`follow:${b.block}`)
+		if (held(live) || held(kept)) return true
+		if (b.block <= state.catchupPointer) return false
+		return !(b.line === 'follow' && followRun !== null && b.block >= followRun.from && b.block <= followRun.to)
 	})
 }
 
@@ -172,24 +186,18 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 	checkLimit('maxOffers', deps.maxOffers)
 	const followMaxInFlight = deps.maxFollowBlocks ?? deps.maxBlocksPerLine ?? CL_FOLLOW_MAX_BLOCKS
 	const catchupMaxInFlight = deps.maxCatchupBlocks ?? deps.maxBlocksPerLine ?? CL_CATCHUP_MAX_BLOCKS
-	// Hard limits, checked after fallback so the resolved values are what is enforced: a line outside 1..6 does not start.
-	for (const [name, value] of [['follow', followMaxInFlight], ['catchup', catchupMaxInFlight]] as const) {
-		if (!Number.isInteger(value) || value < 1 || value > CL_LINE_IN_FLIGHT_MAX) {
-			throw new Error(`CL_LINES_CONFIG: ${name} in-flight limit must be an integer from 1 to ${CL_LINE_IN_FLIGHT_MAX}`)
-		}
-	}
 	const offerOptions = deps.maxOffers === undefined ? {} : { maxOffers: deps.maxOffers }
 	const ac = new AbortController()
 	let shared: ClLightState = deps.initial
 	let uncertainFlag = false
 	let stopping = false
 	let started = false
-	/** A: the start of this run, kept in memory only. The catch-up ceiling and the follow start are derived from it. */
+	/** A: the chain head read at this start, kept in memory only. The catch-up ceiling and the follow start are derived from it. */
 	let boundary: number | null = null
 	/** The highest finalized block known to this run. */
 	let knownHead = 0
 	let headRead: Promise<void> | null = null
-	/** Highest block the catch-up line has taken in this run (taken blocks are never taken again). */
+	/** Highest block the catch-up line has taken or skipped in this run (taken blocks are never taken again). */
 	let catchTake = 0
 	/** Highest block the follow line has taken in this run. */
 	let followTake = 0
@@ -197,10 +205,8 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 	const live = new Set<string>()
 	/** "line:block" of blocks given up for ROW_OWNED_BY_OTHER_KEY: their old key's markers are not pruned in this run. */
 	const kept = new Set<string>()
-	/** Last follow block refused for a full marker count; its ALERT is written once. */
-	let marksFullAt = 0
-	/** Set once the follow line has stopped for good (FOLLOW_HALTED). Not reset in this process. */
-	let followHalted = false
+	/** This run's follow range [A, E]. null until the follow line has accepted a block. */
+	let followRun: { from: number; to: number } | null = null
 	let startTask: Promise<void> = Promise.resolve()
 	let lineTasks: Promise<unknown>[] = []
 	let lastPersist: Promise<void> = Promise.resolve()
@@ -228,27 +234,8 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 		return p
 	}
 
-	/** Highest block the catch-up line may take: A-1, and below the isolation fence when one is given. */
-	const catchupCeiling = (): number | null => {
-		if (boundary === null) return null
-		return deps.isolation === undefined ? boundary - 1 : Math.min(boundary - 1, deps.isolation.firstBlocked - 1)
-	}
-
-	/** True once every block the catch-up line may take has been taken. In-flight blocks may still be finishing. */
-	const catchupDone = (): boolean => {
-		const ceiling = catchupCeiling()
-		return ceiling !== null && catchTake >= ceiling
-	}
-
-	const catchupNext = (): number | null => {
-		const ceiling = catchupCeiling()
-		if (ceiling === null) return null
-		const n = catchTake + 1
-		if (n > ceiling) return null
-		catchTake = n
-		live.add(`catchup:${n}`)
-		return n
-	}
+	/** True once every block the catch-up line may take (up to A-1) has been taken or skipped. In-flight blocks may still be finishing. */
+	const catchupDone = (): boolean => boundary !== null && catchTake >= boundary - 1
 
 	const refreshHead = (): void => {
 		if (headRead !== null) return
@@ -268,35 +255,36 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 		headRead = p
 	}
 
+	/** Next block from B that is below A, finalized and outside every paid range. */
+	const catchupNext = (): number | null => {
+		if (boundary === null) return null
+		let n = catchTake + 1
+		// The ranges are ascending and do not overlap, so one pass is enough.
+		for (const [from, to] of shared.followPaidRanges) if (n >= from && n <= to) n = to + 1
+		if (n >= boundary) {
+			catchTake = Math.max(catchTake, boundary - 1)
+			return null
+		}
+		if (n > knownHead) {
+			refreshHead()
+			return null
+		}
+		catchTake = n
+		live.add(`catchup:${n}`)
+		return n
+	}
+
 	/** Next finalized block after the follow take. Never past the known head: when the head is behind, the line waits for a new block. */
-	const followNext = (inFlight: ReadonlySet<number>): number | null => {
-		if (boundary === null || followHalted) return null
+	const followNext = (): number | null => {
+		if (boundary === null) return null
 		const n = followTake + 1
 		if (n > knownHead) {
 			refreshHead()
 			return null
 		}
-		// Distinct blocks of the follow markers, the follow blocks in flight and n. A marked block retaken after a restart adds nothing.
-		const blocks = new Set<number>(inFlight)
-		for (const b of shared.inFlight) if (b.line === 'follow') blocks.add(b.block)
-		blocks.add(n)
-		if (blocks.size <= CL_LINE_IN_FLIGHT_MAX) {
-			followTake = n
-			live.add(`follow:${n}`)
-			return n
-		}
-		// Full. With nothing in flight on either line, no later event can release a mark in this process: the follow line stops (once).
-		const catchupLive = [...live].some((id) => id.startsWith('catchup:'))
-		if (inFlight.size === 0 && !catchupLive && catchupDone()) {
-			followHalted = true
-			deps.log(`[cl-lines] ALERT FOLLOW_HALTED block=${n} slots=${blocks.size - 1} reason=MARKS_UNRESOLVED 状态=跟链已停，须人工核清`)
-			return null
-		}
-		if (marksFullAt !== n) {
-			marksFullAt = n
-			deps.log(`[cl-lines] ALERT FOLLOW_SLOTS_FULL block=${n} slots=${blocks.size - 1} reason=SLOT_LIMIT 状态=未取块，等待标记释放`)
-		}
-		return null
+		followTake = n
+		live.add(`follow:${n}`)
+		return n
 	}
 
 	const paused = (): BlockLinePause => {
@@ -353,22 +341,28 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 		return batches
 	}
 
-	/** Moves one line's pointer to the accepted block, drops marker entries the pointers have passed, and waits for the write. */
+	/** Records an accepted block (B, or this run's [A, E]), drops the marker entries it covers, and waits for the write. */
 	const advanceLine = async (line: ClLine, blockNumber: number): Promise<void> => {
 		refuseIfUncertain()
 		live.delete(`${line}:${blockNumber}`)
-		const next: ClLightState =
-			line === 'catchup'
-				? { ...shared, catchupPointer: Math.max(shared.catchupPointer, blockNumber) }
-				: { ...shared, followPointer: Math.max(shared.followPointer, blockNumber) }
-		shared = { ...next, inFlight: pruned(next, live, kept), updatedAt: new Date().toISOString() }
+		let { catchupPointer, followPaidRanges } = shared
+		if (line === 'catchup') {
+			catchupPointer = Math.max(catchupPointer, blockNumber)
+			followPaidRanges = dropPassedRanges(followPaidRanges, catchupPointer)
+		} else {
+			const from = boundary as number
+			followRun = { from, to: Math.max(followRun?.to ?? from, blockNumber) }
+			followPaidRanges = mergePaidRange(followPaidRanges, followRun.from, followRun.to, catchupPointer)
+		}
+		const next: ClLightState = { ...shared, catchupPointer, followPaidRanges }
+		shared = { ...next, inFlight: pruned(next, live, kept, followRun), updatedAt: new Date().toISOString() }
 		await persist()
 	}
 
 	/** A finished block leaves the in-flight set. Marker entries are pruned in memory; the next write persists them. */
 	const releaseLine = (line: ClLine, blockNumber: number): void => {
 		live.delete(`${line}:${blockNumber}`)
-		const inFlight = pruned(shared, live, kept)
+		const inFlight = pruned(shared, live, kept, followRun)
 		if (inFlight.length !== shared.inFlight.length) shared = { ...shared, inFlight }
 	}
 
@@ -401,12 +395,17 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 	}
 
 	/**
-	 * PM-01 item 1: a marked block at or below its line's pointer, whose result is not known before this start. It is not taken again (KB-224).
-	 * Each of its batches gets one ALERT line. Nothing is read, sent or queued for it, and the marker entry is pruned at the next advance.
+	 * PM-01 item 1: a marked block that this run will not take again and whose result is not known (KB-224): a catch-up entry below B
+	 * (B itself is read again), or a follow entry inside a paid range. Each of its batches gets one ALERT line. Nothing is read, sent
+	 * or queued for it here.
 	 */
 	const restartHoles = (): void => {
 		for (const b of shared.inFlight) {
-			if (b.block > pointerOf(shared, b.line)) continue
+			const hole =
+				b.line === 'catchup'
+					? b.block < shared.catchupPointer
+					: shared.followPaidRanges.some(([from, to]) => b.block >= from && b.block <= to)
+			if (!hole) continue
 			for (const x of b.batches) {
 				deps.log(
 					`[cl-lines] ALERT RESTART_HOLE line=${b.line} block=${b.block} type=${x.lane} key=${keyDigest(x.key)} reason=RESTART_HOLE 状态=结果未决`
@@ -439,8 +438,8 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 						batchesOf: async (n: number, block: TBlock) => prepare('catchup', n, await ports.plan(n, block, ac.signal)),
 						sendBatch: ports.send,
 					}
-		catchTake = shared.catchupPointer
-		followTake = (boundary ?? 0) - 1
+		catchTake = shared.catchupPointer - 1
+		followTake = (boundary as number) - 1
 		lineTasks = [
 			runBlockLine<TBlock, BlockBatch>(
 				{
@@ -459,7 +458,6 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 				{
 					...followIo,
 					line: 'follow',
-					finished: () => followHalted,
 					nextBlock: followNext,
 					advance: (n) => advanceLine('follow', n),
 					release: (n) => releaseLine('follow', n),
@@ -471,48 +469,35 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 		]
 	}
 
-	const runStart = async (): Promise<void> => {
+	/** Reads until a value is there, with the start backoff. null only when the lines are stopped first. */
+	const readAtStart = async <T>(what: string, read: () => Promise<T | null>): Promise<T | null> => {
 		let delay = BOUNDARY_RETRY_MIN_MS
-		let head: { block: number; hash: string } | null = null
 		for (;;) {
-			if (ac.signal.aborted) return
+			if (ac.signal.aborted) return null
+			let value: T | null = null
 			try {
-				head = await deps.finalizedHead(ac.signal)
+				value = await read()
 			} catch (e) {
-				deps.log(`[cl-lines] finalized head read failed: ${errorText(e)}`)
-				head = null
+				deps.log(`[cl-lines] ${what} read failed: ${errorText(e)}`)
 			}
-			if (ac.signal.aborted) return
-			if (head !== null) break
+			if (ac.signal.aborted) return null
+			if (value !== null) return value
 			await sleepSafe(delay)
 			delay = Math.min(delay * 2, BOUNDARY_RETRY_MAX_MS)
 		}
-		const B = shared.catchupPointer
-		const F = shared.followPointer
-		const fence = deps.isolation
-		if (fence === undefined) {
-			const floor = Math.max(B, F)
-			if (head.block <= floor) {
-				deps.log(`[cl-lines] ALERT CL_LINES_BOUNDARY: head=${head.block} floor=${floor}; lines not started`)
-				return
-			}
-			boundary = head.block
-		} else {
-			// D010 R5 2.4 and 2.5: the follow line starts right after its pointer, never at the head. A start one past the head is
-			// allowed: the follow line then waits for that block. Each refusal alerts and starts nothing.
-			const start = Math.max(B, F) + 1
-			if (start < fence.startFloor) {
-				deps.log(`[cl-lines] ALERT CL_LINES_START_REFUSED: start below the isolation floor (start=${start}); lines not started`)
-				return
-			}
-			if (start > head.block + 1) {
-				deps.log(`[cl-lines] ALERT CL_LINES_START_REFUSED: start beyond the finalized head + 1 (start=${start} head=${head.block}); lines not started`)
-				return
-			}
-			boundary = start
+	}
+
+	const runStart = async (): Promise<void> => {
+		const A = await readAtStart('current head', () => deps.currentHead(ac.signal))
+		if (A === null) return
+		boundary = A
+		deps.log(`[cl-lines] A=${A} B=${shared.catchupPointer} ranges=${shared.followPaidRanges.length}`)
+		if (A <= shared.catchupPointer) {
+			deps.log(`[cl-lines] ALERT CL_LINES_HEAD_NOT_AFTER_B: A=${A} B=${shared.catchupPointer}; the catch-up line has no block to take`)
 		}
+		const head = await readAtStart('finalized head', () => deps.finalizedHead(ac.signal))
+		if (head === null) return
 		knownHead = head.block
-		if (ac.signal.aborted) return
 		startLines()
 	}
 
@@ -541,6 +526,6 @@ export function createBlockLines<TBlock>(deps: BlockLinesDeps<TBlock>): BlockLin
 			}
 		},
 		uncertain: () => uncertainFlag,
-		view: () => ({ state: shared, catchupDone: catchupDone(), followHalted }),
+		view: () => ({ state: shared, catchupDone: catchupDone() }),
 	}
 }
